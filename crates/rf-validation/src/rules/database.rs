@@ -351,8 +351,8 @@ impl Rule for SimpleExistsRule {
         let backend = self.db.get_database_backend();
         let placeholder = match backend {
             DbBackend::Postgres => "$1",
-            DbBackend::MySql => "?",
-            DbBackend::Sqlite => "?",
+            DbBackend::MySql | DbBackend::Sqlite => "?",
+            _ => return Err("Unsupported database backend".into()),
         };
 
         let (query, value_param) = match value {
@@ -390,7 +390,7 @@ impl Rule for SimpleExistsRule {
         // Execute query
         let stmt = Statement::from_sql_and_values(backend, &query, vec![value_param]);
 
-        match self.db.query_one(stmt).await {
+        match self.db.query_one_raw(stmt).await {
             Ok(Some(result)) => {
                 let count: i64 = result
                     .try_get("", "count")
@@ -486,8 +486,8 @@ impl Rule for SimpleUniqueRule {
         let backend = self.db.get_database_backend();
         let (placeholder1, placeholder2) = match backend {
             DbBackend::Postgres => ("$1", "$2"),
-            DbBackend::MySql => ("?", "?"),
-            DbBackend::Sqlite => ("?", "?"),
+            DbBackend::MySql | DbBackend::Sqlite => ("?", "?"),
+            _ => return Err("Unsupported database backend".into()),
         };
 
         let (query, values) = match value {
@@ -536,7 +536,7 @@ impl Rule for SimpleUniqueRule {
         // Execute query
         let stmt = Statement::from_sql_and_values(backend, &query, values);
 
-        match self.db.query_one(stmt).await {
+        match self.db.query_one_raw(stmt).await {
             Ok(Some(result)) => {
                 let count: i64 = result
                     .try_get("", "count")

@@ -15,7 +15,7 @@ tokio = { workspace = true, features = ["sync", "time"] }
 # `FutureExt::catch_unwind` makes the worker panic-safe: a poison-pill job is
 # turned into a recoverable error instead of unwinding out of the drain loop.
 futures = { workspace = true }
-chrono.workspace = true
+time.workspace = true
 uuid.workspace = true
 once_cell.workspace = true
 
@@ -31,13 +31,14 @@ redis = { workspace = true, optional = true }
 deadpool-redis = { workspace = true, optional = true }
 
 # Database support (optional)
-sea-orm = { workspace = true, optional = true }
+sea-orm = { workspace = true, optional = true, features = ["sqlx-sqlite"] }
 
 # AWS SQS support (optional)
-aws-config = { version = "1.0", optional = true }
-aws-sdk-sqs = { version = "1.0", optional = true }
+aws-config = { version = "1.14.0", optional = true }
+aws-sdk-sqs = { version = "1.125.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 
 [dev-dependencies]
+axum.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 
 [features]

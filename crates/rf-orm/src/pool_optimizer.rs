@@ -35,7 +35,7 @@
 //! # }
 //! ```
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Statement};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -234,7 +234,7 @@ pub struct PoolStats {
     pub max_acquire_time_ms: f64,
 
     /// Pool creation time
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl Default for PoolStats {
@@ -251,7 +251,7 @@ impl Default for PoolStats {
             connection_errors: 0,
             avg_acquire_time_ms: 0.0,
             max_acquire_time_ms: 0.0,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 }
@@ -283,9 +283,9 @@ impl PoolStats {
 
     /// Calculate uptime
     pub fn uptime(&self) -> Duration {
-        let now = Utc::now();
-        let elapsed = now.signed_duration_since(self.created_at);
-        Duration::from_secs(elapsed.num_seconds().max(0) as u64)
+        let now = Timestamp::now();
+        let elapsed = now.duration_since(self.created_at);
+        Duration::from_secs(elapsed.as_secs().max(0) as u64)
     }
 
     /// Check if pool is healthy
@@ -345,6 +345,10 @@ impl PoolOptimizer {
         config: &PoolConfig,
         database_url: &str,
     ) -> PoolResult<DatabaseConnection> {
+        #[cfg(not(feature = "sqlite"))]
+        crate::config::require_database_url(database_url)
+            .map_err(|error| PoolError::ConfigError(error.into()))?;
+
         let options = config.to_connect_options(database_url);
 
         let db = Database::connect(options)
@@ -452,7 +456,7 @@ impl PoolOptimizer {
         let stmt = Statement::from_string(backend, "SELECT 1".to_string());
         let _result = self
             .db
-            .execute(stmt)
+            .execute_raw(stmt)
             .await
             .map_err(PoolError::DatabaseError)?;
 
@@ -542,22 +546,26 @@ mod tests {
 
     #[test]
     fn test_pool_stats_utilization() {
-        let mut stats = PoolStats::default();
-        stats.total_connections = 20;
-        stats.active_connections = 15;
+        let stats = PoolStats {
+            total_connections: 20,
+            active_connections: 15,
+            ..PoolStats::default()
+        };
 
         assert_eq!(stats.utilization_rate(), 0.75);
     }
 
     #[test]
     fn test_pool_stats_health() {
-        let mut stats = PoolStats::default();
-        stats.total_connections = 20;
-        stats.active_connections = 10;
-        stats.acquire_attempts = 1000;
-        stats.acquire_timeouts = 10;
-        stats.connections_created = 100;
-        stats.connection_errors = 0;
+        let mut stats = PoolStats {
+            total_connections: 20,
+            active_connections: 10,
+            acquire_attempts: 1000,
+            acquire_timeouts: 10,
+            connections_created: 100,
+            connection_errors: 0,
+            ..PoolStats::default()
+        };
 
         assert!(stats.is_healthy());
 
@@ -568,9 +576,11 @@ mod tests {
 
     #[test]
     fn test_pool_stats_timeout_rate() {
-        let mut stats = PoolStats::default();
-        stats.acquire_attempts = 100;
-        stats.acquire_timeouts = 5;
+        let stats = PoolStats {
+            acquire_attempts: 100,
+            acquire_timeouts: 5,
+            ..PoolStats::default()
+        };
 
         assert_eq!(stats.timeout_rate(), 0.05);
     }

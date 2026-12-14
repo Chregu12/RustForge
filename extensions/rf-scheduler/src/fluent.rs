@@ -96,15 +96,8 @@ impl TaskBuilder {
     /// builder.daily().at("09:00").on("monday") // Run Mondays at 9 AM
     /// ```
     pub fn on(mut self, day: &str) -> Self {
-        let day_num = match day.to_lowercase().as_str() {
-            "sunday" | "sun" => "0",
-            "monday" | "mon" => "1",
-            "tuesday" | "tue" => "2",
-            "wednesday" | "wed" => "3",
-            "thursday" | "thu" => "4",
-            "friday" | "fri" => "5",
-            "saturday" | "sat" => "6",
-            _ => return self,
+        let Some(day_name) = cron_day(day) else {
+            return self;
         };
 
         if let Some(cron) = &self.cron_expression {
@@ -112,12 +105,12 @@ impl TaskBuilder {
             if parts.len() >= 5 {
                 self.cron_expression = Some(format!(
                     "{} {} {} {} {}",
-                    parts[0], parts[1], parts[2], parts[3], day_num
+                    parts[0], parts[1], parts[2], parts[3], day_name
                 ));
             }
         } else {
             // Default to midnight on that day
-            self.cron_expression = Some(format!("0 0 * * {}", day_num));
+            self.cron_expression = Some(format!("0 0 * * {}", day_name));
         }
 
         self
@@ -131,22 +124,10 @@ impl TaskBuilder {
     /// builder.at("09:00").on_days(&["monday", "wednesday", "friday"])
     /// ```
     pub fn on_days(mut self, days: &[&str]) -> Self {
-        let day_nums: Vec<String> = days
-            .iter()
-            .filter_map(|day| match day.to_lowercase().as_str() {
-                "sunday" | "sun" => Some("0".to_string()),
-                "monday" | "mon" => Some("1".to_string()),
-                "tuesday" | "tue" => Some("2".to_string()),
-                "wednesday" | "wed" => Some("3".to_string()),
-                "thursday" | "thu" => Some("4".to_string()),
-                "friday" | "fri" => Some("5".to_string()),
-                "saturday" | "sat" => Some("6".to_string()),
-                _ => None,
-            })
-            .collect();
+        let day_names: Vec<&str> = days.iter().filter_map(|day| cron_day(day)).collect();
 
-        if !day_nums.is_empty() {
-            let days_str = day_nums.join(",");
+        if !day_names.is_empty() {
+            let days_str = day_names.join(",");
 
             if let Some(cron) = &self.cron_expression {
                 let parts: Vec<&str> = cron.split_whitespace().collect();
@@ -218,6 +199,19 @@ impl TaskBuilder {
     }
 }
 
+fn cron_day(day: &str) -> Option<&'static str> {
+    match day.to_ascii_lowercase().as_str() {
+        "sunday" | "sun" => Some("SUN"),
+        "monday" | "mon" => Some("MON"),
+        "tuesday" | "tue" => Some("TUE"),
+        "wednesday" | "wed" => Some("WED"),
+        "thursday" | "thu" => Some("THU"),
+        "friday" | "fri" => Some("FRI"),
+        "saturday" | "sat" => Some("SAT"),
+        _ => None,
+    }
+}
+
 impl Default for TaskBuilder {
     fn default() -> Self {
         Self::new()
@@ -273,7 +267,7 @@ mod tests {
     #[test]
     fn test_on_specific_day() {
         let builder = TaskBuilder::new().at("09:00").on("monday");
-        assert_eq!(builder.cron(), Some("00 09 * * 1"));
+        assert_eq!(builder.cron(), Some("00 09 * * MON"));
     }
 
     #[test]
@@ -281,19 +275,19 @@ mod tests {
         let builder = TaskBuilder::new()
             .at("09:00")
             .on_days(&["monday", "wednesday", "friday"]);
-        assert_eq!(builder.cron(), Some("00 09 * * 1,3,5"));
+        assert_eq!(builder.cron(), Some("00 09 * * MON,WED,FRI"));
     }
 
     #[test]
     fn test_weekdays() {
         let builder = TaskBuilder::new().at("09:00").weekdays();
-        assert_eq!(builder.cron(), Some("00 09 * * 1,2,3,4,5"));
+        assert_eq!(builder.cron(), Some("00 09 * * MON,TUE,WED,THU,FRI"));
     }
 
     #[test]
     fn test_weekends() {
         let builder = TaskBuilder::new().at("10:00").weekends();
-        assert_eq!(builder.cron(), Some("00 10 * * 6,0"));
+        assert_eq!(builder.cron(), Some("00 10 * * SAT,SUN"));
     }
 
     #[test]
@@ -311,6 +305,6 @@ mod tests {
             .weekdays();
 
         assert_eq!(builder.name, Some("backup".to_string()));
-        assert_eq!(builder.cron(), Some("00 02 * * 1,2,3,4,5"));
+        assert_eq!(builder.cron(), Some("00 02 * * MON,TUE,WED,THU,FRI"));
     }
 }

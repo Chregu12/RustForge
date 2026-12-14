@@ -1,4 +1,3 @@
-use chrono::DateTime;
 use serde_json::Value;
 use std::collections::HashMap;
 use tera::{Filter, Result as TeraResult};
@@ -121,20 +120,7 @@ pub struct DateFilter;
 
 impl Filter for DateFilter {
     fn filter(&self, value: &Value, args: &HashMap<String, Value>) -> TeraResult<Value> {
-        let format = args
-            .get("format")
-            .and_then(|v| v.as_str())
-            .unwrap_or("%Y-%m-%d %H:%M:%S");
-
-        let date_str = value
-            .as_str()
-            .ok_or_else(|| tera::Error::msg("Date must be a string"))?;
-
-        let date = DateTime::parse_from_rfc3339(date_str)
-            .map_err(|e| tera::Error::msg(format!("Invalid date format: {}", e)))?;
-
-        let formatted = date.format(format).to_string();
-        Ok(Value::String(formatted))
+        rf_view::template_builtins::format_date(value, args, "%Y-%m-%d %H:%M:%S")
     }
 }
 

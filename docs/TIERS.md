@@ -1,25 +1,20 @@
 # RustForge Feature-Tier Taxonomy
 
 **Single source of truth** for every workspace crate's maturity classification.
-The README maturity matrix and `docs/README.md` reference this file; any
-discrepancy between those files and this one is a bug — fix it here and
-propagate the change.
+The [repository README](../README.md) and [documentation index](README.md)
+link to this roster for package maturity details.
 
 ---
 
 ## At a glance: small stable core + optional extensions
 
-RustForge ships **34 stable crates** that form the v1.0 supported surface.
-Everything else — 70 beta crates and 8 experimental crates — is an **optional
-extension**. You pick only the extensions your project needs; the core stands
-alone. Beta extensions are real implementations but their APIs may shift in
-minor versions and they carry no SemVer promise. Experimental crates have no
-guarantees and may be removed without notice.
+RustForge has 34 stable packages and 71 beta packages. Choose extensions
+based on the surfaces your application needs. Beta APIs may change in minor
+versions. The 8 experimental packages have no compatibility guarantee.
+The 9 stub packages are compatibility shims and carry no compatibility guarantee.
 
-The perception of "121 crates" is misleading: 9 of those are unmaintained stub
-directories (non-members), and the remaining 112 break down as 34 core +
-78 optional extensions. Most applications need only the 34 stable crates via
-`use rf::prelude::*`.
+This roster covers all 122 packages under `crates/` and `extensions/`.
+Workspace examples and test packages are outside the roster.
 
 ---
 
@@ -34,7 +29,7 @@ directories (non-members), and the remaining 112 break down as 34 core +
 
 > **Machine-check convention (COMPLETE — CI-enforced):** Every `crates/*/Cargo.toml`
 > and `extensions/*/Cargo.toml` carries `[package.metadata.rustforge] tier = "<tier>"`.
-> Coverage is 121/121 (100%). A CI gate (`scripts/check-tiers.sh`, wired into the
+> Coverage is 122/122 (100%). A CI gate (`scripts/check-tiers.sh`, wired into the
 > `workspace-gate` job) asserts a valid tier on every crate directory (scanning both
 > `crates/` and `extensions/`) on every push; a missing or invalid tier value fails
 > the build immediately.
@@ -44,23 +39,21 @@ directories (non-members), and the remaining 112 break down as 34 core +
 
 ## Stable Crates (34) — the v1.0 supported surface
 
-These 34 crates form the **v1.0 supported surface**. APIs here will not break
-without a major-version bump. All are re-exported by the `rf` umbrella crate;
-`use rf::prelude::*` gives access to everything below without listing crates
-individually. If you only need the stable core, your dependency list is one
-line.
+These 34 packages form the **v1.0 supported surface**. The `rf` umbrella
+provides common application APIs through its prelude and named modules.
+See [STABLE_CORE.md](STABLE_CORE.md) for the documented API and imports.
 
 | Crate | Tier | Justification |
 |-------|------|---------------|
 | `rf-core` | stable | AppError/AppResult/RequestContext — foundation used by every other crate; real RFC 7807 impl |
 | `rf-web` | stable | axum 0.8 routing/middleware stack; real CORS, security-headers, JSON 404/405 |
-| `rf-request` | stable | Task-local request globals; body buffered + re-inserted so globals and body extractors coexist |
+| `rf-request` | stable | Task-local request globals with JSON/form replay, multipart upload capture, and passthrough for other body types |
 | `rf-response` | stable | JSON/HTML response types wiring axum and rf-core error envelope. Tera-engine integration (rf-view) is behind the opt-in `view` Cargo feature; the default build uses the built-in `{{ }}`/`@if`/`@foreach`/`@extends` renderer and has **zero** beta dependencies. |
-| `rf-macros` | stable | Model!/Route!/validate!/get!/post! proc-macros (12k lines, probe-verified, used in every example) |
+| `rf-macros` | stable | Model!, validate!, CRUD helpers, and controller attributes with optional await |
 | `rf-model-macro` | stable | Model derive proc-macro used internally by rf-orm and rf-macros |
-| `rf-validation` | stable | validate! DSL (22 constraint types), 422 with per-field structured errors |
+| `rf-validation` | stable | Validation rules and filtered validated data. ValidationErrors map to HTTP 422 through AppError. |
 | `rf-validation-derive` | stable | #[derive(Validate)] proc-macro used by rf-validation |
-| `rf-orm` | stable | Real SeaORM ORM — create!/find!/update!/delete!, relations, scopes, paginate (35 files, 18.7k lines) |
+| `rf-orm` | stable | SQLite/PostgreSQL facade, CRUD, relations, scopes and pagination. Also provides the explicit SeaORM path. |
 | `rf-eloquent` | stable | Eloquent-style ORM macros layered on rf-orm; used in examples/phase12-blog. `CastType::Encrypted` (AES-256-GCM) is available behind the opt-in `encryption` Cargo feature (`features = ["encryption"]`) which pulls in rf-encryption (beta); the default build has **zero** beta dependencies. |
 | `rf-auth` | stable | Auth facade + require_auth middleware; per-request state (no cross-request bleed), bearer-before-body ordering |
 | `rf-sanctum` | stable | Transient API token auth (DB-free); real JSON error envelope on 401 |
@@ -89,7 +82,7 @@ line.
 
 ---
 
-## Beta Crates (70) — optional extensions, no 1.0 SemVer promise
+## Beta Crates (71) — optional extensions, no 1.0 SemVer promise
 
 Real implementations with gaps, not fully integration-tested, or API not yet
 frozen. These are **optional extensions** to the stable core — include only
@@ -101,20 +94,21 @@ by `rf-container`). They remain in the workspace until dependents are migrated.
 
 | Crate | Tier | Justification |
 |-------|------|---------------|
+| `rf-full` | beta | Opt-in umbrella that re-exports core and extension APIs. Excluded from `default-members`. |
 | `rf-inertia` | beta | Full Inertia.js protocol (X-Inertia-Location, SharedProps); not exhaustively load-tested |
 | `rf-deploy` | beta | DockerCompose serialization correct; forge deploy generate CLI wired; not prod-battle-tested |
 | `rf-env` | beta | dotenvy-backed env loading; real implementation, API surface minimal |
-| `rf-graphql` | beta | async-graphql 7.0; per-request auth context injected; not load-tested against large schemas |
+| `rf-graphql` | beta | async-graphql 7.2.1 with per-request context. See [RF DataLoader](guides/graphql.md#dataloader) for batching and cancellation. |
 | `rf-tenancy` | beta | Real axum Layer + Tenant::current() + isolation helpers + spawn_with_tenant(); not stress-tested |
 | `rf-api-resources` | beta | WrappedResource/WrappedCollection; manual Serialize; no silent wrapper drop — API may evolve |
-| `rf-requests` | beta | Validated form-request structs (ValidatedJson extractor); real but minimal coverage |
+| `rf-requests` | beta | Laravel-style form-request helpers with limited coverage |
 | `rf-collections` | beta | Laravel-style Collection helpers; real map/filter/reduce/chunk impl |
 | `rf-authorization` | beta | Gates, policies, RBAC (9 files/2.8k lines); real but not exhaustively integration-tested |
 | `rf-pagination` | beta | Real paginator with page/per_page/total metadata |
 | `rf-upload` | beta | File upload with size limits; real multipart handling |
 | `rf-sse` | beta | Server-Sent Events; real axum SSE integration |
 | `rf-2fa` | beta | TOTP/HOTP two-factor auth (real rfc6238 impl); no example in CI |
-| `rf-search` | beta | Search engine integration (9 files/2.6k lines); real but backend-dependent |
+| `rf-search` | beta | [PostgreSQL search](../extensions/rf-search/src/drivers/postgresql.rs) with live index and query tests. Other engines need separate verification. |
 | `rf-audit` | beta | Audit log (700 lines); real append-only log writer; no integration test |
 | `rf-export` | beta | CSV/JSON/Excel export (595 lines); real but no end-to-end test |
 | `rf-blade` | beta | Blade-like template engine (17 files/6.7k lines); real Tera-based impl |
@@ -124,12 +118,12 @@ by `rf-container`). They remain in the workspace until dependents are migrated.
 | `rf-horizon` | beta | Queue monitoring UI (16 files/6.8k lines); real dashboards but not prod-tested |
 | `rf-tinker-enhanced` | beta | Enhanced REPL with history and multi-line (8 files/1.4k lines); real — **canonical Tinker crate** (rf-tinker removed cycle 13) |
 | `rf-seeder` | beta | Database seeder (208 lines); real SeaORM integration; no CI test |
-| `rf-pest` | beta | Parser DSL integration (6 files/1.3k lines); real pest grammars |
+| `rf-pest` | beta | Testing DSL with expectations and BDD-style test cases. |
 | `rf-testing` | beta | Testing utilities (17 files/6.6k lines); real test helpers for requests/responses |
 | `rf-scheduler` | beta | Cron scheduler with fluent API (2 files/672 lines); **canonical Scheduler crate** (rf-scheduling removed cycle 13) |
 | `rf-passport` | beta | Laravel Passport OAuth (28 files/4.7k lines); real impl but requires live DB |
 | `rf-encryption` | beta | AES-256-GCM encrypt/decrypt (3 files/475 lines); real aes-gcm impl |
-| `rf-socialite` | beta | OAuth2 social login — GitHub/Google/Facebook/Twitter (15 files/1.8k lines); real |
+| `rf-socialite` | beta | [OAuth browser flow](security/OAUTH_SETUP.md) with state and PKCE per session. Pending attempts are process-local. |
 | `rf-errors` | beta | RFC 7807 + dev/prod error display + Sentry integration (9 files/3.3k lines) |
 | `rf-forms` | beta | Form validation/rendering (8 files/2.7k lines); real Tera-based forms |
 | `rf-http-client` | beta | Reqwest-based HTTP client (6 files/828 lines); real impl |
@@ -137,7 +131,7 @@ by `rf-container`). They remain in the workspace until dependents are migrated.
 | `rf-scaffold` | beta | Code scaffolding generator (5 files/2.3k lines); real but separate from forge-cli |
 | `rf-cli-gen` | beta | CLI code gen (550 lines); real but contains a few TODO stubs for edge cases |
 | `rf-feature-flags` | beta | Feature flag management (497 lines); real in-memory + env-based flags |
-| `rf-cashier` | beta | Stripe billing (14 files/1.4k lines); real stripe crate usage; requires live Stripe account |
+| `rf-cashier` | beta | Stripe client and [signed webhook receiver](../extensions/rf-cashier/src/webhook.rs). Application persistence and sandbox verification remain necessary. |
 | `rf-ai` | beta | AI/LLM integration — Anthropic Messages API over reqwest; MockChatProvider for tests |
 | `rf-vector` | beta | Vector search (5 files/1.2k lines); real but backend-dependent |
 | `rf-soft-deletes` | beta | Soft-delete support (4 files/241 lines); real SeaORM integration |
@@ -156,7 +150,7 @@ by `rf-container`). They remain in the workspace until dependents are migrated.
 | `rf-console` | beta | Console output formatting (9 files/1.3k lines); real colored output |
 | `rf-service-container` | beta | **DEPRECATED** — use `rf-container` instead. Laravel-style string-key DI kept here until rf-application is migrated to the TypeId API. |
 | `rf-container` | beta | **CANONICAL DI crate.** Type-safe TypeId-based DI: ServiceRegistry, Scope enum (Singleton/Scoped/Transient), ScopedContainer, AutoResolver. |
-| `rf-observability` | beta | Observability aggregation (8 files/1.9k lines); real tracing + metrics wiring |
+| `rf-observability` | beta | [OTLP tracing and metrics](../extensions/rf-observability/README.md) with a local gRPC integration test. |
 | `rf-command-executor` | beta | Command execution runner (7 files/1.1k lines); real |
 | `rf-command-events` | beta | Command event bus (6 files/918 lines); real |
 | `rf-command-pipeline` | beta | Command pipeline builder (5 files/676 lines); real |
@@ -165,7 +159,7 @@ by `rf-container`). They remain in the workspace until dependents are migrated.
 | `rf-stub-system` | beta | Stub/template system for code gen (7 files/1.1k lines); real |
 | `rf-advanced-input` | beta | Advanced CLI input (5 files/785 lines); real |
 | `rf-nightwatch` | beta | Monitoring and alerting (10 files/1.5k lines); real |
-| `rf-dusk` | beta | Browser testing via WebDriver (8 files/1.9k lines); real fantoccini integration |
+| `rf-dusk` | beta | WebDriver via thirtyfour. [Protocol tests](../extensions/rf-dusk/tests/webdriver.rs) use a loopback HTTP server. |
 | `rf-echo` | beta | WebSocket channels a la Laravel Echo (6 files/1.6k lines); real but untested in CI |
 | `rf-envoy` | beta | Deployment task runner (7 files/1.8k lines); real SSH-based deployment |
 | `rf-sail` | beta | Docker local dev environment (5 files/1.5k lines); real Docker Compose generation |
@@ -179,17 +173,15 @@ by `rf-container`). They remain in the workspace until dependents are migrated.
 Excluded from `default-members`; not part of the 1.0 supported surface; no SemVer guarantees.
 Plain `cargo check` skips them; `cargo check --workspace` compiles them to prevent bitrot.
 
-**Location (cycle 19 + cycle 21):** These 8 crates live under `extensions/`. They remain
-workspace members (so `--workspace` still compiles them) but are excluded from
-`default-members` to keep the default build surface stable-core only.
-See `docs/EXTENSIONS_EXTRACTION_PLAN.md` for the full plan.
+These 8 packages live under `extensions/` and are workspace members. Use
+`--workspace` to include them. See the [extension extraction plan](EXTENSIONS_EXTRACTION_PLAN.md).
 
 | Crate | Tier | Justification |
 |-------|------|---------------|
 | `rf-nova` | experimental | Nova admin panel — multi-resource type-erased dispatch unfinished; not production-ready |
 | `rf-nova-macros` | experimental | Nova derive macros — #[derive(Resource)] generates broken stubs |
-| `rf-swagger` | experimental | OpenAPI/utoipa integration — route-annotation-only (no auto-scan); not load-tested |
-| `rf-telescope` | experimental | Debugging dashboard — stub implementation; not stress-tested against real traffic |
+| `rf-swagger` | experimental | [OpenAPI for Axum 0.8](../extensions/rf-swagger/README.md) via utoipa 6 annotations. Router tests cover JSON, Swagger UI, CSS and ReDoc. |
+| `rf-telescope` | experimental | [Axum request tracking](../extensions/rf-telescope/src/middleware.rs) with route labels, status and timing. Check dashboard access and retention separately. |
 | `rf-cms` | experimental | CMS features — media processing/versioning unfinished |
 | `rf-breeze` | experimental | Auth scaffolding generator — depends on rf-blade; not integration-tested |
 | `rf-vite` | experimental | Vite asset pipeline — dev-tool only; not verified against axum 0.8 handler model |
@@ -199,24 +191,20 @@ See `docs/EXTENSIONS_EXTRACTION_PLAN.md` for the full plan.
 
 ## Stub Crates (9)
 
-Nine facade crates exist under `extensions/` but are **not workspace members**.
-They were superseded in Phase 20 when facades were merged into their main crates.
-They were moved from `crates/` to `extensions/` in cycle 21 as part of Phase 2
-of the extension extraction. They are unmaintained dead-code directories classified
-`stub`. The recommendation is to delete them in a future cleanup pass, but they are
-kept here to avoid breaking any downstream Cargo.toml `path = ...` references.
+Nine workspace packages provide compatibility shims for legacy facade names.
+New applications can use the corresponding crates or the `rf::prelude` exports.
 
 | Crate | Tier | Justification |
 |-------|------|---------------|
-| `rf-auth-facade` | stub | Superseded by rf-auth (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-cache-facade` | stub | Superseded by rf-cache (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-db-facade` | stub | Superseded by rf-orm facade module (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-event-facade` | stub | Superseded by rf-events (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-mail-facade` | stub | Superseded by rf-mail (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-passport-facade` | stub | Superseded by rf-passport facade module (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-route-facade` | stub | Superseded by rf-routing facade module (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-sanctum-facade` | stub | Superseded by rf-sanctum facade module (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-storage-facade` | stub | Superseded by rf-storage (Phase 20 merge); not a workspace member; unmaintained |
+| `rf-auth-facade` | stub | Superseded by rf-auth (Phase 20 merge); legacy compatibility shim |
+| `rf-cache-facade` | stub | Superseded by rf-cache (Phase 20 merge); legacy compatibility shim |
+| `rf-db-facade` | stub | Superseded by rf-orm facade module (Phase 20 merge); legacy compatibility shim |
+| `rf-event-facade` | stub | Superseded by rf-events (Phase 20 merge); legacy compatibility shim |
+| `rf-mail-facade` | stub | Superseded by rf-mail (Phase 20 merge); legacy compatibility shim |
+| `rf-passport-facade` | stub | Superseded by rf-passport facade module (Phase 20 merge); legacy compatibility shim |
+| `rf-route-facade` | stub | Superseded by rf-routing facade module (Phase 20 merge); legacy compatibility shim |
+| `rf-sanctum-facade` | stub | Superseded by rf-sanctum facade module (Phase 20 merge); legacy compatibility shim |
+| `rf-storage-facade` | stub | Superseded by rf-storage (Phase 20 merge); legacy compatibility shim |
 
 Note: the smallest *workspace* crates (rf-domain: 369 lines, rf-async-bridge: 222 lines)
 have real implementations behind their lib.rs and are classified `beta`/`stable` respectively —
@@ -229,16 +217,13 @@ not stub.
 | Tier | Count |
 |------|-------|
 | stable | 34 |
-| beta | 70 |
+| beta | 71 |
 | experimental | 8 |
 | stub | 9 |
-| **Total (crates/* + extensions/* directories)** | **121** |
+| **Total (packages under `crates/` and `extensions/`)** | **122** |
 
-Note: the 9 stub crates are non-workspace facade directories. The 112 workspace
-members (34 stable + 70 beta + 8 experimental) are the crates that `cargo check
---workspace` compiles. As of cycle 21 (Phase 2 complete): **all 87 non-stable
-crates** (70 beta + 8 experimental + 9 stub) now live under `extensions/`;
-`crates/` contains only the 34 stable-core crates.
+The count includes `rf-full` and all nine facade shims. The umbrella `rf-full`
+and the experimental packages are excluded from `default-members`.
 
 Cycle-13 removals: rf-oauth, rf-oauth-server, rf-oauth2-server (redundant OAuth servers → canonical rf-passport),
 rf-broadcasting (redundant → canonical rf-broadcast), rf-scheduling (redundant → canonical rf-scheduler),
@@ -279,19 +264,8 @@ Use their canonical replacement instead.
 
 ---
 
-## Reconciliation Notes
+## Updating the roster
 
-The README maturity matrix (top-level `README.md`, section "Feature-maturity
-matrix") uses four grades: **Stable**, **Usable**, **Experimental**, **Deferred**.
-Those map to this file's tiers as follows:
-
-| README grade | TIERS.md tier |
-|---|---|
-| Stable | stable |
-| Usable | beta |
-| Experimental | experimental |
-| Deferred | n/a (not a crate; a language/design ceiling) |
-
-If you add or modify a crate, update **both** this file and the README matrix
-section. The rule: this file is the authoritative list; the README matrix is a
-user-facing summary of the highlighted surfaces (not every crate).
+Update the package metadata and this roster together when a package changes
+tier. Check the totals in the wiki and documentation index after changing
+package membership.

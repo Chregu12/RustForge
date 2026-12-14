@@ -78,19 +78,19 @@ use crate::HasSoftDelete;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use time::OffsetDateTime;
 
     struct TestModel {
         id: i32,
-        deleted_at: Option<DateTime<Utc>>,
+        deleted_at: Option<OffsetDateTime>,
     }
 
     impl HasSoftDelete for TestModel {
-        fn deleted_at(&self) -> Option<DateTime<Utc>> {
+        fn deleted_at(&self) -> Option<OffsetDateTime> {
             self.deleted_at
         }
 
-        fn set_deleted_at(&mut self, value: Option<DateTime<Utc>>) {
+        fn set_deleted_at(&mut self, value: Option<OffsetDateTime>) {
             self.deleted_at = value;
         }
     }
@@ -99,7 +99,7 @@ mod tests {
     fn test_is_trashed() {
         let model = TestModel {
             id: 1,
-            deleted_at: Some(Utc::now()),
+            deleted_at: Some(OffsetDateTime::now_utc()),
         };
         // Test using HasSoftDelete trait directly
         // (SoftDeleteExt requires ModelTrait which needs full SeaORM entity)
@@ -124,10 +124,11 @@ mod tests {
         };
         assert!(model.deleted_at().is_none());
 
-        model.set_deleted_at(Some(Utc::now()));
+        model.set_deleted_at(Some(OffsetDateTime::now_utc()));
         assert!(model.deleted_at().is_some());
 
         model.set_deleted_at(None);
+        assert_eq!(model.id, 1);
         assert!(model.deleted_at().is_none());
     }
 }

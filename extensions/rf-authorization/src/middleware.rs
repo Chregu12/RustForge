@@ -318,9 +318,9 @@ mod tests {
         };
 
         let request = Request::new().with_user(admin_user);
-        let result = middleware.handle(request).await;
-
-        assert!(result.is_ok());
+        assert_eq!(request.user::<TestUser>().unwrap().id, 1);
+        let response = middleware.handle(request).await.unwrap();
+        assert_eq!(response.status, 200);
     }
 
     #[tokio::test]
@@ -337,9 +337,10 @@ mod tests {
         };
 
         let request = Request::new().with_user(regular_user);
-        let result = middleware.handle(request).await;
-
-        assert!(result.is_err());
+        assert!(matches!(
+            middleware.handle(request).await,
+            Err(AuthorizationError::Forbidden(_))
+        ));
     }
 
     #[tokio::test]
@@ -357,10 +358,7 @@ mod tests {
         ));
     }
 
-    struct TestPost {
-        id: i64,
-        author_id: i64,
-    }
+    struct TestPost;
 
     struct TestPostPolicy;
 

@@ -62,7 +62,7 @@ impl OffsetPaginationInput {
 }
 
 /// Page information for cursor-based pagination
-#[derive(SimpleObject, Debug, Clone, Serialize, Deserialize)]
+#[derive(SimpleObject, Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PageInfo {
     /// Whether there is a next page
     pub has_next_page: bool,
@@ -72,17 +72,6 @@ pub struct PageInfo {
     pub start_cursor: Option<String>,
     /// The cursor of the last item
     pub end_cursor: Option<String>,
-}
-
-impl Default for PageInfo {
-    fn default() -> Self {
-        Self {
-            has_next_page: false,
-            has_previous_page: false,
-            start_cursor: None,
-            end_cursor: None,
-        }
-    }
 }
 
 /// Edge for cursor-based pagination

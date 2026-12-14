@@ -5,119 +5,170 @@
 
 use crate::facade::builder::FacadeRouteBuilder;
 use crate::facade::group::GroupBuilder;
+use crate::facade::registry::{global_router, RouteLayers};
 use crate::HttpMethod;
+use axum::handler::Handler;
+use axum::http::Method;
+use axum::routing::{on, MethodFilter};
+
+/// An executable route. Finish registering routes before building the router.
+pub struct RegisteredRoute {
+    path: String,
+    methods: Vec<HttpMethod>,
+    layers: RouteLayers,
+}
+
+impl RegisteredRoute {
+    /// Register a URL name for this handler.
+    pub fn name(self, name: impl Into<String>) -> Self {
+        global_router()
+            .register_route(crate::Route::new(self.path.clone(), self.methods.clone()).name(name));
+        self
+    }
+
+    /// Run a real Axum middleware function for this handler only.
+    /// Middleware runs in declaration order. A string label is not a guard.
+    ///
+    /// ```compile_fail
+    /// use rf_routing::RouteFacade as Route;
+    /// Route::get("/private", || async { "private" }).middleware("auth");
+    /// ```
+    pub fn middleware<F, Fut, R>(self, guard: F) -> Self
+    where
+        F: FnMut(axum::extract::Request, axum::middleware::Next) -> Fut
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+        Fut: std::future::Future<Output = R> + Send + 'static,
+        R: axum::response::IntoResponse + 'static,
+    {
+        self.layers.write().push(Box::new(move |router| {
+            router.route_layer(axum::middleware::from_fn(guard.clone()))
+        }));
+        self
+    }
+}
+
+// Separate marker types let Rust infer the appropriate overload from the
+// argument. A text label still returns the original metadata builder.
+#[doc(hidden)]
+pub struct Metadata;
+#[doc(hidden)]
+pub struct Callable<T>(std::marker::PhantomData<T>);
+
+#[doc(hidden)]
+pub trait RouteAction<Kind> {
+    type Output;
+    fn register_action(self, path: String, methods: Vec<HttpMethod>) -> Self::Output;
+}
+
+impl<S: Into<String>> RouteAction<Metadata> for S {
+    type Output = FacadeRouteBuilder;
+
+    fn register_action(self, path: String, methods: Vec<HttpMethod>) -> Self::Output {
+        FacadeRouteBuilder::new(path, methods)
+    }
+}
+
+// Axum also implements Handler for static IntoResponse values, including
+// strings. Match function signatures explicitly to preserve string routes.
+macro_rules! callable_action {
+    ($($arg:ident),*) => {
+        impl<H, Fut, T: 'static, $($arg,)*> RouteAction<Callable<(T, ($($arg,)*))>> for H
+        where
+            H: Fn($($arg),*) -> Fut + Handler<T, ()>,
+        {
+            type Output = RegisteredRoute;
+            fn register_action(self, path: String, methods: Vec<HttpMethod>) -> Self::Output {
+                register_handler(path, methods, self)
+            }
+        }
+        callable_action!(@rest $($arg),*);
+    };
+    (@rest $first:ident $(, $rest:ident)*) => { callable_action!($($rest),*); };
+    (@rest) => {};
+}
+callable_action!(A1, A2, A3, A4, A5, A6, A7, A8, A9, A10, A11, A12, A13, A14, A15, A16);
+
+fn register_handler<T: 'static>(
+    path: String,
+    methods: Vec<HttpMethod>,
+    handler: impl Handler<T, ()>,
+) -> RegisteredRoute {
+    let layers = RouteLayers::default();
+    for method in &methods {
+        let (verb, filter) = match method {
+            HttpMethod::Get => (Method::GET, MethodFilter::GET),
+            HttpMethod::Post => (Method::POST, MethodFilter::POST),
+            HttpMethod::Put => (Method::PUT, MethodFilter::PUT),
+            HttpMethod::Patch => (Method::PATCH, MethodFilter::PATCH),
+            HttpMethod::Delete => (Method::DELETE, MethodFilter::DELETE),
+            HttpMethod::Options => (Method::OPTIONS, MethodFilter::OPTIONS),
+            HttpMethod::Head => (Method::HEAD, MethodFilter::HEAD),
+        };
+        global_router().upsert_handler(
+            path.clone(),
+            verb,
+            on(filter, handler.clone()),
+            layers.clone(),
+        );
+    }
+    RegisteredRoute {
+        path,
+        methods,
+        layers,
+    }
+}
 
 /// The Route facade providing a static-like API for defining routes.
 ///
-/// This is the main entry point for defining routes in your application.
-/// It provides methods like `get()`, `post()`, `put()`, etc. that return
-/// a builder for further configuration.
-///
-/// # Examples
+/// Pass a Rust handler to serve a request. Passing a string retains the
+/// legacy route metadata API and does not register an HTTP handler.
 ///
 /// ```rust,no_run
 /// use rf_routing::RouteFacade as Route;
 ///
-/// // Simple GET route
-/// Route::get("/users", "UserController@index");
-///
-/// // POST route with middleware and name
-/// Route::post("/users", "UserController@store")
-///     .name("users.store")
-///     .middleware("auth");
-///
-/// // Route with multiple middleware
-/// Route::put("/users/{id}", "UserController@update")
-///     .name("users.update")
-///     .middleware("auth")
-///     .middleware("validate");
+/// async fn index() -> &'static str { "List of posts" }
+/// Route::get("/posts", index).name("posts.index");
+/// Route::post("/posts", || async { "Created" });
 /// ```
 pub struct Route;
 
 impl Route {
-    /// Register a GET route.
-    ///
-    /// # Examples
-    ///
-    /// ```rust,no_run
-    /// use rf_routing::RouteFacade as Route;
-    ///
-    /// Route::get("/users", "UserController@index")
-    ///     .name("users.index");
-    /// ```
-    pub fn get(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Get])
+    /// Register a `GET` handler or build metadata for a string label.
+    pub fn get<H: RouteAction<K>, K>(path: impl Into<String>, handler: H) -> H::Output {
+        handler.register_action(path.into(), vec![HttpMethod::Get])
     }
 
-    /// Register a POST route.
-    ///
-    /// # Examples
-    ///
-    /// ```rust,no_run
-    /// use rf_routing::RouteFacade as Route;
-    ///
-    /// Route::post("/users", "UserController@store")
-    ///     .name("users.store")
-    ///     .middleware("auth");
-    /// ```
-    pub fn post(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Post])
+    /// Register a `POST` handler or build metadata for a string label.
+    pub fn post<H: RouteAction<K>, K>(path: impl Into<String>, handler: H) -> H::Output {
+        handler.register_action(path.into(), vec![HttpMethod::Post])
     }
 
-    /// Register a PUT route.
-    ///
-    /// # Examples
-    ///
-    /// ```rust,no_run
-    /// use rf_routing::RouteFacade as Route;
-    ///
-    /// Route::put("/users/{id}", "UserController@update")
-    ///     .name("users.update");
-    /// ```
-    pub fn put(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Put])
+    /// Register a `PUT` handler or build metadata for a string label.
+    pub fn put<H: RouteAction<K>, K>(path: impl Into<String>, handler: H) -> H::Output {
+        handler.register_action(path.into(), vec![HttpMethod::Put])
     }
 
-    /// Register a PATCH route.
-    ///
-    /// # Examples
-    ///
-    /// ```rust,no_run
-    /// use rf_routing::RouteFacade as Route;
-    ///
-    /// Route::patch("/users/{id}", "UserController@patch")
-    ///     .name("users.patch");
-    /// ```
-    pub fn patch(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Patch])
+    /// Register a `PATCH` handler or build metadata for a string label.
+    pub fn patch<H: RouteAction<K>, K>(path: impl Into<String>, handler: H) -> H::Output {
+        handler.register_action(path.into(), vec![HttpMethod::Patch])
     }
 
-    /// Register a DELETE route.
-    ///
-    /// # Examples
-    ///
-    /// ```rust,no_run
-    /// use rf_routing::RouteFacade as Route;
-    ///
-    /// Route::delete("/users/{id}", "UserController@destroy")
-    ///     .name("users.destroy")
-    ///     .middleware("auth");
-    /// ```
-    pub fn delete(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Delete])
+    /// Register a `DELETE` handler or build metadata for a string label.
+    pub fn delete<H: RouteAction<K>, K>(path: impl Into<String>, handler: H) -> H::Output {
+        handler.register_action(path.into(), vec![HttpMethod::Delete])
     }
 
-    /// Register an OPTIONS route.
-    ///
-    /// # Examples
-    ///
-    /// ```rust,no_run
-    /// use rf_routing::RouteFacade as Route;
-    ///
-    /// Route::options("/users", "OptionsController@handle");
-    /// ```
-    pub fn options(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Options])
+    /// Register an `OPTIONS` handler or build metadata for a string label.
+    pub fn options<H: RouteAction<K>, K>(path: impl Into<String>, handler: H) -> H::Output {
+        handler.register_action(path.into(), vec![HttpMethod::Options])
+    }
+
+    /// Register a `HEAD` handler or build metadata for a string label.
+    pub fn head<H: RouteAction<K>, K>(path: impl Into<String>, handler: H) -> H::Output {
+        handler.register_action(path.into(), vec![HttpMethod::Head])
     }
 
     /// Register a route that responds to multiple HTTP methods.
@@ -134,12 +185,12 @@ impl Route {
     ///     "UserController@handle"
     /// );
     /// ```
-    pub fn match_methods(
+    pub fn match_methods<H: RouteAction<K>, K>(
         methods: Vec<HttpMethod>,
         path: impl Into<String>,
-        _handler: impl Into<String>,
-    ) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, methods)
+        handler: H,
+    ) -> H::Output {
+        handler.register_action(path.into(), methods)
     }
 
     /// Register a route that responds to any HTTP method.
@@ -151,9 +202,9 @@ impl Route {
     ///
     /// Route::any("/fallback", "FallbackController@handle");
     /// ```
-    pub fn any(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(
-            path,
+    pub fn any<H: RouteAction<K>, K>(path: impl Into<String>, handler: H) -> H::Output {
+        handler.register_action(
+            path.into(),
             vec![
                 HttpMethod::Get,
                 HttpMethod::Post,
@@ -288,8 +339,7 @@ impl Route {
     /// Route::redirect("/old-path", "/new-path");
     /// ```
     pub fn redirect(from: impl Into<String>, to: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(from, vec![HttpMethod::Get])
-            .metadata("redirect", to.into())
+        FacadeRouteBuilder::new(from, vec![HttpMethod::Get]).metadata("redirect", to.into())
     }
 
     /// Register a permanent redirect route (301).

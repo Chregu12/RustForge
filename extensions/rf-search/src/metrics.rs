@@ -43,22 +43,7 @@ impl<D: SearchDriver + 'static> SearchDriver for MetricsWrapper<D> {
     ) -> Result<SearchResult<T::Model>> {
         #[cfg(feature = "metrics")]
         {
-            rf_metrics::SEARCH_QUERIES.inc();
-            let timer = rf_metrics::SEARCH_DURATION.start_timer();
-
-            let result = self.inner.search::<T>(query, options).await;
-
-            match &result {
-                Ok(_) => {
-                    // Success - timer will automatically record duration on drop
-                }
-                Err(_) => {
-                    rf_metrics::SEARCH_ERRORS.inc();
-                }
-            }
-
-            drop(timer);
-            result
+            measure_search(self.inner.search::<T>(query, options)).await
         }
 
         #[cfg(not(feature = "metrics"))]
@@ -88,51 +73,36 @@ impl<D: SearchDriver + 'static> SearchDriver for MetricsWrapper<D> {
     }
 }
 
-#[cfg(test)]
 #[cfg(feature = "metrics")]
+async fn measure_search<T>(search: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    rf_metrics::SEARCH_QUERIES.inc();
+    let _timer = rf_metrics::SEARCH_DURATION.start_timer();
+    let result = search.await;
+    if result.is_err() {
+        rf_metrics::SEARCH_ERRORS.inc();
+    }
+    result
+}
+
+#[cfg(all(test, feature = "metrics"))]
 mod tests {
     use super::*;
-    use crate::drivers::InMemoryDriver;
-    use crate::searchable::Searchable;
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    struct TestDoc {
-        id: String,
-        title: String,
-    }
-
-    impl Searchable for TestDoc {
-        type Model = Self;
-
-        fn search_id(&self) -> String {
-            self.id.clone()
-        }
-
-        fn search_fields(&self) -> Vec<(String, String)> {
-            vec![("title".to_string(), self.title.clone())]
-        }
-
-        fn from_search_result(_fields: Vec<(String, String)>) -> Self::Model {
-            Self {
-                id: "test".to_string(),
-                title: "Test".to_string(),
-            }
-        }
-    }
+    use crate::driver::SearchError;
 
     #[tokio::test]
-    async fn test_metrics_wrapper() {
-        let driver = InMemoryDriver::new();
-        let wrapped = MetricsWrapper::new(driver);
+    async fn metrics_record_duration_on_success_and_error() {
+        let queries = rf_metrics::SEARCH_QUERIES.get();
+        let errors = rf_metrics::SEARCH_ERRORS.get();
+        let samples = rf_metrics::SEARCH_DURATION.get_sample_count();
 
-        let doc = TestDoc {
-            id: "1".to_string(),
-            title: "Test Document".to_string(),
-        };
-
-        // These operations should record metrics
-        wrapped.index(&doc).await.unwrap();
-        let _result = wrapped.search::<TestDoc>("Test", None).await.unwrap();
+        let result = measure_search(async { Ok(42) }).await.unwrap();
+        assert_eq!(result, 42);
+        let failure = measure_search::<()>(async {
+            Err(SearchError::SearchError("backend unavailable".into()))
+        }).await;
+        assert!(matches!(failure, Err(SearchError::SearchError(_))));
+        assert_eq!(rf_metrics::SEARCH_QUERIES.get(), queries + 2.0);
+        assert_eq!(rf_metrics::SEARCH_ERRORS.get(), errors + 1.0);
+        assert_eq!(rf_metrics::SEARCH_DURATION.get_sample_count(), samples + 2);
     }
 }

@@ -110,7 +110,6 @@ mod tests {
         routing::get,
         Extension, Router,
     };
-    use chrono::{DateTime, Utc};
     use tower::ServiceExt;
 
     #[derive(Clone)]
@@ -154,16 +153,15 @@ mod tests {
 
         let app = Router::new()
             .route("/test", get(test_handler))
-            .layer(Extension(user))
-            .layer(from_fn(RequireVerified::middleware::<TestUser>));
+            .layer(from_fn(RequireVerified::middleware::<TestUser>))
+            .layer(Extension(user));
 
         let response = app
             .oneshot(Request::builder().uri("/test").body(Body::empty()).unwrap())
             .await
             .unwrap();
 
-        // Middleware requires full auth stack, returns 401 without it
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -176,16 +174,15 @@ mod tests {
 
         let app = Router::new()
             .route("/test", get(test_handler))
-            .layer(Extension(user))
-            .layer(from_fn(RequireVerified::middleware::<TestUser>));
+            .layer(from_fn(RequireVerified::middleware::<TestUser>))
+            .layer(Extension(user));
 
         let response = app
             .oneshot(Request::builder().uri("/test").body(Body::empty()).unwrap())
             .await
             .unwrap();
 
-        // Middleware requires full auth stack, returns 401 without it
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

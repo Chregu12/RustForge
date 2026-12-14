@@ -64,11 +64,14 @@ impl ApiRestTemplate {
             "tracing-subscriber = { version = \"0.3\", features = [\"env-filter\"] }".to_string(),
             "color-eyre = \"0.6\"".to_string(),
             "dotenv = \"0.15\"".to_string(),
-            "chrono = \"0.4\"".to_string(),
+            "jiff = \"0.2\"".to_string(),
         ];
 
         if self.config.has_database() {
-            dependencies.push("sqlx = { version = \"0.7\", features = [\"postgres\", \"runtime-tokio\", \"chrono\"] }".to_string());
+            dependencies.push("sqlx = { version = \"0.9.1\", features = [\"postgres\", \"runtime-tokio\", \"time\"] }".to_string());
+            dependencies.push(
+                "time = { version = \"0.3\", features = [\"serde-well-known\"] }".to_string(),
+            );
         }
 
         if self.config.has_auth() {
@@ -412,7 +415,7 @@ use serde_json::{json, Value};
 pub async fn health_check() -> Json<Value> {
     Json(json!({
         "status": "healthy",
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
     }))
 }
 "#;
@@ -540,8 +543,10 @@ pub struct User {
     pub email: String,
     pub name: String,
     pub password_hash: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: time::OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: time::OffsetDateTime,
 }
 
 impl User {
@@ -554,7 +559,7 @@ impl User {
     }
 
     fn generate_migrations(&self, path: &Path) -> Result<()> {
-        let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+        let timestamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
 
         let migration = r#"-- Create users table
 CREATE TABLE users (

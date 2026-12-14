@@ -1,6 +1,6 @@
 //! CSRF protection
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -10,33 +10,38 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CsrfToken {
     pub token: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 impl CsrfToken {
-    pub fn new(ttl: Duration) -> Self {
+    pub fn new(ttl: SignedDuration) -> Self {
         Self {
             token: Uuid::new_v4().to_string(),
-            expires_at: Utc::now() + ttl,
+            // An unrepresentable expiry invalidates the token.
+            expires_at: Timestamp::now().checked_add(ttl).unwrap_or(Timestamp::MIN),
         }
     }
 
     pub fn is_valid(&self) -> bool {
-        Utc::now() < self.expires_at
+        self.is_valid_at(Timestamp::now())
+    }
+
+    fn is_valid_at(&self, now: Timestamp) -> bool {
+        now < self.expires_at
     }
 }
 
 /// CSRF protection manager
 pub struct CsrfProtection {
     tokens: Arc<RwLock<HashMap<String, CsrfToken>>>,
-    ttl: Duration,
+    ttl: SignedDuration,
 }
 
 impl CsrfProtection {
     pub fn new(ttl_seconds: i64) -> Self {
         Self {
             tokens: Arc::new(RwLock::new(HashMap::new())),
-            ttl: Duration::seconds(ttl_seconds),
+            ttl: SignedDuration::from_secs(ttl_seconds),
         }
     }
 
@@ -82,5 +87,35 @@ impl CsrfProtection {
 impl Default for CsrfProtection {
     fn default() -> Self {
         Self::new(3600) // 1 hour default TTL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_json_expiries_round_trip_and_expire_at_the_timestamp() {
+        let token: CsrfToken = serde_json::from_value(serde_json::json!({
+            "token": "example",
+            "expires_at": "2024-02-29T12:34:56.123Z"
+        }))
+        .unwrap();
+        let before = "2024-02-29T12:34:56.122999999Z".parse().unwrap();
+        assert!(token.is_valid_at(before));
+        assert!(!token.is_valid_at(token.expires_at));
+        let serialized = serde_json::to_value(token).unwrap();
+        assert_eq!(serialized["expires_at"], "2024-02-29T12:34:56.123Z");
+    }
+
+    #[test]
+    fn invalid_or_expired_ttl_does_not_authorize_a_request() {
+        for ttl in [0, -1, i64::MAX, i64::MIN] {
+            let protection = CsrfProtection::new(ttl);
+            let token = protection.generate("session");
+            assert!(!protection.validate("session", &token));
+            protection.cleanup_expired();
+            assert!(protection.tokens.read().unwrap().is_empty());
+        }
     }
 }

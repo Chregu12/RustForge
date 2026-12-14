@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::HashMap;
@@ -22,7 +22,7 @@ pub trait Event: Send + Sync + 'static {
 pub struct CommandStarting {
     pub command: String,
     pub args: Vec<String>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub context: HashMap<String, String>,
 }
 
@@ -38,7 +38,7 @@ impl Event for CommandStarting {
     fn metadata(&self) -> HashMap<String, String> {
         let mut meta = HashMap::new();
         meta.insert("command".to_string(), self.command.clone());
-        meta.insert("timestamp".to_string(), self.timestamp.to_rfc3339());
+        meta.insert("timestamp".to_string(), self.timestamp.to_string());
         meta
     }
 }
@@ -102,7 +102,7 @@ impl Event for CommandFailed {
 pub struct CommandTerminated {
     pub command: String,
     pub signal: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl Event for CommandTerminated {
@@ -127,7 +127,7 @@ impl Event for CommandTerminated {
 pub struct CustomEvent {
     pub name: String,
     pub data: HashMap<String, serde_json::Value>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl Event for CustomEvent {
@@ -142,7 +142,7 @@ impl Event for CustomEvent {
     fn metadata(&self) -> HashMap<String, String> {
         let mut meta = HashMap::new();
         meta.insert("name".to_string(), self.name.clone());
-        meta.insert("timestamp".to_string(), self.timestamp.to_rfc3339());
+        meta.insert("timestamp".to_string(), self.timestamp.to_string());
         meta
     }
 }
@@ -152,7 +152,7 @@ impl CustomEvent {
         Self {
             name: name.into(),
             data: HashMap::new(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 
@@ -171,7 +171,7 @@ mod tests {
         let event = CommandStarting {
             command: "make:model".to_string(),
             args: vec!["User".to_string()],
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             context: HashMap::new(),
         };
 

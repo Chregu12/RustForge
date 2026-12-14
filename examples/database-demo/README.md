@@ -70,8 +70,8 @@ let user = user::ActiveModel {
     email: Set("alice@example.com".to_string()),
     name: Set("Alice Smith".to_string()),
     password_hash: Set("$2b$12$...".to_string()),
-    created_at: Set(Utc::now()),
-    updated_at: Set(Utc::now()),
+    created_at: Set(time::OffsetDateTime::now_utc()),
+    updated_at: Set(time::OffsetDateTime::now_utc()),
     deleted_at: Set(None),
     ..Default::default()
 };
@@ -96,7 +96,7 @@ let user = User::find_by_id(1)
 ```rust
 let mut user_active: user::ActiveModel = user.into();
 user_active.name = Set("New Name".to_string());
-user_active.updated_at = Set(Utc::now());
+user_active.updated_at = Set(time::OffsetDateTime::now_utc());
 let updated = user_active.update(db).await?;
 ```
 
@@ -179,11 +179,11 @@ pub struct Model {
     #[serde(skip_serializing)]
     pub password_hash: String,
 
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
 
     #[sea_orm(nullable)]
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -193,13 +193,13 @@ impl ActiveModelBehavior for ActiveModel {}
 
 impl SoftDelete for ActiveModel {
     fn soft_delete(&mut self) {
-        self.deleted_at = Set(Some(Utc::now()));
-        self.updated_at = Set(Utc::now());
+        self.deleted_at = Set(Some(time::OffsetDateTime::now_utc()));
+        self.updated_at = Set(time::OffsetDateTime::now_utc());
     }
 
     fn restore(&mut self) {
         self.deleted_at = Set(None);
-        self.updated_at = Set(Utc::now());
+        self.updated_at = Set(time::OffsetDateTime::now_utc());
     }
 
     fn is_deleted(&self) -> bool {
@@ -367,4 +367,4 @@ let config = DatabaseConfig {
 
 - [SeaORM Documentation](https://www.sea-ql.org/SeaORM/)
 - [rf-orm Documentation](../../crates/rf-orm/)
-- [API Sketch](../../docs/api-skizzen/03-rf-orm-database-integration.md)
+- [RF model and query guide](../../docs/wiki/Laravel-Syntax.md#orm--model-macro-and-crud)

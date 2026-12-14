@@ -56,7 +56,6 @@ impl IntoResponse for View {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
     fn test_view_response_creation() {

@@ -127,20 +127,22 @@ fn generate_type_template(type_name: &str, snake_name: &str) -> String {
     let table_name = format!("{}s", snake_name);
     format!(
         r#"use async_graphql::{{InputObject, SimpleObject}};
-use chrono::{{DateTime, Utc}};
+use time::OffsetDateTime;
 use sea_orm::entity::prelude::*;
 use serde::{{Deserialize, Serialize}};
 
-/// {} Entity for Sea-ORM
+/// {type_name} Entity for Sea-ORM
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
-#[sea_orm(table_name = "{}")]
+#[sea_orm(table_name = "{table_name}")]
 pub struct Model {{
     #[sea_orm(primary_key)]
     pub id: i64,
     pub name: String,
     pub active: bool,
-    pub created_at: DateTimeUtc,
-    pub updated_at: DateTimeUtc,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }}
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -148,104 +150,93 @@ pub enum Relation {{}}
 
 impl ActiveModelBehavior for ActiveModel {{}}
 
-/// GraphQL {} Type
+/// GraphQL {type_name} Type
 #[derive(SimpleObject, Clone, Debug)]
-pub struct {} {{
+pub struct {type_name} {{
     pub id: i64,
     pub name: String,
     pub active: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
 }}
 
-impl From<Model> for {} {{
+impl From<Model> for {type_name} {{
     fn from(model: Model) -> Self {{
         Self {{
             id: model.id,
             name: model.name,
             active: model.active,
-            created_at: model.created_at.and_utc(),
-            updated_at: model.updated_at.and_utc(),
+            created_at: model.created_at,
+            updated_at: model.updated_at,
         }}
     }}
 }}
 
-/// Input for creating a new {}
+/// Input for creating a new {type_name}
 #[derive(InputObject, Debug)]
-pub struct {}Input {{
+pub struct {type_name}Input {{
     pub name: String,
     pub active: Option<bool>,
 }}
 
-/// Input for updating a {}
+/// Input for updating a {type_name}
 #[derive(InputObject, Debug)]
-pub struct Update{}Input {{
+pub struct Update{type_name}Input {{
     pub name: Option<String>,
     pub active: Option<bool>,
 }}
 
-pub use Entity as {}Entity;
-"#,
-        type_name,
-        table_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name
+pub use Entity as {type_name}Entity;
+"#
     )
 }
 
 fn generate_resolver_template(type_name: &str, snake_name: &str) -> String {
-    let query_name = snake_name;
     let query_name_plural = format!("{}s", snake_name);
 
     format!(
         r#"use crate::context::GraphQLContext;
 use crate::error::{{database_error, not_found}};
-use crate::types::{}::{{
-    {}, {}Entity, {}Input, Update{}Input,
+use crate::types::{snake_name}::{{
+    {type_name}, {type_name}Entity, {type_name}Input, Update{type_name}Input,
 }};
 use async_graphql::{{Context, Object, Result}};
-use chrono::Utc;
+use time::OffsetDateTime;
 use sea_orm::{{
-    ActiveModelTrait, ActiveValue, EntityTrait, PaginatorTrait, QueryOrder,
+    ActiveModelTrait, ActiveValue, EntityTrait, PaginatorTrait, QueryOrder, QuerySelect,
 }};
 
 #[derive(Default)]
-pub struct {}Query;
+pub struct {type_name}Query;
 
 #[Object]
-impl {}Query {{
-    /// Get a {} by ID
-    async fn {}(&self, ctx: &Context<'_>, id: i64) -> Result<{}> {{
+impl {type_name}Query {{
+    /// Get a {type_name} by ID
+    async fn {snake_name}(&self, ctx: &Context<'_>, id: i64) -> Result<{type_name}> {{
         let context = ctx.data::<GraphQLContext>()?;
         let db = context.db();
 
-        let item = {}Entity::find_by_id(id)
+        let item = {type_name}Entity::find_by_id(id)
             .one(db)
             .await
             .map_err(database_error)?
-            .ok_or_else(|| not_found(format!("{} with id {{}} not found", id)))?;
+            .ok_or_else(|| not_found(format!("{type_name} with id {{}} not found", id)))?;
 
         Ok(item.into())
     }}
 
-    /// Get all {}s with optional pagination
-    async fn {}(
+    /// Get all {type_name}s with optional pagination
+    async fn {query_name_plural}(
         &self,
         ctx: &Context<'_>,
         #[graphql(default = 0)] offset: u64,
         #[graphql(default = 10)] limit: u64,
-    ) -> Result<Vec<{}>> {{
+    ) -> Result<Vec<{type_name}>> {{
         let context = ctx.data::<GraphQLContext>()?;
         let db = context.db();
 
-        let items = {}Entity::find()
-            .order_by_asc(crate::types::{}::Column::Id)
+        let items = {type_name}Entity::find()
+            .order_by_asc(crate::types::{snake_name}::Column::Id)
             .offset(offset)
             .limit(limit)
             .all(db)
@@ -255,12 +246,12 @@ impl {}Query {{
         Ok(items.into_iter().map(|i| i.into()).collect())
     }}
 
-    /// Count total {}s
-    async fn {}_count(&self, ctx: &Context<'_>) -> Result<u64> {{
+    /// Count total {type_name}s
+    async fn {query_name_plural}_count(&self, ctx: &Context<'_>) -> Result<u64> {{
         let context = ctx.data::<GraphQLContext>()?;
         let db = context.db();
 
-        {}Entity::find()
+        {type_name}Entity::find()
             .count(db)
             .await
             .map_err(database_error)
@@ -268,17 +259,17 @@ impl {}Query {{
 }}
 
 #[derive(Default)]
-pub struct {}Mutation;
+pub struct {type_name}Mutation;
 
 #[Object]
-impl {}Mutation {{
-    /// Create a new {}
-    async fn create_{}(&self, ctx: &Context<'_>, input: {}Input) -> Result<{}> {{
+impl {type_name}Mutation {{
+    /// Create a new {type_name}
+    async fn create_{snake_name}(&self, ctx: &Context<'_>, input: {type_name}Input) -> Result<{type_name}> {{
         let context = ctx.data::<GraphQLContext>()?;
         let db = context.db();
 
-        let now = Utc::now().naive_utc();
-        let item = crate::types::{}::ActiveModel {{
+        let now = OffsetDateTime::now_utc();
+        let item = crate::types::{snake_name}::ActiveModel {{
             name: ActiveValue::Set(input.name),
             active: ActiveValue::Set(input.active.unwrap_or(true)),
             created_at: ActiveValue::Set(now),
@@ -290,23 +281,23 @@ impl {}Mutation {{
         Ok(result.into())
     }}
 
-    /// Update an existing {}
-    async fn update_{}(
+    /// Update an existing {type_name}
+    async fn update_{snake_name}(
         &self,
         ctx: &Context<'_>,
         id: i64,
-        input: Update{}Input,
-    ) -> Result<{}> {{
+        input: Update{type_name}Input,
+    ) -> Result<{type_name}> {{
         let context = ctx.data::<GraphQLContext>()?;
         let db = context.db();
 
-        let item = {}Entity::find_by_id(id)
+        let item = {type_name}Entity::find_by_id(id)
             .one(db)
             .await
             .map_err(database_error)?
-            .ok_or_else(|| not_found(format!("{} with id {{}} not found", id)))?;
+            .ok_or_else(|| not_found(format!("{type_name} with id {{}} not found", id)))?;
 
-        let mut active: crate::types::{}::ActiveModel = item.into();
+        let mut active: crate::types::{snake_name}::ActiveModel = item.into();
 
         if let Some(name) = input.name {{
             active.name = ActiveValue::Set(name);
@@ -315,69 +306,30 @@ impl {}Mutation {{
             active.active = ActiveValue::Set(active_flag);
         }}
 
-        active.updated_at = ActiveValue::Set(Utc::now().naive_utc());
+        active.updated_at = ActiveValue::Set(OffsetDateTime::now_utc());
 
         let result = active.update(db).await.map_err(database_error)?;
         Ok(result.into())
     }}
 
-    /// Delete a {}
-    async fn delete_{}(&self, ctx: &Context<'_>, id: i64) -> Result<bool> {{
+    /// Delete a {type_name}
+    async fn delete_{snake_name}(&self, ctx: &Context<'_>, id: i64) -> Result<bool> {{
         let context = ctx.data::<GraphQLContext>()?;
         let db = context.db();
 
-        let item = {}Entity::find_by_id(id)
+        let item = {type_name}Entity::find_by_id(id)
             .one(db)
             .await
             .map_err(database_error)?
-            .ok_or_else(|| not_found(format!("{} with id {{}} not found", id)))?;
+            .ok_or_else(|| not_found(format!("{type_name} with id {{}} not found", id)))?;
 
-        let active: crate::types::{}::ActiveModel = item.into();
+        let active: crate::types::{snake_name}::ActiveModel = item.into();
         active.delete(db).await.map_err(database_error)?;
 
         Ok(true)
     }}
 }}
-"#,
-        snake_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        query_name,
-        type_name,
-        type_name,
-        type_name,
-        snake_name,
-        query_name_plural,
-        query_name_plural,
-        type_name,
-        type_name,
-        snake_name,
-        snake_name,
-        query_name_plural,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        query_name,
-        type_name,
-        type_name,
-        snake_name,
-        type_name,
-        query_name,
-        type_name,
-        type_name,
-        type_name,
-        type_name,
-        snake_name,
-        type_name,
-        query_name,
-        type_name,
-        type_name,
+"#
     )
 }
 
@@ -422,4 +374,35 @@ fn to_snake_case(s: &str) -> String {
         result.push(ch.to_lowercase().next().unwrap_or(ch));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_graphql_model_and_resolver_share_timestamp_types() {
+        let model = generate_type_template("BlogPost", "blog_post");
+        let resolver = generate_resolver_template("BlogPost", "blog_post");
+        for field in ["created_at", "updated_at"] {
+            assert_eq!(
+                model
+                    .matches(&format!("pub {field}: OffsetDateTime"))
+                    .count(),
+                2
+            );
+            assert!(model.contains(&format!("{field}: model.{field},")));
+        }
+        assert_eq!(model.matches("time::serde::rfc3339").count(), 2);
+        assert_eq!(resolver.matches("OffsetDateTime::now_utc()").count(), 2);
+        assert!(resolver.contains("Result<Vec<BlogPost>>"));
+        assert!(resolver.contains("async fn create_blog_post("));
+        assert!(resolver.contains("input: UpdateBlogPostInput,"));
+        assert_eq!(
+            resolver
+                .matches("crate::types::blog_post::ActiveModel")
+                .count(),
+            3
+        );
+    }
 }

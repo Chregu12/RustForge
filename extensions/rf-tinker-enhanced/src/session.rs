@@ -1,7 +1,7 @@
 //! Session management for saving and loading Tinker sessions
 
 use anyhow::{anyhow, Result};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ impl SessionScript {
     pub fn new(name: String, commands: Vec<String>) -> Self {
         Self {
             name,
-            created_at: Utc::now().to_rfc3339(),
+            created_at: Timestamp::now().to_string(),
             commands,
             metadata: None,
         }

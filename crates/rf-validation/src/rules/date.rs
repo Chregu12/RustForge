@@ -5,9 +5,15 @@
 
 use crate::validator::{Rule, RuleResult};
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use jiff::{
+    civil::{Date, DateTime, Time},
+    tz::Offset,
+    Timestamp,
+};
+use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 // ============================================================================
 // Date Type Rules
@@ -15,7 +21,9 @@ use std::collections::HashMap;
 
 /// Validates that a value is a valid date
 ///
-/// Supports ISO 8601 format strings and Unix timestamps.
+/// Accepts RFC 3339 instants, Unix seconds, common calendar dates and
+/// `YYYY-MM-DD HH:MM:SS`. Offset-free values are interpreted in UTC.
+/// When a slash date is ambiguous, the day comes first.
 ///
 /// # Example
 ///
@@ -26,48 +34,69 @@ use std::collections::HashMap;
 /// ```
 pub struct DateRule;
 
+// Keep the RFC 3339 input contract. The generic Jiff timestamp parser
+// additionally accepts compact dates and timezone annotations.
+fn rfc3339_utc(value: &str) -> Option<DateTime> {
+    static RFC3339: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}",
+            r"(?:\.[0-9]+)?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-9]{2})$",
+        ))
+        .expect("valid RFC 3339 shape")
+    });
+    if !RFC3339.is_match(value) {
+        return None;
+    }
+    value
+        .parse::<Timestamp>()
+        .ok()
+        .map(|ts| Offset::UTC.to_datetime(ts))
+}
+
+/// Shared by the validation derive and the runtime format rule. A date
+/// pattern must consume the full input, including any time fields.
+#[doc(hidden)]
+pub fn parse_calendar_date(value: &str, format: &str) -> Option<Date> {
+    let pattern = match format {
+        "%+" => return rfc3339_utc(value).map(DateTime::date),
+        "%x" => "%m/%d/%y",
+        "%v" => "%e-%b-%Y",
+        "%c" => "%a %b %e %T %Y",
+        "%x %X" => "%m/%d/%y %T",
+        other => other,
+    };
+    Date::strptime(pattern, value).ok()
+}
+
+// Only a date-only bound expands to a full UTC day. An explicit timestamp
+// retains its exact instant. Malformed bounds must never become "now".
+fn parse_bound(value: &str, time: Time) -> Option<DateTime> {
+    if value == "now" {
+        return Some(Offset::UTC.to_datetime(Timestamp::now()));
+    }
+    parse_calendar_date(value, "%Y-%m-%d")
+        .map(|date| date.to_datetime(time))
+        .or_else(|| rfc3339_utc(value))
+}
+
 impl DateRule {
-    fn parse_date(value: &Value) -> Option<DateTime<Utc>> {
-        if let Some(s) = value.as_str() {
-            // Try ISO 8601 datetime
-            if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-                return Some(dt.with_timezone(&Utc));
-            }
-
-            // Try date only (YYYY-MM-DD)
-            if let Ok(date) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-                if let Some(dt) = date.and_hms_opt(0, 0, 0) {
-                    return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
-                }
-            }
-
-            // Try other common formats
-            let formats = vec![
-                "%Y-%m-%d %H:%M:%S",
-                "%Y/%m/%d",
-                "%d-%m-%Y",
-                "%d/%m/%Y",
-                "%m/%d/%Y",
-            ];
-
-            for format in formats {
-                if let Ok(dt) = NaiveDateTime::parse_from_str(s, format) {
-                    return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
-                }
-                if let Ok(date) = NaiveDate::parse_from_str(s, format) {
-                    if let Some(dt) = date.and_hms_opt(0, 0, 0) {
-                        return Some(DateTime::<Utc>::from_naive_utc_and_offset(dt, Utc));
-                    }
-                }
-            }
-        } else if let Some(timestamp) = value.as_i64() {
-            // Unix timestamp
-            if let Some(dt) = DateTime::from_timestamp(timestamp, 0) {
-                return Some(dt);
-            }
+    fn parse_date(value: &Value) -> Option<DateTime> {
+        if let Some(seconds) = value.as_i64() {
+            return Timestamp::from_second(seconds)
+                .ok()
+                .map(|ts| Offset::UTC.to_datetime(ts));
         }
-
-        None
+        let text = value.as_str()?;
+        if let Some(dt) = rfc3339_utc(text) {
+            return Some(dt);
+        }
+        if let Ok(dt) = DateTime::strptime("%Y-%m-%d %H:%M:%S", text) {
+            return Some(dt);
+        }
+        ["%Y-%m-%d", "%Y/%m/%d", "%d-%m-%Y", "%d/%m/%Y", "%m/%d/%Y"]
+            .iter()
+            .find_map(|format| parse_calendar_date(text, format))
+            .map(|date| date.to_datetime(Time::MIN))
     }
 }
 
@@ -134,20 +163,11 @@ impl Rule for DateFormatRule {
             .as_str()
             .ok_or_else(|| "Value must be a string".to_string())?;
 
-        // Try parsing as datetime first
-        if NaiveDateTime::parse_from_str(s, &self.format).is_ok() {
-            return Ok(());
+        if parse_calendar_date(s, &self.format).is_some() {
+            Ok(())
+        } else {
+            Err(self.message())
         }
-
-        // Try parsing as date
-        if NaiveDate::parse_from_str(s, &self.format).is_ok() {
-            return Ok(());
-        }
-
-        Err(format!(
-            "This field must be a date in format '{}'",
-            self.format
-        ))
     }
 
     fn message(&self) -> String {
@@ -169,21 +189,14 @@ impl Rule for DateFormatRule {
 /// });
 /// ```
 pub struct BeforeRule {
-    date: DateTime<Utc>,
+    date: Option<DateTime>,
     date_str: String,
 }
 
 impl BeforeRule {
     pub fn new(date: impl Into<String>) -> Self {
         let date_str = date.into();
-        let date = DateTime::parse_from_rfc3339(&date_str)
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(&date_str, "%Y-%m-%d").map(|d| {
-                    DateTime::<Utc>::from_naive_utc_and_offset(d.and_hms_opt(0, 0, 0).unwrap(), Utc)
-                })
-            })
-            .unwrap_or_else(|_| Utc::now());
+        let date = parse_bound(&date_str, Time::MIN);
 
         Self { date, date_str }
     }
@@ -203,7 +216,7 @@ impl Rule for BeforeRule {
         let value_date =
             DateRule::parse_date(value).ok_or_else(|| "Value must be a valid date".to_string())?;
 
-        if value_date < self.date {
+        if self.date.is_some_and(|date| value_date < date) {
             Ok(())
         } else {
             Err(format!("This field must be before {}", self.date_str))
@@ -225,21 +238,14 @@ impl Rule for BeforeRule {
 /// });
 /// ```
 pub struct AfterRule {
-    date: DateTime<Utc>,
+    date: Option<DateTime>,
     date_str: String,
 }
 
 impl AfterRule {
     pub fn new(date: impl Into<String>) -> Self {
         let date_str = date.into();
-        let date = DateTime::parse_from_rfc3339(&date_str)
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(&date_str, "%Y-%m-%d").map(|d| {
-                    DateTime::<Utc>::from_naive_utc_and_offset(d.and_hms_opt(0, 0, 0).unwrap(), Utc)
-                })
-            })
-            .unwrap_or_else(|_| Utc::now());
+        let date = parse_bound(&date_str, Time::MIN);
 
         Self { date, date_str }
     }
@@ -259,7 +265,7 @@ impl Rule for AfterRule {
         let value_date =
             DateRule::parse_date(value).ok_or_else(|| "Value must be a valid date".to_string())?;
 
-        if value_date > self.date {
+        if self.date.is_some_and(|date| value_date > date) {
             Ok(())
         } else {
             Err(format!("This field must be after {}", self.date_str))
@@ -281,8 +287,8 @@ impl Rule for AfterRule {
 /// });
 /// ```
 pub struct BetweenDatesRule {
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Option<DateTime>,
+    end: Option<DateTime>,
     start_str: String,
     end_str: String,
 }
@@ -292,26 +298,9 @@ impl BetweenDatesRule {
         let start_str = start.into();
         let end_str = end.into();
 
-        let start = DateTime::parse_from_rfc3339(&start_str)
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(&start_str, "%Y-%m-%d").map(|d| {
-                    DateTime::<Utc>::from_naive_utc_and_offset(d.and_hms_opt(0, 0, 0).unwrap(), Utc)
-                })
-            })
-            .unwrap_or_else(|_| Utc::now());
+        let start = parse_bound(&start_str, Time::MIN);
 
-        let end = DateTime::parse_from_rfc3339(&end_str)
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(&end_str, "%Y-%m-%d").map(|d| {
-                    DateTime::<Utc>::from_naive_utc_and_offset(
-                        d.and_hms_opt(23, 59, 59).unwrap(),
-                        Utc,
-                    )
-                })
-            })
-            .unwrap_or_else(|_| Utc::now());
+        let end = parse_bound(&end_str, Time::MAX);
 
         Self {
             start,
@@ -336,7 +325,11 @@ impl Rule for BetweenDatesRule {
         let value_date =
             DateRule::parse_date(value).ok_or_else(|| "Value must be a valid date".to_string())?;
 
-        if value_date >= self.start && value_date <= self.end {
+        if self
+            .start
+            .zip(self.end)
+            .is_some_and(|(start, end)| (start..=end).contains(&value_date))
+        {
             Ok(())
         } else {
             Err(format!(
@@ -364,24 +357,14 @@ impl Rule for BetweenDatesRule {
 /// });
 /// ```
 pub struct BeforeOrEqualRule {
-    date: DateTime<Utc>,
+    date: Option<DateTime>,
     date_str: String,
 }
 
 impl BeforeOrEqualRule {
     pub fn new(date: impl Into<String>) -> Self {
         let date_str = date.into();
-        let date = DateTime::parse_from_rfc3339(&date_str)
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(&date_str, "%Y-%m-%d").map(|d| {
-                    DateTime::<Utc>::from_naive_utc_and_offset(
-                        d.and_hms_opt(23, 59, 59).unwrap(),
-                        Utc,
-                    )
-                })
-            })
-            .unwrap_or_else(|_| Utc::now());
+        let date = parse_bound(&date_str, Time::MAX);
 
         Self { date, date_str }
     }
@@ -401,7 +384,7 @@ impl Rule for BeforeOrEqualRule {
         let value_date =
             DateRule::parse_date(value).ok_or_else(|| "Value must be a valid date".to_string())?;
 
-        if value_date <= self.date {
+        if self.date.is_some_and(|date| value_date <= date) {
             Ok(())
         } else {
             Err(format!(
@@ -426,21 +409,14 @@ impl Rule for BeforeOrEqualRule {
 /// });
 /// ```
 pub struct AfterOrEqualRule {
-    date: DateTime<Utc>,
+    date: Option<DateTime>,
     date_str: String,
 }
 
 impl AfterOrEqualRule {
     pub fn new(date: impl Into<String>) -> Self {
         let date_str = date.into();
-        let date = DateTime::parse_from_rfc3339(&date_str)
-            .map(|dt| dt.with_timezone(&Utc))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(&date_str, "%Y-%m-%d").map(|d| {
-                    DateTime::<Utc>::from_naive_utc_and_offset(d.and_hms_opt(0, 0, 0).unwrap(), Utc)
-                })
-            })
-            .unwrap_or_else(|_| Utc::now());
+        let date = parse_bound(&date_str, Time::MIN);
 
         Self { date, date_str }
     }
@@ -460,7 +436,7 @@ impl Rule for AfterOrEqualRule {
         let value_date =
             DateRule::parse_date(value).ok_or_else(|| "Value must be a valid date".to_string())?;
 
-        if value_date >= self.date {
+        if self.date.is_some_and(|date| value_date >= date) {
             Ok(())
         } else {
             Err(format!(
@@ -478,7 +454,104 @@ impl Rule for AfterOrEqualRule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::civil::date;
     use serde_json::json;
+
+    #[test]
+    fn common_dates_and_unix_seconds_are_normalized_to_utc() {
+        let day = date(2024, 2, 29).to_datetime(Time::MIN);
+        for value in [
+            json!("2024-02-29"),
+            json!("2024/02/29"),
+            json!("29-02-2024"),
+            json!("29/02/2024"),
+            json!("02/29/2024"),
+            json!("2024-02-29 00:00:00"),
+            json!("2024-02-29T01:00:00+01:00"),
+            json!("2024-02-28T19:00:00-05:00"),
+            json!(1_709_164_800),
+        ] {
+            assert_eq!(DateRule::parse_date(&value), Some(day), "{value}");
+        }
+        assert_eq!(
+            DateRule::parse_date(&json!("03/04/2024")),
+            Some(date(2024, 4, 3).to_datetime(Time::MIN))
+        );
+        for invalid in [
+            json!("2023-02-29"),
+            json!("2024-02-29T01:00:00"),
+            json!("2024-02-29T01:00:00Z[UTC]"),
+            json!("2024-02-29 25:00:00"),
+            json!(i64::MAX),
+            json!(0.25),
+        ] {
+            assert!(DateRule::parse_date(&invalid).is_none(), "{invalid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn calendar_end_includes_fractional_seconds_but_timestamp_bounds_are_exact() {
+        let data = HashMap::new();
+        let last = json!("2024-03-01T00:59:59.999999999+01:00");
+        let next = json!("2024-03-01T01:00:00+01:00");
+        let day = BetweenDatesRule::new("2024-02-29", "2024-02-29");
+        assert!(day.validate(&last, &data).await.is_ok());
+        assert!(day.validate(&next, &data).await.is_err());
+        let end = BeforeOrEqualRule::new("2024-02-29");
+        assert!(end.validate(&last, &data).await.is_ok());
+        assert!(end.validate(&next, &data).await.is_err());
+        let exact = BeforeOrEqualRule::new("2024-03-01T00:59:59+01:00");
+        assert!(exact.validate(&last, &data).await.is_err());
+        assert!(exact
+            .validate(&json!("2024-02-29T23:59:59Z"), &data)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn malformed_limits_do_not_use_the_system_clock() {
+        let data = HashMap::new();
+        assert!(BeforeRule::new("2023-02-29")
+            .validate(&json!("1970-01-01"), &data)
+            .await
+            .is_err());
+        assert!(AfterRule::new("invalid")
+            .validate(&json!("2099-01-01"), &data)
+            .await
+            .is_err());
+        assert!(BetweenDatesRule::new("2000-01-01", "bad")
+            .validate(&json!("2001-01-01"), &data)
+            .await
+            .is_err());
+        assert!(parse_bound("now", Time::MIN).is_some());
+    }
+
+    #[tokio::test]
+    async fn custom_patterns_parse_the_entire_input() {
+        for (pattern, text) in [
+            ("%d/%m/%Y", "29/02/2024"),
+            ("%Y-%m-%d %H:%M:%S", "2024-02-29 23:59:59"),
+            ("%F %T", "2024-02-29 23:59:59"),
+            ("%+", "2024-02-29T23:59:59.500Z"),
+            ("%x", "02/29/24"),
+            ("%v", "29-Feb-2024"),
+            ("%c", "Thu Feb 29 23:59:59 2024"),
+            ("%x %X", "02/29/24 23:59:59"),
+        ] {
+            let rule = DateFormatRule::new(pattern);
+            let data = HashMap::new();
+            assert!(
+                rule.validate(&json!(text), &data).await.is_ok(),
+                "{pattern}"
+            );
+            assert!(
+                rule.validate(&json!(format!("{text}!")), &data)
+                    .await
+                    .is_err(),
+                "{pattern}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn test_date_rule() {

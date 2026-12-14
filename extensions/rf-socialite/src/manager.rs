@@ -1,4 +1,3 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
 //! Socialite manager for provider registration and management
 //!
 //! This module provides a centralized manager for OAuth2 providers,
@@ -8,17 +7,15 @@ use crate::config::SocialiteConfig;
 use crate::driver::{Driver, DriverBuilder, SocialiteError};
 use crate::providers::Provider;
 use crate::state::StateManager;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
 /// Socialite manager
 ///
-/// Manages OAuth2 providers and their configurations
+/// Keep a manager or its clones across redirect and callback requests.
+/// Each new manager has an independent, bounded state store.
 #[derive(Clone)]
 pub struct SocialiteManager {
     config: SocialiteConfig,
     state_manager: StateManager,
-    drivers: Arc<Mutex<HashMap<String, Driver>>>,
 }
 
 impl SocialiteManager {
@@ -27,7 +24,6 @@ impl SocialiteManager {
         Self {
             config,
             state_manager: StateManager::new(),
-            drivers: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -90,12 +86,12 @@ impl SocialiteManager {
         &self.state_manager
     }
 
-    /// Generate a state token for CSRF protection
+    /// Generate standalone state. Route callbacks require a provider-bound login.
     pub fn generate_state(&self) -> String {
         self.state_manager.generate()
     }
 
-    /// Verify a state token
+    /// Consume standalone state. This cannot consume state owned by route helpers.
     pub fn verify_state(&self, state: &str) -> bool {
         self.state_manager.verify(state)
     }

@@ -3,12 +3,10 @@
 use crate::await_transformer::AwaitTransformer;
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{
-    parse_macro_input, visit_mut::VisitMut, ImplItem, ImplItemFn, ItemImpl,
-    Visibility,
-};
+use syn::{parse_macro_input, ImplItem, ImplItemFn, ItemImpl, Visibility};
 
 pub fn controller_impl(_attr: TokenStream, item: TokenStream) -> TokenStream {
+    let item = crate::transform_where_tokens(item);
     let mut impl_block = parse_macro_input!(item as ItemImpl);
 
     // Process each method in the impl block
@@ -27,7 +25,10 @@ pub fn controller_impl(_attr: TokenStream, item: TokenStream) -> TokenStream {
 
 fn process_controller_method(method: &mut ImplItemFn) {
     // Check if the method is public
-    if !matches!(method.vis, Visibility::Public(_)) {
+    if !matches!(method.vis, Visibility::Public(_))
+        || method.sig.constness.is_some()
+        || method.sig.abi.is_some()
+    {
         return;
     }
 
@@ -37,20 +38,8 @@ fn process_controller_method(method: &mut ImplItemFn) {
     }
 
     // Apply auto-await transformation to the body
-    let mut transformer = AwaitTransformer::new();
-    for stmt in &mut method.block.stmts {
-        if let syn::Stmt::Expr(expr, _) = stmt {
-            transformer.visit_expr_mut(expr);
-        } else if let syn::Stmt::Local(local) = stmt {
-            if let Some(init) = &mut local.init {
-                transformer.visit_expr_mut(&mut init.expr);
-            }
-        }
-    }
-    if transformer.wrapped {
-        let mut stmts = AwaitTransformer::adapter_prelude();
-        stmts.append(&mut method.block.stmts);
-        method.block.stmts = stmts;
+    if !crate::has_await_attribute(&method.attrs) {
+        AwaitTransformer::new().transform_block(&mut method.block);
     }
 }
 

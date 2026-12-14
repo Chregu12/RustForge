@@ -9,8 +9,8 @@ pub struct RateLimitConfig {
     /// Maximum number of requests
     pub max_requests: u64,
 
-    /// Time window
-    #[serde(with = "humantime_serde")]
+    /// Time window serialized as a duration string such as "1m 30s".
+    #[serde(with = "awhile::serde")]
     pub window: Duration,
 
     /// Key prefix for storage
@@ -83,6 +83,43 @@ mod tests {
         let config = RateLimitConfig::per_hour(1000);
         assert_eq!(config.max_requests, 1000);
         assert_eq!(config.window.as_secs(), 3600);
+    }
+
+    #[test]
+    fn window_preserves_duration_strings() {
+        for (input, duration, canonical) in [
+            ("0s", Duration::ZERO, "0s"),
+            ("1h30min", Duration::from_secs(5400), "1h 30m"),
+            (
+                "1.5s 2µs 3ns",
+                Duration::new(1, 500_002_003),
+                "1s 500ms 2us 3ns",
+            ),
+            ("1M 1m", Duration::from_secs(2_630_076), "1month 1m"),
+        ] {
+            let config: RateLimitConfig = serde_json::from_value(serde_json::json!({
+                "max_requests": 10, "window": input, "key_prefix": "api"
+            }))
+            .unwrap();
+            assert_eq!(config.window, duration);
+            assert_eq!(serde_json::to_value(config).unwrap()["window"], canonical);
+        }
+    }
+
+    #[test]
+    fn invalid_or_overflowing_windows_are_rejected() {
+        for input in [
+            "",
+            "-1s",
+            "10",
+            "1unknown",
+            "18446744073709551615s 1000000000ns",
+        ] {
+            let config = serde_json::json!({
+                "max_requests": 10, "window": input, "key_prefix": "api"
+            });
+            assert!(serde_json::from_value::<RateLimitConfig>(config).is_err());
+        }
     }
 
     #[test]

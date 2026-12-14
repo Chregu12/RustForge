@@ -2,7 +2,7 @@
 # RustForge Reference Application — Docker Compose
 # =============================================================================
 #
-# Provides all production-grade backing services for the reference app.
+# Runs the reference app and backing services for local development.
 #
 # Usage (from repo root):
 #   docker compose -f examples/reference-app/docker-compose.yml up
@@ -15,27 +15,23 @@
 #
 #   Service   | Env wired to app           | What the app does today
 #   ----------|----------------------------|--------------------------------------------
-#   mailhog   | SMTP_HOST + SMTP_PORT      | FULLY WIRED — SmtpMailer delivers to MailHog
-#   postgres  | (not wired — see note)     | DB facade is rusqlite (SQLite only); Postgres
-#             |                            | service is here for future rf-orm SeaORM work
-#   redis     | (not wired — see note)     | Cache uses MemoryCache; wiring Redis needs
-#             |                            | rf-cache RedisManager config (future work)
-#   minio     | (not wired — see note)     | Storage uses MemoryStorage; wiring S3 needs
-#             |                            | rf-storage S3Manager config (future work)
+#   mailhog   | (optional profile)        | Plain SMTP capture for local clients
+#   postgres  | DATABASE_URL               | Use a postgres:// URL to select this service
+#   redis     | RF_POSTS_REDIS_URL         | Optional shared cache for GET /posts
+#   minio     | RF_STORAGE_DISK=s3         | Optional S3-compatible upload storage
 #
 # The app is wired to:
 #   - SQLite file at /app/data/blog.db (persisted via volume)
-#   - MailHog for SMTP (SMTP_HOST=mailhog, SMTP_PORT=1025)
-#   - MemoryCache (in-process, no Redis env set)
-#   - MemoryStorage (in-process, no S3 env set)
+#   - FileMailer for local .eml delivery in the mailbox volume
+#   - SQL-backed welcome queue
+#   - Optional shared post cache (set RF_POSTS_REDIS_URL=redis://redis:6379/)
+#   - Local uploads in the app-data volume or a configured S3 bucket
 #
-# MailHog web UI:  http://localhost:8025  (view emails sent by the app)
-# MinIO console:   http://localhost:9001  (admin / miniopassword)
+# MailHog web UI:  http://localhost:8025  (enable with --profile mailhog)
+# MinIO console:   http://localhost:9001  (enable with --profile minio)
 # App API:         http://localhost:3000
 #
-# See examples/reference-app/README.md for full API documentation.
-
-version: "3.9"
+# See examples/reference-app/README.md for deployment configuration.
 
 services:
   # ── Application ─────────────────────────────────────────────────────────────
@@ -44,32 +40,39 @@ services:
       # Build context is the repo root so the workspace Cargo.toml is included.
       context: ../..
       dockerfile: examples/reference-app/Dockerfile
-    image: rustforge/reference-app:latest
+    image: rustforge/reference-app:1.0.0-rc.3
     container_name: reference-app
     ports:
-      - "${APP_PORT:-3000}:3000"
+      - "127.0.0.1:${APP_PORT:-3000}:3000"
     environment:
+      APP_ENV: "${APP_ENV:-development}"
       PORT: "3000"
+      RF_STORAGE_ROOT: "/app/data/storage"
+      RF_STORAGE_DISK: "${RF_STORAGE_DISK:-local}"
+      S3_BUCKET:
+      S3_REGION:
+      S3_ENDPOINT:
+      S3_ACCESS_KEY_ID:
+      S3_SECRET_ACCESS_KEY:
+      S3_PATH_STYLE:
       # SQLite file in a mounted volume (persists across restarts).
-      # Remove DATABASE_URL to use in-memory SQLite (data lost on exit).
-      DATABASE_URL: "/app/data/blog.db"
+      # Override with a Postgres URL to use the postgres service.
+      DATABASE_URL: "${DATABASE_URL:-/app/data/blog.db}"
       JWT_SECRET: "${JWT_SECRET:-rustforge-reference-app-jwt-secret-key-32ch!!}"
-      # SMTP → MailHog (fully wired today)
-      SMTP_HOST: "mailhog"
-      SMTP_PORT: "1025"
-      # SMTP_USER / SMTP_PASS not needed for MailHog (no auth)
+      # Export these variables to configure a TLS SMTP relay.
+      SMTP_HOST:
+      SMTP_PORT: "${SMTP_PORT:-465}"
+      SMTP_USER:
+      SMTP_PASS:
+      MAIL_FROM:
+      # For a private relay, mount the root certificate and set its container path.
+      SMTP_CA_DER:
       MAIL_MAILBOX: "/tmp/rustforge-mailbox"
-      # Redis / S3 intentionally NOT set: app uses MemoryCache + MemoryStorage.
-      # Set REDIS_URL here when rf-cache RedisManager wiring is implemented.
-      # Set S3_* vars here when rf-storage S3Manager wiring is implemented.
+      RF_POSTS_REDIS_URL: "${RF_POSTS_REDIS_URL:-}"
+      RF_POSTS_REDIS_PREFIX: "${RF_POSTS_REDIS_PREFIX:-rustforge:reference-app}"
+      RF_QUEUE_WORKER: "${RF_QUEUE_WORKER:-true}"
     depends_on:
-      mailhog:
-        condition: service_started
       postgres:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-      minio:
         condition: service_healthy
     volumes:
       - app-data:/app/data
@@ -78,17 +81,15 @@ services:
       - reference-net
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:3000/health"]
+      test: ["CMD", "curl", "-sf", "http://localhost:3000/health/ready"]
       interval: 10s
       timeout: 3s
       start_period: 15s
       retries: 3
 
   # ── PostgreSQL ───────────────────────────────────────────────────────────────
-  # Included for production completeness and future rf-orm SeaORM integration.
-  # The DB facade (rusqlite) does NOT connect to Postgres today; it falls back
-  # to in-memory SQLite when DATABASE_URL starts with "postgres://". This service
-  # is here so the full production stack is available as the framework matures.
+  # To use this backend, set the app's DATABASE_URL to a Postgres URL
+  # with the credentials from this service and the host postgres:5432.
   postgres:
     image: postgres:16-alpine
     container_name: reference-app-postgres
@@ -97,7 +98,7 @@ services:
       POSTGRES_USER: "${POSTGRES_USER:-referenceapp}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-referenceapp_secret}"
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
     networks:
@@ -110,13 +111,12 @@ services:
     restart: unless-stopped
 
   # ── Redis ────────────────────────────────────────────────────────────────────
-  # Included for production completeness and future rf-cache RedisManager work.
-  # App currently uses MemoryCache (in-process); Redis is not wired yet.
+  # The app can keep serving the post list from SQL while Redis restarts.
   redis:
     image: redis:7-alpine
     container_name: reference-app-redis
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis-data:/data
     networks:
@@ -129,19 +129,20 @@ services:
     restart: unless-stopped
 
   # ── MinIO (S3-compatible storage) ────────────────────────────────────────────
-  # Included for production completeness and future rf-storage S3Manager work.
-  # App currently uses MemoryStorage (in-process); MinIO is not wired yet.
-  # Console: http://localhost:9001  (admin / miniopassword)
+  # Create a bucket before switching the app to RF_STORAGE_DISK=s3.
+  # The app connects from this network using S3_ENDPOINT=http://minio:9000.
+  # Console: http://localhost:9001  (enable with --profile minio)
   minio:
-    image: minio/minio:latest
+    profiles: ["minio"]
+    image: "${MINIO_IMAGE:-minio/minio:latest}"
     container_name: reference-app-minio
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: "${MINIO_ROOT_USER:-admin}"
       MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-miniopassword}"
     ports:
-      - "${MINIO_API_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio-data:/data
     networks:
@@ -154,14 +155,14 @@ services:
     restart: unless-stopped
 
   # ── MailHog (SMTP trap) ──────────────────────────────────────────────────────
-  # FULLY WIRED — the app's SmtpMailer sends to MailHog when SMTP_HOST is set.
-  # Web UI at http://localhost:8025 lets you inspect emails the app sends.
+  # MailHog listens on plaintext SMTP. The app's SMTP transport requires TLS.
   mailhog:
+    profiles: ["mailhog"]
     image: mailhog/mailhog:latest
     container_name: reference-app-mailhog
     ports:
-      - "${MAILHOG_SMTP_PORT:-1025}:1025"   # SMTP (app → MailHog)
-      - "${MAILHOG_UI_PORT:-8025}:8025"     # Web UI (browser)
+      - "127.0.0.1:${MAILHOG_SMTP_PORT:-1025}:1025"   # SMTP (app → MailHog)
+      - "127.0.0.1:${MAILHOG_UI_PORT:-8025}:8025"     # Web UI (browser)
     networks:
       - reference-net
     restart: unless-stopped

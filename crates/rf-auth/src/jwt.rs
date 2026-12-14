@@ -3,7 +3,7 @@
 //! Provides JWT-based authentication with access and refresh tokens.
 
 use crate::error::{AuthError, AuthResult};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -43,11 +43,11 @@ impl Claims {
     /// * `roles` - User's roles (for authorization)
     /// * `expiry_hours` - Token expiry in hours
     pub fn new(user_id: i32, email: String, roles: Vec<String>, expiry_hours: u64) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             sub: email,
-            exp: (now + Duration::hours(expiry_hours as i64)).timestamp(),
-            iat: now.timestamp(),
+            exp: (now + SignedDuration::from_hours(expiry_hours as i64)).as_second(),
+            iat: now.as_second(),
             jti: Some(Uuid::new_v4().to_string()),
             user_id,
             roles,
@@ -56,7 +56,7 @@ impl Claims {
 
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
-        self.exp < Utc::now().timestamp()
+        self.exp < Timestamp::now().as_second()
     }
 
     /// Check if user has a specific role
@@ -178,7 +178,7 @@ impl JwtManager {
     /// JWT refresh token string
     pub fn generate_refresh_token(&self, claims: &Claims) -> AuthResult<String> {
         let mut refresh_claims = claims.clone();
-        refresh_claims.exp = (Utc::now() + Duration::days(7)).timestamp();
+        refresh_claims.exp = (Timestamp::now() + SignedDuration::from_hours(168)).as_second();
         refresh_claims.jti = Some(Uuid::new_v4().to_string()); // New JTI for refresh token
 
         self.generate_token(&refresh_claims)
@@ -263,7 +263,7 @@ mod tests {
         assert!(!claims.is_expired());
 
         // Manually set expiry to past
-        claims.exp = (Utc::now() - Duration::hours(1)).timestamp();
+        claims.exp = (Timestamp::now() - SignedDuration::from_hours(1)).as_second();
         assert!(claims.is_expired());
     }
 
@@ -329,7 +329,7 @@ mod tests {
         let mut claims = Claims::new(1, "test@example.com".into(), vec![], 1);
 
         // Set expiry to past
-        claims.exp = (Utc::now() - Duration::hours(1)).timestamp();
+        claims.exp = (Timestamp::now() - SignedDuration::from_hours(1)).as_second();
 
         let token = jwt.generate_token(&claims).unwrap();
         let result = jwt.validate_token(&token);

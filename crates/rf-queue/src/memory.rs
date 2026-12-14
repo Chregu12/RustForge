@@ -125,7 +125,7 @@ impl Queue for MemoryQueue {
                 max_retries: 0,
                 priority: 0,
                 timeout_secs: 0,
-                created_at: chrono::Utc::now(),
+                created_at: time::OffsetDateTime::now_utc(),
                 execute_at: None,
                 last_error: None,
             });

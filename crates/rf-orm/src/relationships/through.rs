@@ -556,7 +556,6 @@ where
         // 2. Extract their IDs
         // 3. Query target models with those IDs
 
-        use sea_orm::ConnectionTrait;
         use sea_orm::Statement;
 
         // Build the raw SQL
@@ -790,8 +789,6 @@ macro_rules! has_one_through {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn test_through_query_builder_creation() {
         // Verify builder can be created and configured

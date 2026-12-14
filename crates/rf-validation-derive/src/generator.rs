@@ -1,567 +1,324 @@
-//! Code generator for validation implementations
-//!
-//! This module generates the actual validation code from parsed struct information.
+//! Code generation for field and nested validation.
 
-use crate::parser::{FieldInfo, StructInfo};
+use crate::parser::{type_name, FieldInfo, StructInfo};
 use crate::rules::ValidationRule;
 use proc_macro2::TokenStream;
 use quote::quote;
+use syn::Type;
 
-/// Generate the Validate trait implementation
-pub fn generate_validate_impl(struct_info: &StructInfo) -> TokenStream {
-    let struct_name = &struct_info.name;
-    let field_validations = struct_info
-        .fields
-        .iter()
-        .map(generate_field_validation)
-        .collect::<Vec<_>>();
+pub fn generate_validate_impl(info: &StructInfo) -> TokenStream {
+    let name = &info.name;
+    let (impl_generics, type_generics, where_clause) = info.generics.split_for_impl();
+    let fields = info.fields.iter().map(generate_field_validation);
 
     quote! {
         #[automatically_derived]
-        impl rf_validation::Validate for #struct_name {
-            fn validate(&self) -> ::std::result::Result<(), ::validator::ValidationErrors> {
-                let mut errors = ::validator::ValidationErrors::new();
-
-                #(#field_validations)*
-
-                if errors.is_empty() {
-                    Ok(())
-                } else {
-                    Err(errors)
-                }
+        impl #impl_generics rf_validation::ext_validator::Validate for #name #type_generics #where_clause {
+            fn validate(&self) -> ::std::result::Result<(), rf_validation::ext_validator::ValidationErrors> {
+                let mut errors = rf_validation::ext_validator::ValidationErrors::new();
+                #(#fields)*
+                if errors.is_empty() { Ok(()) } else { Err(errors) }
             }
         }
     }
 }
 
-/// Generate validation code for a single field
 fn generate_field_validation(field: &FieldInfo) -> TokenStream {
-    let field_name = &field.name;
-    let field_name_str = field_name.to_string();
-
-    // Handle optional fields
-    if field.is_optional && !field.is_required() {
-        // For optional fields that are not required, only validate if Some
-        let validations = field
-            .rules
-            .iter()
-            .filter(|r| !matches!(r, ValidationRule::Nullable))
-            .map(|rule| generate_rule_validation(field, rule))
-            .collect::<Vec<_>>();
-
-        if validations.is_empty() {
-            return quote! {};
-        }
-
-        return quote! {
-            if let ::std::option::Option::Some(ref value) = self.#field_name {
-                #(#validations)*
-            }
-        };
-    }
-
-    // Required validation for optional fields
-    if field.is_optional && field.is_required() {
-        let required_check = quote! {
-            if self.#field_name.is_none() {
-                errors.add(
-                    #field_name_str,
-                    ::validator::ValidationError::new("required")
-                );
-            }
-        };
-
-        let other_validations = field
-            .rules
-            .iter()
-            .filter(|r| !matches!(r, ValidationRule::Required | ValidationRule::Nullable))
-            .map(|rule| generate_rule_validation(field, rule))
-            .collect::<Vec<_>>();
-
-        if other_validations.is_empty() {
-            return required_check;
-        }
-
-        return quote! {
-            #required_check else if let ::std::option::Option::Some(ref value) = self.#field_name {
-                #(#other_validations)*
-            }
-        };
-    }
-
-    // Non-optional fields
-    let validations = field
+    let name = &field.name;
+    let key = name.to_string();
+    let value = quote! { __rf_value };
+    let checks = field
         .rules
         .iter()
-        .filter(|r| !matches!(r, ValidationRule::Nullable))
-        .map(|rule| generate_rule_validation(field, rule))
-        .collect::<Vec<_>>();
+        .filter(|(rule, _)| rule.is_presence_check())
+        .map(|(rule, message)| {
+            let empty = empty_value(field.value_type(), &value);
+            let missing = if field.is_optional {
+                quote! { self.#name.as_ref().map_or(true, |#value| #empty) }
+            } else {
+                quote! {{ let #value = &self.#name; #empty }}
+            };
+            let invalid = presence_failure(rule, missing);
+            let error = field_error(rule, &key, message.as_deref());
+            quote! { if #invalid { #error } }
+        });
+    let validators = field
+        .rules
+        .iter()
+        .filter(|(rule, _)| {
+            !rule.is_presence_check()
+                && !matches!(rule, ValidationRule::Nested | ValidationRule::Nullable)
+        })
+        .map(|(rule, message)| generate_rule(field, rule, message.as_deref(), &value));
+    let nested = field
+        .rules
+        .iter()
+        .any(|(rule, _)| matches!(rule, ValidationRule::Nested))
+        .then(|| {
+            let check = nested_validation(field.value_type(), &key, &value);
+            quote! { if !errors.errors().contains_key(#key) { #check } }
+        });
+    let checks_for_value = quote! { #(#validators)* #nested };
+    let validations = if field.is_optional {
+        quote! { if let Some(#value) = self.#name.as_ref() { #checks_for_value } }
+    } else {
+        quote! {{ let #value = &self.#name; #checks_for_value }}
+    };
+    quote! { #(#checks)* #validations }
+}
 
+fn field_error(rule: &ValidationRule, key: &str, custom: Option<&str>) -> TokenStream {
+    let code = rule.error_code();
+    let message = custom
+        .map(str::to_owned)
+        .unwrap_or_else(|| rule.error_message(key));
     quote! {
-        #(#validations)*
+        let mut error = rf_validation::ext_validator::ValidationError::new(#code);
+        error.message = Some(::std::borrow::Cow::Borrowed(#message));
+        errors.add(#key, error);
     }
 }
 
-/// Generate validation code for a single rule
-fn generate_rule_validation(field: &FieldInfo, rule: &ValidationRule) -> TokenStream {
-    let field_name = &field.name;
-    let field_name_str = field_name.to_string();
-    let error_code = rule.error_code();
-    let error_message = field
-        .custom_message
-        .clone()
-        .unwrap_or_else(|| rule.error_message(&field_name_str));
+fn empty_value(ty: &Type, value: &TokenStream) -> TokenStream {
+    match type_name(ty).map(ToString::to_string).as_deref() {
+        Some("String" | "str") => quote! { #value.trim().is_empty() },
+        Some("Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet") => {
+            quote! { #value.is_empty() }
+        }
+        _ if matches!(ty, Type::Array(_) | Type::Slice(_)) => quote! { #value.is_empty() },
+        _ => quote! { false },
+    }
+}
 
-    // Determine the value expression based on whether field is optional
-    // Parenthesize the reference so that a trailing method call (e.g. `.is_empty()`,
-    // `.len()`) applies to the borrowed field rather than its result. Without the
-    // parentheses, `.` binds tighter than `&`, so `&self.#field.is_empty()` would
-    // parse as `&(self.#field.is_empty())` and yield a type mismatch.
-    let value_expr = if field.is_optional {
-        quote! { value }
-    } else {
-        quote! { (&self.#field_name) }
-    };
-
+fn presence_failure(rule: &ValidationRule, missing: TokenStream) -> TokenStream {
     match rule {
-        ValidationRule::Required => {
-            if field.is_optional {
-                // Already handled above
-                quote! {}
+        ValidationRule::Required => missing,
+        ValidationRule::RequiredIf { field, value }
+        | ValidationRule::RequiredUnless { field, value } => {
+            let field: syn::Ident =
+                syn::parse_str(field).expect("field identifier checked by parser");
+            let when_equal = matches!(rule, ValidationRule::RequiredIf { .. });
+            quote! {
+                match rf_validation::serde_json::to_value(&self.#field) {
+                    Ok(other) => {
+                        let equal = match other {
+                            rf_validation::serde_json::Value::String(other) => other == #value,
+                            rf_validation::serde_json::Value::Bool(other) => {
+                                #value == if other { "true" } else { "false" }
+                            }
+                            rf_validation::serde_json::Value::Number(other) => {
+                                rf_validation::serde_json::from_str::<rf_validation::serde_json::Number>(#value)
+                                    .is_ok_and(|expected| expected == other)
+                            }
+                            _ => false,
+                        };
+                        equal == #when_equal && (#missing)
+                    }
+                    Err(_) => true,
+                }
+            }
+        }
+        ValidationRule::RequiredWith(field) => {
+            let field: syn::Ident =
+                syn::parse_str(field).expect("field identifier checked by parser");
+            quote! {
+                match rf_validation::serde_json::to_value(&self.#field) {
+                    Ok(other) => {
+                        let present = match other {
+                            rf_validation::serde_json::Value::Null => false,
+                            rf_validation::serde_json::Value::String(other) => !other.trim().is_empty(),
+                            rf_validation::serde_json::Value::Array(other) => !other.is_empty(),
+                            rf_validation::serde_json::Value::Object(other) => !other.is_empty(),
+                            _ => true,
+                        };
+                        present && (#missing)
+                    }
+                    Err(_) => true,
+                }
+            }
+        }
+        _ => unreachable!("only presence rules enter this generator"),
+    }
+}
+
+fn nested_validation(ty: &Type, key: &str, value: &TokenStream) -> TokenStream {
+    if type_name(ty).is_some_and(|name| name == "Vec")
+        || matches!(ty, Type::Array(_) | Type::Slice(_))
+    {
+        quote! {
+            let nested_errors = #value.iter().enumerate().filter_map(|(index, child)| {
+                rf_validation::ext_validator::Validate::validate(child)
+                    .err().map(|error| (index, Box::new(error)))
+            }).collect::<::std::collections::BTreeMap<_, _>>();
+            if !nested_errors.is_empty() {
+                errors.errors_mut().insert(
+                    ::std::borrow::Cow::Borrowed(#key),
+                    rf_validation::ext_validator::ValidationErrorsKind::List(nested_errors),
+                );
+            }
+        }
+    } else {
+        quote! {
+            if let Err(child) = rf_validation::ext_validator::Validate::validate(#value) {
+                errors.errors_mut().insert(
+                    ::std::borrow::Cow::Borrowed(#key),
+                    rf_validation::ext_validator::ValidationErrorsKind::Struct(Box::new(child)),
+                );
+            }
+        }
+    }
+}
+
+fn generate_rule(
+    field: &FieldInfo,
+    rule: &ValidationRule,
+    message: Option<&str>,
+    value: &TokenStream,
+) -> TokenStream {
+    use ValidationRule::*;
+
+    let key = field.name.to_string();
+    let error = field_error(rule, &key, message);
+    let length = if matches!(
+        type_name(field.value_type())
+            .map(ToString::to_string)
+            .as_deref(),
+        Some("str" | "String")
+    ) {
+        quote! { #value.chars().count() }
+    } else {
+        quote! { #value.len() }
+    };
+    let json_value = quote! { rf_validation::serde_json::to_value(#value) };
+    let numeric = quote! {
+        match #json_value {
+            Ok(rf_validation::serde_json::Value::Number(number)) => number.as_f64(),
+            Ok(rf_validation::serde_json::Value::String(text)) => text.parse::<f64>().ok(),
+            _ => None,
+        }.filter(|number| number.is_finite())
+    };
+    let parse_date = quote! { rf_validation::rules::date::parse_calendar_date };
+    let invalid = match rule {
+        String => return quote! { let _: &str = #value; },
+        Email => quote! { !rf_validation::validators::email::validate_email(#value) },
+        Url => quote! { !rf_validation::validators::url::validate_url(#value) },
+        Ip => quote! { !rf_validation::validators::ip::validate_ip(#value) },
+        Uuid => quote! { !rf_validation::validators::uuid::validate_uuid(#value) },
+        Min(min) => quote! { #length < #min },
+        Max(max) => quote! { #length > #max },
+        Between { min, max } => quote! { !(#min..=#max).contains(&#length) },
+        StartsWith(prefix) => quote! { !#value.starts_with(#prefix) },
+        EndsWith(suffix) => quote! { !#value.ends_with(#suffix) },
+        Regex(pattern) => {
+            quote! { !rf_validation::validators::regex::validate_regex(#value, #pattern) }
+        }
+        Alpha => quote! { !#value.chars().all(char::is_alphabetic) },
+        AlphaNumeric => quote! { !#value.chars().all(char::is_alphanumeric) },
+        Lowercase => quote! { #value.chars().any(char::is_uppercase) },
+        Uppercase => quote! { #value.chars().any(char::is_lowercase) },
+        Integer => quote! {
+            !match #json_value {
+                Ok(rf_validation::serde_json::Value::Number(number)) => number.is_i64() || number.is_u64(),
+                Ok(rf_validation::serde_json::Value::String(text)) => {
+                    text.parse::<i128>().is_ok() || text.parse::<u128>().is_ok()
+                }
+                _ => false,
+            }
+        },
+        Numeric => quote! { (#numeric).is_none() },
+        Positive => quote! { !(#numeric).is_some_and(|number| number > 0.0) },
+        Negative => quote! { !(#numeric).is_some_and(|number| number < 0.0) },
+        Digits(_) | DigitsBetween { .. } => {
+            let valid_length = match rule {
+                Digits(count) => quote! { text.len() == #count },
+                DigitsBetween { min, max } => quote! { (#min..=#max).contains(&text.len()) },
+                _ => unreachable!(),
+            };
+            quote! {{
+                let text = match #json_value {
+                    Ok(rf_validation::serde_json::Value::String(text)) => Some(text),
+                    Ok(rf_validation::serde_json::Value::Number(number)) if number.is_u64() => Some(number.to_string()),
+                    _ => None,
+                };
+                !text.is_some_and(|text| !text.is_empty() && text.bytes().all(|digit| digit.is_ascii_digit()) && #valid_length)
+            }}
+        }
+        Date => quote! { #parse_date(#value, "%Y-%m-%d").is_none() },
+        DateFormat(format) => quote! { #parse_date(#value, #format).is_none() },
+        Before(limit) | After(limit) => {
+            let comparison = if matches!(rule, Before(_)) {
+                quote! { date < limit }
             } else {
-                // For non-optional string types
-                quote! {
-                    if #value_expr.is_empty() {
-                        let mut error = ::validator::ValidationError::new(#error_code);
-                        error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                        errors.add(#field_name_str, error);
-                    }
-                }
-            }
-        }
-
-        ValidationRule::String => {
-            // Type-level check, always passes for String types
-            quote! {}
-        }
-
-        ValidationRule::Email => {
+                quote! { date > limit }
+            };
             quote! {
-                if !::rf_validation::validators::email::validate_email(#value_expr) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
+                !matches!(
+                    (#parse_date(#value, "%Y-%m-%d"), #parse_date(#limit, "%Y-%m-%d")),
+                    (Some(date), Some(limit)) if #comparison
+                )
             }
         }
-
-        ValidationRule::Url => {
-            quote! {
-                if !::rf_validation::validators::url::validate_url(#value_expr) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
+        BetweenDates { start, end } => quote! {
+            !matches!(
+                (#parse_date(#value, "%Y-%m-%d"), #parse_date(#start, "%Y-%m-%d"), #parse_date(#end, "%Y-%m-%d")),
+                (Some(date), Some(start), Some(end)) if (start..=end).contains(&date)
+            )
+        },
+        Exists { .. } | Unique { .. } | UniqueIgnore { .. } => {
+            return database_validation(rule, &key, message, &json_value);
         }
-
-        ValidationRule::Min(min) => {
-            let min_lit = proc_macro2::Literal::usize_unsuffixed(*min);
-            quote! {
-                if #value_expr.len() < #min_lit {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
+        Required
+        | RequiredIf { .. }
+        | RequiredUnless { .. }
+        | RequiredWith(_)
+        | Nested
+        | Nullable => {
+            unreachable!("presence checks, nesting and markers are generated separately")
         }
+    };
+    quote! { if #invalid { #error } }
+}
 
-        ValidationRule::Max(max) => {
-            let max_lit = proc_macro2::Literal::usize_unsuffixed(*max);
-            quote! {
-                if #value_expr.len() > #max_lit {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::Between { min, max } => {
-            let min_lit = proc_macro2::Literal::usize_unsuffixed(*min);
-            let max_lit = proc_macro2::Literal::usize_unsuffixed(*max);
-            quote! {
-                let len = #value_expr.len();
-                if len < #min_lit || len > #max_lit {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::StartsWith(prefix) => {
-            quote! {
-                if !#value_expr.starts_with(#prefix) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::EndsWith(suffix) => {
-            quote! {
-                if !#value_expr.ends_with(#suffix) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::Regex(pattern) => {
-            quote! {
-                if !::rf_validation::validators::regex::validate_regex(#value_expr, #pattern) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::Alpha => {
-            quote! {
-                if !#value_expr.chars().all(|c| c.is_alphabetic()) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::AlphaNumeric => {
-            quote! {
-                if !#value_expr.chars().all(|c| c.is_alphanumeric()) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::Lowercase => {
-            quote! {
-                if #value_expr.chars().any(|c| c.is_uppercase()) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::Uppercase => {
-            quote! {
-                if #value_expr.chars().any(|c| c.is_lowercase()) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::Nested => {
-            quote! {
-                if let Err(nested_errors) = ::validator::Validate::validate(#value_expr) {
-                    // Add nested errors with field prefix
-                    for (field, field_errors) in nested_errors.field_errors() {
-                        let prefixed_field = format!("{}.{}", #field_name_str, field);
-                        for error in field_errors {
-                            errors.add(&prefixed_field, error.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        // Placeholder implementations for advanced rules
-        ValidationRule::Ip => {
-            quote! {
-                if !::rf_validation::validators::ip::validate_ip(#value_expr) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        ValidationRule::Uuid => {
-            quote! {
-                if !::rf_validation::validators::uuid::validate_uuid(#value_expr) {
-                    let mut error = ::validator::ValidationError::new(#error_code);
-                    error.message = Some(::std::borrow::Cow::Borrowed(#error_message));
-                    errors.add(#field_name_str, error);
-                }
-            }
-        }
-
-        // Number rules
-        ValidationRule::Integer => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    if value.parse::<i64>().is_err() {
-                        errors.push(format!("{} must be an integer", #field_name_str));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::Numeric => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    if value.parse::<f64>().is_err() {
-                        errors.push(format!("{} must be numeric", #field_name_str));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::Digits(count) => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    let digits: String = value.chars().filter(|c| c.is_digit(10)).collect();
-                    if digits.len() != #count {
-                        errors.push(format!("{} must have exactly {} digits", #field_name_str, #count));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::DigitsBetween { min, max } => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    let digits: String = value.chars().filter(|c| c.is_digit(10)).collect();
-                    let len = digits.len();
-                    if len < #min || len > #max {
-                        errors.push(format!("{} must have between {} and {} digits", #field_name_str, #min, #max));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::Positive => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    if let Ok(num) = value.parse::<f64>() {
-                        if num <= 0.0 {
-                            errors.push(format!("{} must be positive", #field_name_str));
-                        }
-                    } else {
-                        errors.push(format!("{} must be a number", #field_name_str));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::Negative => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    if let Ok(num) = value.parse::<f64>() {
-                        if num >= 0.0 {
-                            errors.push(format!("{} must be negative", #field_name_str));
-                        }
-                    } else {
-                        errors.push(format!("{} must be a number", #field_name_str));
-                    }
-                }
-            }
-        }
-
-        // Date rules
-        ValidationRule::Date => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    use chrono::NaiveDate;
-                    if NaiveDate::parse_from_str(value, "%Y-%m-%d").is_err() {
-                        errors.push(format!("{} must be a valid date (YYYY-MM-DD)", #field_name_str));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::DateFormat(format_str) => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    use chrono::NaiveDate;
-                    if NaiveDate::parse_from_str(value, #format_str).is_err() {
-                        errors.push(format!("{} must be a valid date with format {}", #field_name_str, #format_str));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::Before(before_date) => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    use chrono::NaiveDate;
-                    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-                        if let Ok(before) = NaiveDate::parse_from_str(#before_date, "%Y-%m-%d") {
-                            if date >= before {
-                                errors.push(format!("{} must be before {}", #field_name_str, #before_date));
-                            }
-                        }
-                    } else {
-                        errors.push(format!("{} must be a valid date", #field_name_str));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::After(after_date) => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    use chrono::NaiveDate;
-                    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-                        if let Ok(after) = NaiveDate::parse_from_str(#after_date, "%Y-%m-%d") {
-                            if date <= after {
-                                errors.push(format!("{} must be after {}", #field_name_str, #after_date));
-                            }
-                        }
-                    } else {
-                        errors.push(format!("{} must be a valid date", #field_name_str));
-                    }
-                }
-            }
-        }
-
-        ValidationRule::BetweenDates { start, end } => {
-            quote! {
-                if let Some(value) = #value_expr {
-                    use chrono::NaiveDate;
-                    if let Ok(date) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
-                        if let (Ok(start_date), Ok(end_date)) = (
-                            NaiveDate::parse_from_str(#start, "%Y-%m-%d"),
-                            NaiveDate::parse_from_str(#end, "%Y-%m-%d")
-                        ) {
-                            if date < start_date || date > end_date {
-                                errors.push(format!("{} must be between {} and {}", #field_name_str, #start, #end));
-                            }
-                        }
-                    } else {
-                        errors.push(format!("{} must be a valid date", #field_name_str));
-                    }
-                }
-            }
-        }
-
-        // Database rules - run a REAL COUNT(*) through the process-global
-        // `rf_orm::DB` facade via the facade-backed DbExistsRule / DbUniqueRule.
-        // These rules are async in the `Rule` trait, but the underlying facade
-        // query is synchronous, so we call their sync `check()` entry point
-        // inline from this synchronous `validate()`.
+fn database_validation(
+    rule: &ValidationRule,
+    key: &str,
+    message: Option<&str>,
+    json_value: &TokenStream,
+) -> TokenStream {
+    let check = match rule {
         ValidationRule::Exists { table, column } => {
-            // Default the column to the field name when unspecified
-            // (`#[validate(exists = "users")]` -> column = field name).
-            let column = column.clone().unwrap_or_else(|| field_name_str.clone());
-            quote! {
-                {
-                    let __rf_value = rf_validation::serde_json::to_value(#value_expr)
-                        .unwrap_or(rf_validation::serde_json::Value::Null);
-                    if let Err(__rf_msg) =
-                        rf_validation::rules::DbExistsRule::new(#table, #column).check(&__rf_value)
-                    {
-                        let mut error = ::validator::ValidationError::new(#error_code);
-                        error.message = Some(::std::borrow::Cow::Owned(__rf_msg));
-                        errors.add(#field_name_str, error);
-                    }
-                }
-            }
+            let column = column.as_deref().unwrap_or(key);
+            quote! { rf_validation::rules::DbExistsRule::new(#table, #column).check(&value) }
         }
-
         ValidationRule::Unique { table, column } => {
-            let column = column.clone().unwrap_or_else(|| field_name_str.clone());
-            quote! {
-                {
-                    let __rf_value = rf_validation::serde_json::to_value(#value_expr)
-                        .unwrap_or(rf_validation::serde_json::Value::Null);
-                    if let Err(__rf_msg) =
-                        rf_validation::rules::DbUniqueRule::new(#table, #column).check(&__rf_value)
-                    {
-                        let mut error = ::validator::ValidationError::new(#error_code);
-                        error.message = Some(::std::borrow::Cow::Owned(__rf_msg));
-                        errors.add(#field_name_str, error);
-                    }
-                }
-            }
+            let column = column.as_deref().unwrap_or(key);
+            quote! { rf_validation::rules::DbUniqueRule::new(#table, #column).check(&value) }
         }
-
         ValidationRule::UniqueIgnore { table, column, id } => {
-            // Update-form uniqueness: run a REAL `COUNT(*) ... WHERE <column> = ?
-            // AND <id> != ?` through the facade-backed DbUniqueRule so the record
-            // being updated may keep its own value. `id` names both the id column
-            // and the struct field holding this record's own id, read from `self`.
-            let id_ident = syn::Ident::new(id, proc_macro2::Span::call_site());
+            let id_field: syn::Ident =
+                syn::parse_str(id).expect("field identifier checked by parser");
             quote! {
-                {
-                    let __rf_value = rf_validation::serde_json::to_value(#value_expr)
-                        .unwrap_or(rf_validation::serde_json::Value::Null);
-                    let __rf_id = rf_validation::serde_json::to_value(&self.#id_ident)
-                        .unwrap_or(rf_validation::serde_json::Value::Null);
-                    if let Err(__rf_msg) =
-                        rf_validation::rules::DbUniqueRule::new(#table, #column)
-                            .ignoring(#id, __rf_id)
-                            .check(&__rf_value)
-                    {
-                        let mut error = ::validator::ValidationError::new(#error_code);
-                        error.message = Some(::std::borrow::Cow::Owned(__rf_msg));
-                        errors.add(#field_name_str, error);
-                    }
-                }
+                rf_validation::serde_json::to_value(&self.#id_field)
+                    .map_err(|_| "Could not serialize the ignored record ID".to_owned())
+                    .and_then(|id| rf_validation::rules::DbUniqueRule::new(#table, #column)
+                        .ignoring(#id, id).check(&value))
             }
         }
-
-        // Conditional rules - note: These require access to the full struct
-        // For now, generate code that requires the field name to be present in context
-        ValidationRule::RequiredIf {
-            field: other_field,
-            value,
-        } => {
-            quote! {
-                // Check if the other field has the specified value
-                // Note: This requires reflection or macro-time field access
-                // For now, mark as conditional validation that needs runtime context
-                if let Some(_other_value) = std::any::Any::type_id(&self).type_id() {
-                    // Placeholder: implement conditional logic based on other field
-                    #[allow(unused_variables)]
-                    let _required_if_field = #other_field;
-                    #[allow(unused_variables)]
-                    let _required_if_value = #value;
-                }
-            }
-        }
-
-        ValidationRule::RequiredUnless {
-            field: other_field,
-            value,
-        } => {
-            quote! {
-                #[allow(unused_variables)]
-                let _required_unless_field = #other_field;
-                #[allow(unused_variables)]
-                let _required_unless_value = #value;
-            }
-        }
-
-        ValidationRule::RequiredWith(other_field) => {
-            quote! {
-                #[allow(unused_variables)]
-                let _required_with_field = #other_field;
-            }
-        }
-
-        ValidationRule::Nullable => {
-            // Marker attribute, no validation needed
-            quote! {}
+        _ => unreachable!(),
+    };
+    let code = rule.error_code();
+    let error_message = match message {
+        Some(message) => quote! { ::std::borrow::Cow::Borrowed(#message) },
+        None => quote! { ::std::borrow::Cow::Owned(message) },
+    };
+    quote! {
+        if let Err(message) = #json_value
+            .map_err(|_| "Could not serialize field for database validation".to_owned())
+            .and_then(|value| #check)
+        {
+            let mut error = rf_validation::ext_validator::ValidationError::new(#code);
+            error.message = Some(#error_message);
+            errors.add(#key, error);
         }
     }
 }

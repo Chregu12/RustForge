@@ -6,7 +6,7 @@ stable capability. All items below are grep-verified against the source tree.
 
 **Authoritative sources:**
 - [docs/STABLE_CORE.md](../STABLE_CORE.md) — the v1 API contract (every entry point with its source location)
-- [docs/TIERS.md](../TIERS.md) — maturity tiers for all 127 crates
+- [docs/TIERS.md](../TIERS.md) — maturity tiers for all 122 crates
 - [docs/API_PHILOSOPHY.md](../API_PHILOSOPHY.md) — the two-layer framing and honest trade-offs
 
 ---
@@ -410,7 +410,8 @@ impl Mailable for WelcomeMail {
 
 Re-exported as `Storage` in the prelude (`rf_storage::StorageFacade`).
 
-Default backend: `MemoryStorage` (in-process). `LocalStorage` and `S3Storage` are also available.
+The default facade stores files in `RF_STORAGE_ROOT` or `./storage/app`.
+Use [named disks](Laravel-Syntax.md#storage-facade) for additional directories or S3.
 
 ### `StorageFacade` methods
 
@@ -420,7 +421,10 @@ Default backend: `MemoryStorage` (in-process). `LocalStorage` and `S3Storage` ar
 | `Storage::get(path)` | `Result<Vec<u8>, String>` | Read bytes |
 | `Storage::delete(path)` | `Result<(), String>` | Remove file |
 | `Storage::exists(path)` | `bool` | Check presence |
-| `Storage::url(path)` | `Result<String, String>` | Public URL for the path |
+| `Storage::url(path)` | `Result<String, String>` | Encoded relative URL under `/storage/`. The application must serve public files separately. |
+| `Storage::disk(name)` | `StorageDisk` | Named local or S3 handle. An unknown name fails on use. |
+| `Storage::configure_local_disk(name, root)` | `Result<(), String>` | Registers a local directory. |
+| `Storage::configure_s3_disk(name, config)` | async `Result<(), String>` | Registers an S3 client. Call `check_async` on the disk to test the bucket. |
 
 ### Other backends
 
@@ -433,8 +437,10 @@ store.put("uploads/photo.jpg", bytes).await?;
 let data = store.get("uploads/photo.jpg").await?;
 ```
 
-For S3, enable the `s3` feature on `rf-storage` and use `rf_storage::S3Storage` with
-`rf_storage::S3Config`.
+For S3 use the built-in [S3 configuration](../PRODUCTION_BACKENDS.md#storage).
+The [reference API](../../examples/reference-app/README.md#private-uploads)
+reserves `/storage/{id}` for authenticated downloads. Use its `storage_url`
+and the owner's token. Keep public files on a separate route or host.
 
 ---
 
@@ -637,7 +643,7 @@ Key methods: `map`, `filter`, `reduce`, `chunk`, `pluck`, `first`, `last`, `pagi
 
 ## 15. Maturity and stability boundaries
 
-RustForge uses four tiers for its 127 crates. See [docs/TIERS.md](../TIERS.md) for the full roster.
+RustForge uses four tiers for its 122 crates. See [docs/TIERS.md](../TIERS.md) for the full roster.
 
 | Tier | SemVer | Examples |
 |------|--------|---------|

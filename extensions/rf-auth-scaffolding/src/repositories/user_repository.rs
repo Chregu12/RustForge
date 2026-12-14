@@ -4,10 +4,10 @@
 
 use crate::models::User;
 use async_trait::async_trait;
-use chrono::Utc;
 use serde_json;
 use sqlx::{PgPool, Row};
 use thiserror::Error;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Repository Error
@@ -194,7 +194,7 @@ impl UserRepository for PostgresUserRepository {
         .bind(&user.two_factor_secret)
         .bind(two_factor_recovery_codes_json)
         .bind(&user.remember_token)
-        .bind(Utc::now())
+        .bind(OffsetDateTime::now_utc())
         .execute(&self.pool)
         .await
         .map_err(|e| RepositoryError::DatabaseError(format!("Failed to update user: {}", e)))?;

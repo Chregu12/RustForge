@@ -185,17 +185,22 @@ impl MemcachedOps for MemcachedDriver {
 mod tests {
     use super::*;
 
-    // Note: These tests require a running Memcached instance
-    // Run: docker run -d -p 11211:11211 memcached
+    fn test_driver() -> MemcachedDriver {
+        let url = std::env::var("RF_CACHE_TEST_MEMCACHED_URL")
+            .expect("set RF_CACHE_TEST_MEMCACHED_URL to an isolated Memcached instance");
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time should be after the Unix epoch")
+            .as_nanos();
+        let prefix = format!("rf-test-{}-{timestamp}", std::process::id());
+        MemcachedDriver::new(vec![url], prefix)
+            .expect("connect to the isolated Memcached test instance")
+    }
 
     #[tokio::test]
-    #[ignore] // Ignore by default - requires Memcached server
+    #[ignore = "requires RF_CACHE_TEST_MEMCACHED_URL pointing to an isolated Memcached instance"]
     async fn test_memcached_basic_operations() {
-        let driver = MemcachedDriver::new(
-            vec!["memcache://localhost:11211".to_string()],
-            "test".to_string(),
-        )
-        .expect("Failed to create Memcached driver");
+        let driver = test_driver();
 
         // Test set and get
         driver
@@ -213,13 +218,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore] // Ignore by default - requires Memcached server
+    #[ignore = "requires RF_CACHE_TEST_MEMCACHED_URL pointing to an isolated Memcached instance"]
     async fn test_memcached_increment() {
-        let driver = MemcachedDriver::new(
-            vec!["memcache://localhost:11211".to_string()],
-            "test".to_string(),
-        )
-        .expect("Failed to create Memcached driver");
+        let driver = test_driver();
 
         // Initialize counter
         driver
@@ -228,12 +229,17 @@ mod tests {
             .unwrap();
 
         // Increment
-        let result = driver.increment("counter", 5).await.unwrap();
+        let result = MemcachedOps::increment(&driver, "counter", 5).await.unwrap();
         assert_eq!(result, 5);
 
         // Increment again
-        let result = driver.increment("counter", 3).await.unwrap();
+        let result = MemcachedOps::increment(&driver, "counter", 3).await.unwrap();
         assert_eq!(result, 8);
+
+        let result = MemcachedOps::decrement(&driver, "counter", 2)
+            .await
+            .unwrap();
+        assert_eq!(result, 6);
 
         // Clean up
         driver.delete("counter").await.unwrap();

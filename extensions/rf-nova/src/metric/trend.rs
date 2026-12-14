@@ -3,7 +3,7 @@
 //! Shows how a value changes over time.
 
 use async_trait::async_trait;
-use chrono::{Duration, NaiveDate, Utc};
+use jiff::{civil::Date, tz::TimeZone, SignedDuration, Span, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::collections::HashMap;
@@ -66,7 +66,7 @@ impl TrendData {
     /// Helper to create trend data by days
     pub async fn by_days<F, Fut>(range: DateRange, mut f: F) -> Result<Self, MetricError>
     where
-        F: FnMut(NaiveDate) -> Fut,
+        F: FnMut(Date) -> Fut,
         Fut: std::future::Future<Output = Result<f64, MetricError>>,
     {
         let mut data = Self::new();
@@ -74,20 +74,21 @@ impl TrendData {
 
         while current <= range.end {
             let value = f(current).await?;
-            data = data.add(current.format("%Y-%m-%d").to_string(), value);
-            current = match current.succ_opt() {
-                Some(next) => next,
-                None => break, // date overflow — stop iteration
+            data = data.add(current.strftime("%Y-%m-%d").to_string(), value);
+            let Ok(next) = current.tomorrow() else {
+                break;
             };
+            current = next;
         }
 
         Ok(data.calculate_trend())
     }
 
-    /// Helper to create trend data by months
+    /// Create one point per covered calendar month. The first partial month
+    /// starts at the requested date, and subsequent months start on day one.
     pub async fn by_months<F, Fut>(range: DateRange, mut f: F) -> Result<Self, MetricError>
     where
-        F: FnMut(NaiveDate) -> Fut,
+        F: FnMut(Date) -> Fut,
         Fut: std::future::Future<Output = Result<f64, MetricError>>,
     {
         let mut data = Self::new();
@@ -95,10 +96,12 @@ impl TrendData {
 
         while current <= range.end {
             let value = f(current).await?;
-            data = data.add(current.format("%Y-%m").to_string(), value);
+            data = data.add(current.strftime("%Y-%m").to_string(), value);
 
-            // Move to next month using Duration
-            current = current + Duration::days(30); // Approximate month
+            let Ok(next) = current.first_of_month().checked_add(Span::new().months(1)) else {
+                break;
+            };
+            current = next;
         }
 
         Ok(data.calculate_trend())
@@ -114,41 +117,51 @@ impl Default for TrendData {
 /// Date range for trend calculations
 #[derive(Debug, Clone)]
 pub struct DateRange {
-    pub start: NaiveDate,
-    pub end: NaiveDate,
+    pub start: Date,
+    pub end: Date,
 }
 
 impl DateRange {
-    pub fn new(start: NaiveDate, end: NaiveDate) -> Self {
+    pub fn new(start: Date, end: Date) -> Self {
         Self { start, end }
     }
 
+    /// The last `days` UTC calendar days, including today.
     pub fn last_days(days: i64) -> Self {
-        let end = Utc::now().date_naive();
-        let start = end - Duration::days(days - 1);
-        Self { start, end }
+        let end = Self::today();
+        let previous = SignedDuration::from_secs(days.saturating_sub(1)).saturating_mul(86_400);
+        Self::new(end.saturating_sub(previous), end)
     }
 
     pub fn last_weeks(weeks: i64) -> Self {
-        Self::last_days(weeks * 7)
+        Self::last_days(weeks.saturating_mul(7))
     }
 
+    /// A rolling UTC range ending today, starting `months` calendar months ago.
     pub fn last_months(months: i64) -> Self {
-        let end = Utc::now().date_naive();
-        let start = end - Duration::days(months * 30); // Approximate
-        Self { start, end }
+        let end = Self::today();
+        Self::new(Self::subtract_months(end, months), end)
     }
 
     pub fn this_month() -> Self {
-        let now = Utc::now().date_naive();
-        let start = now - Duration::days(30); // Approximate month start
-        Self { start, end: now }
+        let end = Self::today();
+        Self::new(end.first_of_month(), end)
     }
 
     pub fn this_year() -> Self {
-        let now = Utc::now().date_naive();
-        let start = now - Duration::days(365); // Approximate year start
-        Self { start, end: now }
+        let end = Self::today();
+        Self::new(end.first_of_year(), end)
+    }
+
+    fn today() -> Date {
+        Timestamp::now().to_zoned(TimeZone::UTC).date()
+    }
+
+    fn subtract_months(end: Date, months: i64) -> Date {
+        Span::new()
+            .try_months(months)
+            .and_then(|span| end.checked_sub(span))
+            .unwrap_or_else(|_| if months < 0 { Date::MAX } else { Date::MIN })
     }
 }
 
@@ -193,25 +206,84 @@ macro_rules! trend_metric {
     (
         name: $name:expr,
         calculate: |$range:ident| $body:expr
-    ) => {
-        {
-            struct CustomTrendMetric;
+    ) => {{
+        struct CustomTrendMetric;
 
-            #[async_trait::async_trait]
-            impl $crate::metric::TrendMetric for CustomTrendMetric {
-                fn name(&self) -> &str {
-                    $name
-                }
-
-                async fn calculate(
-                    &self,
-                    $range: $crate::metric::DateRange,
-                ) -> Result<$crate::metric::TrendData, $crate::metric::MetricError> {
-                    $body
-                }
+        #[async_trait::async_trait]
+        impl $crate::metric::TrendMetric for CustomTrendMetric {
+            fn name(&self) -> &str {
+                $name
             }
 
-            Box::new(CustomTrendMetric) as Box<dyn $crate::metric::TrendMetric>
+            async fn calculate(
+                &self,
+                $range: $crate::metric::DateRange,
+            ) -> Result<$crate::metric::TrendData, $crate::metric::MetricError> {
+                $body
+            }
         }
-    };
+
+        Box::new(CustomTrendMetric) as Box<dyn $crate::metric::TrendMetric>
+    }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::civil::date;
+
+    #[tokio::test]
+    async fn month_trends_follow_calendar_boundaries() {
+        let range = DateRange::new(date(2023, 12, 31), date(2024, 3, 1));
+        let mut sampled = Vec::new();
+        let data = TrendData::by_months(range, |day| {
+            sampled.push(day);
+            std::future::ready(Ok(f64::from(day.day())))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            sampled,
+            [
+                date(2023, 12, 31),
+                date(2024, 1, 1),
+                date(2024, 2, 1),
+                date(2024, 3, 1)
+            ]
+        );
+        assert_eq!(data.data.len(), 4);
+        assert_eq!(data.data["2023-12"], 31.0);
+        assert_eq!(data.data["2024-02"], 1.0);
+    }
+
+    #[test]
+    fn rolling_month_ranges_constrain_the_day_to_the_target_month() {
+        assert_eq!(
+            DateRange::subtract_months(date(2024, 3, 31), 1),
+            date(2024, 2, 29)
+        );
+        assert_eq!(
+            DateRange::subtract_months(date(2023, 3, 31), 1),
+            date(2023, 2, 28)
+        );
+        assert_eq!(
+            DateRange::subtract_months(date(2024, 3, 31), i64::MAX),
+            Date::MIN
+        );
+        assert_eq!(
+            DateRange::subtract_months(date(2024, 3, 31), i64::MIN),
+            Date::MAX
+        );
+    }
+
+    #[tokio::test]
+    async fn daily_trends_include_the_last_representable_date_once() {
+        let range = DateRange::new(Date::MAX, Date::MAX);
+        let data = TrendData::by_days(range, |_| std::future::ready(Ok(1.0)))
+            .await
+            .unwrap();
+        assert_eq!(data.data.len(), 1);
+        assert_eq!(data.data["9999-12-31"], 1.0);
+    }
 }

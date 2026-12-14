@@ -10,11 +10,11 @@ async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true
-humantime-serde = "1.1"
+awhile = { version = "0.9", features = ["serde"] }
 
 # Redis support (optional)
 redis = { workspace = true, optional = true }

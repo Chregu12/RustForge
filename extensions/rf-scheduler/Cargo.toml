@@ -10,8 +10,8 @@ async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros"] }
-chrono.workspace = true
-cron = "0.13"
+jiff.workspace = true
+jiff-cron.workspace = true
 rf-metrics = { path = "../../crates/rf-metrics", optional = true }
 
 [features]

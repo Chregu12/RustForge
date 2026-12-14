@@ -1,7 +1,7 @@
 # Features
 
 This page lists RustForge's capabilities grouped by area, each tagged with its
-maturity tier per [docs/TIERS.md](../../TIERS.md):
+maturity tier per [docs/TIERS.md](../TIERS.md):
 
 | Tag | Meaning |
 |-----|---------|
@@ -9,8 +9,8 @@ maturity tier per [docs/TIERS.md](../../TIERS.md):
 | **[beta]** | Real implementation; documented gaps or not exhaustively integration-tested. API may shift in minor versions. |
 | **[experimental]** | Excluded from `default-members` and the 1.0 supported surface. No SemVer guarantee. |
 
-The **34 stable crates** form the v1 surface. See [docs/STABLE_CORE.md](../../STABLE_CORE.md)
-for the complete entry-point inventory and [docs/TIERS.md](../../TIERS.md) for the full
+The **34 stable crates** form the v1 surface. See [docs/STABLE_CORE.md](../STABLE_CORE.md)
+for the complete entry-point inventory and [docs/TIERS.md](../TIERS.md) for the full
 crate-by-crate roster.
 
 ---
@@ -130,7 +130,7 @@ Response::no_content()    // 204
 
 **Honest caveats:** Request globals return `None` / `false` / empty map when called
 outside a `capture_request`-wrapped handler. `SessionFacade` requires `session_scope`;
-without it, sessions bleed between concurrent clients. See [docs/API_PHILOSOPHY.md](../../API_PHILOSOPHY.md).
+without it, sessions bleed between concurrent clients. See [docs/API_PHILOSOPHY.md](../API_PHILOSOPHY.md).
 
 ---
 
@@ -367,20 +367,19 @@ Sources: `examples/mail-demo/`, sandbox probe `mail`
 ```rust
 use rf::prelude::*;
 
-// Facade (synchronous, MemoryStorage default in tests / no-config).
-Storage::put("uploads/photo.jpg", bytes)?;
-let data = Storage::get("uploads/photo.jpg")?;
-Storage::delete("uploads/photo.jpg")?;
-
-// Explicit async LocalStorage (path-traversal-safe).
-let store = LocalStorage::new(&root, "http://localhost:3000").await?;
-store.put("uploads/report.pdf", bytes).await?;
+#[auto_await]
+fn save_photo(bytes: Vec<u8>) -> Result<u64, String> {
+    let disk = storage!(disk: "uploads");
+    disk.put("photo.jpg", bytes)?;
+    disk.size("photo.jpg").await
+}
 ```
 
-Drivers: `MemoryStorage` (default, zero-config), `LocalStorage` (real filesystem, path-traversal-safe,
-413 on oversize upload), `S3Storage` (AWS S3 / S3-compatible; requires `s3` feature).
-
-Sources: `examples/reference-app/`, sandbox probe `storage`
+Register [a local directory or S3 bucket](../PRODUCTION_BACKENDS.md#storage)
+named `uploads` before using the example. Static calls such as `Storage::get`
+use the default local disk. The lower-level `MemoryStorage` driver is useful
+for tests. See [private uploads](../../examples/reference-app/README.md#private-uploads)
+for HTTP limits and ownership checks.
 
 ---
 
@@ -720,7 +719,7 @@ and may be removed or renamed without a major-version bump.
 |-------|-------|
 | `rf-nova` | Nova admin panel — multi-resource type-erased dispatch unfinished |
 | `rf-nova-macros` | `#[derive(Resource)]` generates broken stubs |
-| `rf-swagger` | OpenAPI/utoipa — route-annotation-only, no auto-scan |
+| `rf-swagger` | [Axum 0.8 with utoipa 6](../../extensions/rf-swagger/README.md), Swagger UI and ReDoc |
 | `rf-telescope` | Debugging dashboard — stub implementation |
 | `rf-cms` | CMS — media processing/versioning unfinished |
 | `rf-breeze` | Auth scaffolding — depends on `rf-blade`; not integration-tested |
@@ -733,5 +732,5 @@ Do not depend on these crates in production code.
 
 ## Full crate roster
 
-See [docs/TIERS.md](../../TIERS.md) for the complete list of all 127 crates
-(34 stable / 76 beta / 8 experimental / 9 stub) with per-crate justifications.
+See [docs/TIERS.md](../TIERS.md) for the complete list of all 122 crates
+(34 stable / 71 beta / 8 experimental / 9 stub) with per-crate justifications.

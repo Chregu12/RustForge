@@ -61,7 +61,7 @@ impl CommandEvent {
         CommandEvent::Starting(CommandStartingEvent {
             command: command.into(),
             args,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: jiff::Timestamp::now().to_string(),
         })
     }
 
@@ -72,7 +72,7 @@ impl CommandEvent {
             status: format!("{:?}", result.status),
             message: result.message,
             duration_ms,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: jiff::Timestamp::now().to_string(),
         })
     }
 
@@ -83,7 +83,7 @@ impl CommandEvent {
             error_code: error.code.clone(),
             error_message: error.message.clone(),
             duration_ms,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: jiff::Timestamp::now().to_string(),
         })
     }
 }

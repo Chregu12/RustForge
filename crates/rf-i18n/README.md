@@ -10,7 +10,7 @@ and covered by tests. The axum extractor (`AcceptLanguage`) is behind the
 optional `axum` feature and is experimental — the API may evolve.
 
 Date/number/currency formatting is simplified (not locale-aware beyond
-German decimal separator); for production formatting use `icu4x` or `chrono`.
+German decimal separator); for production formatting use `icu4x`.
 
 ## Features
 

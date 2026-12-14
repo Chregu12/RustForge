@@ -149,7 +149,7 @@ impl PusherBroadcaster {
         params.insert("auth_key".to_string(), self.config.key.clone());
         params.insert(
             "auth_timestamp".to_string(),
-            chrono::Utc::now().timestamp().to_string(),
+            jiff::Timestamp::now().as_second().to_string(),
         );
         params.insert("auth_version".to_string(), "1.0".to_string());
         params.insert("body_md5".to_string(), format!("{:x}", md5::compute(body)));
@@ -206,7 +206,7 @@ impl PusherBroadcaster {
         query_params.insert("auth_key".to_string(), self.config.key.clone());
         query_params.insert(
             "auth_timestamp".to_string(),
-            chrono::Utc::now().timestamp().to_string(),
+            jiff::Timestamp::now().as_second().to_string(),
         );
         query_params.insert("auth_version".to_string(), "1.0".to_string());
         query_params.insert(
@@ -265,7 +265,7 @@ impl PusherBroadcaster {
         query_params.insert("auth_key".to_string(), self.config.key.clone());
         query_params.insert(
             "auth_timestamp".to_string(),
-            chrono::Utc::now().timestamp().to_string(),
+            jiff::Timestamp::now().as_second().to_string(),
         );
         query_params.insert("auth_version".to_string(), "1.0".to_string());
         query_params.insert(
@@ -388,7 +388,9 @@ impl Broadcaster for PusherBroadcaster {
         if channel.is_presence() {
             if let Some(uid) = user_id {
                 let mut cache = self.presence_cache.write().await;
-                let presence_list = cache.entry(channel.name().to_string()).or_insert_with(Vec::new);
+                let presence_list = cache
+                    .entry(channel.name().to_string())
+                    .or_insert_with(Vec::new);
 
                 // Add or update presence
                 if !presence_list.iter().any(|p| p.user_id == uid) {

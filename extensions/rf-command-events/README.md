@@ -18,12 +18,12 @@ Fired before a command starts execution.
 
 ```rust
 use foundry_command_events::{EventDispatcher, CommandStarting};
-use chrono::Utc;
+use jiff::Timestamp;
 
 let event = CommandStarting {
     command: "make:model".to_string(),
     args: vec!["User".to_string()],
-    timestamp: Utc::now(),
+    timestamp: Timestamp::now(),
     context: HashMap::new(),
 };
 
@@ -237,7 +237,7 @@ async fn execute_command(dispatcher: &EventDispatcher) {
     dispatcher.dispatch(CommandStarting {
         command: "make:model".to_string(),
         args: vec![],
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         context: HashMap::new(),
     }).await.unwrap();
 

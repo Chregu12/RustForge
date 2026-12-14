@@ -153,6 +153,15 @@ pub fn global_router() -> &'static GlobalRouter {
     &GLOBAL_ROUTER
 }
 
+// Tests that clear the singleton must own it until their last assertion.
+#[cfg(test)]
+pub(crate) fn isolated_router() -> parking_lot::MutexGuard<'static, ()> {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let guard = LOCK.lock();
+    global_router().clear();
+    guard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

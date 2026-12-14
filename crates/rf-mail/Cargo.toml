@@ -14,7 +14,7 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["fs", "rt"] }
 uuid.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 once_cell.workspace = true
 
 # Email

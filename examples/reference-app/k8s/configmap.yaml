@@ -19,21 +19,27 @@ metadata:
     app: reference-app
     component: config
 data:
+  # Enforce a persistent database and a deployment-specific JWT secret.
+  APP_ENV: "production"
+
   # HTTP listen port (must match the containerPort in deployment.yaml)
   PORT: "3000"
 
   # SQLite database path inside the container.
   # Backed by a PersistentVolumeClaim (see deployment.yaml volumeMounts).
-  # Set to "" or remove to use in-memory SQLite (data lost on pod restart).
-  # NOTE: The DB facade uses rusqlite (SQLite only). Postgres support requires
-  # the rf-orm SeaORM DatabaseManager (tracked in VISION_GAP.md).
+  # To use Postgres, remove this entry and inject DATABASE_URL from a Secret.
   DATABASE_URL: "/app/data/blog.db"
+  RF_STORAGE_ROOT: "/app/data/storage"
+  # To share uploads via a bucket, select s3 and supply the settings in the Secret.
+  RF_STORAGE_DISK: "local"
 
-  # SMTP configuration — wired to whatever SMTP relay you deploy alongside.
-  # For local dev set SMTP_HOST to the MailHog service name.
-  # Remove SMTP_HOST to fall back to FileMailer (writes .eml files).
-  SMTP_PORT: "587"
-  MAIL_MAILBOX: "/tmp/rustforge-mailbox"
+  # Keep a welcome worker active on at least one instance.
+  RF_QUEUE_WORKER: "true"
+  RF_POSTS_REDIS_PREFIX: "rustforge:reference-app"
+
+  # Optional TLS SMTP relay port. Supply SMTP_HOST in the Secret to enable it.
+  SMTP_PORT: "465"
+  MAIL_MAILBOX: "/app/data/mailbox"
 
   # Log level passed to the tracing-subscriber env-filter.
   # Valid values: error, warn, info, debug, trace

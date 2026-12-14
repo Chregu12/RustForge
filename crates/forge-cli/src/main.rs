@@ -23,8 +23,17 @@ struct Cli {
 enum Commands {
     /// Create a new RustForge project
     New {
-        /// Name of the new project
+        /// Project name, or a destination path for --minimal
         name: String,
+        /// Generate the README blog with rf as the only application dependency
+        #[arg(long)]
+        minimal: bool,
+        /// Use DATABASE_URL for PostgreSQL and omit the SQLite and S3 drivers
+        #[arg(long, requires = "minimal")]
+        postgres: bool,
+        /// RustForge source checkout containing crates/rf and examples/blog-slice
+        #[arg(long, requires = "minimal")]
+        framework: Option<std::path::PathBuf>,
     },
 
     /// Generate code scaffolding
@@ -405,7 +414,7 @@ enum DeployCommands {
     /// GET /health/ready (readiness).  Your app must serve those routes (e.g.
     /// via rf-health) or pass --liveness-path / --readiness-path to customise.
     Generate {
-        /// Application name used in service names and image tags
+        /// Cargo binary target, also used in service names and image tags
         #[arg(long, default_value = "app")]
         name: String,
 
@@ -447,8 +456,17 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::New { name } => {
-            commands::new::run(&name).await?;
+        Commands::New {
+            name,
+            minimal,
+            postgres,
+            framework,
+        } => {
+            if minimal {
+                commands::new::minimal(name.as_ref(), framework.as_deref(), postgres)?;
+            } else {
+                commands::new::run(&name).await?;
+            }
         }
         Commands::Make(make_cmd) => match make_cmd {
             MakeCommands::Model { name, migration } => {

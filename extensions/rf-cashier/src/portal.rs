@@ -1,6 +1,6 @@
 //! Stripe Billing Portal
 
-use crate::errors::{CashierError, CashierResult};
+use crate::errors::CashierResult;
 use serde::{Deserialize, Serialize};
 
 /// Billing portal session
@@ -15,12 +15,12 @@ impl PortalSession {
     pub async fn create(customer_id: &str, return_url: &str) -> CashierResult<Self> {
         let client = crate::config::get_config().stripe_client();
 
-        let mut params = stripe::CreateBillingPortalSession::new(customer_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?);
-        params.return_url = Some(return_url);
-
-        let session = stripe::BillingPortalSession::create(&client, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
+        let customer: stripe_core::CustomerId = crate::errors::parse_id(customer_id)?;
+        let session = stripe_billing::billing_portal_session::CreateBillingPortalSession::new()
+            .customer(customer.to_string())
+            .return_url(return_url)
+            .send(&client)
+            .await?;
 
         Ok(Self {
             id: session.id.to_string(),

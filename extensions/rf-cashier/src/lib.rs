@@ -1,59 +1,46 @@
-//! # rf-cashier - Laravel Cashier-style Stripe Integration
+//! Stripe customer, payment, checkout and invoice helpers for RustForge.
 //!
-//! Subscription billing and payment processing with Stripe, inspired by Laravel Cashier.
+//! Set `STRIPE_SECRET` for the shared client or install [`CashierConfig`] with
+//! [`config::set_config`] before using it. Keep secret keys on the server.
 //!
-//! ## Features
+//! ```no_run
+//! use rf_cashier::{CashierResult, CheckoutBuilder, CustomerBuilder};
 //!
-//! - **Subscriptions**: Create, update, cancel, and resume subscriptions
-//! - **One-time Charges**: Process single payments
-//! - **Payment Methods**: Manage customer payment methods
-//! - **Invoices**: Generate and retrieve invoices
-//! - **Checkout Sessions**: Create Stripe Checkout sessions
-//! - **Customer Portal**: Redirect to Stripe billing portal
-//! - **Webhooks**: Handle Stripe webhooks
-//! - **Trial Periods**: Support for subscription trials
-//!
-//! ## Quick Start
-//!
-//! ```rust,ignore
-//! use rf_cashier::{Billable, Cashier};
-//!
-//! // Implement Billable for your User model
-//! #[derive(Billable)]
-//! struct User {
-//!     id: i64,
-//!     email: String,
-//!     stripe_id: Option<String>,
-//!     pm_type: Option<String>,
-//!     pm_last_four: Option<String>,
-//!     trial_ends_at: Option<DateTime<Utc>>,
+//! async fn checkout() -> CashierResult<String> {
+//!     let customer = CustomerBuilder::new(42)
+//!         .email("ada@example.org")
+//!         .with_metadata("user_id", "42")
+//!         .create().await?;
+//!     let session = CheckoutBuilder::new(42, "price_example")
+//!         .as_subscription()
+//!         .success_url("https://example.org/orders/complete")
+//!         .cancel_url("https://example.org/orders")
+//!         .create(customer.id.as_str()).await?;
+//!     Ok(session.url)
 //! }
-//!
-//! // Create a subscription
-//! let subscription = user.new_subscription("default", "price_xxx")
-//!     .create("pm_xxx")
-//!     .await?;
-//!
-//! // Check subscription status
-//! if user.subscribed("default").await? {
-//!     println!("User is subscribed!");
-//! }
-//!
-//! // Cancel subscription
-//! user.subscription("default").await?
-//!     .cancel()
-//!     .await?;
 //! ```
 //!
-//! ## Webhook Handling
+//! # Migrating from async-stripe 0.41
 //!
-//! ```rust,ignore
-//! use rf_cashier::webhook_handler;
-//! use axum::Router;
+//! The beta extension requires Rust 1.89 and async-stripe 1.0.0-rc.10.
+//! If your application passes SDK values directly, update its dependencies
+//! together. Customer and payment intent values come from `stripe_core`,
+//! payment methods from `stripe_payment`, invoices and subscriptions from
+//! `stripe_billing`. These crates are re-exported here. For low-level
+//! requests, use the resource's generated request builder and `.send(&client)`.
+//! Subscription statuses unknown to this version map to
+//! [`SubscriptionStatus::Unknown`] and never confer active status.
 //!
-//! let app = Router::new()
-//!     .route("/stripe/webhook", post(webhook_handler));
-//! ```
+//! Invoices start as isolated drafts. Automatic processing starts only after
+//! the requested line has been added. A failure can leave a draft in Stripe.
+//! Review it before retrying an interrupted operation.
+//!
+//! # Application responsibilities
+//!
+//! Persist your customer and subscription IDs. Cashier's subscription lookup
+//! and creation hooks still need application database integration.
+//! Configure a [`WebhookEndpoint`] to verify and accept Stripe snapshot events.
+//! See the [webhook module](mod@webhook) for routing and retry semantics.
 
 pub mod billable;
 pub mod checkout;
@@ -76,16 +63,16 @@ pub use invoice::{Invoice, InvoiceBuilder};
 pub use payment::{PaymentMethod, PaymentMethodBuilder};
 pub use portal::PortalSession;
 pub use subscription::{Subscription, SubscriptionBuilder, SubscriptionStatus};
-pub use webhook::{webhook_handler, WebhookEvent, WebhookPayload};
+pub use webhook::{webhook_handler, WebhookEndpoint, WebhookEvent, WebhookPayload};
+pub use {stripe_billing, stripe_core, stripe_payment};
 
 /// Prelude module for convenient imports
 pub mod prelude {
     pub use crate::{
-        Billable, BillableExt, CashierConfig, CashierError, CashierResult,
-        CheckoutBuilder, CheckoutSession, CustomerBuilder, Invoice, InvoiceBuilder,
-        PaymentMethod, PaymentMethodBuilder, PortalSession, Subscription,
-        SubscriptionBuilder, SubscriptionStatus, WebhookEvent, WebhookPayload,
-        webhook_handler,
+        webhook_handler, Billable, BillableExt, CashierConfig, CashierError, CashierResult,
+        CheckoutBuilder, CheckoutSession, CustomerBuilder, Invoice, InvoiceBuilder, PaymentMethod,
+        PaymentMethodBuilder, PortalSession, Subscription, SubscriptionBuilder, SubscriptionStatus,
+        WebhookEndpoint, WebhookEvent, WebhookPayload,
     };
 }
 
@@ -108,11 +95,10 @@ impl Cashier {
         &Cashier::config().stripe_secret
     }
 
-    /// Get webhook handler for Axum
+    /// POST route for an Axum [`WebhookEndpoint`] extension.
+    /// A missing endpoint yields HTTP 503. [`WebhookEndpoint::route`] adds the
+    /// extension directly on this route.
     pub fn webhook() -> axum::routing::MethodRouter {
         axum::routing::post(webhook_handler)
     }
 }
-
-// No unit-testable pure logic in this crate; billing flows require a payment
-// gateway stub and are covered by integration tests.

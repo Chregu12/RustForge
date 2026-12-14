@@ -446,7 +446,9 @@ pub async fn status() -> Result<()> {
         let status_text = if status.executed { "Ran".green() } else { "Pending".bright_black() };
         let batch_text = status.batch.map(|b| b.to_string()).unwrap_or_else(|| "-".to_string());
         let executed_text = status.executed_at
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+            .and_then(|dt| dt.format(time::macros::format_description!(
+                "[year]-[month]-[day] [hour]:[minute]:[second]"
+            )).ok())
             .unwrap_or_else(|| "-".to_string());
 
         println!("  {} {:<58} {:<10} {:<6} {}",
@@ -491,11 +493,10 @@ pub async fn status() -> Result<()> {
     } else {
         for migration in migrations {
             println!(
-                "  {} {:<58} {:<10} {:<6} {}",
+                "  {} {:<58} {:<10} {:<6} -",
                 "·".bright_black(),
                 migration,
                 "Pending".bright_black(),
-                "-",
                 "-"
             );
         }

@@ -9,7 +9,7 @@ description = "Laravel Eloquent-style ORM for RustForge - Advanced relationship 
 [dependencies]
 # Internal dependencies
 rf-core = { path = "../rf-core" }
-rf-orm = { path = "../rf-orm" }
+rf-orm = { path = "../rf-orm", default-features = false }
 rf-config = { path = "../rf-config" }
 # Optional: AES-256-GCM encrypted attribute casting via CastType::Encrypted.
 # Enable with `features = ["encryption"]` to pull in rf-encryption (beta).
@@ -35,7 +35,8 @@ anyhow = { workspace = true }
 tracing = { workspace = true }
 
 # Time
-chrono = { workspace = true }
+jiff.workspace = true
+time.workspace = true
 
 # UUID
 uuid = { workspace = true }
@@ -59,7 +60,8 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 # path = "examples/basic_usage.rs"
 # 
 [features]
-default = []
+default = ["sqlite"]
+sqlite = ["rf-orm/sqlite"]
 # AES-256-GCM encrypted attribute casting (pulls in rf-encryption, which is beta).
 # Required to use `CastType::Encrypted` with actual cryptography.
 encryption = ["dep:rf-encryption"]

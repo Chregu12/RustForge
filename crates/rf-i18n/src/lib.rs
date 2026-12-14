@@ -290,7 +290,7 @@ impl I18n {
         }
     }
 
-    /// Format a date (simplified; for production use chrono with locale formatting)
+    /// Format a date using the limited built-in locale patterns.
     pub fn format_date(&self, timestamp: i64, format: &str) -> String {
         match format {
             "short" => format!("{}", timestamp),

@@ -10,10 +10,10 @@
 
 mod entities;
 
-use chrono::Utc;
 use entities::user::{self, Entity as User};
 use rf_orm::prelude::*;
-use sea_orm::{ActiveValue, ConnectionTrait, DbBackend, Schema, Statement};
+use sea_orm::{ActiveValue, ConnectionTrait, DbBackend, Schema};
+use time::OffsetDateTime;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
 
@@ -81,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
     info!("✏️  Step 6: Updating user name...");
     let mut alice_active: user::ActiveModel = alice.clone().into();
     alice_active.name = Set("Alice Johnson".to_string());
-    alice_active.updated_at = Set(Utc::now());
+    alice_active.updated_at = Set(OffsetDateTime::now_utc());
     let alice = alice_active.update(db.connection()).await?;
     info!("   Updated to: {}\n", alice.display());
 
@@ -196,11 +196,7 @@ async fn create_table(db: &DatabaseConnection) -> anyhow::Result<()> {
     let schema = Schema::new(DbBackend::Sqlite);
     let stmt = schema.create_table_from_entity(User);
 
-    db.execute(Statement::from_string(
-        DbBackend::Sqlite,
-        stmt.to_string(sea_orm::sea_query::SqliteQueryBuilder),
-    ))
-    .await?;
+    db.execute(&stmt).await?;
 
     Ok(())
 }
@@ -211,7 +207,7 @@ async fn create_user(
     email: &str,
     name: &str,
 ) -> anyhow::Result<user::Model> {
-    let now = Utc::now();
+    let now = OffsetDateTime::now_utc();
 
     let user = user::ActiveModel {
         id: ActiveValue::NotSet,

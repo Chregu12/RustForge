@@ -410,7 +410,7 @@ impl AggregationBuilder {
         // Execute the query
         let stmt = Statement::from_sql_and_values(self.db.get_database_backend(), &sql, vec![]);
 
-        let results = self.db.query_all(stmt).await?;
+        let results = self.db.query_all_raw(stmt).await?;
 
         // Parse results into a map
         let mut map: HashMap<i64, HashMap<String, f64>> = HashMap::new();
@@ -473,7 +473,7 @@ pub async fn load_count(
         vec![sea_orm::Value::BigInt(Some(parent_id))],
     );
 
-    let result = db.query_one(stmt).await?;
+    let result = db.query_one_raw(stmt).await?;
 
     if let Some(row) = result {
         Ok(row.try_get("", "count").unwrap_or(0))
@@ -513,7 +513,7 @@ pub async fn load_sum(
         vec![sea_orm::Value::BigInt(Some(parent_id))],
     );
 
-    let result = db.query_one(stmt).await?;
+    let result = db.query_one_raw(stmt).await?;
 
     if let Some(row) = result {
         Ok(row.try_get("", "total").unwrap_or(0.0))
@@ -553,7 +553,7 @@ pub async fn load_avg(
         vec![sea_orm::Value::BigInt(Some(parent_id))],
     );
 
-    let result = db.query_one(stmt).await?;
+    let result = db.query_one_raw(stmt).await?;
 
     if let Some(row) = result {
         Ok(row.try_get("", "average").ok())
@@ -581,7 +581,7 @@ pub async fn load_min(
         vec![sea_orm::Value::BigInt(Some(parent_id))],
     );
 
-    let result = db.query_one(stmt).await?;
+    let result = db.query_one_raw(stmt).await?;
 
     if let Some(row) = result {
         Ok(row.try_get("", "minimum").ok())
@@ -609,7 +609,7 @@ pub async fn load_max(
         vec![sea_orm::Value::BigInt(Some(parent_id))],
     );
 
-    let result = db.query_one(stmt).await?;
+    let result = db.query_one_raw(stmt).await?;
 
     if let Some(row) = result {
         Ok(row.try_get("", "maximum").ok())

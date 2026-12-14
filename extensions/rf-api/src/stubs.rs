@@ -175,8 +175,8 @@ impl StubVariables {
     /// Add common variables based on command name
     pub fn with_common_vars(mut self, command: &str) -> Self {
         self.set("command", command);
-        self.set("timestamp", chrono::Utc::now().to_rfc3339());
-        self.set("year", chrono::Utc::now().format("%Y").to_string());
+        self.set("timestamp", jiff::Timestamp::now().to_string());
+        self.set("year", jiff::Timestamp::now().strftime("%Y").to_string());
         self
     }
 }

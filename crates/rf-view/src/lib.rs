@@ -63,6 +63,7 @@ pub mod engine;
 pub mod error;
 pub mod facade;
 pub mod response;
+pub mod template_builtins;
 pub mod view;
 
 pub use engine::ViewEngine;
@@ -71,5 +72,8 @@ pub use facade::{ViewFacade, ViewFacadeResponse, GLOBAL_VIEW_ENGINE};
 pub use response::ViewResponse;
 pub use view::View;
 
-// Re-export commonly used types
-pub use tera::{Context, Tera, Value};
+pub use tera::{Context, Value};
+
+/// The upstream Tera 1 type. RF engines already register the compatibility
+/// built-ins. For a Tera instance you construct, call [`template_builtins::register`].
+pub use tera::Tera;

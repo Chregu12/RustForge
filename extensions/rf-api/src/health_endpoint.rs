@@ -61,7 +61,7 @@ pub async fn health_check_detailed() -> Response {
         "status": "healthy",
         "checks": checks,
         "version": env!("CARGO_PKG_VERSION"),
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
     });
 
     (StatusCode::OK, Json(status)).into_response()
@@ -112,7 +112,7 @@ fn build_readiness_response(probes: &[ProbeOutcome]) -> Response {
         .map(|p| p.name)
         .collect();
 
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    let timestamp = jiff::Timestamp::now().to_string();
 
     if failing.is_empty() {
         (
@@ -168,7 +168,7 @@ pub async fn liveness_check() -> Response {
         StatusCode::OK,
         Json(json!({
             "status": "alive",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": jiff::Timestamp::now().to_string(),
         })),
     )
         .into_response()
@@ -183,8 +183,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_health_check() {
-        let response = health_check().await.into_response();
+        let app = axum::Router::new().route("/health", axum::routing::get(health_check));
+        let request = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["status"], "healthy");
     }
 
     #[tokio::test]

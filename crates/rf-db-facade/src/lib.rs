@@ -62,6 +62,7 @@ pub use rf_orm::facade::db::DB;
 pub use rf_orm::facade::db_manager::{DBManager, GLOBAL_DB};
 pub use rf_orm::facade::model::Model;
 pub use rf_orm::facade::query_builder::{PaginatedResult, QueryBuilder};
+pub use rf_orm::facade::LookupError;
 
 // Re-export commonly used types
 pub use serde_json::Value;

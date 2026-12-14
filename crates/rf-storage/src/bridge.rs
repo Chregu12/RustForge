@@ -4,7 +4,7 @@
 //!
 //! The synchronous storage surface ([`crate::StorageFacade`], `Storage::put`/`get`
 //! on a blocking caller) needs to reach *async* drivers — most importantly the
-//! [`crate::S3Storage`] backend, whose every operation is `async` and depends on
+//! optional `S3Storage` backend, whose every operation is `async` and depends on
 //! the Tokio reactor to drive network I/O. Bridging sync → async naively is a
 //! well-known footgun:
 //!
@@ -52,7 +52,7 @@ pub use rf_async_bridge::AsyncBridge;
 /// A **synchronous** view over any async [`Storage`] driver, executed through an
 /// [`AsyncBridge`].
 ///
-/// This is how an async driver such as [`crate::S3Storage`] is exposed behind a
+/// This is how an async driver such as `S3Storage` is exposed behind a
 /// blocking, `.await`-free API without risking the sync-over-async deadlocks
 /// described on [`AsyncBridge`]. The wrapped driver is held in an [`Arc`] so each
 /// call can hand an owned, `'static` future to the worker thread (the driver
@@ -62,7 +62,7 @@ pub use rf_async_bridge::AsyncBridge;
 /// use rf_storage::{bridge::BridgedStorage, MemoryStorage};
 ///
 /// // Works over the async in-memory driver with no external services — the same
-/// // code path used for the S3 driver behind [`BridgedStorage::connect_s3`].
+/// // code path used for the optional S3 driver.
 /// let storage = BridgedStorage::new(MemoryStorage::new());
 /// storage.put("k.txt", b"v".to_vec()).unwrap();
 /// assert!(storage.exists("k.txt").unwrap());
@@ -164,6 +164,7 @@ impl BridgedStorage {
     }
 }
 
+#[cfg(feature = "s3")]
 impl BridgedStorage {
     /// Construct an **S3-backed** storage and expose it behind the **sync** API,
     /// driving the async client construction and all operations through the bridge.

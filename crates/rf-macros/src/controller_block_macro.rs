@@ -35,9 +35,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{
     parse::{Parse, ParseStream},
-    parse_macro_input,
-    visit_mut::VisitMut,
-    Block, Ident, Token, Type,
+    parse_macro_input, Block, Ident, Token, Type,
 };
 
 struct ControllerBlock {
@@ -127,22 +125,20 @@ impl Parse for ControllerMethod {
 }
 
 pub fn controller_block_impl(input: TokenStream) -> TokenStream {
+    let input = crate::transform_where_tokens(input);
     let ControllerBlock { name, methods } = parse_macro_input!(input as ControllerBlock);
 
     let method_tokens: Vec<TokenStream2> = methods
         .into_iter()
-        .map(|ControllerMethod { name: mname, ret, mut body }| {
-            // Parity with `#[controller]`: resolve framework calls transparently so
-            // handler bodies can call `Post::all()` etc. without writing `.await`.
-            let mut transformer = AwaitTransformer::new();
-            for stmt in &mut body.stmts {
-                transformer.visit_stmt_mut(stmt);
-            }
-            if transformer.wrapped {
-                let mut stmts = AwaitTransformer::adapter_prelude();
-                stmts.append(&mut body.stmts);
-                body.stmts = stmts;
-            }
+        .map(
+            |ControllerMethod {
+                 name: mname,
+                 ret,
+                 mut body,
+             }| {
+                // Parity with `#[controller]`: resolve framework calls transparently so
+                // handler bodies can call `Post::all()` etc. without writing `.await`.
+                AwaitTransformer::new().transform_block(&mut body);
 
             let ret_ty = match ret {
                 Some(t) => quote! { #t },

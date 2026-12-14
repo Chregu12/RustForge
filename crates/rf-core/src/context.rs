@@ -18,9 +18,13 @@ pub enum Environment {
 impl Environment {
     /// Detect environment from APP_ENV environment variable
     pub fn detect() -> Self {
-        match std::env::var("APP_ENV").as_deref() {
-            Ok("production") | Ok("prod") => Self::Production,
-            Ok("staging") | Ok("stage") => Self::Staging,
+        Self::from_app_env(std::env::var("APP_ENV").ok().as_deref())
+    }
+
+    fn from_app_env(value: Option<&str>) -> Self {
+        match value {
+            Some("production" | "prod") => Self::Production,
+            Some("staging" | "stage") => Self::Staging,
             _ => Self::Development,
         }
     }
@@ -173,26 +177,19 @@ mod tests {
         assert_ne!(ctx1.trace_id(), ctx2.trace_id());
     }
 
-    // Ignored: env vars can be affected by parallel tests from other crates
-    // Run with: cargo test -p rf-core -- --ignored
     #[test]
-    #[ignore = "env var race condition with parallel tests"]
     fn test_environment_detection_all() {
-        // Test production
-        std::env::set_var("APP_ENV", "production");
-        assert_eq!(Environment::detect(), Environment::Production);
-
-        // Test staging
-        std::env::set_var("APP_ENV", "staging");
-        assert_eq!(Environment::detect(), Environment::Staging);
-
-        // Test development
-        std::env::set_var("APP_ENV", "development");
-        assert_eq!(Environment::detect(), Environment::Development);
-
-        // Test default (remove env var)
-        std::env::remove_var("APP_ENV");
-        let ctx = RequestContext::new("/test", "GET");
+        for (value, expected) in [
+            (Some("production"), Environment::Production),
+            (Some("prod"), Environment::Production),
+            (Some("staging"), Environment::Staging),
+            (Some("stage"), Environment::Staging),
+            (Some("development"), Environment::Development),
+            (None, Environment::Development),
+        ] {
+            assert_eq!(Environment::from_app_env(value), expected);
+        }
+        let ctx = RequestContext::with_environment("/test", "GET", Environment::from_app_env(None));
         assert!(ctx.is_development());
         assert!(!ctx.is_production());
         assert!(!ctx.is_staging());

@@ -423,10 +423,25 @@ mod tests {
     #[test]
     fn test_gate_clone() {
         let mut gate = Gate::new();
-        gate.define("test", Arc::new(|_: &TestUser, _| true));
+        let owner = TestUser {
+            id: 1,
+            is_admin: false,
+            permissions: vec![],
+        };
+        let other = TestUser {
+            id: 2,
+            ..owner.clone()
+        };
+        let owner_id = owner.id;
+        gate.define(
+            "edit",
+            Arc::new(move |user: &TestUser, _| user.id == owner_id),
+        );
 
         let cloned = gate.clone();
-        assert!(cloned.has("test"));
+        assert!(cloned.has("edit"));
+        assert!(cloned.allows(&owner, "edit"));
+        assert!(cloned.denies(&other, "edit"));
     }
 
     #[test]

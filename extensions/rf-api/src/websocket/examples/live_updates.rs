@@ -47,7 +47,7 @@ impl LiveUpdate {
             entity_id: entity_id.into(),
             action,
             data,
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
         }
     }
 
@@ -167,7 +167,7 @@ impl LiveUpdateService {
         let message = WebSocketMessage::event(
             "heartbeat",
             json!({
-                "timestamp": chrono::Utc::now().timestamp(),
+                "timestamp": jiff::Timestamp::now().as_second(),
                 "server": "rustforge"
             }),
         );
@@ -190,7 +190,7 @@ impl DashboardMetrics {
             "requests_per_second": self.requests_per_second,
             "memory_usage_mb": self.memory_usage_mb,
             "cpu_usage_percent": self.cpu_usage_percent,
-            "timestamp": chrono::Utc::now().timestamp()
+            "timestamp": jiff::Timestamp::now().as_second()
         })
     }
 }

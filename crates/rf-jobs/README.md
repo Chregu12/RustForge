@@ -1,6 +1,8 @@
 # rf-jobs - Background Jobs & Queue System
 
-Production-ready background job processing for RustForge with advanced features like job chaining, batching, rate limiting, and priority queues.
+Use `rf::background::Scheduler` and `QueueManager` for Redis-backed jobs,
+batches and chains. The [Jobs facade](../rf/src/jobs.rs) uses
+[rf-queue](../rf-queue/README.md) and its own job trait.
 
 ## Features
 
@@ -350,7 +352,7 @@ rate_limit:{key}       → Sorted set (sliding window)
 
 ## Documentation
 
-- [Advanced Features Guide](../../docs/QUEUE_ADVANCED_FEATURES.md)
+- [Queue backend guide](../../docs/PRODUCTION_BACKENDS.md#queue-migration)
 - [API Documentation](https://docs.rs/rf-jobs)
 
 ## Requirements

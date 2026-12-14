@@ -1,6 +1,6 @@
 //! Structured logging with trace correlation
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tracing::{info, Level};
@@ -17,7 +17,7 @@ use crate::tracing_middleware::{current_span_id, current_trace_id};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     /// Timestamp in ISO 8601 format
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 
     /// Log level (trace, debug, info, warn, error)
     pub level: String,
@@ -42,7 +42,7 @@ impl LogEntry {
     /// Create new log entry
     pub fn new(level: &str, message: impl Into<String>) -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             level: level.to_string(),
             message: message.into(),
             trace_id: current_trace_id(),
@@ -200,8 +200,7 @@ mod tests {
 
     #[test]
     fn test_init_logging() {
-        // Can only init once, so test with error handling
-        let result = init_logging("info", false);
-        // May fail if already initialized, which is ok
+        init_logging("info", false).expect("install the test subscriber");
+        assert!(init_logging("info", false).is_err());
     }
 }

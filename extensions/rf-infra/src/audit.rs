@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rf_plugins::{CommandResult, CommandStatus, ExecutionOptions, ResponseFormat};
 use serde::Serialize;
 use serde_json::Value;
@@ -24,7 +24,7 @@ pub enum AuditOutcome {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct AuditRecord {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub command: String,
     pub args: Vec<String>,
     pub format: ResponseFormat,
@@ -42,7 +42,7 @@ impl AuditRecord {
         result: &CommandResult,
     ) -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             command: command.into(),
             args,
             format,
@@ -63,7 +63,7 @@ impl AuditRecord {
         error: impl Into<String>,
     ) -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             command: command.into(),
             args,
             format,

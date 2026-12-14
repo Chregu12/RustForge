@@ -5,8 +5,8 @@
 use crate::models::{EmailVerification, PasswordReset, Session};
 use crate::repositories::user_repository::{RepositoryError, RepositoryResult};
 use async_trait::async_trait;
-use chrono::Utc;
 use sqlx::{PgPool, Row};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Session Repository Trait
@@ -212,7 +212,7 @@ impl SessionRepository for PostgresSessionRepository {
 
     async fn delete_expired_sessions(&self) -> RepositoryResult<usize> {
         let result = sqlx::query("DELETE FROM sessions WHERE expires_at < $1")
-            .bind(Utc::now())
+            .bind(OffsetDateTime::now_utc())
             .execute(&self.pool)
             .await
             .map_err(|e| {
@@ -340,7 +340,7 @@ impl PasswordResetRepository for PostgresPasswordResetRepository {
 
     async fn delete_expired_resets(&self) -> RepositoryResult<usize> {
         let result = sqlx::query("DELETE FROM password_resets WHERE expires_at < $1")
-            .bind(Utc::now())
+            .bind(OffsetDateTime::now_utc())
             .execute(&self.pool)
             .await
             .map_err(|e| {
@@ -483,7 +483,7 @@ impl EmailVerificationRepository for PostgresEmailVerificationRepository {
 
     async fn delete_expired_verifications(&self) -> RepositoryResult<usize> {
         let result = sqlx::query("DELETE FROM email_verifications WHERE expires_at < $1")
-            .bind(Utc::now())
+            .bind(OffsetDateTime::now_utc())
             .execute(&self.pool)
             .await
             .map_err(|e| {
@@ -495,12 +495,4 @@ impl EmailVerificationRepository for PostgresEmailVerificationRepository {
 
         Ok(result.rows_affected() as usize)
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Tests would require database setup
-    // Placeholder for integration tests
 }

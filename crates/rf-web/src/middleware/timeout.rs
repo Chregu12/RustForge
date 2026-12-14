@@ -59,24 +59,16 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "Timeout behavior varies with tower-http version"]
     async fn test_timeout_exceeded() {
         let app = Router::new()
-            .route(
-                "/slow",
-                get(|| async {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    "Done"
-                }),
-            )
-            .layer(timeout_layer(Duration::from_millis(100)));
-
+            .route("/slow", get(std::future::pending::<&'static str>))
+            .layer(timeout_layer(Duration::from_millis(20)));
         let request = Request::builder().uri("/slow").body(Body::empty()).unwrap();
-
-        let result = app.oneshot(request).await;
-
-        // Timeout error from tower
-        assert!(result.is_err());
+        let response = tokio::time::timeout(Duration::from_secs(5), app.oneshot(request))
+            .await
+            .expect("timeout middleware did not respond")
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     }
 
     #[tokio::test]

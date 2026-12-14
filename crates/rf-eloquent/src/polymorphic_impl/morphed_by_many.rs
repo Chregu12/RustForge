@@ -31,7 +31,7 @@
 
 use super::polymorphic::{PolymorphicError, PolymorphicResult};
 use sea_orm::{
-    sea_query::{Alias, Asterisk, Expr, Func, JoinType, Query},
+    sea_query::{Alias, Asterisk, Expr, ExprTrait, Func, JoinType, Query},
     ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult,
 };
 use std::marker::PhantomData;
@@ -211,7 +211,7 @@ where
 
         let statement = db.get_database_backend().build(&select);
         let count = match db
-            .query_one(statement)
+            .query_one_raw(statement)
             .await
             .map_err(PolymorphicError::DatabaseError)?
         {

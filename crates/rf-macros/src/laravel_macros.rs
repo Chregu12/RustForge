@@ -71,7 +71,7 @@ enum RouteDefinition {
         handler: syn::Path,
     },
     Middleware {
-        middlewares: Vec<LitStr>,
+        middlewares: Vec<Expr>,
         nested: Vec<RouteDefinition>,
     },
     Prefix {
@@ -108,8 +108,31 @@ fn parse_route_item(input: ParseStream) -> syn::Result<RouteDefinition> {
 
                 let middlewares_content;
                 syn::bracketed!(middlewares_content in input);
-                let middleware_list = syn::punctuated::Punctuated::<LitStr, Token![,]>::parse_terminated(&middlewares_content)?;
-                let middlewares: Vec<LitStr> = middleware_list.into_iter().collect();
+                let list = syn::punctuated::Punctuated::<Expr, Token![,]>::parse_terminated(
+                    &middlewares_content,
+                )?;
+                if list.is_empty() {
+                    return Err(middlewares_content.error("expected a middleware function"));
+                }
+                let middlewares = list
+                    .into_iter()
+                    .map(|expr| match &expr {
+                        Expr::Lit(syn::ExprLit {
+                            lit: syn::Lit::Str(name),
+                            ..
+                        }) => {
+                            if name.value() == "auth" {
+                                Ok(syn::parse_quote!(rf_auth::require_auth))
+                            } else {
+                                Err(syn::Error::new_spanned(
+                                    name,
+                                    "unknown middleware label, pass a middleware function",
+                                ))
+                            }
+                        }
+                        _ => Ok(expr),
+                    })
+                    .collect::<syn::Result<Vec<_>>>()?;
 
                 let nested_content;
                 syn::braced!(nested_content in input);
@@ -146,6 +169,12 @@ fn parse_route_item(input: ParseStream) -> syn::Result<RouteDefinition> {
 
     // Parse regular route: method "path" => handler
     let method: Ident = input.parse()?;
+    if !matches!(
+        method.to_string().as_str(),
+        "get" | "post" | "put" | "delete" | "patch" | "head" | "options" | "any"
+    ) {
+        return Err(syn::Error::new_spanned(method, "unknown HTTP method"));
+    }
     let path: LitStr = input.parse()?;
     input.parse::<Token![=>]>()?;
     let handler: syn::Path = input.parse()?;
@@ -157,10 +186,20 @@ fn parse_route_item(input: ParseStream) -> syn::Result<RouteDefinition> {
     })
 }
 
+fn join_route_path(prefix: &str, path: &str) -> String {
+    let prefix = prefix.trim_end_matches('/');
+    let child = path.trim_start_matches('/');
+    if !prefix.is_empty() && child.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}/{child}")
+    }
+}
+
 fn generate_route_code(
     route: &RouteDefinition,
     prefix: &str,
-    middlewares: &[String],
+    middlewares: &[Ident],
 ) -> TokenStream2 {
     match route {
         RouteDefinition::Route {
@@ -168,59 +207,39 @@ fn generate_route_code(
             path,
             handler,
         } => {
-            let full_path = if prefix.is_empty() {
-                path.value()
-            } else {
-                format!("{}{}", prefix, path.value())
-            };
-
-            let method_str = method.to_string();
-            let route_call = match method_str.as_str() {
-                "get" => quote! { rf_route_facade::Route::get },
-                "post" => quote! { rf_route_facade::Route::post },
-                "put" => quote! { rf_route_facade::Route::put },
-                "delete" => quote! { rf_route_facade::Route::delete },
-                "patch" => quote! { rf_route_facade::Route::patch },
-                "options" => quote! { rf_route_facade::Route::options },
-                "any" => quote! { rf_route_facade::Route::any },
-                _ => quote! { rf_route_facade::Route::get },
-            };
-
-            if middlewares.is_empty() {
-                quote! {
-                    #route_call(#full_path, #handler);
-                }
-            } else {
-                quote! {
-                    #route_call(#full_path, #handler)
-                        .middleware(&[#(#middlewares),*]);
-                }
+            let full_path = join_route_path(prefix, &path.value());
+            quote! {
+                let _: rf_routing::facade::route::RegisteredRoute =
+                    rf_routing::RouteFacade::#method(#full_path, #handler)
+                        #(.middleware(#middlewares.clone()))*;
             }
         }
         RouteDefinition::Middleware {
             middlewares: mw,
             nested,
         } => {
-            let mw_strings: Vec<String> = mw.iter().map(|m| m.value()).collect();
-            let mut combined = middlewares.to_vec();
-            combined.extend(mw_strings);
-
-            let nested_code: Vec<TokenStream2> = nested
-                .iter()
-                .map(|r| generate_route_code(r, prefix, &combined))
+            // Construct each guard once for the group. A guard can capture
+            // application state and appear on more than one child route.
+            let names: Vec<_> = (middlewares.len()..middlewares.len() + mw.len())
+                .map(|i| {
+                    quote::format_ident!("__rf_guard_{}", i, span = proc_macro2::Span::mixed_site())
+                })
                 .collect();
-
-            quote! {
-                #(#nested_code)*
-            }
+            let mut combined = middlewares.to_vec();
+            combined.extend_from_slice(&names);
+            let children = nested
+                .iter()
+                .map(|r| generate_route_code(r, prefix, &combined));
+            quote! {{
+                #(let #names = (#mw).clone();)*
+                #(#children)*
+            }}
         }
-        RouteDefinition::Prefix { prefix: pfx, nested } => {
-            let new_prefix = if prefix.is_empty() {
-                pfx.value()
-            } else {
-                format!("{}{}", prefix, pfx.value())
-            };
-
+        RouteDefinition::Prefix {
+            prefix: pfx,
+            nested,
+        } => {
+            let new_prefix = join_route_path(prefix, &pfx.value());
             let nested_code: Vec<TokenStream2> = nested
                 .iter()
                 .map(|r| generate_route_code(r, &new_prefix, middlewares))
@@ -230,6 +249,30 @@ fn generate_route_code(
                 #(#nested_code)*
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[test]
+    fn reject_invalid_methods_and_unknown_guards() {
+        for input in [
+            r#"psot "/posts" => store"#,
+            r#"middleware ["aut"] { get "/me" => me }"#,
+            r#"middleware [] { get "/me" => me }"#,
+        ] {
+            assert!(syn::parse_str::<RoutesInput>(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn group_prefix_has_one_separator() {
+        assert_eq!(join_route_path("", "/"), "/");
+        assert_eq!(join_route_path("/api/", "/posts"), "/api/posts");
+        assert_eq!(join_route_path("/api", "posts"), "/api/posts");
+        assert_eq!(join_route_path("/api", "/"), "/api");
     }
 }
 
@@ -361,223 +404,200 @@ impl Parse for ResourceInput {
 // MIGRATION! MACRO
 // =============================================================================
 
-/// Implements the migration! macro for database migrations
-///
-/// # Example
-///
-/// ```rust,ignore
-/// migration! {
-///     create_table users {
-///         id: primary,
-///         email: string unique,
-///         name: string,
-///         password: string,
-///         role: string = "user",
-///         timestamps,
-///     }
-/// }
-/// ```
+/// Build a reversible table creation or a named upgrade.
 pub fn migration_impl(input: TokenStream) -> TokenStream {
-    let migration = parse_macro_input!(input as MigrationInput);
-
-    let code = migration
-        .operations
-        .iter()
-        .map(|op| match op {
-            MigrationOperation::CreateTable { name, columns } => {
-                let table_name = name.to_string();
-                let column_code: Vec<TokenStream2> = columns
-                    .iter()
-                    .map(|col| {
-                        let col_name_str = col.name.to_string();
-                        match &col.column_type {
-                            ColumnType::Primary => quote! {
-                                schema.integer(#col_name_str).primary_key().auto_increment();
-                            },
-                            ColumnType::String {
-                                unique,
-                                nullable,
-                                default,
-                            } => {
-                                let mut chain = quote! { schema.string(#col_name_str) };
-                                if *unique {
-                                    chain = quote! { #chain.unique() };
-                                }
-                                if *nullable {
-                                    chain = quote! { #chain.nullable() };
-                                }
-                                if let Some(def) = default {
-                                    chain = quote! { #chain.default(#def) };
-                                }
-                                quote! { #chain; }
-                            }
-                            ColumnType::Integer { nullable, default } => {
-                                let mut chain = quote! { schema.integer(#col_name_str) };
-                                if *nullable {
-                                    chain = quote! { #chain.nullable() };
-                                }
-                                if let Some(def) = default {
-                                    chain = quote! { #chain.default(#def) };
-                                }
-                                quote! { #chain; }
-                            }
-                            ColumnType::Bool { default } => {
-                                let mut chain = quote! { schema.boolean(#col_name_str) };
-                                if let Some(def) = default {
-                                    chain = quote! { #chain.default(#def) };
-                                }
-                                quote! { #chain; }
-                            }
-                            ColumnType::Timestamps => quote! {
-                                schema.timestamps();
-                            },
-                        }
-                    })
-                    .collect();
-
-                quote! {
-                    schema.create(#table_name, |table| {
-                        #(#column_code)*
-                    });
-                }
-            }
-        })
-        .collect::<Vec<_>>();
-
-    let expanded = quote! {
-        {
-            #(#code)*
+    let MigrationInput {
+        table,
+        upgrade,
+        columns,
+    } = parse_macro_input!(input as MigrationInput);
+    let table = table.to_string();
+    let definitions = columns.iter().map(|column| &column.definition);
+    let define = quote!(|table| { #(#definitions;)* });
+    if let Some(name) = upgrade {
+        let name = name.to_string();
+        let names = columns.iter().flat_map(|column| &column.names);
+        quote! {
+            rf_orm::migrations::add_columns_migration(#name, #table, &[#(#names),*], #define)
         }
-    };
-
-    TokenStream::from(expanded)
+        .into()
+    } else {
+        quote! {
+            rf_orm::migrations::create_table_migration(#table, #define)
+        }
+        .into()
+    }
 }
 
 struct MigrationInput {
-    operations: Vec<MigrationOperation>,
+    table: Ident,
+    upgrade: Option<Ident>,
+    columns: Vec<MigrationColumn>,
 }
 
-enum MigrationOperation {
-    CreateTable {
-        name: Ident,
-        columns: Vec<ColumnDefinition>,
-    },
-}
-
-struct ColumnDefinition {
-    name: Ident,
-    column_type: ColumnType,
-}
-
-#[derive(Clone)]
-enum ColumnType {
-    Primary,
-    String {
-        unique: bool,
-        nullable: bool,
-        default: Option<String>,
-    },
-    Integer {
-        nullable: bool,
-        default: Option<i32>,
-    },
-    Bool {
-        default: Option<bool>,
-    },
-    Timestamps,
+struct MigrationColumn {
+    definition: TokenStream2,
+    names: Vec<String>,
+    can_add: bool,
 }
 
 impl Parse for MigrationInput {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let mut operations = Vec::new();
-
-        if input.peek(Ident) {
-            let lookahead: Ident = input.fork().parse()?;
-            if lookahead == "create_table" {
-                input.parse::<Ident>()?; // consume "create_table"
-                let table_name: Ident = input.parse()?;
-
-                let content;
-                syn::braced!(content in input);
-
-                let mut columns = Vec::new();
-                while !content.is_empty() {
-                    let col_name: Ident = content.parse()?;
-                    content.parse::<Token![:]>()?;
-
-                    let col_type = parse_column_type(&content)?;
-                    columns.push(ColumnDefinition {
-                        name: col_name,
-                        column_type: col_type,
-                    });
-
-                    if content.peek(Token![,]) {
-                        content.parse::<Token![,]>()?;
-                    }
+        let operation: Ident = input.parse()?;
+        let table = input.parse()?;
+        let upgrade = match operation.to_string().as_str() {
+            "create_table" => None,
+            "add_columns" => {
+                input.parse::<Token![as]>()?;
+                Some(input.parse()?)
+            }
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    operation,
+                    "expected create_table or add_columns",
+                ))
+            }
+        };
+        let content;
+        syn::braced!(content in input);
+        let columns = content.parse_terminated(parse_column, Token![,])?;
+        if columns.is_empty() {
+            return Err(content.error("expected at least one column"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for column in &columns {
+            if upgrade.is_some() && !column.can_add {
+                return Err(syn::Error::new_spanned(
+                    &column.definition,
+                    "add_columns requires nullable or a default and does not accept primary or unique",
+                ));
+            }
+            for name in &column.names {
+                if !seen.insert(name.to_ascii_lowercase()) {
+                    return Err(syn::Error::new_spanned(
+                        &column.definition,
+                        format!("duplicate column {name}"),
+                    ));
                 }
-
-                operations.push(MigrationOperation::CreateTable {
-                    name: table_name,
-                    columns,
-                });
             }
         }
-
-        Ok(MigrationInput { operations })
+        Ok(Self {
+            table,
+            upgrade,
+            columns: columns.into_iter().collect(),
+        })
     }
 }
 
-fn parse_column_type(input: ParseStream) -> syn::Result<ColumnType> {
-    let type_ident: Ident = input.parse()?;
-    let type_str = type_ident.to_string();
-
-    match type_str.as_str() {
-        "primary" => Ok(ColumnType::Primary),
-        "timestamps" => Ok(ColumnType::Timestamps),
-        "string" => {
-            let mut unique = false;
-            let mut nullable = false;
-            let mut default = None;
-
-            while input.peek(Ident) {
-                let modifier: Ident = input.parse()?;
-                match modifier.to_string().as_str() {
-                    "unique" => unique = true,
-                    "nullable" => nullable = true,
-                    _ => {}
-                }
-            }
-
-            if input.peek(Token![=]) {
-                input.parse::<Token![=]>()?;
-                let default_lit: LitStr = input.parse()?;
-                default = Some(default_lit.value());
-            }
-
-            Ok(ColumnType::String {
-                unique,
-                nullable,
-                default,
+fn parse_column(input: ParseStream) -> syn::Result<MigrationColumn> {
+    let name: Ident = input.parse()?;
+    if name == "timestamps" && !input.peek(Token![:]) {
+        return Ok(MigrationColumn {
+            definition: quote!(table.timestamps()),
+            names: vec!["created_at".into(), "updated_at".into()],
+            can_add: true,
+        });
+    }
+    input.parse::<Token![:]>()?;
+    let kind: Ident = input.parse()?;
+    let column = name.to_string();
+    let mut call = match kind.to_string().as_str() {
+        "primary" if name == "id" => {
+            return Ok(MigrationColumn {
+                definition: quote!(table.id()),
+                names: vec![column],
+                can_add: false,
             })
         }
-        "integer" | "i32" | "i64" => Ok(ColumnType::Integer {
-            nullable: false,
-            default: None,
-        }),
-        "bool" | "boolean" => {
-            let mut default = None;
-            if input.peek(Token![=]) {
-                input.parse::<Token![=]>()?;
-                let default_lit: syn::LitBool = input.parse()?;
-                default = Some(default_lit.value);
-            }
-            Ok(ColumnType::Bool { default })
+        "primary" => {
+            return Err(syn::Error::new_spanned(
+                name,
+                "use id: primary for an auto-incrementing key",
+            ))
         }
-        _ => Ok(ColumnType::String {
-            unique: false,
-            nullable: false,
-            default: None,
-        }),
+        "string" => quote!(table.string(#column)),
+        "text" => quote!(table.text(#column)),
+        "integer" | "i32" => quote!(table.integer(#column)),
+        "i64" => quote!(table.big_integer(#column)),
+        "bool" | "boolean" => quote!(table.boolean(#column)),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                kind,
+                "unsupported migration column type",
+            ))
+        }
+    };
+    let mut nullable = false;
+    let mut unique = false;
+    while input.peek(Ident) {
+        let modifier: Ident = input.parse()?;
+        match modifier.to_string().as_str() {
+            "unique" => unique = true,
+            "nullable" => nullable = true,
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    modifier,
+                    "expected unique or nullable",
+                ))
+            }
+        }
+        call = quote!(#call.#modifier());
+    }
+    let has_default = input.peek(Token![=]);
+    if has_default {
+        input.parse::<Token![=]>()?;
+        // Blueprint::default expects a SQL expression. Only accept typed
+        // literals in this DSL and quote strings as SQL string literals.
+        let value = match kind.to_string().as_str() {
+            "bool" | "boolean" => input.parse::<syn::LitBool>()?.value.to_string(),
+            "integer" | "i32" => input
+                .parse::<syn::LitInt>()?
+                .base10_parse::<i32>()?
+                .to_string(),
+            "i64" => input
+                .parse::<syn::LitInt>()?
+                .base10_parse::<i64>()?
+                .to_string(),
+            _ => {
+                let literal: LitStr = input.parse()?;
+                format!("'{}'", literal.value().replace('\'', "''"))
+            }
+        };
+        call = quote!(#call.default(#value));
+    }
+    Ok(MigrationColumn {
+        definition: call,
+        names: vec![column],
+        can_add: (nullable || has_default) && !unique,
+    })
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn reject_unknown_operations_types_and_modifiers() {
+        for source in [
+            "drop_table posts {}",
+            "create_table posts {}",
+            "create_table posts { timestamps, created_at: string }",
+            "add_columns posts { note: text nullable }",
+            "add_columns posts as extend_posts { note: text }",
+            "add_columns posts as extend_posts { note: text nullable unique }",
+            "add_columns posts as extend_posts { id: primary }",
+            "add_columns posts as extend_posts { visits: i32 = 0, visits: i32 = 0 }",
+            "create_table posts { uid: primary }",
+            "create_table posts { name: strng }",
+            "create_table posts { name: string unqiue }",
+            "create_table posts { live: bool = 3 }",
+            "create_table posts { views: integer = 2147483648 }",
+        ] {
+            assert!(
+                syn::parse_str::<MigrationInput>(source).is_err(),
+                "{source}"
+            );
+        }
     }
 }
 
@@ -689,13 +709,8 @@ struct ModelField {
 }
 
 enum Relationship {
-    BelongsTo {
-        model: Ident,
-        foreign_key: Ident,
-    },
-    HasMany {
-        model: Ident,
-    },
+    BelongsTo { model: Ident, foreign_key: Ident },
+    HasMany { model: Ident },
 }
 
 impl Parse for ModelInput {
@@ -728,11 +743,11 @@ impl Parse for ModelInput {
                 content.parse::<Ident>()?; // consume "timestamps"
                 fields.push(ModelField {
                     name: Ident::new("created_at", proc_macro2::Span::call_site()),
-                    field_type: syn::parse_quote!(Option<chrono::DateTime<chrono::Utc>>),
+                    field_type: syn::parse_quote!(Option<jiff::Timestamp>),
                 });
                 fields.push(ModelField {
                     name: Ident::new("updated_at", proc_macro2::Span::call_site()),
-                    field_type: syn::parse_quote!(Option<chrono::DateTime<chrono::Utc>>),
+                    field_type: syn::parse_quote!(Option<jiff::Timestamp>),
                 });
             } else {
                 // Parse field: name: Type
@@ -913,8 +928,14 @@ struct RequestField {
 
 enum ValidationRule {
     Email,
-    Length { min: Option<usize>, max: Option<usize> },
-    Range { min: i32, max: i32 },
+    Length {
+        min: Option<usize>,
+        max: Option<usize>,
+    },
+    Range {
+        min: i32,
+        max: i32,
+    },
     Uppercase,
     Number,
     Optional,

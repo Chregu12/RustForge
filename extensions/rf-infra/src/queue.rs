@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use rf_plugins::{CommandError, QueueJob, QueuePort};
 use rf_jobs::{JobPayload, QueueManager};
+use rf_plugins::{CommandError, QueueJob, QueuePort};
 use tracing::info;
 
 #[derive(Clone, Default)]
@@ -39,8 +39,8 @@ impl RedisQueue {
 
     /// Create from environment variables (reads REDIS_URL)
     pub async fn from_env() -> Result<Self, CommandError> {
-        let redis_url = std::env::var("REDIS_URL")
-            .unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
         let manager = QueueManager::new(&redis_url)
             .await
             .map_err(|e| CommandError::Message(format!("Failed to create queue manager: {}", e)))?;
@@ -59,9 +59,9 @@ impl QueuePort for RedisQueue {
         info!(name = %job.name, "Queue job dispatched to Redis");
 
         let available_at = if let Some(delay_seconds) = job.delay_seconds {
-            chrono::Utc::now() + chrono::Duration::seconds(delay_seconds as i64)
+            jiff::Timestamp::now() + jiff::SignedDuration::from_secs(delay_seconds as i64)
         } else {
-            chrono::Utc::now()
+            jiff::Timestamp::now()
         };
 
         let payload = JobPayload {
@@ -71,7 +71,7 @@ impl QueuePort for RedisQueue {
             data: job.payload,
             attempt: 0,
             max_attempts: 3,
-            dispatched_at: chrono::Utc::now(),
+            dispatched_at: jiff::Timestamp::now(),
             available_at,
             backoff_seconds: 60,
         };

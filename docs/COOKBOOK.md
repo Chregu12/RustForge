@@ -961,34 +961,31 @@ compile-verified in CI).
 
 ## 16. Deploy artifacts
 
-**Intent.** Generate a `Dockerfile`, `docker-compose.yml`, and optional Kubernetes
-manifests from the CLI. The generated K8s manifests assume `GET /health/live` and
-`GET /health/ready` health-check endpoints (wire them via `rf-health` recipe 14a).
+For the reference API use its [Dockerfile and manifests](deployment/docker.md).
+For a standalone Cargo binary called `my-app`, run one of these commands in
+the package directory. The command refuses to replace existing output files.
 
 ```sh
-# Minimal: Dockerfile + docker-compose.yml.
-forge deploy generate my-app --port 3001
-
-# With a Postgres service in docker-compose.yml.
-forge deploy generate my-app --port 3001 --with-postgres 15
-
-# With Redis.
-forge deploy generate my-app --port 3001 --with-redis
-
-# Full Kubernetes manifests in k8s/.
-forge deploy generate my-app --port 3001 --kubernetes \
-  --image my-app:v1.0.0
-
-# Custom health-check paths (default: /health/live and /health/ready).
-forge deploy generate my-app --port 3001 --kubernetes \
-  --liveness-path /live --readiness-path /ready
+forge deploy generate --name my-app --port 3001
+forge deploy generate --name my-app --port 3001 --postgres 16 --redis
+forge deploy generate --name my-app --port 3001 --kubernetes --image my-app:v1.0.0
 ```
 
-What is generated:
-- `Dockerfile` — multi-stage Rust build (default toolchain 1.82).
-- `docker-compose.yml` — app service, optional Postgres and Redis services.
-- `k8s/deployment.yaml` and `k8s/service.yaml` — basic K8s Deployment + Service
-  with the liveness/readiness probes wired to your health endpoints.
+The [generator](../crates/forge-cli/src/commands/deploy.rs) writes
+`Dockerfile`, `docker-compose.yml` and, when requested, Kubernetes
+`deployment.yaml` and `service.yaml` under `k8s/`. The Dockerfile builds the
+named binary with the pinned Rust version and runs it as an unprivileged
+user. It copies `Cargo.toml`, `Cargo.lock` and `src/`. Add any other required
+build inputs yourself. An external path dependency such as the checkout
+used by `forge new --minimal` needs a build context that includes it.
 
-Source: `crates/forge-cli/src/commands/deploy.rs` and `crates/rf-deploy/src/lib.rs`
-(Usable — artifact files are generated; no live cluster integration tested in CI).
+Compose sets `PORT` for your application. Make sure it listens on the
+container interface and reads that variable. For PostgreSQL, supply
+`POSTGRES_PASSWORD` as a random URL-safe string through the environment.
+The application receives a database URL. Redis and PostgreSQL use the
+internal Compose network. Validate the result with `docker compose config --quiet`.
+
+The [Kubernetes generator](../extensions/rf-deploy/src/lib.rs) assumes
+`GET /health/live` and `GET /health/ready`. Pass `--liveness-path /live`
+and `--readiness-path /ready` for different endpoints. Adapt secrets,
+storage and access rules to your deployment before applying the manifests.

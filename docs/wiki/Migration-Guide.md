@@ -493,16 +493,18 @@ Storage::delete('uploads/' . $filename);
 ```rust
 use rf::prelude::*;
 
-// Defaults to MemoryStorage. Configure LocalStorage or S3Storage at startup.
-Storage::put(&path, bytes_vec)?;           // Vec<u8>
-let bytes = Storage::get(&path)?;          // Vec<u8>
-Storage::delete(&path)?;
-let exists = Storage::exists(&path);       // bool
-let url = Storage::url(&path);             // String
+fn publish(path: &str, bytes: Vec<u8>) -> Result<String, String> {
+    let url = Storage::url(path)?;
+    Storage::put(path, bytes)?;
+    Ok(url)
+}
 ```
 
-`LocalStorage` is path-traversal-safe. `S3Storage` requires the `s3` feature and
-`AWS_*` environment variables.
+The default disk uses a local directory. The URL helper builds a relative
+path for applications that serve public files at `/storage/`. It never
+publishes files itself. Use [named disks](Laravel-Syntax.md#storage-facade)
+for S3 or additional local directories. The [reference API](../../examples/reference-app/README.md#private-uploads)
+serves private files by ID and checks the owner on every download.
 
 #### Events
 
@@ -759,10 +761,10 @@ See `docs/TIERS.md` for the complete 127-crate roster with justifications.
 
 ## Next Steps
 
-- **[Quick Start](Quick-Start)** — build your first RustForge app in minutes
-- **[Examples](Examples)** — tour of the real example apps
-- **[API Documentation](API-Documentation)** — detailed API reference
-- **[Installation](Installation)** — add RustForge to Cargo.toml
+- **[Quick Start](Quick-Start.md)** — build your first RustForge app in minutes
+- **[Examples](Examples.md)** — tour of the real example apps
+- **[API Documentation](API-Documentation.md)** — detailed API reference
+- **[Installation](Installation.md)** — add RustForge to Cargo.toml
 - `docs/STABLE_CORE.md` — the definitive v1 API contract
 - `docs/COOKBOOK.md` — task-oriented recipes with CI-verified snippets
 

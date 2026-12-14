@@ -3,7 +3,7 @@
 //! This module provides utilities for linking OAuth social accounts
 //! to user accounts in your application.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Social account representation
@@ -33,13 +33,13 @@ pub struct SocialAccount {
 
     /// Token expiration time
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<Timestamp>,
 
     /// When the account was linked
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 
     /// Last update time
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 impl SocialAccount {
@@ -50,7 +50,7 @@ impl SocialAccount {
         provider_user_id: impl Into<String>,
         access_token: impl Into<String>,
     ) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             id: 0, // Will be set by database
             user_id,
@@ -71,7 +71,7 @@ impl SocialAccount {
     }
 
     /// Set expiration time
-    pub fn with_expires_at(mut self, expires_at: DateTime<Utc>) -> Self {
+    pub fn with_expires_at(mut self, expires_at: Timestamp) -> Self {
         self.expires_at = Some(expires_at);
         self
     }
@@ -79,7 +79,7 @@ impl SocialAccount {
     /// Check if the token is expired
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
-            Utc::now() > expires_at
+            Timestamp::now() > expires_at
         } else {
             false
         }
@@ -88,7 +88,7 @@ impl SocialAccount {
     /// Check if token needs refresh (expires in less than 5 minutes)
     pub fn needs_refresh(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
-            let threshold = Utc::now() + chrono::Duration::minutes(5);
+            let threshold = Timestamp::now() + jiff::SignedDuration::from_mins(5);
             threshold > expires_at
         } else {
             false
@@ -192,21 +192,21 @@ mod tests {
 
     #[test]
     fn test_is_expired() {
-        let past = Utc::now() - chrono::Duration::hours(1);
+        let past = Timestamp::now() - jiff::SignedDuration::from_hours(1);
         let account = SocialAccount::new(1, "github", "123", "token").with_expires_at(past);
         assert!(account.is_expired());
     }
 
     #[test]
     fn test_needs_refresh() {
-        let soon = Utc::now() + chrono::Duration::minutes(3);
+        let soon = Timestamp::now() + jiff::SignedDuration::from_mins(3);
         let account = SocialAccount::new(1, "github", "123", "token").with_expires_at(soon);
         assert!(account.needs_refresh());
     }
 
     #[test]
     fn test_not_expired() {
-        let future = Utc::now() + chrono::Duration::hours(1);
+        let future = Timestamp::now() + jiff::SignedDuration::from_hours(1);
         let account = SocialAccount::new(1, "github", "123", "token").with_expires_at(future);
         assert!(!account.is_expired());
     }

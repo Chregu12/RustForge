@@ -65,6 +65,8 @@ impl ViewEngine {
         let mut tera = Tera::new(&pattern)
             .map_err(|e| ViewError::RenderError(format!("Failed to initialize Tera: {}", e)))?;
 
+        rf_view::template_builtins::register(&mut tera);
+
         // Configure Tera
         tera.autoescape_on(vec![".html", ".tera"]);
 
@@ -264,8 +266,8 @@ impl ViewEngine {
 
     /// Reload templates (useful in development)
     pub fn reload(&mut self) -> ViewResult<()> {
-        let pattern = self.config.glob_pattern();
-        let tera = Tera::new(&pattern)
+        let mut tera = (*self.tera).clone();
+        tera.full_reload()
             .map_err(|e| ViewError::RenderError(format!("Failed to reload templates: {}", e)))?;
 
         self.tera = Arc::new(tera);
@@ -333,6 +335,37 @@ mod tests {
 
         let result = engine.render_with_data("test", &data).unwrap();
         assert_eq!(result, "Hello Rust!");
+    }
+
+    #[test]
+    fn reload_preserves_builtins_and_application_filters() {
+        let (mut engine, temp_dir) = create_test_engine();
+        engine
+            .add_filter(
+                "marker",
+                |_: &tera::Value, _: &std::collections::HashMap<String, tera::Value>| {
+                    Ok(tera::Value::String("custom".into()))
+                },
+            )
+            .unwrap();
+
+        fs::write(
+            temp_dir.path().join("views/test.tera"),
+            r#"{{ "New Post" | slugify }}|{{ 0 | date }}|{{ "anything" | marker }}"#,
+        )
+        .unwrap();
+        engine.reload().unwrap();
+        assert_eq!(
+            engine.render_str("test").unwrap(),
+            "new-post|1970-01-01 00:00:00|custom"
+        );
+        assert_eq!(
+            engine
+                .tera()
+                .render("test.tera", &tera::Context::new())
+                .unwrap(),
+            "new-post|1970-01-01 00:00:00|custom"
+        );
     }
 
     #[test]

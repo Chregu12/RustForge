@@ -39,7 +39,7 @@ macro_rules! define_facade {
 #[cfg(test)]
 mod tests {
     #[derive(Default)]
-    struct TestService {
+    pub struct TestService {
         name: String,
     }
 

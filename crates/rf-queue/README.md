@@ -1,532 +1,82 @@
-# rf-queue: Background Job Processing for RustForge
+# rf-queue
 
-# ⚠️ **DEPRECATED - Use `rf-jobs` Instead**
+The [`rf::Jobs` facade](../rf/src/jobs.rs) uses this crate for dispatch
+and worker queues. The default memory queue is process-local. For durable
+work, see [queue drivers and recovery](../../docs/PRODUCTION_BACKENDS.md#queue-migration).
+Use [`TransactionalQueue`](../../docs/PRODUCTION_BACKENDS.md#transactional-queue)
+to commit jobs and application data together.
 
-**This crate is deprecated and will be removed in a future release.**
+The separate [rf-jobs](../rf-jobs/README.md) crate provides a Redis-backed
+scheduler, batches and chains. It uses a different job trait.
 
-Please migrate to [`rf-jobs`](../rf-jobs/README.md) which provides:
-- **Job Registry System**: Type-safe job execution with dynamic dispatch
-- **Fixed Critical Bugs**: Jobs actually execute (not just log), retry preserves payloads
-- **Enhanced Features**: Batching, chaining, rate limiting, scheduling
-- **Better APIs**: More Laravel-like, better documented
+## Run a worker locally
 
-See [MIGRATION.md](MIGRATION.md) for migration instructions.
+From the workspace root, run the [offline example](../../examples/jobs-offline/src/main.rs).
+It submits two uploads and runs the handlers on a memory queue.
 
----
-
-## Legacy Documentation
-
-Production-ready background job processing with multiple backends.
-
-## Features
-
-- **Type-Safe Jobs**: Define jobs with the `Job` trait
-- **Multiple Backends**: Memory (development) and Redis (production)
-- **Job Retries**: Automatic retry with exponential backoff
-- **Delayed Jobs**: Schedule jobs for future execution
-- **Distributed**: Redis backend supports multiple workers
-- **Persistent**: Jobs survive application restarts (Redis)
-- **Worker Pool**: Concurrent job processing
-- **Priority Queues**: Job prioritization support
-
-## Installation
-
-```toml
-[dependencies]
-rf-queue = "0.2.0"
-
-# For Redis backend (production)
-rf-queue = { version = "0.2.0", features = ["redis-backend"] }
+```sh
+cargo run --locked -p jobs-offline
 ```
 
-## Quick Start
-
-### Define a Job
+For applications depending on `rf`, start with the
+[complete job definition](../../docs/wiki/Laravel-Syntax.md#queue-and-background-jobs).
+Given the `Count` job in that example, a controller and a worker can share
+the same process-wide driver.
 
 ```rust
-use rf_queue::{Job, QueueError};
-use async_trait::async_trait;
-use serde::{Serialize, Deserialize};
+use rf::prelude::*;
 
-#[derive(Serialize, Deserialize)]
-struct SendEmailJob {
-    to: String,
-    subject: String,
-    body: String,
+#[auto_await]
+async fn submit() -> AppResult<String> {
+    Jobs::dispatch(Count(1))
 }
 
-#[async_trait]
-impl Job for SendEmailJob {
-    async fn handle(&self) -> Result<(), QueueError> {
-        // Send email logic
-        println!("Sending email to {}", self.to);
-        Ok(())
-    }
-
-    fn job_type(&self) -> &'static str {
-        "send_email"
-    }
-
-    fn max_retries(&self) -> u32 {
-        3 // Optional: customize retry attempts
-    }
+async fn run_once() -> Result<bool, QueueError> {
+    let worker = Worker::new(Jobs::queue()).register::<Count>();
+    worker.work_once().await
 }
 ```
 
-### Memory Backend (Development)
+Submission returns a job ID. It takes a worker to execute the handler.
+A call to `work_once` returns `Ok(false)` when no job is ready. A processed
+job can be retried or recorded as failed, so `Ok(true)` alone cannot
+confirm delivery. Propagate backend errors to the supervisor.
 
-```rust
-use rf_queue::{MemoryQueue, Queue, JobMetadata};
-use std::sync::Arc;
+### Choosing the API
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create queue
-    let queue = Arc::new(MemoryQueue::new());
+| Import | Usage |
+| --- | --- |
+| `rf::prelude::Jobs` | Use `Jobs::dispatch(job)?` in an RF controller or `Jobs::dispatch(job).await?` in plain async Rust. Errors use `AppResult`. |
+| `rf_queue::Jobs` | Use `dispatch_async(job).await?` for a typed `QueueError`. The synchronous `dispatch(job)` waits for submission. |
+| `rf_queue::Worker` | Register every job type handled by this worker. Set queue names with `queues` and the task count with `concurrency`. |
 
-    // Dispatch job
-    let job = SendEmailJob {
-        to: "user@example.com".to_string(),
-        subject: "Welcome".to_string(),
-        body: "Welcome to our platform!".to_string(),
-    };
+At startup call `Jobs::set_queue` before creating the worker. Configure
+both producers and consumers if they run in separate processes. For
+graceful shutdown, await `worker.run_until(shutdown)` where the shutdown
+future resolves to `()`. The [worker](src/worker.rs) finishes current
+reservations and propagates errors from the queue.
 
-    let metadata = JobMetadata::new(&job)?;
-    queue.push(metadata).await?;
+### Drivers
 
-    println!("Job dispatched!");
-    Ok(())
-}
+| Driver | Feature | Operating notes |
+| --- | --- | --- |
+| `MemoryQueue` | Default | For local execution and tests. Pending jobs disappear on exit. |
+| [DatabaseQueue](../../docs/PRODUCTION_BACKENDS.md#database-queue) | `rf/database-queue` or `rf-queue/database` | Separate job tables. Rehearse reservation recovery before running workers. |
+| [RedisQueue](../../docs/PRODUCTION_BACKENDS.md#redis-queue) | `rf-queue/redis-backend` | Configure Redis persistence and allow the delayed job promotion script. |
+| [SqsQueue](../../docs/PRODUCTION_BACKENDS.md#amazon-sqs) | `rf/sqs-queue` or `rf-queue/sqs` | Configure the same standard queue URL on both sides. Review terminal failure handling. |
+
+Store a durable business identifier with each job and make handlers safe to
+run more than once. For example, a worker can deliver a message and exit
+before acknowledging the job. The [recovery tests](../../docs/PRODUCTION_READINESS.md#local-verification)
+cover that sequence for the reference application's SQL queue.
+
+## Tests
+
+```sh
+cargo test --locked -p rf-queue --lib --test worker_depth
+cargo test --locked -p rf-queue --features database --test database_retry
+cargo test --locked -p rf --test facade_jobs --test transactional_queue
 ```
 
-### Redis Backend (Production)
-
-```rust
-use rf_queue::{RedisQueue, Queue, JobMetadata, QueueConfig};
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Create Redis queue
-    let queue = RedisQueue::new("redis://localhost:6379", "myapp").await?;
-
-    // Or use config builder
-    let queue = QueueConfig::redis("redis://localhost:6379", "myapp")
-        .build()
-        .await?;
-
-    // Dispatch job
-    let job = SendEmailJob {
-        to: "user@example.com".to_string(),
-        subject: "Welcome".to_string(),
-        body: "Welcome to our platform!".to_string(),
-    };
-
-    let metadata = JobMetadata::new(&job)?;
-    queue.push(metadata).await?;
-
-    println!("Job dispatched to Redis!");
-    Ok(())
-}
-```
-
-## Configuration
-
-### Using Config Builder
-
-```rust
-use rf_queue::QueueConfigBuilder;
-
-let queue = QueueConfigBuilder::new()
-    .backend("redis")
-    .redis_url("redis://localhost:6379")
-    .prefix("myapp")
-    .build()
-    .await?;
-```
-
-### From Environment Variables
-
-```rust
-use rf_queue::QueueConfig;
-
-// Reads from REDIS_URL and QUEUE_PREFIX env vars
-let queue = QueueConfig::redis_from_env().build().await?;
-```
-
-Environment variables:
-- `REDIS_URL`: Redis connection URL (default: "redis://localhost:6379")
-- `QUEUE_PREFIX`: Queue prefix for namespacing (default: "queue")
-
-## Advanced Features
-
-### Delayed Jobs
-
-Schedule jobs for future execution:
-
-```rust
-use std::time::Duration;
-
-let job = SendEmailJob { /* ... */ };
-
-// Execute after 5 minutes
-let metadata = JobMetadata::new_delayed(&job, Duration::from_secs(300))?;
-queue.push(metadata).await?;
-```
-
-### Job Retries
-
-Jobs automatically retry on failure with exponential backoff:
-
-```rust
-#[async_trait]
-impl Job for SendEmailJob {
-    async fn handle(&self) -> Result<(), QueueError> {
-        // If this fails, job will be retried
-        send_email(&self.to, &self.subject, &self.body).await?;
-        Ok(())
-    }
-
-    fn max_retries(&self) -> u32 {
-        5 // Retry up to 5 times
-    }
-}
-```
-
-Retry delays (exponential backoff):
-- Attempt 1: 1 minute
-- Attempt 2: 2 minutes
-- Attempt 3: 4 minutes
-- Attempt 4: 8 minutes
-- Attempt 5: 16 minutes
-
-### Worker Pool
-
-Process jobs with multiple workers:
-
-```rust
-use rf_queue::Worker;
-
-let worker = Worker::new(queue.clone())
-    .concurrency(5) // 5 concurrent workers
-    .handle(|job: SendEmailJob| Box::pin(async move {
-        job.handle().await
-    }));
-
-// Start processing
-worker.start().await?;
-```
-
-### Multiple Queues
-
-Organize jobs into different queues:
-
-```rust
-#[async_trait]
-impl Job for SendEmailJob {
-    fn queue(&self) -> &str {
-        "emails" // Use "emails" queue instead of "default"
-    }
-
-    // ...
-}
-
-// Reserve from specific queue
-let job = queue.reserve("emails").await?;
-```
-
-### Priority Jobs
-
-Higher priority jobs are processed first:
-
-```rust
-#[async_trait]
-impl Job for UrgentNotification {
-    fn priority(&self) -> i32 {
-        100 // Higher priority (default is 0)
-    }
-
-    // ...
-}
-```
-
-## Redis Backend Features
-
-### Persistence
-
-Jobs are stored in Redis and survive application restarts:
-
-```rust
-// Push job
-queue.push(metadata).await?;
-
-// Application restarts...
-
-// Job is still there
-let job = queue.reserve("default").await?;
-```
-
-### Distributed Processing
-
-Multiple workers can process from the same queue:
-
-```rust
-// Worker 1
-let queue = RedisQueue::new("redis://localhost:6379", "myapp").await?;
-let worker = Worker::new(queue).concurrency(5);
-
-// Worker 2 (different process/machine)
-let queue = RedisQueue::new("redis://localhost:6379", "myapp").await?;
-let worker = Worker::new(queue).concurrency(5);
-
-// Both workers process from same queue
-```
-
-### Failed Jobs
-
-Failed jobs are tracked in Redis:
-
-```rust
-// Job fails and exceeds retries
-queue.fail(&job_id, "Error message").await?;
-
-// Failed jobs stored in: queue:{prefix}:failed:{queue_name}
-```
-
-## Performance
-
-Redis backend performance characteristics:
-
-- **Throughput**: 10,000+ jobs/sec
-- **Latency**: ~1ms per operation
-- **Persistence**: All jobs persisted to Redis
-- **Distributed**: Supports multiple workers
-
-Memory backend performance (development):
-
-- **Throughput**: 50,000+ jobs/sec
-- **Latency**: ~0.01ms per operation
-- **Persistence**: None (in-memory only)
-- **Distributed**: No (single process only)
-
-## Examples
-
-### Email Sending Service
-
-```rust
-use rf_queue::{Job, JobMetadata, QueueConfig};
-
-#[derive(Serialize, Deserialize)]
-struct SendEmailJob {
-    to: String,
-    subject: String,
-    body: String,
-}
-
-#[async_trait]
-impl Job for SendEmailJob {
-    async fn handle(&self) -> Result<(), QueueError> {
-        // Use your email service
-        let mailer = get_mailer();
-        mailer.send(&self.to, &self.subject, &self.body).await?;
-        Ok(())
-    }
-
-    fn job_type(&self) -> &'static str {
-        "send_email"
-    }
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let queue = QueueConfig::redis_from_env().build().await?;
-
-    // Dispatch welcome email
-    let job = SendEmailJob {
-        to: "user@example.com".to_string(),
-        subject: "Welcome!".to_string(),
-        body: "Thanks for signing up!".to_string(),
-    };
-
-    let metadata = JobMetadata::new(&job)?;
-    queue.push(metadata).await?;
-
-    Ok(())
-}
-```
-
-### Image Processing Pipeline
-
-```rust
-#[derive(Serialize, Deserialize)]
-struct ProcessImageJob {
-    image_url: String,
-    user_id: u64,
-}
-
-#[async_trait]
-impl Job for ProcessImageJob {
-    async fn handle(&self) -> Result<(), QueueError> {
-        // Download image
-        let image = download_image(&self.image_url).await?;
-
-        // Process (resize, optimize, etc.)
-        let processed = process_image(image)?;
-
-        // Upload to storage
-        let final_url = upload_image(processed).await?;
-
-        // Update database
-        update_user_avatar(self.user_id, final_url).await?;
-
-        Ok(())
-    }
-
-    fn job_type(&self) -> &'static str {
-        "process_image"
-    }
-
-    fn queue(&self) -> &str {
-        "images" // Dedicated queue for image processing
-    }
-
-    fn max_retries(&self) -> u32 {
-        5
-    }
-}
-```
-
-## Testing
-
-### Unit Tests
-
-```rust
-#[tokio::test]
-async fn test_job_processing() {
-    let queue = MemoryQueue::new();
-
-    let job = SendEmailJob { /* ... */ };
-    let metadata = JobMetadata::new(&job).unwrap();
-    queue.push(metadata).await.unwrap();
-
-    let reserved = queue.reserve("default").await.unwrap();
-    assert!(reserved.is_some());
-}
-```
-
-### Integration Tests (Redis)
-
-```rust
-#[tokio::test]
-#[ignore] // Requires Redis
-async fn test_redis_persistence() {
-    let queue = RedisQueue::new("redis://localhost:6379", "test").await.unwrap();
-
-    // Push job
-    let job = SendEmailJob { /* ... */ };
-    let metadata = JobMetadata::new(&job).unwrap();
-    queue.push(metadata).await.unwrap();
-
-    // Simulate restart
-    drop(queue);
-    let queue = RedisQueue::new("redis://localhost:6379", "test").await.unwrap();
-
-    // Job should still be there
-    let reserved = queue.reserve("default").await.unwrap();
-    assert!(reserved.is_some());
-}
-```
-
-Run Redis tests:
-```bash
-# Start Redis
-docker run -d -p 6379:6379 redis:7
-
-# Run tests
-cargo test --features redis-backend -- --ignored
-```
-
-## Comparison: Memory vs Redis
-
-| Feature | Memory Backend | Redis Backend |
-|---------|---------------|---------------|
-| **Use Case** | Development, Testing | Production |
-| **Persistence** | No (lost on restart) | Yes (survives restart) |
-| **Distributed** | No (single process) | Yes (multiple workers) |
-| **Performance** | Very High (50k+ ops/sec) | High (10k+ ops/sec) |
-| **Setup** | None | Requires Redis |
-| **Configuration** | `MemoryQueue::new()` | `RedisQueue::new(url, prefix)` |
-
-## Best Practices
-
-### 1. Use Redis in Production
-
-Always use Redis backend in production for persistence and distributed processing:
-
-```rust
-let queue = if cfg!(debug_assertions) {
-    QueueConfig::memory().build().await?
-} else {
-    QueueConfig::redis_from_env().build().await?
-};
-```
-
-### 2. Handle Errors Gracefully
-
-Always handle errors in job handlers:
-
-```rust
-#[async_trait]
-impl Job for SendEmailJob {
-    async fn handle(&self) -> Result<(), QueueError> {
-        match send_email(&self.to, &self.subject).await {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                tracing::error!("Failed to send email: {}", e);
-                Err(QueueError::JobFailed(e.to_string()))
-            }
-        }
-    }
-}
-```
-
-### 3. Use Appropriate Retry Limits
-
-Set retry limits based on job type:
-
-```rust
-// Critical jobs: more retries
-fn max_retries(&self) -> u32 { 5 }
-
-// Non-critical jobs: fewer retries
-fn max_retries(&self) -> u32 { 1 }
-```
-
-### 4. Monitor Queue Size
-
-Monitor queue size to detect issues:
-
-```rust
-let size = queue.size("default").await?;
-if size > 10000 {
-    tracing::warn!("Queue backlog: {} jobs", size);
-}
-```
-
-### 5. Use Multiple Queues
-
-Separate different job types into different queues:
-
-```rust
-// High priority
-fn queue(&self) -> &str { "critical" }
-
-// Normal priority
-fn queue(&self) -> &str { "default" }
-
-// Low priority
-fn queue(&self) -> &str { "background" }
-```
-
-## License
-
-MIT OR Apache-2.0
+Run [service tests](../../docs/PRODUCTION_BACKENDS.md#local-integration-services)
+with a temporary Redis instance for delayed jobs and reconnection.

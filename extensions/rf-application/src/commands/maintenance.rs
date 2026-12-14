@@ -66,7 +66,7 @@ impl FoundryCommand for DownCommand {
 
         let content = json!({
             "message": "Application is in maintenance mode.",
-            "time": chrono::Utc::now().to_rfc3339(),
+            "time": jiff::Timestamp::now().to_string(),
         });
 
         fs::write(&path, serde_json::to_string_pretty(&content).unwrap())

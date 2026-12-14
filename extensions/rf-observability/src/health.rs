@@ -19,7 +19,7 @@
 //! | `HealthStatusReport`    | `HealthResponse`         |
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -59,7 +59,7 @@ pub struct HealthCheckResult {
     pub duration_ms: u64,
 
     /// Timestamp of the check
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 
     /// Additional metadata
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
@@ -74,7 +74,7 @@ impl HealthCheckResult {
             status: HealthState::Healthy,
             message: None,
             duration_ms: duration.as_millis() as u64,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             metadata: HashMap::new(),
         }
     }
@@ -90,7 +90,7 @@ impl HealthCheckResult {
             status: HealthState::Degraded,
             message: Some(message.into()),
             duration_ms: duration.as_millis() as u64,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             metadata: HashMap::new(),
         }
     }
@@ -106,7 +106,7 @@ impl HealthCheckResult {
             status: HealthState::Unhealthy,
             message: Some(message.into()),
             duration_ms: duration.as_millis() as u64,
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             metadata: HashMap::new(),
         }
     }
@@ -137,7 +137,7 @@ pub struct HealthStatusReport {
     pub uptime_seconds: u64,
 
     /// Timestamp of the health check
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 impl HealthStatusReport {
@@ -151,7 +151,7 @@ impl HealthStatusReport {
             checks,
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_seconds: uptime.as_secs(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
         }
     }
 
@@ -489,8 +489,7 @@ mod tests {
     /// A checker WITH a passing probe closure must remain Healthy.
     #[tokio::test]
     async fn test_checker_with_passing_probe_is_healthy() {
-        let db = DatabaseHealthChecker::new("postgres")
-            .with_check(|| async { Ok(()) });
+        let db = DatabaseHealthChecker::new("postgres").with_check(|| async { Ok(()) });
         let result = db.check().await;
         assert_eq!(result.status, HealthState::Healthy);
     }

@@ -253,9 +253,57 @@ impl CommandChain {
 mod tests {
     use super::*;
 
-    #[test]
-    #[ignore = "requires a running FoundryApp; use integration tests instead"]
-    fn test_command_builder_creation() {
-        // Full integration tests require a running FoundryApp
+    use rf_plugins::{ArtifactPort, CommandError, MigrationPort, MigrationRun, SeedPort, SeedRun};
+    use serde_json::Value;
+
+    // Listing commands should never invoke a write, migration or seed service.
+    struct ReadOnly;
+
+    impl ArtifactPort for ReadOnly {
+        fn write_file(&self, _: &str, _: &str, _: bool) -> Result<(), CommandError> {
+            panic!("unexpected artifact write");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl MigrationPort for ReadOnly {
+        async fn apply(&self, _: &Value, _: bool) -> Result<MigrationRun, CommandError> {
+            panic!("unexpected migration");
+        }
+
+        async fn rollback(&self, _: &Value, _: bool) -> Result<MigrationRun, CommandError> {
+            panic!("unexpected rollback");
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SeedPort for ReadOnly {
+        async fn run(&self, _: &Value, _: bool) -> Result<SeedRun, CommandError> {
+            panic!("unexpected seeding");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_command_builder_creation() {
+        let app = rf_application::FoundryApp::bootstrap(
+            serde_json::json!({}),
+            Arc::new(ReadOnly),
+            Arc::new(ReadOnly),
+            Arc::new(ReadOnly),
+        )
+        .unwrap();
+        let artisan = Artisan::new(FoundryInvoker::new(app));
+        let builder = artisan.call("list").with_arg("commands").dry_run(true);
+        assert!(builder.dry_run && !builder.force);
+        assert_eq!(builder.args, ["commands"]);
+        assert!(artisan.output().is_empty());
+        let result = builder.dispatch().await.unwrap();
+        let data = result.data.unwrap();
+        let commands = data["commands"].as_array().unwrap();
+        assert!(commands.iter().any(|cmd| cmd["name"] == "list"));
+        assert_eq!(data["total"], commands.len());
+        assert_eq!(artisan.output_string(), result.message.unwrap());
+        artisan.clear_output();
+        assert!(artisan.output().is_empty());
     }
 }

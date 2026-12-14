@@ -769,6 +769,7 @@ fn generate_full_model(
         /// Request DTO for creating a `#name` (generated from the single Model!
         /// declaration). Fields mirror the declared, non-`id` model fields.
         #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+        #[serde(crate = "serde")]
         pub struct #create_name {
             #(#create_field_defs,)*
         }
@@ -789,6 +790,7 @@ fn generate_full_model(
         /// Request DTO for partially updating a `#name` (generated). Every field
         /// is `Option`-wrapped so only the submitted fields are touched.
         #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+        #[serde(crate = "serde")]
         pub struct #update_name {
             #(#update_field_defs,)*
         }
@@ -858,8 +860,8 @@ fn generate_full_model(
     // Generate timestamp fields
     let timestamp_fields = if timestamps {
         quote! {
-            pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-            pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+            pub created_at: Option<jiff::Timestamp>,
+            pub updated_at: Option<jiff::Timestamp>,
         }
     } else {
         quote! {}
@@ -877,7 +879,7 @@ fn generate_full_model(
     // Generate soft delete field
     let soft_delete_field = if soft_deletes {
         quote! {
-            pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+            pub deleted_at: Option<jiff::Timestamp>,
         }
     } else {
         quote! {}
@@ -1604,7 +1606,7 @@ fn generate_full_model(
         quote! {
             /// Soft delete this record
             pub async fn soft_delete(&mut self) -> Result<(), String> {
-                self.deleted_at = Some(chrono::Utc::now());
+                self.deleted_at = Some(jiff::Timestamp::now());
                 Ok(())
             }
 
@@ -1951,7 +1953,7 @@ fn generate_full_model(
                 /// `create!(#name, ...)` (which expands to that UFCS call). The
                 /// permissive default is still reachable via the explicit
                 /// `<#name as rf_db_facade::Model>::create(...)`.
-                pub async fn create<D: ::serde::Serialize>(
+                pub async fn create<D: serde::Serialize>(
                     data: D,
                 ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
                     let filtered = Self::fill_guarded(data)?;
@@ -1965,6 +1967,7 @@ fn generate_full_model(
 
     let expanded = quote! {
         #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+        #[serde(crate = "serde")]
         pub struct #name {
             pub id: Option<i64>,
             #(#field_defs,)*
@@ -2009,7 +2012,7 @@ fn generate_full_model(
             /// mass-assignment protection). Non-object input passes through
             /// unchanged. This is the OPT-IN guard: the permissive
             /// `Model::create` remains available and its behavior is unchanged.
-            pub fn fill_guarded<D: ::serde::Serialize>(
+            pub fn fill_guarded<D: serde::Serialize>(
                 data: D,
             ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
                 let value = serde_json::to_value(data).map_err(|e| e.to_string())?;
@@ -2031,7 +2034,7 @@ fn generate_full_model(
             /// offender via [`Self::fill_guarded`]), otherwise inserts exactly
             /// the permitted fields through the same real `Model::create` path.
             /// The permissive `create` remains available and unchanged.
-            pub async fn create_guarded<D: ::serde::Serialize>(
+            pub async fn create_guarded<D: serde::Serialize>(
                 data: D,
             ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
                 let filtered = Self::fill_guarded(data)?;
@@ -2236,6 +2239,7 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
         /// Request DTO for creating a `#name` (generated from the single Model!
         /// declaration).
         #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+        #[serde(crate = "serde")]
         pub struct #create_name {
             #(#create_field_defs,)*
         }
@@ -2255,6 +2259,7 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
         /// Request DTO for partially updating a `#name` (generated); all fields
         /// `Option`-wrapped.
         #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+        #[serde(crate = "serde")]
         pub struct #update_name {
             #(#update_field_defs,)*
         }
@@ -2337,11 +2342,12 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
 
     let expanded = quote! {
         #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+        #[serde(crate = "serde")]
         pub struct #name {
             pub id: Option<i64>,
             #(#field_defs,)*
-            pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-            pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+            pub created_at: Option<jiff::Timestamp>,
+            pub updated_at: Option<jiff::Timestamp>,
         }
 
         impl Default for #name {
@@ -2373,7 +2379,7 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
             /// REJECTING any field not in [`Self::MASS_ASSIGNABLE`] with a clear
             /// error naming the offender. OPT-IN guard; non-object input passes
             /// through unchanged. The permissive `Model::create` is unchanged.
-            pub fn fill_guarded<D: ::serde::Serialize>(
+            pub fn fill_guarded<D: serde::Serialize>(
                 data: D,
             ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
                 let value = serde_json::to_value(data).map_err(|e| e.to_string())?;
@@ -2393,7 +2399,7 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
             /// Guarded counterpart of `create`: rejects mass-assignment of any
             /// field not in [`Self::MASS_ASSIGNABLE`], else inserts the
             /// permitted fields through the real `Model::create` path.
-            pub async fn create_guarded<D: ::serde::Serialize>(
+            pub async fn create_guarded<D: serde::Serialize>(
                 data: D,
             ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
                 let filtered = Self::fill_guarded(data)?;

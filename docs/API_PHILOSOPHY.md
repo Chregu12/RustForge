@@ -7,7 +7,7 @@ you choose based on what the situation calls for:
 |---|---|---|
 | **Best for** | Small apps, rapid handlers, solo developer, Laravel migration | Larger apps, teams, anywhere testability and explicit dependencies matter |
 | **Dominant style** | `Auth::user()`, `Cache::get(...)`, argument-less handlers | `State<AppState>`, `Arc<dyn Service>`, `Result`-returning handlers |
-| **Canonical example** | `examples/facades-demo` | `examples/typed-service` |
+| **Example** | [Blog slice](../examples/blog-slice/src/main.rs) | [Typed service](../examples/typed-service/src/main.rs) |
 
 Neither path is an escape-hatch or a fallback. Both are designed and maintained
 as first-class options. The right choice depends on your app's scale and the
@@ -24,24 +24,37 @@ developers coming from Laravel.
 ### What it looks like
 
 ```rust
-// No explicit arguments, no State<>, no Arc — the framework does the plumbing.
-async fn store() -> impl axum::response::IntoResponse {
-    let title: Option<String> = rf_request::input("title");
-    Auth::user();          // current authenticated user
-    Cache::get("key");     // Redis-backed cache
-    Mail::send(mailable);  // sends via configured driver
-    // ...
+use rf::prelude::*;
+
+Model!(Post: title, body);
+struct Posts;
+
+#[controller]
+impl Posts {
+    pub fn store() -> AppResult<impl IntoResponse> {
+        let data = validate! { title: string.max(100), body: string }?;
+        Ok(json(Post::create(data)?).status(StatusCode::CREATED))
+    }
 }
 ```
 
+The [complete application](../README.md#the-complete-application) registers
+the handler and starts the server with `rf::run`. See
+[Installation](wiki/Installation.md) for dependencies.
+
 ### Feature catalogue
 
-- **The `Model!` ORM:** `Model!(Post: title, body)` then `Post::all().await`,
-  `Post::find(id).await`, `create!(Post, ...)`, `update!`, `delete!` —
-  Eloquent-style data access with real SeaORM underneath.
+- **Models and queries.** `Model!(Post: title, body)` declares the model and
+  table mapping. `Post::all()` and `Post::find(id)` use the ORM facade with
+  SQLite or PostgreSQL. The explicit database API also offers SeaORM entities.
+- **Optional await.** `#[controller]` and `#[auto_await]` await recognized
+  async calls and preserve explicit `.await`. Use `#[await_calls(name)]` to
+  include an additional call name. Outside these macros, use standard Rust
+  `.await` for asynchronous methods.
 
-- **The `validate!` DSL:** typed, declarative validation that returns a 422
-  with per-field structured errors — no boilerplate.
+- **Validation.** `validate!` returns the submitted fields covered by rules,
+  or structured field errors. Returning those errors through `AppResult`
+  produces HTTP 422.
 
 - **Request globals (`input` / `file` / `has` / `all`):** free functions that
   read the current request, so simple handlers need no arguments.
@@ -240,10 +253,11 @@ more, choose the DX façade path.
 
 ## Mixing the two paths
 
-The paths coexist in the same router — mix them per handler. The
-`capture_request` middleware buffers and re-inserts the body so the DX globals
-and a downstream `axum::Json<T>` / `ValidatedJson<T>` extractor can both read
-the same body in the same request.
+The paths coexist in the same router. `rf::app()` and `rf::run()` install
+`capture_request`. For a manually built axum router, add the middleware shown
+below. It replays JSON and URL-encoded bodies for downstream extractors. It
+consumes multipart bodies into the request globals and passes through other
+body types for downstream handlers.
 
 ```rust
 // Mixed handler: typed extractor + DX global in the same function.
@@ -255,9 +269,9 @@ async fn create(
     axum::Json(serde_json::json!({ "name": name }))
 }
 
-let app = Router::new()
-    .route("/items", post(create))
-    .layer(middleware::from_fn(capture_request));  // enables DX globals
+let app = axum::Router::new()
+    .route("/items", axum::routing::post(create))
+    .layer(axum::middleware::from_fn(rf::web::capture_request));
 ```
 
 A common real-world pattern is to use typed `AppState` + injected services for

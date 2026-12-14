@@ -58,31 +58,35 @@ use parser::StructInfo;
 /// - `uppercase`: Only uppercase characters
 ///
 /// ### Number Rules
-/// - `integer`: Must be an integer
-/// - `numeric`: Must be numeric
+/// - `integer`: Must be an integer or an integer string
+/// - `numeric`: Must be a finite number or a finite numeric string
 /// - `digits = n`: Must have exactly n digits
 /// - `digits_between = [min, max]`: Digits must be between min and max
 /// - `positive`: Must be positive
 /// - `negative`: Must be negative
 ///
 /// ### Date Rules
-/// - `date`: Must be a valid date
-/// - `date_format = "format"`: Must match date format
-/// - `before = "date"`: Must be before date
-/// - `after = "date"`: Must be after date
-/// - `between_dates = ["date1", "date2"]`: Must be between dates
+/// - `date`: Must be a valid date in `YYYY-MM-DD` format
+/// - `date_format = "format"`: Must match a strptime date format such as `%d/%m/%Y`
+/// - `before = "date"` and `after = "date"`: Strict comparison of ISO dates
+/// - `between_dates = ["date1", "date2"]`: Inclusive comparison of ISO dates
 ///
 /// ### Database Rules
 /// - `exists = "table"`: Value must exist in table
 /// - `exists = ["table", "column"]`: Value must exist in table.column
 /// - `unique = "table"`: Value must be unique in table
 /// - `unique = ["table", "column"]`: Value must be unique in table.column
-/// - `unique_ignore = ["table", "column", id]`: Unique, ignoring specific id
+/// - `unique_ignore = ["table", "column", "id"]`: Unique, excluding the
+///   record with the ID read from the struct's `id` field
 ///
 /// ### Conditional Rules
 /// - `required_if = ["field", "value"]`: Required if field equals value
 /// - `required_unless = ["field", "value"]`: Required unless field equals value
 /// - `required_with = "field"`: Required if field is present
+///
+/// Reference fields are read via Serde. Equality supports strings, numbers,
+/// and booleans. Nulls and empty strings or collections count as absent for
+/// `required_with`; zero and false count as present.
 ///
 /// ### Custom Messages
 /// ```ignore
@@ -92,6 +96,9 @@ use parser::StructInfo;
 /// ```
 ///
 /// ### Nested Validation
+///
+/// Use `#[validate]` or `#[validate(nested)]` for a validating struct, vector
+/// or array of structs. Collection errors retain the element index.
 /// ```ignore
 /// #[validate]
 /// tags: Vec<Tag>,
@@ -99,8 +106,10 @@ use parser::StructInfo;
 ///
 /// ### Optional Fields
 /// For `Option<T>` fields:
-/// - If `required`: Error if None
-/// - If not `required`: Skip validation if None
+/// - If `required` or a matching conditional presence rule applies, an absent
+///   value is invalid.
+/// - Otherwise, skip field and nested validation on `None`. `nullable` is an
+///   explicit marker for this behavior on `Option<T>` fields.
 #[proc_macro_derive(Validate, attributes(validate))]
 pub fn derive_validate(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

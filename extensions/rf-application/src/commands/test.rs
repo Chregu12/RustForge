@@ -2,11 +2,13 @@ use async_trait::async_trait;
 use rf_domain::{CommandDescriptor, CommandKind};
 use rf_plugins::{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand};
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use tracing::{info, warn};
 
 pub struct TestCommand {
     descriptor: CommandDescriptor,
+    project_dir: PathBuf,
 }
 
 impl Default for TestCommand {
@@ -26,7 +28,16 @@ impl TestCommand {
             .category(CommandKind::Utility)
             .build();
 
-        Self { descriptor }
+        Self {
+            descriptor,
+            project_dir: PathBuf::from("."),
+        }
+    }
+
+    /// Run Cargo in this project without changing the process working directory.
+    pub fn in_directory(mut self, root: impl Into<PathBuf>) -> Self {
+        self.project_dir = root.into();
+        self
     }
 
     /// Parst Command-Line Args und gibt (filter, verbose, coverage) zurück
@@ -57,20 +68,23 @@ impl TestCommand {
     }
 
     /// Führt cargo test aus und sammelt Output
-    fn run_cargo_test(filter: Option<&str>, verbose: bool) -> Result<TestRunOutput, CommandError> {
+    fn run_cargo_test(
+        project_dir: &Path,
+        filter: Option<&str>,
+        verbose: bool,
+    ) -> Result<TestRunOutput, CommandError> {
         let mut cmd = Command::new("cargo");
-        cmd.arg("test");
+        cmd.current_dir(project_dir).arg("test");
 
         if verbose {
             cmd.arg("--verbose");
         }
 
+        // Keep the filter in the test harness arguments.
+        cmd.arg("--");
         if let Some(pattern) = filter {
             cmd.arg(pattern);
         }
-
-        // Capture output
-        cmd.arg("--");
         if verbose {
             cmd.arg("--nocapture");
         }
@@ -114,20 +128,12 @@ impl TestCommand {
         let mut filtered = 0;
 
         for line in combined.lines() {
-            if line.contains("test result:") {
-                // Try to extract numbers
-                if let Some(p) = Self::extract_number(line, "passed") {
-                    passed = p;
-                }
-                if let Some(f) = Self::extract_number(line, "failed") {
-                    failed = f;
-                }
-                if let Some(i) = Self::extract_number(line, "ignored") {
-                    ignored = i;
-                }
-                if let Some(filt) = Self::extract_number(line, "filtered out") {
-                    filtered = filt;
-                }
+            // Cargo prints one summary per test binary, followed by doctests.
+            if line.trim_start().starts_with("test result:") {
+                passed += Self::extract_number(line, "passed").unwrap_or(0);
+                failed += Self::extract_number(line, "failed").unwrap_or(0);
+                ignored += Self::extract_number(line, "ignored").unwrap_or(0);
+                filtered += Self::extract_number(line, "filtered out").unwrap_or(0);
             }
         }
 
@@ -218,8 +224,13 @@ impl FoundryCommand for TestCommand {
             warn!("Code-Coverage ist noch nicht vollständig implementiert");
         }
 
-        // Run cargo test
-        let output = Self::run_cargo_test(filter.as_deref(), verbose)?;
+        let project_dir = self.project_dir.clone();
+        let pattern = filter.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            Self::run_cargo_test(&project_dir, pattern.as_deref(), verbose)
+        })
+        .await
+        .map_err(|error| CommandError::Message(format!("Cargo task failed: {error}")))??;
 
         let status = if output.success {
             CommandStatus::Success
@@ -228,9 +239,7 @@ impl FoundryCommand for TestCommand {
         };
 
         let message = match ctx.format {
-            rf_plugins::ResponseFormat::Human => {
-                Some(Self::format_human_output(&output, coverage))
-            }
+            rf_plugins::ResponseFormat::Human => Some(Self::format_human_output(&output, coverage)),
             rf_plugins::ResponseFormat::Json => None,
         };
 
@@ -395,26 +404,53 @@ mod tests {
         assert_eq!(descriptor.category, CommandKind::Utility);
     }
 
-    // Ignored: this test invokes the real `cargo test` binary with no filter, which
-    // under `cargo test --workspace` recursively re-runs the entire suite (fork-bomb:
-    // each child spawns another workspace test run) and never terminates. Run manually
-    // with `cargo test -p rf-application -- --ignored test_execute_runs_tests`.
     #[tokio::test]
-    #[ignore = "spawns a recursive `cargo test`; would fork-bomb the workspace suite"]
     async fn test_execute_runs_tests() {
-        let command = TestCommand::new();
-        let ctx = create_test_context(vec![]);
-
-        // This will actually run cargo test, which should pass for this project
-        let result = command.execute(ctx).await;
-        assert!(result.is_ok());
-
-        let cmd_result = result.unwrap();
-        // Verify we have data
-        assert!(cmd_result.data.is_some());
-
-        let data = cmd_result.data.unwrap();
-        assert!(data.get("statistics").is_some());
-        assert!(data.get("exit_code").is_some());
+        // A standalone crate keeps nested Cargo out of this workspace.
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            r#"
+[workspace]
+[package]
+name = "rf-test-fixture"
+edition = "2021"
+version = "0.1.0"
+[lib]
+path = "lib.rs"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("lib.rs"),
+            r#"
+#[test] fn included() {}
+#[test] fn another() {}
+#[test] #[ignore] fn later() {}
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("tests")).unwrap();
+        std::fs::write(
+            root.join("tests/integration.rs"),
+            "#[test] fn included_too() {}",
+        )
+        .unwrap();
+        let command = TestCommand::new().in_directory(root);
+        for (args, passed, ignored, filtered) in [
+            (vec![], 3, 1, 0),
+            (vec!["--filter=included".to_string()], 2, 0, 2),
+        ] {
+            let result = command.execute(create_test_context(args)).await.unwrap();
+            let data = result.data.unwrap();
+            assert_eq!(data["exit_code"], 0, "{}", data["stderr"]);
+            let totals = &data["statistics"];
+            assert_eq!(totals["passed"], passed, "{}", data["stdout"]);
+            assert_eq!(totals["failed"], 0);
+            assert_eq!(totals["ignored"], ignored);
+            assert_eq!(totals["filtered"], filtered);
+            assert_eq!(totals["total"], passed + ignored);
+        }
     }
 }

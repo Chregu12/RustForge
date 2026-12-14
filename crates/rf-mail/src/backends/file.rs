@@ -15,7 +15,49 @@
 use crate::{Address, Mail, MailBody, MailError, Mailer};
 use async_trait::async_trait;
 use std::fs;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+
+pub(crate) struct DeliveryKey(String);
+
+impl DeliveryKey {
+    pub(crate) fn parse(key: &str) -> Result<Self, MailError> {
+        if !(1..=96).contains(&key.len())
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(MailError::InvalidMessage(
+                "delivery key must contain 1–96 ASCII letters, digits, underscores, or hyphens"
+                    .into(),
+            ));
+        }
+
+        // Hex encodes uppercase and lowercase keys distinctly even on a
+        // case-insensitive filesystem. The longest filename is 200 bytes.
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut filename = String::with_capacity(8 + 2 * key.len());
+        filename.push_str("key-");
+        for byte in key.bytes() {
+            filename.push(HEX[(byte >> 4) as usize] as char);
+            filename.push(HEX[(byte & 0xf) as usize] as char);
+        }
+        filename.push_str(".eml");
+        Ok(Self(filename))
+    }
+}
+
+struct PendingDelivery(PathBuf);
+
+impl Drop for PendingDelivery {
+    fn drop(&mut self) {
+        if let Err(error) = fs::remove_file(&self.0) {
+            if error.kind() != ErrorKind::NotFound {
+                tracing::warn!(%error, "Could not remove temporary mailbox file");
+            }
+        }
+    }
+}
 
 /// Mailer that writes each message to disk as an `.eml` file.
 ///
@@ -89,11 +131,51 @@ impl FileMailer {
         Ok(path)
     }
 
+    pub(crate) fn deliver_once(&self, mail: &Mail, key: &DeliveryKey) -> Result<(), MailError> {
+        fs::create_dir_all(&self.mailbox)?;
+        let path = self.mailbox.join(&key.0);
+        if existing_delivery(&path)? {
+            return Ok(());
+        }
+
+        let temporary_path = self
+            .mailbox
+            .join(format!(".delivery-{}.tmp", uuid::Uuid::new_v4()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temporary_path)?;
+        let pending = PendingDelivery(temporary_path);
+        let written = file
+            .write_all(Self::to_eml(mail).as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        written?;
+
+        // A hard link publishes the fully written file without replacing a
+        // winner from another worker, even across processes.
+        match fs::hard_link(&pending.0, &path) {
+            Ok(()) => {
+                tracing::info!(path = %path.display(), subject = %mail.subject, "Email delivered to mailbox")
+            }
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && existing_delivery(&path)? => {
+            }
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+
     /// Build a filesystem-safe, time-ordered filename for a message.
     fn file_name(mail: &Mail) -> String {
         // Prefix with a UTC timestamp so files sort chronologically, and suffix
         // with the message id so concurrent sends never collide.
-        let ts = chrono::Utc::now().format("%Y%m%dT%H%M%S%3f");
+        let ts = jiff::Timestamp::now()
+            .strftime("%Y%m%dT%H%M%S%3f")
+            .to_string();
         let id = sanitize(&mail.id);
         format!("{ts}-{id}.eml")
     }
@@ -114,7 +196,13 @@ impl FileMailer {
             push_header(&mut out, "Reply-To", &format_address(reply_to));
         }
         push_header(&mut out, "Subject", &mail.subject);
-        push_header(&mut out, "Date", &chrono::Utc::now().to_rfc2822());
+        push_header(
+            &mut out,
+            "Date",
+            &jiff::Timestamp::now()
+                .strftime("%a, %d %b %Y %H:%M:%S +0000")
+                .to_string(),
+        );
         push_header(&mut out, "Message-ID", &format!("<{}@rustforge>", mail.id));
         push_header(&mut out, "MIME-Version", "1.0");
 
@@ -148,6 +236,18 @@ impl FileMailer {
         }
 
         out
+    }
+}
+
+fn existing_delivery(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "delivery key is occupied by a non-file mailbox entry",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

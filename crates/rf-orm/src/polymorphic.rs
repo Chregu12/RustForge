@@ -60,6 +60,7 @@
 //! ```
 
 use async_trait::async_trait;
+use sea_orm::ExprTrait;
 use sea_orm::{
     sea_query::{Alias, Expr, Order},
     DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,

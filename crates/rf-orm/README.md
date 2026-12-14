@@ -26,53 +26,32 @@ A powerful, Laravel-Eloquent-inspired ORM built on top of SeaORM, providing a fa
 
 ## Quick Start
 
-Add to your `Cargo.toml`:
+Run the [database demo](../../examples/database-demo/src/main.rs) from a
+checkout of RustForge. It creates an in-memory SQLite database, inserts
+users, runs queries and demonstrates transactions.
+
+```sh
+cargo run --locked -p database-demo
+```
+
+A project next to the checkout can use a path dependency. Adjust the path
+to match the name of the checkout on disk.
 
 ```toml
 [dependencies]
-rf-orm = "0.1"
-sea-orm = "1.2"
-tokio = { version = "1", features = ["full"] }
+rf-orm = { path = "../RustForge/crates/rf-orm" }
+sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-time", "sqlx-sqlite", "runtime-tokio-rustls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
-
-### Basic Usage
-
-```rust
-use rf_orm::prelude::*;
-use sea_orm::entity::prelude::*;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Connect to database
-    let db = DatabaseManager::connect(DatabaseConfig {
-        url: "sqlite::memory:".to_string(),
-        ..Default::default()
-    }).await?;
-
-    // Laravel-style query
-    let posts = Post::query(db.connection().clone())
-        .where_eq(post::Column::Published, true)
-        .where_gt(post::Column::Views, 100)
-        .order_by_desc(post::Column::CreatedAt)
-        .limit(10)
-        .get()
-        .await?;
-
-    // Relationships
-    for post in &posts {
-        let author = post.load_belongs_to::<User>(db.connection()).await?;
-        let comments = post.load_has_many::<Comment>(db.connection()).await?;
-    }
-
-    Ok(())
-}
-```
-
-## Documentation
 
 ### Guides
-- [Basic ORM Guide](../../docs/ORM_GUIDE.md) - Getting started with relationships, queries, and models
-- [Advanced ORM Guide](../../docs/ORM_ADVANCED_GUIDE.md) - Through relationships, polymorphic relations, subqueries, and aggregations
+
+- [Models, migrations and queries](../../docs/wiki/Laravel-Syntax.md#orm--model-macro-and-crud) covers the `rf` prelude and optional `.await`.
+- [SeaORM entities](../../examples/database-demo/src/entities/user.rs) shows database fields and RFC 3339 serialization.
+- [Timestamp migration](../../docs/wiki/Laravel-Syntax.md#migrating-timestamp-types) covers the public date types.
+
+The following snippets illustrate individual features. See the demo above
+for complete imports, entity definitions and connection setup.
 
 ### Feature Documentation
 
@@ -207,7 +186,7 @@ impl ModelEvents for post::ActiveModel {
 
     async fn before_update(&mut self) -> EventResult {
         // Update timestamp
-        self.updated_at = Set(chrono::Utc::now().naive_utc());
+        self.updated_at = Set(time::OffsetDateTime::now_utc());
         Ok(())
     }
 }
@@ -411,5 +390,5 @@ This project is part of the RustForge framework.
 ## Resources
 
 - [SeaORM Documentation](https://www.sea-ql.org/SeaORM/)
-- [Laravel Eloquent Documentation](https://laravel.com/docs/eloquent)
-- [RustForge Main Repository](https://github.com/yourusername/rust-dx-framework)
+- [Laravel Eloquent Documentation](https://laravel.com/php/docs/13.x/eloquent)
+- [RustForge Main Repository](https://github.com/Chregu12/RustForge)

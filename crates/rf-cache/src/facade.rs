@@ -82,6 +82,16 @@ impl IntoTtl for Duration {
 pub struct Cache;
 
 impl Cache {
+    /// Connect asynchronously to a Redis cache shared by clients using the
+    /// same Redis database and prefix.
+    ///
+    /// The returned client is independent of the process-local facade and the
+    /// `cache!` macro. Use the async [`crate::Cache`] trait on the returned handle.
+    #[cfg(feature = "redis-backend")]
+    pub async fn redis(url: &str, prefix: &str) -> CacheResult<crate::RedisCache> {
+        crate::RedisCache::new(url, prefix).await
+    }
+
     /// Get a value from cache
     ///
     /// # Examples

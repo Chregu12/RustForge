@@ -3,7 +3,7 @@
 //! Provides a fake Clock implementation that allows controlling time in tests,
 //! inspired by Laravel's Carbon::setTestNow().
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::sync::{Arc, Mutex, RwLock};
 
 thread_local! {
@@ -14,7 +14,7 @@ thread_local! {
 /// Trait for clock implementations
 pub trait Clock: Send + Sync {
     /// Get the current time according to this clock
-    fn now(&self) -> DateTime<Utc>;
+    fn now(&self) -> Timestamp;
     /// Clone this clock into a Box
     fn clone_box(&self) -> Box<dyn Clock>;
 }
@@ -37,8 +37,8 @@ impl Default for SystemClock {
 }
 
 impl Clock for SystemClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
     }
 
     fn clone_box(&self) -> Box<dyn Clock> {
@@ -49,11 +49,12 @@ impl Clock for SystemClock {
 /// State of the fake clock
 #[derive(Debug, Clone)]
 enum ClockState {
-    Frozen(DateTime<Utc>),
+    Frozen(Timestamp),
     Real,
 }
 
-/// Fake clock for testing
+/// Fake clock for testing. Time adjustments saturate at the bounds of
+/// [`Timestamp`] and require a frozen clock.
 #[derive(Clone)]
 pub struct FakeClock {
     state: Arc<Mutex<ClockState>>,
@@ -69,14 +70,14 @@ impl FakeClock {
 
     /// Create a new fake clock frozen at the current time
     pub fn frozen() -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             state: Arc::new(Mutex::new(ClockState::Frozen(now))),
         }
     }
 
     /// Create a new fake clock frozen at a specific time
-    pub fn frozen_at(time: DateTime<Utc>) -> Self {
+    pub fn frozen_at(time: Timestamp) -> Self {
         Self {
             state: Arc::new(Mutex::new(ClockState::Frozen(time))),
         }
@@ -86,18 +87,18 @@ impl FakeClock {
     pub fn freeze(&self) {
         let now = match *self.state.lock().unwrap() {
             ClockState::Frozen(time) => time,
-            ClockState::Real => Utc::now(),
+            ClockState::Real => Timestamp::now(),
         };
         *self.state.lock().unwrap() = ClockState::Frozen(now);
     }
 
     /// Freeze time at a specific moment
-    pub fn freeze_at(&self, time: DateTime<Utc>) {
+    pub fn freeze_at(&self, time: Timestamp) {
         *self.state.lock().unwrap() = ClockState::Frozen(time);
     }
 
     /// Travel to a specific time (same as freeze_at)
-    pub fn travel_to(&self, time: DateTime<Utc>) {
+    pub fn travel_to(&self, time: Timestamp) {
         self.freeze_at(time);
     }
 
@@ -118,49 +119,52 @@ impl FakeClock {
 
     /// Add seconds to the current time
     pub fn add_seconds(&self, seconds: i64) {
-        self.add_duration(Duration::seconds(seconds));
+        self.add_duration(SignedDuration::from_secs(seconds));
     }
 
     /// Add minutes to the current time
     pub fn add_minutes(&self, minutes: i64) {
-        self.add_duration(Duration::minutes(minutes));
+        self.add_duration(SignedDuration::from_secs(minutes).saturating_mul(60));
     }
 
     /// Add hours to the current time
     pub fn add_hours(&self, hours: i64) {
-        self.add_duration(Duration::hours(hours));
+        self.add_duration(SignedDuration::from_secs(hours).saturating_mul(3_600));
     }
 
     /// Add days to the current time
     pub fn add_days(&self, days: i64) {
-        self.add_duration(Duration::days(days));
+        self.add_duration(SignedDuration::from_secs(days).saturating_mul(86_400));
     }
 
     /// Subtract seconds from the current time
     pub fn sub_seconds(&self, seconds: i64) {
-        self.add_duration(Duration::seconds(-seconds));
+        self.add_duration(SignedDuration::from_secs(seconds).saturating_mul(-1));
     }
 
     /// Subtract minutes from the current time
     pub fn sub_minutes(&self, minutes: i64) {
-        self.add_duration(Duration::minutes(-minutes));
+        self.add_duration(SignedDuration::from_secs(minutes).saturating_mul(-60));
     }
 
     /// Subtract hours from the current time
     pub fn sub_hours(&self, hours: i64) {
-        self.add_duration(Duration::hours(-hours));
+        self.add_duration(SignedDuration::from_secs(hours).saturating_mul(-3_600));
     }
 
     /// Subtract days from the current time
     pub fn sub_days(&self, days: i64) {
-        self.add_duration(Duration::days(-days));
+        self.add_duration(SignedDuration::from_secs(days).saturating_mul(-86_400));
     }
 
-    fn add_duration(&self, duration: Duration) {
+    fn add_duration(&self, duration: SignedDuration) {
         let mut state = self.state.lock().unwrap();
         match *state {
             ClockState::Frozen(time) => {
-                *state = ClockState::Frozen(time + duration);
+                let adjusted = time
+                    .saturating_add(duration)
+                    .expect("absolute durations can be added to timestamps");
+                *state = ClockState::Frozen(adjusted);
             }
             ClockState::Real => {
                 panic!("Cannot add time to unfrozen clock. Call freeze() first.");
@@ -176,10 +180,10 @@ impl Default for FakeClock {
 }
 
 impl Clock for FakeClock {
-    fn now(&self) -> DateTime<Utc> {
+    fn now(&self) -> Timestamp {
         match *self.state.lock().unwrap() {
             ClockState::Frozen(time) => time,
-            ClockState::Real => Utc::now(),
+            ClockState::Real => Timestamp::now(),
         }
     }
 
@@ -216,12 +220,12 @@ impl TimeFake {
     }
 
     /// Freeze time at a specific moment
-    pub fn freeze_at(&self, time: DateTime<Utc>) {
+    pub fn freeze_at(&self, time: Timestamp) {
         self.clock.freeze_at(time);
     }
 
     /// Travel to a specific time
-    pub fn travel_to(&self, time: DateTime<Utc>) {
+    pub fn travel_to(&self, time: Timestamp) {
         self.clock.travel_to(time);
     }
 
@@ -241,7 +245,7 @@ impl TimeFake {
     }
 
     /// Get the current time according to this fake
-    pub fn now(&self) -> DateTime<Utc> {
+    pub fn now(&self) -> Timestamp {
         self.clock.now()
     }
 
@@ -322,12 +326,12 @@ pub fn reset_test_clock() {
 }
 
 /// Get the current time from the global test clock, or system time if none is set
-pub fn current_time() -> DateTime<Utc> {
+pub fn current_time() -> Timestamp {
     TEST_CLOCK.with(|c| {
         let guard = c.read().unwrap();
         match guard.as_ref() {
             Some(clock) => clock.now(),
-            None => Utc::now(),
+            None => Timestamp::now(),
         }
     })
 }
@@ -363,7 +367,7 @@ macro_rules! travel_to {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
     use std::thread::sleep;
     use std::time::Duration as StdDuration;
 
@@ -396,7 +400,7 @@ mod tests {
 
     #[test]
     fn test_fake_clock_frozen_at() {
-        let target = Utc.with_ymd_and_hms(2024, 6, 15, 12, 30, 0).unwrap();
+        let target = "2024-06-15T12:30:00Z".parse::<Timestamp>().unwrap();
         let clock = FakeClock::frozen_at(target);
 
         assert!(clock.is_frozen());
@@ -421,7 +425,7 @@ mod tests {
     #[test]
     fn test_freeze_at() {
         let clock = FakeClock::new();
-        let target = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        let target = "2024-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
 
         clock.freeze_at(target);
         assert!(clock.is_frozen());
@@ -440,7 +444,7 @@ mod tests {
     #[test]
     fn test_travel_to_and_back() {
         let clock = FakeClock::new();
-        let target = Utc.with_ymd_and_hms(2025, 12, 31, 23, 59, 59).unwrap();
+        let target = "2025-12-31T23:59:59Z".parse::<Timestamp>().unwrap();
 
         clock.travel_to(target);
         assert_eq!(clock.now(), target);
@@ -451,52 +455,61 @@ mod tests {
 
     #[test]
     fn test_add_seconds() {
-        let target = Utc.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let target = "2024-01-01T12:00:00Z".parse::<Timestamp>().unwrap();
         let clock = FakeClock::frozen_at(target);
 
         clock.add_seconds(30);
-        let expected = Utc.with_ymd_and_hms(2024, 1, 1, 12, 0, 30).unwrap();
+        let expected = "2024-01-01T12:00:30Z".parse::<Timestamp>().unwrap();
         assert_eq!(clock.now(), expected);
     }
 
     #[test]
     fn test_add_minutes() {
-        let target = Utc.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let target = "2024-01-01T12:00:00Z".parse::<Timestamp>().unwrap();
         let clock = FakeClock::frozen_at(target);
 
         clock.add_minutes(45);
-        let expected = Utc.with_ymd_and_hms(2024, 1, 1, 12, 45, 0).unwrap();
+        let expected = "2024-01-01T12:45:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(clock.now(), expected);
     }
 
     #[test]
     fn test_add_hours() {
-        let target = Utc.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let target = "2024-01-01T12:00:00Z".parse::<Timestamp>().unwrap();
         let clock = FakeClock::frozen_at(target);
 
         clock.add_hours(3);
-        let expected = Utc.with_ymd_and_hms(2024, 1, 1, 15, 0, 0).unwrap();
+        let expected = "2024-01-01T15:00:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(clock.now(), expected);
     }
 
     #[test]
     fn test_add_days() {
-        let target = Utc.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let target = "2024-01-01T12:00:00Z".parse::<Timestamp>().unwrap();
         let clock = FakeClock::frozen_at(target);
 
         clock.add_days(7);
-        let expected = Utc.with_ymd_and_hms(2024, 1, 8, 12, 0, 0).unwrap();
+        let expected = "2024-01-08T12:00:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(clock.now(), expected);
     }
 
     #[test]
     fn test_sub_hours() {
-        let target = Utc.with_ymd_and_hms(2024, 1, 1, 15, 0, 0).unwrap();
+        let target = "2024-01-01T15:00:00Z".parse::<Timestamp>().unwrap();
         let clock = FakeClock::frozen_at(target);
 
         clock.sub_hours(2);
-        let expected = Utc.with_ymd_and_hms(2024, 1, 1, 13, 0, 0).unwrap();
+        let expected = "2024-01-01T13:00:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(clock.now(), expected);
+    }
+
+    #[test]
+    fn large_adjustments_saturate_without_panicking() {
+        let clock = FakeClock::frozen_at(Timestamp::UNIX_EPOCH);
+        clock.sub_seconds(i64::MIN);
+        assert_eq!(clock.now(), Timestamp::MAX);
+        clock.add_days(i64::MIN);
+        assert_eq!(clock.now(), Timestamp::MIN);
     }
 
     #[test]
@@ -527,13 +540,13 @@ mod tests {
     #[test]
     fn test_time_fake_travel() {
         let fake = TimeFake::new();
-        let target = Utc.with_ymd_and_hms(2024, 6, 15, 10, 30, 0).unwrap();
+        let target = "2024-06-15T10:30:00Z".parse::<Timestamp>().unwrap();
 
         fake.travel_to(target);
         assert_eq!(fake.now(), target);
 
         fake.add_hours(2);
-        let expected = Utc.with_ymd_and_hms(2024, 6, 15, 12, 30, 0).unwrap();
+        let expected = "2024-06-15T12:30:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(fake.now(), expected);
 
         fake.travel_back();
@@ -547,7 +560,7 @@ mod tests {
         let after = current_time();
         assert!(after > before);
 
-        let target = Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
+        let target = "2024-01-01T00:00:00Z".parse::<Timestamp>().unwrap();
         let clock = FakeClock::frozen_at(target);
         set_test_clock(Box::new(clock));
 
@@ -563,7 +576,7 @@ mod tests {
 
     #[test]
     fn test_chaining_time_operations() {
-        let target = Utc.with_ymd_and_hms(2024, 1, 1, 12, 0, 0).unwrap();
+        let target = "2024-01-01T12:00:00Z".parse::<Timestamp>().unwrap();
         let fake = TimeFake::new();
 
         fake.freeze_at(target);
@@ -571,11 +584,11 @@ mod tests {
         fake.add_hours(6);
         fake.add_minutes(30);
 
-        let expected = Utc.with_ymd_and_hms(2024, 1, 2, 18, 30, 0).unwrap();
+        let expected = "2024-01-02T18:30:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(fake.now(), expected);
 
         fake.sub_hours(2);
-        let expected = Utc.with_ymd_and_hms(2024, 1, 2, 16, 30, 0).unwrap();
+        let expected = "2024-01-02T16:30:00Z".parse::<Timestamp>().unwrap();
         assert_eq!(fake.now(), expected);
     }
 }

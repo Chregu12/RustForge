@@ -1,18 +1,15 @@
-# CI-only override layered on top of docker-compose.test.yml.
-#
-# Purpose: the rf-storage live S3 test (`s3::tests::test_s3_operations`) is
-# hard-coded to authenticate against MinIO with access_key/secret_key
-# "minioadmin"/"minioadmin". The base docker-compose.test.yml ships a
-# different root password (minioadmin123) which is fine for the console but
-# would make that live round-trip fail with an auth error in CI.
-#
-# This override aligns the MinIO root credentials to what the test expects so
-# the put/get/size/delete round-trip actually executes for real. It is applied
-# ONLY in CI via:
-#   docker compose -f docker-compose.test.yml -f docker-compose.ci.yml up -d
-# Local developers using scripts/test-env-up.sh keep the base file untouched.
+# Run the storage integration tests with a disposable S3-compatible server.
+# The base file retains the optional MinIO service for local setups.
 services:
-  minio:
+  s3:
+    image: chrislusf/seaweedfs@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      S3_BUCKET: test-bucket
+    ports:
+      - "127.0.0.1:9000:8333"
+    tmpfs:
+      - /data
+    networks:
+      - rustforge_test

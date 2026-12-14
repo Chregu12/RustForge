@@ -9,7 +9,7 @@ tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
-chrono = { version = "0.4", features = ["serde"] }
+time.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "1"
 anyhow = "1"
@@ -21,27 +21,23 @@ tower = { version = "0.4", features = ["util"] }
 tower-http = { version = "0.5", features = ["cors", "trace", "fs"] }
 tower-sessions = "0.12"
 
-# Template Engine
-askama = "0.12"
-askama_axum = "0.4"
-
 # Forms & Validation
-validator = { version = "0.18", features = ["derive"] }
+validator.workspace = true
 
 # Email (optional)
 lettre = { version = "0.11", optional = true, default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder"] }
 urlencoding = "2.1"
 
 # Database
-sea-orm = { version = "1.1", features = ["sqlx-postgres", "sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
-sqlx = { version = "0.8", features = ["runtime-tokio-rustls", "postgres", "sqlite", "uuid", "chrono"] }
+sea-orm = { workspace = true, features = ["with-json", "with-uuid", "sqlite-use-returning-for-3_35", "stream", "sqlx-mysql", "sqlx-sqlite"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite", "uuid", "time"] }
 
 # Security
 rand = "0.8"
 sha2 = "0.10"
 base64 = "0.22"
 subtle = "2.5"
-totp-rs = { version = "5.5", optional = true }
+totp-rs = { version = "5.5", features = ["otpauth"], optional = true }
 qrcode = { version = "0.14", optional = true }
 
 [features]

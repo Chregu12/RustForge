@@ -7,7 +7,7 @@
 //!
 //! ```rust
 //! use rf_eloquent::soft_deletes::*;
-//! use chrono::{DateTime, Utc};
+//! use time::OffsetDateTime;
 //! use sea_orm::*;
 //!
 //! #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -17,7 +17,7 @@
 //!     pub id: i64,
 //!     pub name: String,
 //!     pub email: String,
-//!     pub deleted_at: Option<DateTime<Utc>>,
+//!     pub deleted_at: Option<OffsetDateTime>,
 //! }
 //!
 //! #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -28,7 +28,7 @@
 //! // Implement SoftDeletes for the ActiveModel
 //! impl SoftDeletes for ActiveModel {
 //!     fn soft_delete(&mut self) {
-//!         self.deleted_at = Set(Some(Utc::now()));
+//!         self.deleted_at = Set(Some(OffsetDateTime::now_utc()));
 //!     }
 //!
 //!     fn restore(&mut self) {
@@ -39,7 +39,7 @@
 //!         matches!(&self.deleted_at, ActiveValue::Set(Some(_)) | ActiveValue::Unchanged(Some(_)))
 //!     }
 //!
-//!     fn deleted_at(&self) -> Option<DateTime<Utc>> {
+//!     fn deleted_at(&self) -> Option<OffsetDateTime> {
 //!         match &self.deleted_at {
 //!             ActiveValue::Set(dt) | ActiveValue::Unchanged(dt) => *dt,
 //!             _ => None,
@@ -49,11 +49,11 @@
 //! ```
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelBehavior, ActiveModelTrait, ActiveValue, ColumnTrait, DatabaseConnection, DbErr,
     EntityTrait, QueryFilter, Set,
 };
+use time::OffsetDateTime;
 
 /// Trait for models that support soft deletion
 ///
@@ -71,7 +71,7 @@ pub trait SoftDeletes: Sized {
     fn is_trashed(&self) -> bool;
 
     /// Get the deleted_at timestamp, if any
-    fn deleted_at(&self) -> Option<DateTime<Utc>>;
+    fn deleted_at(&self) -> Option<OffsetDateTime>;
 }
 
 /// Helper trait for entities that support soft deletes at the query level
@@ -111,8 +111,8 @@ pub trait SoftDeleteEntity: EntityTrait {
 /// let deleted_at = set_deleted_at();
 /// assert!(matches!(deleted_at, Set(Some(_))));
 /// ```
-pub fn set_deleted_at() -> ActiveValue<Option<DateTime<Utc>>> {
-    Set(Some(Utc::now()))
+pub fn set_deleted_at() -> ActiveValue<Option<OffsetDateTime>> {
+    Set(Some(OffsetDateTime::now_utc()))
 }
 
 /// Helper function to clear the deleted_at timestamp
@@ -128,7 +128,7 @@ pub fn set_deleted_at() -> ActiveValue<Option<DateTime<Utc>>> {
 /// let deleted_at = clear_deleted_at();
 /// assert!(matches!(deleted_at, Set(None)));
 /// ```
-pub fn clear_deleted_at() -> ActiveValue<Option<DateTime<Utc>>> {
+pub fn clear_deleted_at() -> ActiveValue<Option<OffsetDateTime>> {
     Set(None)
 }
 
@@ -248,7 +248,7 @@ macro_rules! impl_soft_deletes {
                 )
             }
 
-            fn deleted_at(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+            fn deleted_at(&self) -> Option<time::OffsetDateTime> {
                 match &self.$field {
                     sea_orm::ActiveValue::Set(dt) | sea_orm::ActiveValue::Unchanged(dt) => *dt,
                     _ => None,
@@ -282,7 +282,7 @@ macro_rules! impl_soft_delete_entity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::DateTime as ChronoDateTime;
+
     use sea_orm::{entity::prelude::*, ActiveValue, Set};
 
     // Test entity for soft deletes
@@ -293,7 +293,7 @@ mod tests {
         pub id: i64,
         pub name: String,
         pub email: String,
-        pub deleted_at: Option<ChronoDateTime<Utc>>,
+        pub deleted_at: Option<OffsetDateTime>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -303,7 +303,7 @@ mod tests {
 
     impl SoftDeletes for ActiveModel {
         fn soft_delete(&mut self) {
-            self.deleted_at = Set(Some(Utc::now()));
+            self.deleted_at = Set(Some(OffsetDateTime::now_utc()));
         }
 
         fn restore(&mut self) {
@@ -317,7 +317,7 @@ mod tests {
             )
         }
 
-        fn deleted_at(&self) -> Option<ChronoDateTime<Utc>> {
+        fn deleted_at(&self) -> Option<OffsetDateTime> {
             match &self.deleted_at {
                 ActiveValue::Set(dt) | ActiveValue::Unchanged(dt) => *dt,
                 _ => None,
@@ -349,7 +349,7 @@ mod tests {
             id: Set(1),
             name: Set("John Doe".to_string()),
             email: Set("john@example.com".to_string()),
-            deleted_at: Set(Some(Utc::now())),
+            deleted_at: Set(Some(OffsetDateTime::now_utc())),
         };
 
         assert!(user.is_trashed());
@@ -366,7 +366,7 @@ mod tests {
             id: Set(1),
             name: Set("John".to_string()),
             email: Set("john@example.com".to_string()),
-            deleted_at: ActiveValue::Unchanged(Some(Utc::now())),
+            deleted_at: ActiveValue::Unchanged(Some(OffsetDateTime::now_utc())),
         };
 
         assert!(user.is_trashed());

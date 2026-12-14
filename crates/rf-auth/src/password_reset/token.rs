@@ -3,7 +3,7 @@
 use crate::error::{AuthError, AuthResult};
 use crate::password::PasswordHasher;
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -96,16 +96,16 @@ impl PasswordReset {
     ///
     /// Returns `AuthError::TokenGeneration` if token generation fails
     pub fn generate_token(&self, user_id: i64, email: &str) -> AuthResult<String> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let exp = now
-            + chrono::Duration::from_std(self.ttl)
+            + jiff::SignedDuration::try_from(self.ttl)
                 .map_err(|e| AuthError::TokenGeneration(format!("Invalid TTL duration: {}", e)))?;
 
         let claims = ResetClaims {
             sub: user_id,
             email: email.to_string(),
-            exp: exp.timestamp() as usize,
-            iat: now.timestamp() as usize,
+            exp: exp.as_second() as usize,
+            iat: now.as_second() as usize,
         };
 
         encode(
@@ -172,13 +172,13 @@ impl PasswordReset {
 
     /// Check if token is expired (without full validation)
     pub fn is_expired(&self, claims: &ResetClaims) -> bool {
-        let now = Utc::now().timestamp() as usize;
+        let now = Timestamp::now().as_second() as usize;
         claims.exp < now
     }
 
     /// Get remaining time until token expiration
     pub fn time_until_expiration(&self, claims: &ResetClaims) -> Option<Duration> {
-        let now = Utc::now().timestamp() as usize;
+        let now = Timestamp::now().as_second() as usize;
         if claims.exp > now {
             Some(Duration::from_secs((claims.exp - now) as u64))
         } else {
@@ -399,7 +399,6 @@ For security reasons, this link can only be used once.
 mod tests {
     use super::*;
     use crate::password::PasswordHasher;
-    use std::time::Duration;
 
     const TEST_SECRET: &str = "test-secret-key-must-be-32-chars-long";
 
@@ -431,17 +430,25 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "JWT expiration has leeway, tested manually"]
     fn test_expired_token() {
-        let reset = PasswordReset::new(TEST_SECRET.to_string(), Duration::from_secs(1));
-
-        let token = reset.generate_token(123, "test@example.com").unwrap();
-
-        // Wait for token to expire
-        std::thread::sleep(Duration::from_secs(2));
-
-        let result = reset.verify_token(&token);
-        assert!(result.is_err());
+        let reset = PasswordReset::with_default_ttl(TEST_SECRET.to_string());
+        // A past expiry is deterministic even with the JWT clock leeway.
+        let claims = ResetClaims {
+            sub: 123,
+            email: "test@example.com".into(),
+            iat: 1,
+            exp: 3601,
+        };
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .unwrap();
+        assert!(matches!(
+            reset.verify_token(&token),
+            Err(AuthError::InvalidToken(reason)) if reason.contains("ExpiredSignature")
+        ));
     }
 
     #[test]
@@ -473,8 +480,8 @@ mod tests {
         let claims = ResetClaims {
             sub: 123,
             email: "test@example.com".to_string(),
-            exp: (Utc::now() - chrono::Duration::hours(1)).timestamp() as usize,
-            iat: Utc::now().timestamp() as usize,
+            exp: (Timestamp::now() - jiff::SignedDuration::from_hours(1)).as_second() as usize,
+            iat: Timestamp::now().as_second() as usize,
         };
 
         assert!(reset.is_expired(&claims));
@@ -487,8 +494,8 @@ mod tests {
         let claims = ResetClaims {
             sub: 123,
             email: "test@example.com".to_string(),
-            exp: (Utc::now() + chrono::Duration::minutes(30)).timestamp() as usize,
-            iat: Utc::now().timestamp() as usize,
+            exp: (Timestamp::now() + jiff::SignedDuration::from_mins(30)).as_second() as usize,
+            iat: Timestamp::now().as_second() as usize,
         };
 
         let remaining = reset.time_until_expiration(&claims);

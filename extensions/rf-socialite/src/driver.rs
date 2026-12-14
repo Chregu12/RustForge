@@ -50,7 +50,9 @@ pub struct Driver {
 }
 
 impl Driver {
-    /// Create a new driver for the given provider
+    /// Start building a driver for this provider. Kept for existing callers
+    /// that configure a driver with `Driver::new(provider).client_id(...)`.
+    #[expect(clippy::new_ret_no_self, reason = "Preserve the existing builder API")]
     pub fn new(provider: Provider) -> DriverBuilder {
         DriverBuilder::new(provider)
     }
@@ -81,10 +83,20 @@ impl Driver {
         Ok(url.to_string())
     }
 
-    /// Exchange authorization code for access token
-    pub async fn get_access_token(&self, code: &str) -> Result<TokenResponse> {
-        let client = reqwest::Client::new();
+    // Retain only the per-attempt PKCE material. Provider credentials stay
+    // in the manager's configuration, outside the pending state store.
+    pub(crate) fn begin_login(mut self) -> Result<(String, Option<Pkce>)> {
+        let url = self.redirect()?;
+        Ok((url, self.pkce))
+    }
 
+    pub(crate) fn resume_login(mut self, pkce: Option<Pkce>) -> Self {
+        self.use_pkce = pkce.is_some();
+        self.pkce = pkce;
+        self
+    }
+
+    pub(crate) fn token_params(&self, code: &str) -> Result<Vec<(&'static str, String)>> {
         let mut params = vec![
             ("grant_type", "authorization_code".to_string()),
             ("client_id", self.client_id.clone()),
@@ -93,13 +105,21 @@ impl Driver {
             ("redirect_uri", self.redirect_url.clone()),
         ];
 
-        // Add PKCE code verifier if used
-        if let Some(pkce) = &self.pkce {
+        if self.use_pkce {
+            let pkce = self.pkce.as_ref().ok_or_else(|| {
+                SocialiteError::OAuthError("Missing PKCE verifier for this login".into())
+            })?;
             params.push(("code_verifier", pkce.code_verifier.clone()));
         }
+        Ok(params)
+    }
 
+    /// Exchange authorization code for access token
+    pub async fn get_access_token(&self, code: &str) -> Result<TokenResponse> {
+        let params = self.token_params(code)?;
+        let client = reqwest::Client::new();
         let response = client
-            .post(&self.provider.token_url())
+            .post(self.provider.token_url())
             .form(&params)
             .send()
             .await?;
@@ -124,7 +144,7 @@ impl Driver {
         let client = reqwest::Client::new();
 
         let response = client
-            .get(&self.provider.user_url())
+            .get(self.provider.user_url())
             .header("Authorization", format!("Bearer {}", access_token))
             .header("Accept", "application/json")
             .send()
@@ -137,8 +157,9 @@ impl Driver {
 
         let user_data: UserData = response.json().await?;
 
-        let user_id = user_data.id.clone()
-            .ok_or_else(|| SocialiteError::OAuthError("OAuth provider returned no user ID".to_string()))?;
+        let user_id = user_data.id.clone().ok_or_else(|| {
+            SocialiteError::OAuthError("OAuth provider returned no user ID".to_string())
+        })?;
 
         Ok(User {
             id: user_id,
@@ -163,7 +184,7 @@ impl Driver {
         ];
 
         let response = client
-            .post(&self.provider.token_url())
+            .post(self.provider.token_url())
             .form(&params)
             .send()
             .await?;

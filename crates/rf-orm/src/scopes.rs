@@ -349,8 +349,6 @@ impl<E: EntityTrait> Default for ScopeRegistry<E> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn test_scope_registry_creation() {
         // Just verify the API compiles

@@ -1,5 +1,5 @@
 # Build artifacts
-/target
+target/
 **/*.rs.bk
 
 # Test projects (can be regenerated with `foundry new`)
@@ -44,3 +44,6 @@ Thumbs.db
 
 # stray compiled build artifacts
 *.rlib
+
+# Local Python verification scripts
+__pycache__/

@@ -144,11 +144,7 @@ impl ProjectGenerator {
                 Err(e) => {
                     println!(" ⚠️");
                     println!("  ⚠️  Could not create database: {}", e);
-                    println!("  💡 You may need to create it manually:");
-                    println!(
-                        "     psql -U {} -c 'CREATE DATABASE {};'",
-                        db_config.username, db_config.name
-                    );
+                    println!("  💡 Check your connection settings and database creation privileges.");
                 }
             }
 
@@ -167,17 +163,13 @@ impl ProjectGenerator {
         &self,
         db_config: &crate::commands::new::config::DatabaseConfig,
     ) -> Result<()> {
-        use sqlx::postgres::PgPoolOptions;
+        use sqlx::{migrate::MigrateDatabase, Postgres};
 
-        // Connect to postgres database
-        let pool = PgPoolOptions::new()
-            .max_connections(1)
-            .connect(&db_config.connection_url_without_db())
-            .await?;
-
-        // Create new database
-        let query = format!("CREATE DATABASE {}", db_config.name);
-        sqlx::query(&query).execute(&pool).await?;
+        // Delegate identifier quoting and the maintenance connection to SQLx.
+        if db_config.name.is_empty() || db_config.name.len() > 63 || db_config.name.contains('\0') {
+            return Err(color_eyre::eyre::eyre!("Invalid PostgreSQL database name"));
+        }
+        Postgres::create_database(&db_config.connection_url()).await?;
 
         Ok(())
     }

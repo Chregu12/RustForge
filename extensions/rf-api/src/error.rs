@@ -1,6 +1,6 @@
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::Utc;
+use jiff::Timestamp;
 use rf_application::ApplicationError;
 use rf_plugins::{AppError, ErrorContextField};
 use serde::Serialize;
@@ -93,7 +93,7 @@ impl From<ApplicationError> for HttpError {
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
         let status = self.0.status_code();
-        let timestamp = Some(Utc::now().to_rfc3339());
+        let timestamp = Some(Timestamp::now().to_string());
         let body = ErrorResponse::from((self.0, timestamp));
         (status, Json(body)).into_response()
     }

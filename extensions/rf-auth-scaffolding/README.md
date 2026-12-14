@@ -598,7 +598,7 @@ mod tests {
 
 ## Security Best Practices
 
-See [SECURITY.md](SECURITY.md) for comprehensive security guidelines including:
+Review the [security guide](../../docs/security/README.md) and check the following areas in your application.
 - Password hashing with Argon2
 - Session security
 - CSRF protection
@@ -608,13 +608,9 @@ See [SECURITY.md](SECURITY.md) for comprehensive security guidelines including:
 
 ## Examples
 
-See [EXAMPLES.md](EXAMPLES.md) for complete examples including:
-- Full authentication flow
-- Email verification setup
-- Password reset implementation
-- Two-factor authentication
-- Session management
-- Integration with different web frameworks
+Follow the [request handlers](src/handlers.rs), [email verification](src/email_verification.rs),
+[password handling](src/password.rs), [two-factor authentication](src/two_factor.rs)
+and [session management](src/session.rs) in this extension.
 
 ## Production Deployment
 

@@ -1,61 +1,30 @@
-# Git
-.git/
-.gitignore
-.gitattributes
+# The workspace includes packages under tests/ that Cargo needs to resolve.
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+!crates/**
+!extensions/
+!extensions/**
+!examples/
+!examples/**
+!tests/
+!tests/**
+!benchmarks/
+!benchmarks/**
 
-# Target and build artifacts
-target/
 **/target/
-**/*.rs.bk
-*.pdb
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-.DS_Store
-
-# Environment
-.env
-.env.local
-.env.*.local
-
-# Documentation
-*.md
-docs/
-CONTRIBUTING.md
-CHANGELOG.md
-CODE_OF_CONDUCT.md
-
-# CI/CD
-.github/
-.gitlab-ci.yml
-.travis.yml
-
-# Testing
-tests/
-**/tests/
-coverage/
-
-# Temporary files
-tmp/
-temp/
-*.tmp
-
-# Logs
-*.log
-logs/
-
-# Storage (exclude user data)
-!storage/.gitkeep
-
-# Docker
-docker-compose.override.yml
-Dockerfile.dev
-
-# Node (if using frontend build tools)
-node_modules/
-package-lock.json
-yarn.lock
+**/.git/
+**/.env
+**/.env.*
+**/node_modules/
+**/.DS_Store
+**/*.sqlite
+**/*.sqlite-*
+**/*.db
+**/*.db-*
+**/*.eml
+**/*.log
+examples/reference-app/storage/
+extensions/rf-application/storage/framework/

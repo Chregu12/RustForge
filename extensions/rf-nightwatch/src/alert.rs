@@ -1,6 +1,6 @@
 //! Alert system
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -42,7 +42,7 @@ pub struct Alert {
     pub enabled: bool,
     /// Last triggered time
     #[allow(dead_code)]
-    last_triggered: Arc<RwLock<Option<DateTime<Utc>>>>,
+    last_triggered: Arc<RwLock<Option<Timestamp>>>,
 }
 
 impl Alert {
@@ -57,7 +57,7 @@ impl Alert {
 
         // Update last triggered time
         let mut last = self.last_triggered.write().unwrap();
-        *last = Some(Utc::now());
+        *last = Some(Timestamp::now());
 
         // In a real implementation, this would send notifications
         for notification in &self.notifications {

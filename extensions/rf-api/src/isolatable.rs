@@ -195,7 +195,7 @@ impl CommandIsolation {
         }
 
         // Create lock file with current timestamp
-        let timestamp = chrono::Utc::now().to_rfc3339();
+        let timestamp = jiff::Timestamp::now().to_string();
         let mut file = File::create(&lock_path).map_err(|e| {
             IsolationError::LockFileError(format!("Failed to create lock file: {}", e))
         })?;
@@ -214,7 +214,7 @@ impl CommandIsolation {
         if locks.contains(&self.command) {
             return Err(IsolationError::AlreadyRunning {
                 command: self.command.clone(),
-                locked_at: chrono::Utc::now().to_rfc3339(),
+                locked_at: jiff::Timestamp::now().to_string(),
             });
         }
 

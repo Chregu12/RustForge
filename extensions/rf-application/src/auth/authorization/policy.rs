@@ -259,7 +259,6 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct TestPost {
-        id: i64,
         author_id: i64,
         is_published: bool,
     }
@@ -299,13 +298,11 @@ mod tests {
         };
 
         let published_post = TestPost {
-            id: 1,
             author_id: 2,
             is_published: true,
         };
 
         let draft_post = TestPost {
-            id: 2,
             author_id: 2,
             is_published: false,
         };
@@ -340,7 +337,6 @@ mod tests {
         };
 
         let post = TestPost {
-            id: 1,
             author_id: 2,
             is_published: true,
         };
@@ -372,7 +368,6 @@ mod tests {
         };
 
         let post = TestPost {
-            id: 1,
             author_id: 2,
             is_published: true,
         };
@@ -412,7 +407,6 @@ mod tests {
         };
 
         let post = TestPost {
-            id: 1,
             author_id: 2,
             is_published: false,
         };
@@ -421,6 +415,10 @@ mod tests {
         assert!(registry.allows("view", &admin, &post).await);
         assert!(registry.allows("update", &admin, &post).await);
         assert!(registry.allows("delete", &admin, &post).await);
+
+        // Only the before callback can grant an action absent from PostPolicy.
+        assert!(registry.allows("publish", &admin, &post).await);
+        assert!(registry.denies("publish", &other, &post).await);
 
         // Other user is denied (post is not published and they're not the author)
         assert!(registry.denies("view", &other, &post).await);
@@ -441,7 +439,6 @@ mod tests {
         };
 
         let post = TestPost {
-            id: 1,
             author_id: 2,
             is_published: true,
         };

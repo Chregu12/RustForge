@@ -67,7 +67,6 @@
 //! # }
 //! ```
 
-pub use async_graphql::dataloader::DataLoader;
 pub use async_graphql::{
     self, Context, EmptyMutation, EmptySubscription, Error, ErrorExtensions, InputObject, Object,
     Result, Schema, SimpleObject, Subscription, ID,
@@ -314,7 +313,7 @@ pub mod schema;
 
 // Re-export commonly used items
 pub use auth::{get_auth_user, AuthGuard, AuthUser, RoleGuard};
-pub use dataloader::BatchLoader;
+pub use dataloader::{BatchLoader, DataLoader, HashMapCache, LoadError, Loader, NoCache};
 pub use errors::{
     error_with_code, forbidden_error, not_found_error, unauthorized_error, validation_error,
     ErrorCode, GraphQLResult, ResultExt,

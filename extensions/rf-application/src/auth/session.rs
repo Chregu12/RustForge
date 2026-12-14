@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::sync::RwLock;
 
 use super::guard::{AuthError, Authenticatable, Credentials, Guard, Provider};
@@ -13,35 +13,34 @@ pub struct Session {
     pub id: String,
     pub user_id: Option<i64>,
     pub data: HashMap<String, String>,
-    pub created_at: DateTime<Utc>,
-    pub last_activity: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub last_activity: Timestamp,
+    pub expires_at: Timestamp,
 }
 
 impl Session {
     pub fn new(id: impl Into<String>, ttl: Duration) -> Self {
         let id = id.into();
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             id,
             user_id: None,
             data: HashMap::new(),
             created_at: now,
             last_activity: now,
-            expires_at: now
-                + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::hours(2)),
+            // An unrepresentable expiry must not grant a fresh session.
+            expires_at: now.checked_add(ttl).unwrap_or(now),
         }
     }
 
     pub fn refresh(&mut self, ttl: Duration) {
-        let now = Utc::now();
+        let now = Timestamp::now();
         self.last_activity = now;
-        self.expires_at =
-            now + chrono::Duration::from_std(ttl).unwrap_or_else(|_| chrono::Duration::hours(2));
+        self.expires_at = now.checked_add(ttl).unwrap_or(now);
     }
 
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        Timestamp::now() >= self.expires_at
     }
 
     pub fn put(&mut self, key: impl Into<String>, value: impl Into<String>) {
@@ -244,6 +243,14 @@ mod tests {
     use crate::auth::user::{InMemoryUserProvider, PasswordHash, User};
     use tokio::time::Duration as TokioDuration;
 
+    #[test]
+    fn invalid_session_lifetime_expires_immediately() {
+        let mut session = Session::new("overflow", Duration::MAX);
+        assert!(session.is_expired());
+        session.refresh(Duration::ZERO);
+        assert!(session.is_expired());
+    }
+
     #[tokio::test]
     async fn session_guard_attempt_and_logout() {
         let provider = InMemoryUserProvider::with_users(vec![User {
@@ -252,9 +259,9 @@ mod tests {
             name: "Alice".into(),
             password_hash: PasswordHash::hash("secret").unwrap(),
             is_active: true,
-            email_verified_at: Some(Utc::now()),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            email_verified_at: Some(Timestamp::now()),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }]);
         let provider = Arc::new(provider);
         let store = Arc::new(InMemorySessionStore::new(TokioDuration::from_secs(3600)));

@@ -44,7 +44,7 @@
 //! ```
 
 use async_trait::async_trait;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, QueryTrait, Statement};
+use sea_orm::{DatabaseConnection, DbErr, QueryTrait, Statement};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -502,10 +502,11 @@ mod tests {
 
     #[test]
     fn test_query_cache_stats() {
-        let mut stats = QueryCacheStats::default();
-
-        stats.hits = 80;
-        stats.misses = 20;
+        let stats = QueryCacheStats {
+            hits: 80,
+            misses: 20,
+            ..QueryCacheStats::default()
+        };
 
         assert_eq!(stats.hit_rate(), 0.8);
         assert_eq!(stats.total_operations(), 100);

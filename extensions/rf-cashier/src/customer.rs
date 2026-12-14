@@ -1,6 +1,6 @@
 //! Customer management
 
-use crate::errors::{CashierError, CashierResult};
+use crate::errors::CashierResult;
 
 /// Builder for customer operations
 pub struct CustomerBuilder {
@@ -41,15 +41,19 @@ impl CustomerBuilder {
     }
 
     /// Create the customer
-    pub async fn create(self) -> CashierResult<stripe::Customer> {
+    pub async fn create(self) -> CashierResult<stripe_core::Customer> {
         let client = crate::config::get_config().stripe_client();
 
-        let mut params = stripe::CreateCustomer::new();
-        params.email = self.email.as_deref();
-        params.name = self.name.as_deref();
-
-        stripe::Customer::create(&client, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))
+        let mut params = stripe_core::customer::CreateCustomer::new();
+        if let Some(email) = self.email {
+            params = params.email(email);
+        }
+        if let Some(name) = self.name {
+            params = params.name(name);
+        }
+        if !self.metadata.is_empty() {
+            params = params.metadata(self.metadata);
+        }
+        Ok(params.send(&client).await?)
     }
 }

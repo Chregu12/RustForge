@@ -7,9 +7,9 @@
 //! - Scenarios where database persistence is not needed
 
 use crate::{PersonalAccessToken, SanctumError};
-use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
+use time::OffsetDateTime;
 
 /// In-memory storage for transient tokens
 #[derive(Debug, Clone)]
@@ -116,7 +116,7 @@ impl TransientTokenStore {
             ))
         })?;
 
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let before_count = store.len();
 
         store.retain(|_, token| {
@@ -139,7 +139,7 @@ impl TransientTokenStore {
         })?;
 
         if let Some(token) = store.get_mut(hashed_token) {
-            token.last_used_at = Some(Utc::now());
+            token.last_used_at = Some(OffsetDateTime::now_utc());
         }
 
         Ok(())
@@ -175,12 +175,16 @@ pub struct TransientTokenBuilder {
     tokenable_id: i64,
     name: String,
     abilities: Vec<String>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
 }
 
 impl TransientTokenBuilder {
     /// Create a new transient token builder
-    pub fn new(tokenable_type: impl Into<String>, tokenable_id: i64, name: impl Into<String>) -> Self {
+    pub fn new(
+        tokenable_type: impl Into<String>,
+        tokenable_id: i64,
+        name: impl Into<String>,
+    ) -> Self {
         Self {
             tokenable_type: tokenable_type.into(),
             tokenable_id,
@@ -197,7 +201,7 @@ impl TransientTokenBuilder {
     }
 
     /// Set expiration for the token
-    pub fn with_expiration(mut self, expires_at: DateTime<Utc>) -> Self {
+    pub fn with_expiration(mut self, expires_at: OffsetDateTime) -> Self {
         self.expires_at = Some(expires_at);
         self
     }
@@ -216,8 +220,8 @@ impl TransientTokenBuilder {
             abilities: self.abilities,
             last_used_at: None,
             expires_at: self.expires_at,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
             user_agent: None,
             last_used_ip: None,
         };
@@ -229,7 +233,7 @@ impl TransientTokenBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use time::Duration;
 
     #[test]
     fn test_transient_store() {
@@ -261,13 +265,13 @@ mod tests {
 
         // Add expired token
         let (_, expired_token) = TransientTokenBuilder::new("User", 1, "expired")
-            .with_expiration(Utc::now() - Duration::hours(1))
+            .with_expiration(OffsetDateTime::now_utc() - Duration::hours(1))
             .build();
         store.store(expired_token).unwrap();
 
         // Add valid token
         let (_, valid_token) = TransientTokenBuilder::new("User", 1, "valid")
-            .with_expiration(Utc::now() + Duration::hours(1))
+            .with_expiration(OffsetDateTime::now_utc() + Duration::hours(1))
             .build();
         store.store(valid_token.clone()).unwrap();
 

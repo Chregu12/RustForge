@@ -50,7 +50,7 @@ pub trait Broadcaster: Send + Sync {
 pub struct PresenceInfo {
     pub user_id: UserId,
     pub user_info: Option<serde_json::Value>,
-    pub joined_at: chrono::DateTime<chrono::Utc>,
+    pub joined_at: jiff::Timestamp,
 }
 
 impl PresenceInfo {
@@ -59,7 +59,7 @@ impl PresenceInfo {
         Self {
             user_id,
             user_info: None,
-            joined_at: chrono::Utc::now(),
+            joined_at: jiff::Timestamp::now(),
         }
     }
 
@@ -68,7 +68,7 @@ impl PresenceInfo {
         Self {
             user_id,
             user_info: Some(user_info),
-            joined_at: chrono::Utc::now(),
+            joined_at: jiff::Timestamp::now(),
         }
     }
 }

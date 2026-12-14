@@ -47,8 +47,6 @@ macro_rules! download {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::Response;
     use serde_json::json;
 
     #[test]

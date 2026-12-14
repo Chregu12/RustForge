@@ -91,3 +91,12 @@ rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 
 [net]
 git-fetch-with-cli = true
+
+# On macOS the stripped SQLx proc-macro can have a misaligned LINKEDIT
+# string pool and fail to load into rustc. Keep this build-time library
+# intact. The release binary still uses the normal strip setting above.
+[profile.dev.package.sqlx-macros]
+strip = "none"
+
+[profile.release.package.sqlx-macros]
+strip = "none"

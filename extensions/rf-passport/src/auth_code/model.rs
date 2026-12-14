@@ -1,9 +1,9 @@
 //! OAuth Authorization Code model
 
-use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 use sea_orm::ActiveValue::Set;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// OAuth Authorization Code Entity
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
@@ -25,7 +25,8 @@ pub struct Model {
     pub revoked: bool,
 
     /// Expiration timestamp
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
 
     /// PKCE code challenge
     pub code_challenge: Option<String>,
@@ -37,10 +38,12 @@ pub struct Model {
     pub redirect_uri: String,
 
     /// Created at timestamp
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 
     /// Updated at timestamp
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -49,8 +52,8 @@ pub enum Relation {}
 impl ActiveModelBehavior for ActiveModel {
     fn new() -> Self {
         Self {
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
+            created_at: Set(OffsetDateTime::now_utc()),
+            updated_at: Set(OffsetDateTime::now_utc()),
             ..ActiveModelTrait::default()
         }
     }
@@ -72,7 +75,7 @@ impl Model {
 
     /// Check if code is expired
     pub fn is_expired(&self) -> bool {
-        self.expires_at < Utc::now()
+        self.expires_at < OffsetDateTime::now_utc()
     }
 
     /// Check if code is valid (not expired and not revoked)
@@ -111,19 +114,19 @@ mod tests {
             client_id: 1,
             scopes: json!([]),
             revoked: false,
-            expires_at: Utc::now() + chrono::Duration::minutes(10),
+            expires_at: OffsetDateTime::now_utc() + time::Duration::minutes(10),
             code_challenge: None,
             code_challenge_method: None,
             redirect_uri: "http://localhost:3000/callback".to_string(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         assert!(valid_code.is_valid());
         assert!(!valid_code.is_expired());
 
         let expired_code = Model {
-            expires_at: Utc::now() - chrono::Duration::minutes(1),
+            expires_at: OffsetDateTime::now_utc() - time::Duration::minutes(1),
             ..valid_code.clone()
         };
 

@@ -1,8 +1,8 @@
 //! Media library for file and image management
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use image::{imageops::FilterType, ImageFormat};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -38,7 +38,7 @@ pub struct MediaFile {
     pub dimensions: Option<(u32, u32)>,
 
     /// Upload timestamp
-    pub uploaded_at: DateTime<Utc>,
+    pub uploaded_at: Timestamp,
 
     /// Metadata
     pub metadata: serde_json::Value,
@@ -188,7 +188,7 @@ impl MediaLibrary {
             size: data.len() as u64,
             hash,
             dimensions,
-            uploaded_at: Utc::now(),
+            uploaded_at: Timestamp::now(),
             metadata: serde_json::json!({}),
         })
     }

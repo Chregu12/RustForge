@@ -4,7 +4,8 @@
 //! `GLOBAL_DB` singleton.  Tables are (re-)created + cleared at the start of
 //! each test so tests are self-contained and order-independent.
 
-use rf_orm::{QueryBuilderFacade as QB, DB};
+use rf_core::AppResult;
+use rf_orm::{LookupError, ModelFacade, QueryBuilderFacade as QB, DB};
 use serde_json::{json, Value};
 
 // ── test-local setup helpers ──────────────────────────────────────────────────
@@ -188,10 +189,11 @@ async fn test_crud_float_round_trip() {
         "CREATE TABLE IF NOT EXISTS c8_types_float \
          (id INTEGER PRIMARY KEY AUTOINCREMENT, score REAL)",
     );
-    let id = insert("c8_types_float", json!({"score": 3.14})).await;
+    let expected = 3.125;
+    let id = insert("c8_types_float", json!({"score": expected})).await;
     let row = QB::new("c8_types_float").find(id).await.unwrap().unwrap();
     let score = row["score"].as_f64().expect("score should be f64");
-    assert!((score - 3.14).abs() < 1e-9, "float should round-trip: {score}");
+    assert!((score - expected).abs() < 1e-9, "float should round-trip: {score}");
 }
 
 #[tokio::test]
@@ -486,14 +488,91 @@ async fn test_first_or_fail_on_empty_table_returns_err() {
          (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)",
     );
     let result = QB::new("c8_first_fail").firstOrFail().await;
-    assert!(
-        result.is_err(),
-        "firstOrFail on empty table must return Err"
+    assert!(matches!(result, Err(LookupError::NotFound { table }) if table == "c8_first_fail"));
+}
+
+async fn required_lookup_results<M: ModelFacade>(id: i64) -> [Result<Value, LookupError>; 4] {
+    [
+        M::find_or_fail(id).await,
+        M::findOrFail(id).await,
+        DB::table(M::TABLE).findOrFail(id).await,
+        DB::table(M::TABLE).filter("id", id).firstOrFail().await,
+    ]
+}
+
+fn propagate_lookup(result: Result<Value, LookupError>) -> AppResult<Value> {
+    Ok(result?)
+}
+
+#[tokio::test]
+async fn required_lookups_distinguish_missing_rows_and_query_failures() {
+    struct Article;
+    impl ModelFacade for Article {
+        const TABLE: &'static str = "c8_required_lookup";
+    }
+
+    struct MissingTable;
+    impl ModelFacade for MissingTable {
+        const TABLE: &'static str = "c8_required_lookup_missing_table";
+    }
+
+    setup(
+        Article::TABLE,
+        "CREATE TABLE c8_required_lookup (id INTEGER PRIMARY KEY, title TEXT)",
     );
-    assert!(
-        result.unwrap_err().contains("No record found"),
-        "error message should say 'No record found'"
+    DB::statement("INSERT INTO c8_required_lookup VALUES (1, 'Hello')").unwrap();
+
+    for lookup in required_lookup_results::<Article>(1).await {
+        assert_eq!(
+            propagate_lookup(lookup).unwrap(),
+            json!({"id": 1, "title": "Hello"})
+        );
+    }
+
+    for lookup in required_lookup_results::<Article>(2).await {
+        assert!(matches!(&lookup, Err(LookupError::NotFound { table }) if table == Article::TABLE));
+        assert_eq!(propagate_lookup(lookup).unwrap_err().status_code(), 404);
+    }
+
+    for lookup in required_lookup_results::<MissingTable>(1).await {
+        assert!(matches!(&lookup, Err(LookupError::Query(_))));
+        assert_eq!(propagate_lookup(lookup).unwrap_err().status_code(), 500);
+    }
+
+    async fn existing_string_caller(id: i64) -> Result<Value, String> {
+        Ok(Article::find_or_fail(id).await?)
+    }
+    assert_eq!(existing_string_caller(1).await.unwrap()["id"], 1);
+    assert!(existing_string_caller(2)
+        .await
+        .unwrap_err()
+        .contains(Article::TABLE));
+}
+
+#[tokio::test]
+async fn typed_lookup_decode_failure_stays_internal() {
+    #[derive(Debug, serde::Deserialize)]
+    struct Article {
+        #[serde(rename = "title")]
+        _title: i64,
+    }
+
+    impl ModelFacade for Article {
+        const TABLE: &'static str = "c8_typed_lookup_decode";
+    }
+
+    async fn typed_lookup(id: i64) -> AppResult<Option<Article>> {
+        Ok(Article::find_typed(id).await?)
+    }
+
+    setup(
+        Article::TABLE,
+        "CREATE TABLE c8_typed_lookup_decode (id INTEGER PRIMARY KEY, title TEXT)",
     );
+    DB::statement("INSERT INTO c8_typed_lookup_decode VALUES (1, 'Hello')").unwrap();
+
+    assert!(typed_lookup(2).await.unwrap().is_none());
+    assert_eq!(typed_lookup(1).await.unwrap_err().status_code(), 500);
 }
 
 #[tokio::test]

@@ -221,12 +221,7 @@ impl RateLimitedVerifier {
     ///   the code is **not** checked.
     /// * Returns other `Err` variants on configuration/infrastructure errors
     ///   (bad secret, etc.) without touching the failure counter.
-    pub fn verify(
-        &mut self,
-        identity: &str,
-        secret: &str,
-        code: &str,
-    ) -> TwoFactorResult<bool> {
+    pub fn verify(&mut self, identity: &str, secret: &str, code: &str) -> TwoFactorResult<bool> {
         let now = Instant::now();
 
         // Retrieve or create the attempt record, resetting if the window lapsed.
@@ -368,8 +363,8 @@ impl BackupCodes {
 pub struct TrustedDevice {
     pub id: String,
     pub name: String,
-    pub trusted_at: chrono::DateTime<chrono::Utc>,
-    pub last_used: Option<chrono::DateTime<chrono::Utc>>,
+    pub trusted_at: jiff::Timestamp,
+    pub last_used: Option<jiff::Timestamp>,
 }
 
 impl TrustedDevice {
@@ -378,21 +373,21 @@ impl TrustedDevice {
         Self {
             id: id.into(),
             name: name.into(),
-            trusted_at: chrono::Utc::now(),
+            trusted_at: jiff::Timestamp::now(),
             last_used: None,
         }
     }
 
     /// Mark device as used
     pub fn mark_used(&mut self) {
-        self.last_used = Some(chrono::Utc::now());
+        self.last_used = Some(jiff::Timestamp::now());
     }
 
     /// Check if device is still trusted (within 30 days)
     pub fn is_still_trusted(&self) -> bool {
-        let now = chrono::Utc::now();
-        let diff = now.signed_duration_since(self.trusted_at);
-        diff.num_days() < 30
+        let now = jiff::Timestamp::now();
+        let diff = now.duration_since(self.trusted_at);
+        diff < jiff::SignedDuration::from_hours(30 * 24)
     }
 }
 
@@ -705,11 +700,8 @@ mod tests {
         let secret = manager.generate_secret();
 
         // Use a 50 ms window so we can test expiry without a long sleep.
-        let mut verifier = RateLimitedVerifier::with_limits(
-            TotpManager::default(),
-            2,
-            Duration::from_millis(50),
-        );
+        let mut verifier =
+            RateLimitedVerifier::with_limits(TotpManager::default(), 2, Duration::from_millis(50));
 
         // Lock out within the window
         let _ = verifier.verify("user1", &secret, "000000");

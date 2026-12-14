@@ -26,7 +26,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 # Time
-chrono.workspace = true
+time.workspace = true
 
 # Error handling
 anyhow.workspace = true

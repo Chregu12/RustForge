@@ -18,7 +18,8 @@ bytes = "1"
 # wraps the body with (`http_body_util::Limited`).
 http-body-util = "0.1"
 tokio = { version = "1.0", features = ["full"] }
-rf-validation = { path = "../rf-validation" }
+# The application's ORM selects the database driver used by database rules.
+rf-validation = { path = "../rf-validation", default-features = false }
 
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }

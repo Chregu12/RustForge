@@ -69,7 +69,6 @@ pub fn question(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
     fn test_sections_compile() {

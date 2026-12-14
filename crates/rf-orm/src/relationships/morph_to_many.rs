@@ -357,7 +357,7 @@ where
         db.get_database_backend(),
         &sql,
         vec![
-            sea_orm::Value::String(Some(Box::new(morph_type.to_string()))),
+            sea_orm::Value::String(Some(morph_type.to_string())),
             sea_orm::Value::BigInt(Some(morph_id)),
         ],
     );
@@ -436,12 +436,12 @@ pub async fn attach_morph(
         &sql,
         vec![
             sea_orm::Value::BigInt(Some(related_id)),
-            sea_orm::Value::String(Some(Box::new(morph_type.to_string()))),
+            sea_orm::Value::String(Some(morph_type.to_string())),
             sea_orm::Value::BigInt(Some(morph_id)),
         ],
     );
 
-    db.execute(stmt).await?;
+    db.execute_raw(stmt).await?;
     Ok(())
 }
 
@@ -489,13 +489,13 @@ pub async fn detach_morph(
         db.get_database_backend(),
         &sql,
         vec![
-            sea_orm::Value::String(Some(Box::new(morph_type.to_string()))),
+            sea_orm::Value::String(Some(morph_type.to_string())),
             sea_orm::Value::BigInt(Some(morph_id)),
             sea_orm::Value::BigInt(Some(related_id)),
         ],
     );
 
-    db.execute(stmt).await?;
+    db.execute_raw(stmt).await?;
     Ok(())
 }
 
@@ -543,12 +543,12 @@ pub async fn sync_morph(
         db.get_database_backend(),
         &sql,
         vec![
-            sea_orm::Value::String(Some(Box::new(morph_type.to_string()))),
+            sea_orm::Value::String(Some(morph_type.to_string())),
             sea_orm::Value::BigInt(Some(morph_id)),
         ],
     );
 
-    db.execute(stmt).await?;
+    db.execute_raw(stmt).await?;
 
     // Then, attach all new relations
     for &related_id in related_ids {
@@ -665,13 +665,13 @@ async fn check_morph_exists(
         db.get_database_backend(),
         &sql,
         vec![
-            sea_orm::Value::String(Some(Box::new(morph_type.to_string()))),
+            sea_orm::Value::String(Some(morph_type.to_string())),
             sea_orm::Value::BigInt(Some(morph_id)),
             sea_orm::Value::BigInt(Some(related_id)),
         ],
     );
 
-    let result = db.query_one(stmt).await?;
+    let result = db.query_one_raw(stmt).await?;
 
     if let Some(row) = result {
         let count: i64 = row.try_get("", "count").unwrap_or(0);
@@ -835,7 +835,7 @@ where
             self.db.get_database_backend(),
             &sql,
             vec![
-                sea_orm::Value::String(Some(Box::new(self.morph_type.clone()))),
+                sea_orm::Value::String(Some(self.morph_type.clone())),
                 sea_orm::Value::BigInt(Some(self.morph_id)),
             ],
         );
@@ -859,8 +859,6 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn test_morph_to_many_builder() {
         // Verify builder can be created

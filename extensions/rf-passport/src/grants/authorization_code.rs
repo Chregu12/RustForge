@@ -8,9 +8,9 @@ use crate::{
     scope::ScopeRepository,
     token::TokenRepository,
 };
-use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Authorization request parameters
 #[derive(Debug, Deserialize)]
@@ -101,10 +101,7 @@ impl<'a> AuthorizationCodeGrant<'a> {
                 PassportError::InvalidRequest("PKCE code_challenge is required".to_string())
             })?;
 
-            let method_str = request
-                .code_challenge_method
-                .as_deref()
-                .unwrap_or("plain");
+            let method_str = request.code_challenge_method.as_deref().unwrap_or("plain");
 
             // Check if plain method is allowed
             if method_str == "plain" && !self.config.allow_plain_pkce {
@@ -118,10 +115,7 @@ impl<'a> AuthorizationCodeGrant<'a> {
         } else {
             // PKCE is optional
             if let Some(challenge) = request.code_challenge {
-                let method_str = request
-                    .code_challenge_method
-                    .as_deref()
-                    .unwrap_or("plain");
+                let method_str = request.code_challenge_method.as_deref().unwrap_or("plain");
                 let method = CodeChallengeMethod::from_str(method_str)?;
                 (Some(challenge), Some(method))
             } else {
@@ -131,7 +125,7 @@ impl<'a> AuthorizationCodeGrant<'a> {
 
         // Create authorization code
         let auth_code_repo = AuthCodeRepository::new(self.db);
-        let expires_at = Utc::now() + self.config.auth_code_duration();
+        let expires_at = OffsetDateTime::now_utc() + self.config.auth_code_duration();
 
         let auth_code = auth_code_repo
             .create(
@@ -218,7 +212,7 @@ impl<'a> AuthorizationCodeGrant<'a> {
 
         // Create access token
         let token_repo = TokenRepository::new(self.db);
-        let access_expires_at = Utc::now() + self.config.access_token_duration();
+        let access_expires_at = OffsetDateTime::now_utc() + self.config.access_token_duration();
 
         let access_token = token_repo
             .create_access_token(
@@ -232,7 +226,8 @@ impl<'a> AuthorizationCodeGrant<'a> {
 
         // Create refresh token if enabled
         let refresh_token = if self.config.enable_refresh_token_grant {
-            let refresh_expires_at = Utc::now() + self.config.refresh_token_duration();
+            let refresh_expires_at =
+                OffsetDateTime::now_utc() + self.config.refresh_token_duration();
             let refresh = token_repo
                 .create_refresh_token(access_token.id.clone(), refresh_expires_at)
                 .await?;

@@ -20,8 +20,8 @@ use crate::query_builder::QueryBuilder;
 ///     pub title: String,
 ///     pub body: String,
 ///     pub published: bool,
-///     pub created_at: DateTimeUtc,
-///     pub updated_at: DateTimeUtc,
+///     pub created_at: TimeDateTimeWithTimeZone,
+///     pub updated_at: TimeDateTimeWithTimeZone,
 /// }
 ///
 /// #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -94,8 +94,6 @@ impl<T> Model for T where T: EntityTrait {}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn test_model_trait() {
         // This test just ensures the trait compiles

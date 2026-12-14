@@ -10,7 +10,11 @@ license.workspace = true
 rf-core = { path = "../rf-core" }
 
 # Template engine
-tera = "1.19"
+tera = { version = "1.20.1", default-features = false, features = ["urlencode"] }
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
+humansize = "2.1"
+rand = "0.8"
+slug = "0.1"
 
 # Serialization
 serde = { workspace = true, features = ["derive"] }

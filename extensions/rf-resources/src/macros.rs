@@ -54,8 +54,7 @@ macro_rules! collection {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::{Resource, ResourceCollection};
+    use crate::Resource;
     use serde::Serialize;
 
     #[derive(Serialize)]

@@ -281,7 +281,7 @@ impl TinkerSession {
 
         let rows = self
             .db
-            .query_all(stmt)
+            .query_all_raw(stmt)
             .await
             .map_err(|e| format!("Query failed: {}", e))?;
 
@@ -305,7 +305,7 @@ impl TinkerSession {
 
         let rows = self
             .db
-            .query_all(stmt)
+            .query_all_raw(stmt)
             .await
             .map_err(|e| format!("Query failed: {}", e))?;
 
@@ -335,7 +335,7 @@ impl TinkerSession {
 
         let rows = self
             .db
-            .query_all(stmt)
+            .query_all_raw(stmt)
             .await
             .map_err(|e| format!("Query failed: {}", e))?;
 
@@ -383,7 +383,7 @@ impl TinkerSession {
         let stmt = sea_orm::Statement::from_string(backend, sql);
 
         self.db
-            .execute(stmt)
+            .execute_raw(stmt)
             .await
             .map_err(|e| format!("Insert failed: {}", e))?;
 
@@ -437,7 +437,7 @@ impl TinkerSession {
         let stmt = sea_orm::Statement::from_string(backend, sql);
 
         self.db
-            .execute(stmt)
+            .execute_raw(stmt)
             .await
             .map_err(|e| format!("Update failed: {}", e))?;
 
@@ -459,7 +459,7 @@ impl TinkerSession {
         let stmt = sea_orm::Statement::from_string(backend, sql);
 
         self.db
-            .execute(stmt)
+            .execute_raw(stmt)
             .await
             .map_err(|e| format!("Delete failed: {}", e))?;
 
@@ -477,7 +477,7 @@ impl TinkerSession {
         if sql.trim().to_uppercase().starts_with("SELECT") {
             let rows = self
                 .db
-                .query_all(stmt)
+                .query_all_raw(stmt)
                 .await
                 .map_err(|e| format!("Query failed: {}", e))?;
 
@@ -490,7 +490,7 @@ impl TinkerSession {
 
         // Otherwise execute as modification
         self.db
-            .execute(stmt)
+            .execute_raw(stmt)
             .await
             .map_err(|e| format!("Execution failed: {}", e))?;
 
@@ -516,7 +516,7 @@ impl TinkerSession {
         let stmt = sea_orm::Statement::from_string(backend, query_sql);
         let rows = self
             .db
-            .query_all(stmt)
+            .query_all_raw(stmt)
             .await
             .map_err(|e| format!("Failed to check table: {}", e))?;
 

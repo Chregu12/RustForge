@@ -1,7 +1,7 @@
 //! Runtime configuration helpers for Passport facade
 
 use crate::manager::GLOBAL_PASSPORT;
-use chrono::Duration;
+use time::Duration;
 
 /// Helper struct for configuring token lifetimes
 pub struct TokenLifetimes;
@@ -10,25 +10,25 @@ impl TokenLifetimes {
     /// Set access token lifetime
     pub fn access_tokens_expire_in(duration: Duration) {
         let mut manager = GLOBAL_PASSPORT.write().unwrap();
-        manager.config_mut().access_token_lifetime = duration.num_seconds();
+        manager.config_mut().access_token_lifetime = duration.whole_seconds();
     }
 
     /// Set refresh token lifetime
     pub fn refresh_tokens_expire_in(duration: Duration) {
         let mut manager = GLOBAL_PASSPORT.write().unwrap();
-        manager.config_mut().refresh_token_lifetime = duration.num_seconds();
+        manager.config_mut().refresh_token_lifetime = duration.whole_seconds();
     }
 
     /// Set personal access token lifetime
     pub fn personal_access_tokens_expire_in(duration: Duration) {
         let mut manager = GLOBAL_PASSPORT.write().unwrap();
-        manager.config_mut().personal_access_token_lifetime = Some(duration.num_seconds());
+        manager.config_mut().personal_access_token_lifetime = Some(duration.whole_seconds());
     }
 
     /// Set authorization code lifetime
     pub fn auth_codes_expire_in(duration: Duration) {
         let mut manager = GLOBAL_PASSPORT.write().unwrap();
-        manager.config_mut().auth_code_lifetime = duration.num_seconds();
+        manager.config_mut().auth_code_lifetime = duration.whole_seconds();
     }
 }
 

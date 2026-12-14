@@ -6,7 +6,7 @@ edition = "2021"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_yaml = "0.9"
+noyalib = { version = "0.0.57", default-features = false, features = ["std", "compat-serde-yaml"] }
 thiserror = "1.0"
 
 [dev-dependencies]

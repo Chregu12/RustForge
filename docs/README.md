@@ -1,21 +1,14 @@
 # RustForge Documentation
 
-This directory contains the documentation for the RustForge framework. Every kept file
-reflects the **verified state** documented in `VISION_GAP.md` and the maturity matrix
-in the top-level `README.md`. No document here claims 100% completion or production
-certification beyond what is graded Stable/Usable in those sources.
+Start with the [application in the repository README](../README.md#the-complete-application)
+and the [installation guide](wiki/Installation.md). The example uses the current
+checkout, `rf::run`, controller methods with optional await, and a lightweight
+SQLite database. The [getting-started guide](GETTING_STARTED.md) explains how
+to extend it.
 
-> **Feature-tier taxonomy:** [`docs/TIERS.md`](./TIERS.md) is the **single canonical
-> source** for every workspace crate's maturity tier (`stable` / `beta` /
-> `experimental` / `stub`). The README maturity matrix is a user-facing summary that
-> maps onto the same tier definitions. Consult `TIERS.md` before making any maturity
-> claim in documentation.
-
-> **Experimental crates** (`rf-nova`, `rf-nova-macros`, `rf-swagger`, `rf-telescope`,
-> `rf-cms`, `rf-breeze`, `rf-vite`, `rf-livereload`) are **not covered by SemVer
-> guarantees** and are excluded from the workspace `default-members`. They compile
-> under `cargo check --workspace` (no bitrot) but are skipped by plain `cargo check`.
-> See the "Experimental crates" table in [`docs/TIERS.md`](./TIERS.md).
+[TIERS.md](TIERS.md) records the maturity of each package. The
+[stable core API reference](STABLE_CORE.md) and [API philosophy](API_PHILOSOPHY.md)
+cover the facade and explicit Rust paths.
 
 ---
 
@@ -23,11 +16,12 @@ certification beyond what is graded Stable/Usable in those sources.
 
 | File | Purpose |
 |------|---------|
-| [TIERS.md](./TIERS.md) | **Canonical tier taxonomy** — every workspace crate (113 total) with its `stable`/`beta`/`experimental`/`stub` tier and one-line justification. Read before making any maturity claim. |
-| [GETTING_STARTED.md](./GETTING_STARTED.md) | 5-minute quickstart, full REST resource example, validated-DTO pattern, maturity matrix with per-surface notes. **Read this first.** |
-| [COOKBOOK.md](./COOKBOOK.md) | Task-oriented recipes for every verified surface (routing, ORM, auth, jobs, broadcast, mail, i18n, health, CLI, deploy…). Every snippet is grep-verified against the source. |
+| [TIERS.md](./TIERS.md) | **Canonical tier taxonomy** — the 122 packages under `crates/` and `extensions/` with its `stable`/`beta`/`experimental`/`stub` tier and one-line justification. Read before making any maturity claim. |
+| [GETTING_STARTED.md](./GETTING_STARTED.md) | First application, controller syntax, validation, explicit runtime setup, and a REST resource example. |
+| [COOKBOOK.md](./COOKBOOK.md) | Task-oriented recipes for every verified surface (routing, ORM, auth, jobs, broadcast, mail, i18n, health, CLI, deploy…).  |
 | [EXAMPLES.md](./EXAMPLES.md) | Gallery of runnable, CI-tested examples with descriptions. |
-| [installation.md](./installation.md) | Prerequisites, Forge CLI install, and project creation. |
+| [Installation](./wiki/Installation.md) | Pinned Rust toolchain and application setup against a local checkout. |
+| [Quick Start](./wiki/Quick-Start.md) | Requests for the runnable blog, with expected HTTP responses. |
 
 ---
 
@@ -37,7 +31,8 @@ certification beyond what is graded Stable/Usable in those sources.
 |------|---------|
 | [ERROR_CODES.md](./ERROR_CODES.md) | RF001–RF999 error code reference for all framework domains. |
 | [DEPLOYMENT_GUIDE.md](./DEPLOYMENT_GUIDE.md) | Production deployment: environment config, Docker, Kubernetes, monitoring. |
-| [PRODUCTION_BACKENDS.md](./PRODUCTION_BACKENDS.md) | Migrating from in-memory backends to Redis for cache (`rf-cache`) and queue (`rf-queue`). |
+| [Production readiness](./PRODUCTION_READINESS.md) | Verified API behavior, service tests and outstanding deployment checks. |
+| [Backend guide](./PRODUCTION_BACKENDS.md) | Shared Redis cache, local disks, persistent queues and worker recovery. |
 
 ---
 
@@ -45,8 +40,13 @@ certification beyond what is graded Stable/Usable in those sources.
 
 | File | Purpose |
 |------|---------|
-| [LARAVEL_SYNTAX.md](./LARAVEL_SYNTAX.md) | Full status table: what is functional (Hash, csrf_token, rules!, validate!), what is metadata-only (Route string facade), and the recommended real-app path. |
-| [LARAVEL_SYNTAX_QUICK_START.md](./LARAVEL_SYNTAX_QUICK_START.md) | 5-minute tour of Hash, csrf_token, rules!, and validate! helpers. |
+| [Laravel 13 comparison](LARAVEL_PARITY.md) | Chapter-by-chapter assessment, evidence and priority integration tests. |
+| [PHP and Rust side by side](LARAVEL_SYNTAX_AUDIT.md) | Compare syntax and behavior for common Laravel calls. |
+| [Page metadata](HEAD.md) | Set per-request titles, canonical links, social cards and JSON-LD. |
+| [Browser sessions](SESSIONS.md) | Carry messages, old input and field errors across a redirect and control their lifetime. |
+| [Precognition](PRECOGNITION.md) | Validate draft JSON with the submission rules, send a preview from JavaScript and protect the route. |
+| [LARAVEL_SYNTAX.md](./LARAVEL_SYNTAX.md) | Controllers, models, queries, validation and request-scoped helpers. |
+| [LARAVEL_SYNTAX_QUICK_START.md](./LARAVEL_SYNTAX_QUICK_START.md) | Run a small blog API and check its responses. |
 
 ---
 
@@ -54,7 +54,7 @@ certification beyond what is graded Stable/Usable in those sources.
 
 | File | Purpose |
 |------|---------|
-| [quickstart.md](./quickstart.md) | foundry-cli quickstart: migrate, seed, scaffold commands. |
+| [quickstart.md](./quickstart.md) | Start the blog and open the legacy CLI help. |
 
 ---
 
@@ -118,7 +118,7 @@ certification beyond what is graded Stable/Usable in those sources.
 | [wiki/README.md](./wiki/README.md) | Wiki index. |
 | [wiki/Laravel-Syntax.md](./wiki/Laravel-Syntax.md) | Honest summary of Laravel-style helpers and what is vs. is not functional. |
 | [wiki/Home.md](./wiki/Home.md) | Wiki home. |
-| [wiki/Features.md](./wiki/Features.md) | Feature overview (may be stale — cross-check with README maturity matrix). |
+| [wiki/Features.md](./wiki/Features.md) | Feature overview. Use [TIERS.md](TIERS.md) for current maturity classifications. |
 
 ---
 
@@ -135,7 +135,7 @@ certification beyond what is graded Stable/Usable in those sources.
 
 | File | Purpose |
 |------|---------|
-| `README.md` | North-star: maturity matrix, quickstart, known limitations. |
+| `README.md` | Current release status, runnable blog and deployment examples. |
 | `VISION_GAP.md` | Full audit of implementation vs. vision; 16 areas graded; roadmap. |
 | `CONTRIBUTING.md` | How to contribute; stub-hunt process; CI requirements. |
 | `CHANGELOG.md` | Version history. |

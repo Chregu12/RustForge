@@ -39,23 +39,23 @@ impl MemoryRateLimiter {
 impl RateLimiter for MemoryRateLimiter {
     async fn check(&self, key: &str) -> Result<LimitResult, RateLimitError> {
         let full_key = format!("{}:{}", self.config.key_prefix, key);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let window_start = now
-            - chrono::Duration::from_std(self.config.window)
+            - jiff::SignedDuration::try_from(self.config.window)
                 .map_err(|_| RateLimitError::InvalidConfig("Invalid window duration".into()))?;
 
         let mut state = self.state.lock().unwrap();
         let timestamps = state.entry(full_key.clone()).or_insert_with(Vec::new);
 
         // Remove old timestamps outside window
-        timestamps.retain(|&ts| ts > window_start.timestamp_millis());
+        timestamps.retain(|&ts| ts > window_start.as_millisecond());
 
         let count = timestamps.len() as u64;
         let allowed = count < self.config.max_requests;
 
         if allowed {
             // Add current timestamp
-            timestamps.push(now.timestamp_millis());
+            timestamps.push(now.as_millisecond());
         }
 
         let remaining = if count >= self.config.max_requests {
@@ -65,7 +65,7 @@ impl RateLimiter for MemoryRateLimiter {
         };
 
         let reset_at = now
-            + chrono::Duration::from_std(self.config.window)
+            + jiff::SignedDuration::try_from(self.config.window)
                 .map_err(|_| RateLimitError::InvalidConfig("Invalid window duration".into()))?;
 
         let retry_after = if !allowed {
@@ -109,22 +109,22 @@ impl RateLimiter for MemoryRateLimiter {
     /// how many real requests the client can make.
     async fn info(&self, key: &str) -> Result<LimitInfo, RateLimitError> {
         let full_key = format!("{}:{}", self.config.key_prefix, key);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let window_start = now
-            - chrono::Duration::from_std(self.config.window)
+            - jiff::SignedDuration::try_from(self.config.window)
                 .map_err(|_| RateLimitError::InvalidConfig("Invalid window duration".into()))?;
 
         let mut state = self.state.lock().unwrap();
         let timestamps = state.entry(full_key).or_insert_with(Vec::new);
 
         // Prune expired entries (housekeeping — no new timestamp is recorded).
-        timestamps.retain(|&ts| ts > window_start.timestamp_millis());
+        timestamps.retain(|&ts| ts > window_start.as_millisecond());
 
         let count = timestamps.len() as u64;
         let remaining = self.config.max_requests.saturating_sub(count);
 
         let reset_at = now
-            + chrono::Duration::from_std(self.config.window)
+            + jiff::SignedDuration::try_from(self.config.window)
                 .map_err(|_| RateLimitError::InvalidConfig("Invalid window duration".into()))?;
 
         tracing::debug!(

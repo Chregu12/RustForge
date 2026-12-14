@@ -55,7 +55,7 @@ impl OptimizeCommand {
             "database": {
                 "default": "postgres",
             },
-            "_cached_at": chrono::Utc::now().to_rfc3339(),
+            "_cached_at": jiff::Timestamp::now().to_string(),
         });
 
         fs::write(
@@ -98,7 +98,7 @@ impl OptimizeCommand {
                 {"method": "GET", "path": "/health", "handler": "health"},
                 {"method": "POST", "path": "/invoke", "handler": "invoke"},
             ],
-            "_cached_at": chrono::Utc::now().to_rfc3339(),
+            "_cached_at": jiff::Timestamp::now().to_string(),
         });
 
         fs::write(&cached_file, serde_json::to_string_pretty(&routes).unwrap())

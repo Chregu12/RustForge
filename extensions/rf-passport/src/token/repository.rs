@@ -3,9 +3,9 @@
 use super::access_token::{self, Entity as OAuthAccessToken};
 use super::refresh_token::{self, Entity as OAuthRefreshToken};
 use crate::errors::{PassportError, PassportResult};
-use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde_json::json;
+use time::OffsetDateTime;
 
 /// Repository for OAuth Token operations
 pub struct TokenRepository<'a> {
@@ -23,7 +23,7 @@ impl<'a> TokenRepository<'a> {
         user_id: Option<i64>,
         client_id: i64,
         scopes: Vec<String>,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         name: Option<String>,
     ) -> PassportResult<access_token::Model> {
         let token_id = access_token::Model::generate_token_id();
@@ -47,7 +47,7 @@ impl<'a> TokenRepository<'a> {
     pub async fn create_refresh_token(
         &self,
         access_token_id: String,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
     ) -> PassportResult<refresh_token::Model> {
         let token_id = refresh_token::Model::generate_token_id();
 
@@ -68,9 +68,7 @@ impl<'a> TokenRepository<'a> {
         &self,
         token_id: &str,
     ) -> PassportResult<Option<access_token::Model>> {
-        let token = OAuthAccessToken::find_by_id(token_id)
-            .one(self.db)
-            .await?;
+        let token = OAuthAccessToken::find_by_id(token_id).one(self.db).await?;
         Ok(token)
     }
 
@@ -100,9 +98,7 @@ impl<'a> TokenRepository<'a> {
         &self,
         token_id: &str,
     ) -> PassportResult<Option<refresh_token::Model>> {
-        let token = OAuthRefreshToken::find_by_id(token_id)
-            .one(self.db)
-            .await?;
+        let token = OAuthRefreshToken::find_by_id(token_id).one(self.db).await?;
         Ok(token)
     }
 
@@ -162,7 +158,7 @@ impl<'a> TokenRepository<'a> {
 
         let mut active: access_token::ActiveModel = token.into();
         active.revoked = Set(true);
-        active.updated_at = Set(Utc::now());
+        active.updated_at = Set(OffsetDateTime::now_utc());
         active.update(self.db).await?;
 
         Ok(())
@@ -177,7 +173,7 @@ impl<'a> TokenRepository<'a> {
 
         let mut active: refresh_token::ActiveModel = token.into();
         active.revoked = Set(true);
-        active.updated_at = Set(Utc::now());
+        active.updated_at = Set(OffsetDateTime::now_utc());
         active.update(self.db).await?;
 
         Ok(())
@@ -191,7 +187,7 @@ impl<'a> TokenRepository<'a> {
         for token in tokens {
             let mut active: access_token::ActiveModel = token.into();
             active.revoked = Set(true);
-            active.updated_at = Set(Utc::now());
+            active.updated_at = Set(OffsetDateTime::now_utc());
             active.update(self.db).await?;
             count += 1;
         }
@@ -207,7 +203,7 @@ impl<'a> TokenRepository<'a> {
         for token in tokens {
             let mut active: access_token::ActiveModel = token.into();
             active.revoked = Set(true);
-            active.updated_at = Set(Utc::now());
+            active.updated_at = Set(OffsetDateTime::now_utc());
             active.update(self.db).await?;
             count += 1;
         }
@@ -234,7 +230,7 @@ impl<'a> TokenRepository<'a> {
     /// Clean up expired access tokens
     pub async fn cleanup_expired_access_tokens(&self) -> PassportResult<u64> {
         let result = OAuthAccessToken::delete_many()
-            .filter(access_token::Column::ExpiresAt.lt(Utc::now()))
+            .filter(access_token::Column::ExpiresAt.lt(OffsetDateTime::now_utc()))
             .exec(self.db)
             .await?;
 
@@ -244,7 +240,7 @@ impl<'a> TokenRepository<'a> {
     /// Clean up expired refresh tokens
     pub async fn cleanup_expired_refresh_tokens(&self) -> PassportResult<u64> {
         let result = OAuthRefreshToken::delete_many()
-            .filter(refresh_token::Column::ExpiresAt.lt(Utc::now()))
+            .filter(refresh_token::Column::ExpiresAt.lt(OffsetDateTime::now_utc()))
             .exec(self.db)
             .await?;
 

@@ -1,9 +1,9 @@
 //! OAuth Refresh Token model
 
-use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 use sea_orm::ActiveValue::Set;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// OAuth Refresh Token Entity
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
@@ -19,13 +19,16 @@ pub struct Model {
     pub revoked: bool,
 
     /// Expiration timestamp
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
 
     /// Created at timestamp
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 
     /// Updated at timestamp
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -34,8 +37,8 @@ pub enum Relation {}
 impl ActiveModelBehavior for ActiveModel {
     fn new() -> Self {
         Self {
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
+            created_at: Set(OffsetDateTime::now_utc()),
+            updated_at: Set(OffsetDateTime::now_utc()),
             ..ActiveModelTrait::default()
         }
     }
@@ -57,7 +60,7 @@ impl Model {
 
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
-        self.expires_at < Utc::now()
+        self.expires_at < OffsetDateTime::now_utc()
     }
 
     /// Check if token is valid (not expired and not revoked)
@@ -82,16 +85,16 @@ mod tests {
             id: "test".to_string(),
             access_token_id: "access_test".to_string(),
             revoked: false,
-            expires_at: Utc::now() + chrono::Duration::days(30),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            expires_at: OffsetDateTime::now_utc() + time::Duration::days(30),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         assert!(valid_token.is_valid());
         assert!(!valid_token.is_expired());
 
         let expired_token = Model {
-            expires_at: Utc::now() - chrono::Duration::days(1),
+            expires_at: OffsetDateTime::now_utc() - time::Duration::days(1),
             ..valid_token.clone()
         };
 

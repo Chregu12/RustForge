@@ -1061,6 +1061,18 @@ impl ValidationRuleTrait for AlphaNumeric {
 #[derive(Debug, Clone)]
 pub struct Date;
 
+fn form_date(input: &str) -> Option<jiff::civil::Date> {
+    if input.len() != 10
+        || !input.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
+    {
+        return None;
+    }
+    input.parse().ok()
+}
+
 impl ValidationRuleTrait for Date {
     fn validate(
         &self,
@@ -1068,51 +1080,13 @@ impl ValidationRuleTrait for Date {
         value: Option<&str>,
         _data: &ValidationData,
     ) -> Result<(), ValidationError> {
-        if let Some(v) = value {
-            if !v.is_empty() {
-                let date_regex = Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
-                if !date_regex.is_match(v) {
-                    return Err(ValidationError::new(
-                        field,
-                        format!("The {} field must be a valid date (YYYY-MM-DD).", field),
-                        "date",
-                    ));
-                }
-                // Validate month and day ranges including month-specific limits
-                let parts: Vec<&str> = v.split('-').collect();
-                if parts.len() == 3 {
-                    if let (Ok(year), Ok(month), Ok(day)) = (
-                        parts[0].parse::<u32>(),
-                        parts[1].parse::<u32>(),
-                        parts[2].parse::<u32>(),
-                    ) {
-                        if month == 0 || month > 12 || day == 0 {
-                            return Err(ValidationError::new(
-                                field,
-                                format!("The {} field must be a valid date.", field),
-                                "date",
-                            ));
-                        }
-                        let max_day = match month {
-                            2 => {
-                                if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
-                                    29
-                                } else {
-                                    28
-                                }
-                            }
-                            4 | 6 | 9 | 11 => 30,
-                            _ => 31,
-                        };
-                        if day > max_day {
-                            return Err(ValidationError::new(
-                                field,
-                                format!("The {} field must be a valid date.", field),
-                                "date",
-                            ));
-                        }
-                    }
-                }
+        if let Some(v) = value.filter(|s| !s.is_empty()) {
+            if form_date(v).is_none() {
+                return Err(ValidationError::new(
+                    field,
+                    format!("The {} field must be a valid date (YYYY-MM-DD).", field),
+                    "date",
+                ));
             }
         }
         Ok(())
@@ -1142,15 +1116,16 @@ impl ValidationRuleTrait for Before {
         value: Option<&str>,
         _data: &ValidationData,
     ) -> Result<(), ValidationError> {
-        if let Some(v) = value {
-            if !v.is_empty() {
-                if v >= &self.date {
-                    return Err(ValidationError::new(
-                        field,
-                        format!("The {} field must be before {}.", field, self.date),
-                        "before",
-                    ));
-                }
+        if let Some(v) = value.filter(|s| !s.is_empty()) {
+            if !form_date(v)
+                .zip(form_date(&self.date))
+                .is_some_and(|(date, bound)| date < bound)
+            {
+                return Err(ValidationError::new(
+                    field,
+                    format!("The {} field must be before {}.", field, self.date),
+                    "before",
+                ));
             }
         }
         Ok(())
@@ -1180,15 +1155,16 @@ impl ValidationRuleTrait for After {
         value: Option<&str>,
         _data: &ValidationData,
     ) -> Result<(), ValidationError> {
-        if let Some(v) = value {
-            if !v.is_empty() {
-                if v <= &self.date {
-                    return Err(ValidationError::new(
-                        field,
-                        format!("The {} field must be after {}.", field, self.date),
-                        "after",
-                    ));
-                }
+        if let Some(v) = value.filter(|s| !s.is_empty()) {
+            if !form_date(v)
+                .zip(form_date(&self.date))
+                .is_some_and(|(date, bound)| date > bound)
+            {
+                return Err(ValidationError::new(
+                    field,
+                    format!("The {} field must be after {}.", field, self.date),
+                    "after",
+                ));
             }
         }
         Ok(())
@@ -1531,5 +1507,33 @@ impl ValidationRule {
                 Err(ValidationError::new(field, message, "custom"))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod calendar_tests {
+    use super::*;
+
+    #[test]
+    fn form_dates_require_valid_calendar_values_on_both_sides() {
+        let data = ValidationData::new();
+        let check = |rule: &dyn ValidationRuleTrait, value: &str| {
+            rule.validate("start", Some(value), &data).is_ok()
+        };
+        assert!(check(&Date, "2024-02-29"));
+        assert!(check(&Before::new("2024-03-01"), "2024-02-29"));
+        assert!(check(&After::new("2024-02-28"), "2024-02-29"));
+        assert!(!check(&After::new("2024-02-29"), "2024-02-29"));
+        for bad in [
+            "2023-02-29",
+            "2024-4-1",
+            "2024-02-29T12:00:00Z",
+            "0000-11-31",
+        ] {
+            assert!(!check(&Date, bad));
+            assert!(!check(&Before::new("2030-01-01"), bad));
+            assert!(!check(&After::new(bad), "2030-01-01"));
+        }
+        assert!(check(&Before::new("2024-03-01"), ""));
     }
 }

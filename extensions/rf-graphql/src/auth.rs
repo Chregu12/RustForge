@@ -71,11 +71,9 @@ impl Default for AuthGuard {
 }
 
 impl Guard for AuthGuard {
-    fn check(&self, ctx: &Context<'_>) -> impl std::future::Future<Output = Result<()>> + Send {
-        async move {
-            get_auth_user(ctx)?;
-            Ok(())
-        }
+    async fn check(&self, ctx: &Context<'_>) -> Result<()> {
+        get_auth_user(ctx)?;
+        Ok(())
     }
 }
 
@@ -166,17 +164,15 @@ impl<F> Guard for OwnershipGuard<F>
 where
     F: Fn(&Context<'_>, i64) -> bool + Send + Sync + 'static,
 {
-    fn check(&self, ctx: &Context<'_>) -> impl std::future::Future<Output = Result<()>> + Send {
-        async move {
-            let user = get_auth_user(ctx)?;
+    async fn check(&self, ctx: &Context<'_>) -> Result<()> {
+        let user = get_auth_user(ctx)?;
 
-            if (self.check_ownership)(ctx, user.id) {
-                Ok(())
-            } else {
-                Err(async_graphql::Error::new(
-                    "Forbidden: You don't own this resource",
-                ))
-            }
+        if (self.check_ownership)(ctx, user.id) {
+            Ok(())
+        } else {
+            Err(async_graphql::Error::new(
+                "Forbidden: You don't own this resource",
+            ))
         }
     }
 }

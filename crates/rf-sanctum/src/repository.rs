@@ -1,7 +1,8 @@
 //! Repository for managing Personal Access Tokens
 
 use crate::{models, NewToken, PersonalAccessToken, SanctumError};
-use chrono::{DateTime, Duration, Utc};
+use time::{OffsetDateTime, Duration};
+use sea_orm::sea_query::ExprTrait;
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,7 +18,8 @@ pub struct TokenStats {
     pub total: usize,
     pub active: usize,
     pub expired: usize,
-    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
 }
 
 impl<'a> TokenRepository<'a> {
@@ -32,7 +34,7 @@ impl<'a> TokenRepository<'a> {
         tokenable_id: i64,
         name: &str,
         abilities: Vec<String>,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<OffsetDateTime>,
     ) -> Result<NewToken, SanctumError> {
         self.create_with_device(tokenable_type, tokenable_id, name, abilities, expires_at, None, None)
             .await
@@ -45,7 +47,7 @@ impl<'a> TokenRepository<'a> {
         tokenable_id: i64,
         name: &str,
         abilities: Vec<String>,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<OffsetDateTime>,
         user_agent: Option<String>,
         ip_address: Option<String>,
     ) -> Result<NewToken, SanctumError> {
@@ -128,7 +130,7 @@ impl<'a> TokenRepository<'a> {
             .ok_or(SanctumError::InvalidToken)?;
 
         let mut active: models::ActiveModel = token.into();
-        active.last_used_at = Set(Some(Utc::now()));
+        active.last_used_at = Set(Some(OffsetDateTime::now_utc()));
         active.update(self.db).await?;
 
         Ok(())
@@ -142,7 +144,7 @@ impl<'a> TokenRepository<'a> {
             .ok_or(SanctumError::InvalidToken)?;
 
         let mut active: models::ActiveModel = token.into();
-        active.last_used_at = Set(Some(Utc::now()));
+        active.last_used_at = Set(Some(OffsetDateTime::now_utc()));
         active.last_used_ip = Set(ip);
         active.update(self.db).await?;
 
@@ -152,7 +154,7 @@ impl<'a> TokenRepository<'a> {
     /// Clean up expired tokens
     pub async fn cleanup_expired(&self) -> Result<u64, SanctumError> {
         let result = models::Entity::delete_many()
-            .filter(models::Column::ExpiresAt.lt(Utc::now()))
+            .filter(models::Column::ExpiresAt.lt(OffsetDateTime::now_utc()))
             .exec(self.db)
             .await?;
 
@@ -166,7 +168,7 @@ impl<'a> TokenRepository<'a> {
 
     /// Prune tokens older than specified days
     pub async fn prune_tokens_older_than(&self, days: u32) -> Result<u64, SanctumError> {
-        let cutoff = Utc::now() - Duration::days(days as i64);
+        let cutoff = OffsetDateTime::now_utc() - Duration::days(days as i64);
 
         let result = models::Entity::delete_many()
             .filter(models::Column::CreatedAt.lt(cutoff))
@@ -178,7 +180,7 @@ impl<'a> TokenRepository<'a> {
 
     /// Prune tokens not used in the last N days
     pub async fn prune_unused_tokens(&self, days: u32) -> Result<u64, SanctumError> {
-        let cutoff = Utc::now() - Duration::days(days as i64);
+        let cutoff = OffsetDateTime::now_utc() - Duration::days(days as i64);
 
         let result = models::Entity::delete_many()
             .filter(

@@ -396,8 +396,10 @@ mod tests {
             })
         });
 
-        let _service1: Arc<Counter> = registry.resolve().unwrap();
-        let _service2: Arc<Counter> = registry.resolve().unwrap();
+        let first: Arc<Counter> = registry.resolve().unwrap();
+        let second: Arc<Counter> = registry.resolve().unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first.count, &counter));
 
         // Factory should only be called once for singleton
         let count = counter.lock().unwrap();

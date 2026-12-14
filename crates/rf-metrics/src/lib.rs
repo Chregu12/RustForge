@@ -14,7 +14,7 @@ pub mod health;
 
 use axum::{
     extract::MatchedPath,
-    http::{Request, StatusCode},
+    http::{header, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Router,
@@ -121,65 +121,62 @@ lazy_static::lazy_static! {
     ).unwrap();
 }
 
-/// Metrics middleware for Axum
+// Keep the gauge balanced if the client disconnects while a handler is pending.
+struct InFlight;
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.dec();
+    }
+}
+
+/// Install on the router after adding routes to capture Axum route templates.
+/// Unmatched URLs and custom methods share bounded labels.
 pub async fn metrics_middleware(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
     let start = Instant::now();
     let method = req.method().clone();
-    let path = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+    let method = match method.as_str() {
+        known @ ("GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH" | "CONNECT"
+        | "TRACE") => known,
+        _ => "OTHER",
+    };
+    let matched = req.extensions().get::<MatchedPath>().cloned();
+    let path = matched.as_ref().map_or("unmatched", MatchedPath::as_str);
 
     ACTIVE_CONNECTIONS.inc();
+    let _in_flight = InFlight;
 
     let response = next.run(req).await;
 
     let duration = start.elapsed().as_secs_f64();
-    let status = response.status().as_u16().to_string();
+    let status = response.status();
 
     HTTP_REQUEST_DURATION
-        .with_label_values(&[method.as_str(), &path, &status])
+        .with_label_values(&[method, path, status.as_str()])
         .observe(duration);
 
     HTTP_REQUEST_COUNT
-        .with_label_values(&[method.as_str(), &path, &status])
+        .with_label_values(&[method, path, status.as_str()])
         .inc();
-
-    ACTIVE_CONNECTIONS.dec();
 
     Ok(response)
 }
 
 /// Metrics endpoint handler
 pub async fn metrics_handler() -> impl IntoResponse {
-    let encoder = TextEncoder::new();
-    let metric_families = prometheus::gather();
     let mut buffer = Vec::new();
-
-    if let Err(e) = encoder.encode(&metric_families, &mut buffer) {
-        eprintln!("Failed to encode metrics: {}", e);
+    if let Err(error) = TextEncoder::new().encode(&prometheus::gather(), &mut buffer) {
+        eprintln!("Failed to encode metrics: {error}");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            "Failed to encode metrics".to_string(),
-        );
+            "Failed to encode metrics",
+        )
+            .into_response();
     }
 
-    let output = match String::from_utf8(buffer) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Failed to convert metrics to string: {}", e);
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to encode metrics to UTF-8".to_string(),
-            );
-        }
-    };
-
-    (StatusCode::OK, output)
+    ([(header::CONTENT_TYPE, prometheus::TEXT_FORMAT)], buffer).into_response()
 }
 
 /// Create a router with metrics endpoint

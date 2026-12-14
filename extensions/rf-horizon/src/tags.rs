@@ -97,7 +97,7 @@ pub struct TaggedJob {
     pub queue: String,
     pub tags: JobTags,
     pub payload: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 impl TaggedJob {
@@ -114,7 +114,7 @@ impl TaggedJob {
             queue: queue.into(),
             tags,
             payload: serde_json::Value::Null,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 
@@ -249,12 +249,7 @@ impl TagRegistry {
 
     /// Get all tags
     pub async fn all_tags(&self) -> Vec<String> {
-        self.tag_to_jobs
-            .read()
-            .await
-            .keys()
-            .cloned()
-            .collect()
+        self.tag_to_jobs.read().await.keys().cloned().collect()
     }
 
     /// Get job count for a tag

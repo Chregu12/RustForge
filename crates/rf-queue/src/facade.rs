@@ -1,6 +1,6 @@
 //! Process-global queue facade for ergonomic background dispatch.
 //!
-//! This is the sync-friendly, handle-free counterpart to
+//! This is the handle-free counterpart to
 //! [`Job::dispatch`](crate::Job::dispatch). It mirrors the other RustForge
 //! facades (`Mail`, `Cache`, `Storage`): a single process-global default
 //! [`Queue`] is configured once (usually at boot) and jobs are then dispatched
@@ -30,15 +30,12 @@
 //! Jobs::dispatch(SendInvoice { order_id: 43 }).unwrap();
 //! ```
 //!
-//! ## Why a bridge and not `block_on`
+//! In async code, call [`Jobs::dispatch_async`] or [`Jobs::dispatch_later_async`].
 //!
-//! [`Queue::push`](crate::Queue) is `async`, but the facade is **synchronous**
-//! so it is callable from ordinary code. Naively wrapping it in
-//! `Runtime::block_on` panics ("Cannot start a runtime from within a runtime")
-//! when a caller is already inside a Tokio runtime (an Axum handler, a spawned
-//! task, `#[tokio::main]`). The facade therefore drives the push on the
-//! deadlock-safe [`AsyncBridge`], which runs the future on its own dedicated
-//! runtime thread — safe to call **with or without** an ambient Tokio runtime.
+//! Synchronous dispatch runs the enqueue on a dedicated runtime thread via
+//! [`AsyncBridge`]. The caller waits for that enqueue to finish. An awaited
+//! dispatch keeps the caller's runtime free to run tasks such as database pool
+//! maintenance.
 
 use crate::error::QueueError;
 use crate::job::{Job, JobMetadata};
@@ -56,15 +53,12 @@ use std::time::Duration;
 static DEFAULT_QUEUE: Lazy<RwLock<Arc<dyn Queue>>> =
     Lazy::new(|| RwLock::new(Arc::new(MemoryQueue::new()) as Arc<dyn Queue>));
 
-/// One shared, deadlock-safe bridge for the whole process so the synchronous
-/// facade can drive async `Queue::push` from inside or outside a Tokio runtime.
+/// Shared runtime for synchronous queue calls.
 static BRIDGE: Lazy<AsyncBridge> = Lazy::new(AsyncBridge::new);
 
 /// Borrow the single process-global [`AsyncBridge`]. Shared with the
 /// [`QueueFacade`](crate::QueueFacade) free-fn API so every synchronous queue
-/// entry point drives its async operation on the *same* deadlock-safe worker
-/// thread instead of spinning up a fresh runtime (or panicking on a raw
-/// `block_on` from inside an ambient Tokio runtime).
+/// entry point drives its async operation on the same worker thread.
 pub(crate) fn shared_bridge() -> &'static AsyncBridge {
     &BRIDGE
 }
@@ -91,7 +85,7 @@ pub fn default_queue() -> Arc<dyn Queue> {
 }
 
 /// Push already-built [`JobMetadata`] onto the global default queue, driving the
-/// async push on the deadlock-safe bridge. Shared by the facade helpers and
+/// async push on the bridge. Shared by the synchronous facade helpers and
 /// [`Job::dispatch_now`].
 pub(crate) fn push_to_default(metadata: JobMetadata) -> Result<String, QueueError> {
     let queue = default_queue();
@@ -119,16 +113,31 @@ impl Jobs {
 
     /// Dispatch a job onto the global default queue with no queue handle.
     ///
-    /// Synchronous and safe to call from inside or outside a Tokio runtime.
+    /// This blocks the calling thread. Use [`Self::dispatch_async`] in async
+    /// code when the backend can depend on work on the caller's runtime.
     pub fn dispatch<J: Job>(job: J) -> Result<String, QueueError> {
         let metadata = JobMetadata::new(&job)?;
         push_to_default(metadata)
     }
 
     /// Dispatch a delayed job onto the global default queue with no queue handle.
+    ///
+    /// Use [`Self::dispatch_later_async`] to keep the async runtime free.
     pub fn dispatch_later<J: Job>(job: J, delay: Duration) -> Result<String, QueueError> {
         let metadata = JobMetadata::new_delayed(&job, delay)?;
         push_to_default(metadata)
+    }
+
+    /// Enqueue a job without blocking the caller's async runtime.
+    pub async fn dispatch_async<J: Job>(job: J) -> Result<String, QueueError> {
+        let metadata = JobMetadata::new(&job)?;
+        default_queue().push(metadata).await
+    }
+
+    /// Schedule a job without blocking the caller's async runtime.
+    pub async fn dispatch_later_async<J: Job>(job: J, delay: Duration) -> Result<String, QueueError> {
+        let metadata = JobMetadata::new_delayed(&job, delay)?;
+        default_queue().push(metadata).await
     }
 }
 

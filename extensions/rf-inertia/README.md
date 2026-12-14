@@ -212,10 +212,8 @@ This implementation aims for 100% feature parity with Laravel's Inertia adapter:
 
 ## Examples
 
-See the [examples](../../examples/inertia-demo) directory for complete working examples with:
-- Vue 3 + Vite
-- React + Vite
-- Svelte + Vite
+Use the [renderer](src/render.rs) and [response type](src/response.rs) to
+connect a client application. This extension ships server-side code only.
 
 ## License
 

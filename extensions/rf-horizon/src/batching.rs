@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -34,8 +34,8 @@ pub struct BatchProgress {
     pub pending_jobs: usize,
     pub failed_jobs: usize,
     pub status: BatchStatus,
-    pub created_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
 }
 
 impl BatchProgress {
@@ -65,7 +65,7 @@ pub struct Batch {
     id: String,
     name: String,
     jobs: Vec<Arc<dyn Job>>,
-    progress: Arc<RwLock<BatchProgress>>,
+    progress: BatchProgress,
     then_callback: Option<ThenCallback>,
     catch_callback: Option<CatchCallback>,
 }
@@ -83,7 +83,7 @@ impl Batch {
             pending_jobs: 0,
             failed_jobs: 0,
             status: BatchStatus::Pending,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             finished_at: None,
         };
 
@@ -91,7 +91,7 @@ impl Batch {
             id: batch_id,
             name,
             jobs: Vec::new(),
-            progress: Arc::new(RwLock::new(progress)),
+            progress,
             then_callback: None,
             catch_callback: None,
         }
@@ -99,31 +99,13 @@ impl Batch {
 
     /// Add jobs to the batch
     pub fn jobs(mut self, jobs: Vec<Arc<dyn Job>>) -> Self {
-        let job_count = jobs.len();
         self.jobs = jobs;
-
-        // Update progress
-        let progress = Arc::clone(&self.progress);
-        tokio::spawn(async move {
-            let mut p = progress.write().await;
-            p.total_jobs = job_count;
-            p.pending_jobs = job_count;
-        });
-
         self
     }
 
     /// Add a single job
     pub fn add_job(mut self, job: Arc<dyn Job>) -> Self {
         self.jobs.push(job);
-
-        let progress = Arc::clone(&self.progress);
-        tokio::spawn(async move {
-            let mut p = progress.write().await;
-            p.total_jobs += 1;
-            p.pending_jobs += 1;
-        });
-
         self
     }
 
@@ -147,13 +129,13 @@ impl Batch {
 
     /// Dispatch the batch for execution
     pub async fn dispatch(self) -> Result<BatchHandle> {
-        let progress = Arc::clone(&self.progress);
-
-        // Update status to processing
-        {
-            let mut p = progress.write().await;
-            p.status = BatchStatus::Processing;
-        }
+        // All builder calls are synchronous. Publish the final counters once,
+        // before either the worker or the returned handle can observe them.
+        let mut initial = self.progress;
+        initial.total_jobs = self.jobs.len();
+        initial.pending_jobs = initial.total_jobs;
+        initial.status = BatchStatus::Processing;
+        let progress = Arc::new(RwLock::new(initial));
 
         // Execute jobs
         let jobs = self.jobs;
@@ -189,7 +171,7 @@ impl Batch {
 
             // Finalize batch
             let mut p = progress_clone.write().await;
-            p.finished_at = Some(Utc::now());
+            p.finished_at = Some(Timestamp::now());
 
             if has_failures {
                 p.status = BatchStatus::Failed;
@@ -340,36 +322,63 @@ mod tests {
         assert_eq!(result.failed_jobs, 1);
     }
 
+    #[test]
+    fn batch_builder_does_not_need_a_tokio_runtime() {
+        let job = Arc::new(TestJob {
+            name: "local".into(),
+            should_fail: false,
+        });
+        let batch = Batch::new("builder").jobs(vec![job.clone()]).add_job(job);
+        assert_eq!(batch.jobs.len(), 2);
+    }
+
     #[tokio::test]
     async fn test_batch_progress_tracking() {
-        let jobs: Vec<Arc<dyn Job>> = vec![
-            Arc::new(TestJob {
-                name: "job1".to_string(),
-                should_fail: false,
-            }),
-            Arc::new(TestJob {
-                name: "job2".to_string(),
-                should_fail: false,
-            }),
-            Arc::new(TestJob {
-                name: "job3".to_string(),
-                should_fail: false,
-            }),
-        ];
+        use tokio::sync::Notify;
 
+        #[derive(Default)]
+        struct Checkpoint {
+            started: Notify,
+            release: Notify,
+        }
+
+        #[async_trait]
+        impl Job for Checkpoint {
+            async fn handle(&self) -> Result<()> {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(())
+            }
+
+            fn name(&self) -> String {
+                "checkpoint".to_owned()
+            }
+        }
+
+        let checkpoint = Arc::new(Checkpoint::default());
         let handle = Batch::new("progress-batch")
-            .jobs(jobs)
+            .jobs(vec![Arc::new(TestJob {
+                name: "first".into(),
+                should_fail: false,
+            })])
+            .add_job(checkpoint.clone())
             .dispatch()
             .await
             .unwrap();
 
-        // Wait a bit and check progress
-        tokio::time::sleep(tokio::time::Duration::from_millis(15)).await;
-        let progress = handle.progress().await;
-        assert!(progress > 0.0 && progress <= 1.0);
-
+        let initial = handle.status().await;
+        assert_eq!((initial.total_jobs, initial.pending_jobs), (2, 2));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            checkpoint.started.notified(),
+        )
+        .await
+        .expect("second job never started");
+        assert_eq!(handle.progress().await, 0.5);
+        checkpoint.release.notify_one();
         let result = handle.wait().await;
         assert_eq!(result.progress(), 1.0);
+        assert_eq!(result.pending_jobs, 0);
     }
 
     #[tokio::test]

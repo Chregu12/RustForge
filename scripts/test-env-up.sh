@@ -16,68 +16,35 @@ if ! docker info > /dev/null 2>&1; then
     exit 1
 fi
 
-# Check if docker-compose is installed
-if ! command -v docker-compose &> /dev/null; then
-    echo "❌ Error: docker-compose is not installed"
-    echo "Please install docker-compose and try again"
-    exit 1
-fi
-
-# Navigate to project root
+# Use the same disposable S3 fixture as the live CI job.
 cd "$PROJECT_ROOT"
+docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
+    up -d --wait --wait-timeout 90 redis postgres mailhog s3
 
-# Start services
-echo "📦 Starting Docker services..."
-docker-compose -f docker-compose.test.yml up -d
+# A running S3 endpoint can return 403 for anonymous requests.
+for attempt in {1..60}; do
+    if curl -s --max-time 3 -o /dev/null http://127.0.0.1:9000/; then
+        echo "  S3 endpoint is responding"
+        break
+    fi
+    if [[ $attempt == 60 ]]; then
+        echo "S3 endpoint did not start" >&2
+        exit 1
+    fi
+    sleep 1
+done
 
-# Wait for services to be healthy
-echo ""
-echo "⏳ Waiting for services to be healthy..."
-sleep 5
-
-# Check Redis
-echo -n "  Redis... "
-if docker exec rustforge_redis_test redis-cli ping > /dev/null 2>&1; then
-    echo "✅"
-else
-    echo "❌ (not ready)"
-fi
-
-# Check PostgreSQL
-echo -n "  PostgreSQL... "
-if docker exec rustforge_postgres_test pg_isready -U rustforge > /dev/null 2>&1; then
-    echo "✅"
-else
-    echo "❌ (not ready)"
-fi
-
-# Check MailHog
-echo -n "  MailHog... "
-if curl -s http://localhost:8025 > /dev/null 2>&1; then
-    echo "✅"
-else
-    echo "❌ (not ready)"
-fi
-
-# Check MinIO
-echo -n "  MinIO... "
-if curl -s http://localhost:9000/minio/health/live > /dev/null 2>&1; then
-    echo "✅"
-else
-    echo "❌ (not ready)"
-fi
-
-echo ""
-echo "✨ Test environment is ready!"
 echo ""
 echo "📊 Service URLs:"
 echo "  - Redis: redis://localhost:6379"
 echo "  - PostgreSQL: postgresql://rustforge:testpass@localhost:5432/rustforge_test"
 echo "  - MailHog UI: http://localhost:8025"
-echo "  - MailHog SMTP: localhost:1025"
-echo "  - MinIO S3: http://localhost:9000"
-echo "  - MinIO Console: http://localhost:9001 (minioadmin/minioadmin123)"
+echo "  - MailHog SMTP: 127.0.0.1:${RF_TEST_SMTP_PORT:-1025}"
+if [[ ${RF_TEST_SMTP_PORT:-1025} != 1025 ]]; then
+    echo "  export RF_SMTP_TEST_ADDR=127.0.0.1:$RF_TEST_SMTP_PORT"
+fi
+echo "  - S3: http://127.0.0.1:9000 (disposable test-bucket)"
 echo ""
-echo "🧪 Run tests with: cargo test --all"
+echo "🧪 Run tests with: cargo test --locked --workspace --lib --tests"
 echo "🛑 Stop services with: ./scripts/test-env-down.sh"
 echo ""

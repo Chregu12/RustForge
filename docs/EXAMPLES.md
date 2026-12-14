@@ -16,7 +16,8 @@ framework layers end-to-end and is part of `cargo test --workspace`.
 
 | Example | Demonstrates | Run | Tested |
 |---------|--------------|-----|--------|
-| `blog-slice` | Flagship vertical slice: `get`/`post` routing, `capture_request` middleware, `validate!` DSL, `Model!`/`create!` ORM macros, `DB`, SQLite-backed persistence. The minimal blueprint for a real RustForge API handler. | `cargo run -p blog-slice` (port 3000) | Yes |
+| [`blog-slice`](../examples/blog-slice/src/main.rs) | Only `rf` as an application dependency. Named `Route::get` handlers, `#[controller]`, validated fields and in-memory SQLite. The code in the main README is checked against this example. | `cargo run --locked -p blog-slice` (port 3000) | Yes |
+| [`reference-app`](../examples/reference-app/README.md) | JWT authentication, post ownership, uploads, health checks and background jobs. The [HTTP smoke test](../scripts/reference-app-smoke.sh) runs with SQLite or a disposable PostgreSQL database. | `cargo run --locked -p reference-app` (port 3000) | Yes |
 | `rest-crud-resource` | Full 5-verb CRUD (GET/POST/PUT/DELETE): `Article belongsTo Author`, eager-loaded relation via `with(&["author"]).get()`, `find!`/`update!`/`delete!` ORM macros, 201/204/404/422 status codes. | `cargo run -p rest-crud-resource` (port 3001) | Yes |
 | `taskflow` | Project/task manager: bidirectional relations (`Project hasMany tasks`, `Task belongsTo project`), FK override (`foreign_key = "user_id"`), `ValidatedJson<CreateX>` and `capture_request` handlers coexisting in one `build_router`. Regression guard for six fixed framework edges. | `cargo run -p taskflow` (port 3005) | Yes |
 | `phase12-blog` | A blog originally written against raw axum, migrated to use only RustForge's high-level primitives (`get`/`post`, implicit-request globals, `validate!`, `Model!`/`create!`/`find!`, `json`/`view`). Shows how to migrate off raw axum. | `cargo run -p phase12-blog` (port 3004) | Yes |

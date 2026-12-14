@@ -25,17 +25,13 @@
 //! // Declares the struct + `posts` table + `CreatePost` / `UpdatePost` DTOs.
 //! Model!(Post: title, body);
 //!
-//! async fn store() -> impl axum::response::IntoResponse {
-//!     // Typed validation — required, type-checked, constraint-enforced.
-//!     if validate! { title: string.max(200), body: string }.is_err() {
-//!         return json(serde_json::json!({"error": "validation failed"}));
-//!     }
-//!     let title: String = input("title").unwrap_or_default();
-//!     let body: String  = input("body").unwrap_or_default();
-//!     // `create!` does a real INSERT; returns the new row as serde_json::Value.
-//!     match create!(Post, title = title, body = body) {
-//!         Ok(row) => json(row),
-//!         Err(e)  => json(serde_json::json!({"error": e})),
+//! struct Posts;
+//!
+//! #[controller]
+//! impl Posts {
+//!     pub fn store() -> AppResult<impl IntoResponse> {
+//!         let data = validate! { title: string.max(100), body: string }?;
+//!         Ok(json(Post::create(data)?).status(StatusCode::CREATED))
 //!     }
 //! }
 //! ```
@@ -75,6 +71,7 @@ mod form_request_macro;
 mod function_macro;
 mod helpers;
 mod job_derive;
+mod json_arguments;
 mod laravel_macros;
 mod laravel_syntax;
 mod mailable_macro;
@@ -82,12 +79,13 @@ mod query_macro;
 mod rules_macro;
 mod rustforge_block;
 mod simple_model;
+mod storage_calls;
 mod validate_macro;
 
 use await_transformer::AwaitTransformer;
 use proc_macro::TokenStream;
 use quote::quote;
-use syn::{parse_macro_input, visit_mut::VisitMut, ItemFn};
+use syn::parse_macro_input;
 
 /// Converts a function-like syntax into an async closure.
 ///
@@ -170,8 +168,9 @@ pub fn validate(input: TokenStream) -> TokenStream {
 
 /// Marks a struct implementation as a controller.
 ///
-/// Automatically converts all public methods to async functions
-/// and applies auto-await transformation.
+/// Converts public handler methods to async and resolves the same calls as
+/// [`auto_await`]. Private methods and public `const` or `extern` methods keep
+/// their original signatures and bodies.
 ///
 /// # Example
 ///
@@ -202,8 +201,9 @@ pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// implicit-request globals (`input()`/`file()`) — so they register directly with
 /// the framework router.
 ///
-/// This is additive: the existing `#[controller]` attribute macro (which decorates
-/// a hand-written `impl`) is unchanged.
+/// Like [`controller`], generated handlers support both implicit and explicit
+/// `.await`. Inside this macro, query expressions can use `Post::where(...)`
+/// and `.where(...)`.
 ///
 /// # Example
 ///
@@ -231,10 +231,11 @@ pub fn controller_block(input: TokenStream) -> TokenStream {
     controller_block_macro::controller_block_impl(input)
 }
 
-/// Automatically adds `.await` to async function calls.
+/// Resolves known framework calls with optional `.await`.
 ///
-/// This macro transforms your code to automatically add `.await` to known
-/// async functions like `User::find()`, `Cache::get()`, etc.
+/// Calls such as `User::find()` and `Cache::get()` automatically resolve to
+/// their output when they return a future and pass through synchronous values.
+/// Explicit `.await` remains valid and nested calls are resolved independently.
 ///
 /// # Example
 ///
@@ -251,24 +252,16 @@ pub fn controller_block(input: TokenStream) -> TokenStream {
 ///     Ok(Response::json(users))
 /// }
 ///
-/// // The macro transforms it to:
-/// async fn index() -> Result<Response, Error> {
-///     let users = User::filter("active", true).get().await;
-///     let cached = Cache::get("stats").await;
-///     let user = User::find(1).await;
-///
-///     Ok(Response::json(users))
-/// }
 /// ```
 ///
 /// ## Supported Methods
 ///
-/// The macro automatically adds `.await` to these methods:
+/// The macro recognizes calls by name. Common names include:
 ///
 /// **Model (rf-db-facade):**
 /// - `find`, `find_or_fail`, `all`, `first`, `first_or_fail`
 /// - `create`, `update`, `delete`, `destroy`, `save`
-/// - `get`, `exists`, `count`, `paginate`
+/// - `get`, `exists`, `count`, `paginate`, `pluck`, `value`, `sole`, `upsert`
 ///
 /// **Cache (rf-cache-facade):**
 /// - `get`, `put`, `forget`, `flush`, `has`
@@ -279,19 +272,27 @@ pub fn controller_block(input: TokenStream) -> TokenStream {
 ///
 /// **And more:** `send`, `push`, `dispatch`, `execute`, etc.
 ///
-/// ## `where` Keyword Support
+/// ## Scope
 ///
-/// This macro also transforms `where` to `r#where` automatically,
-/// so you can write Laravel-style queries without the `query!` macro.
+/// Use `r#where` for Laravel-style query clauses in regular Rust syntax.
+/// A function or inherent method with an await in its body becomes `async`
+/// when needed. Synchronous closures, local items, and const expressions keep
+/// their original behavior. `validate!`, `create!`, `find!`, `update!`, and
+/// `delete!` generate their own awaits and can also make an enclosing function
+/// async. Standard `assert!`, `assert_eq!`, `assert_ne!` and `format!` accept
+/// recognized calls in their operands and after literal format strings.
+/// `serde_json::json!` and `rf::prelude::serde_json::json!` resolve recognized
+/// calls in JSON values, including nested arrays and objects.
+/// For other macros, resolve the value first and pass it as a variable.
 ///
 /// ## Usage
 ///
-/// **On a module (recommended)** - applies to ALL async functions:
+/// **On an inline module** — applies to its functions and impl blocks:
 /// ```ignore
 /// #[auto_await]
 /// mod handlers {
 ///     async fn index() {
-///         let users = User::where("active", true).get();
+///         let users = User::r#where("active", true).get();
 ///     }
 ///
 ///     async fn show(id: i64) {
@@ -304,7 +305,7 @@ pub fn controller_block(input: TokenStream) -> TokenStream {
 /// ```ignore
 /// #[auto_await]
 /// async fn example() {
-///     let users = User::where("active", true).get();
+///     let users = User::r#where("active", true).get();
 /// }
 /// ```
 #[proc_macro_attribute]
@@ -325,39 +326,18 @@ pub fn await_calls(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// Shared implementation: resolve framework calls (plus `extra`) on a function,
 /// impl block, or module — transparently for sync and async calls.
 fn auto_await_core(extra: Vec<String>, item: TokenStream) -> TokenStream {
-    // First: Transform `where` to `r#where` at token level
-    let transformed_tokens = transform_where_tokens(item.clone());
-
-    // Try to parse as module first
-    if let Ok(mut module) = syn::parse::<syn::ItemMod>(transformed_tokens.clone()) {
-        if let Some((_brace, items)) = &mut module.content {
-            for item in items.iter_mut() {
-                if let syn::Item::Fn(func) = item {
-                    transform_function(func, &extra);
-                }
-            }
-        }
-        return TokenStream::from(quote! { #module });
+    let item = transform_where_tokens(item);
+    let mut item = parse_macro_input!(item as syn::Item);
+    if !matches!(
+        item,
+        syn::Item::Fn(_) | syn::Item::Impl(_) | syn::Item::Mod(_)
+    ) {
+        return syn::Error::new_spanned(item, "expected a function, impl block, or module")
+            .into_compile_error()
+            .into();
     }
-
-    // Try to parse as impl block
-    if let Ok(mut impl_block) = syn::parse::<syn::ItemImpl>(transformed_tokens.clone()) {
-        for item in &mut impl_block.items {
-            if let syn::ImplItem::Fn(method) = item {
-                transform_impl_method(method, &extra);
-            }
-        }
-        return TokenStream::from(quote! { #impl_block });
-    }
-
-    // Otherwise parse as function
-    let transformed_tokens = transform_where_tokens(item);
-    let mut function = parse_macro_input!(transformed_tokens as ItemFn);
-    transform_function(&mut function, &extra);
-
-    TokenStream::from(quote! {
-        #function
-    })
+    transform_item(&mut item, &extra);
+    quote!(#item).into()
 }
 
 /// Extract extra method names from an attribute: bare identifiers (e.g.
@@ -390,59 +370,88 @@ fn extra_method_names(attr: TokenStream) -> Vec<String> {
     out
 }
 
-/// Transform a function so framework calls resolve transparently (sync or async).
-fn transform_function(function: &mut ItemFn, extra: &[String]) {
-    let mut transformer = AwaitTransformer::with_extra(extra.to_vec());
-    for stmt in &mut function.block.stmts {
-        transformer.visit_stmt_mut(stmt);
-    }
-    if transformer.wrapped {
-        // The wrapped calls now contain `.await`, so the function must be async.
-        // Make a plain `fn` async automatically (it then returns `impl Future`),
-        // so a developer can write `#[auto_await] fn handler()` without `async`.
-        if function.sig.asyncness.is_none() {
-            function.sig.asyncness = Some(syn::token::Async::default());
+fn has_await_attribute(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().segments.last().is_some_and(|segment| {
+            matches!(
+                segment.ident.to_string().as_str(),
+                "auto_await" | "await_calls" | "controller"
+            )
+        })
+    })
+}
+
+fn transform_item(item: &mut syn::Item, extra: &[String]) {
+    match item {
+        syn::Item::Fn(function) if !has_await_attribute(&function.attrs) => {
+            transform_function_body(&mut function.sig, &mut function.block, extra);
         }
-        let mut stmts = AwaitTransformer::adapter_prelude();
-        stmts.append(&mut function.block.stmts);
-        function.block.stmts = stmts;
+        syn::Item::Impl(implementation) if !has_await_attribute(&implementation.attrs) => {
+            for item in &mut implementation.items {
+                if let syn::ImplItem::Fn(method) = item {
+                    if !has_await_attribute(&method.attrs)
+                        && (implementation.trait_.is_none() || method.sig.asyncness.is_some())
+                    {
+                        transform_function_body(&mut method.sig, &mut method.block, extra);
+                    }
+                }
+            }
+        }
+        syn::Item::Mod(module) if !has_await_attribute(&module.attrs) => {
+            if let Some((_, items)) = &mut module.content {
+                for item in items {
+                    transform_item(item, extra);
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-/// Transform an impl method so framework calls resolve transparently.
-fn transform_impl_method(method: &mut syn::ImplItemFn, extra: &[String]) {
+fn transform_function_body(sig: &mut syn::Signature, body: &mut syn::Block, extra: &[String]) {
+    if sig.constness.is_some() || sig.abi.is_some() {
+        return;
+    }
     let mut transformer = AwaitTransformer::with_extra(extra.to_vec());
-    for stmt in &mut method.block.stmts {
-        transformer.visit_stmt_mut(stmt);
-    }
-    if transformer.wrapped {
-        let mut stmts = AwaitTransformer::adapter_prelude();
-        stmts.append(&mut method.block.stmts);
-        method.block.stmts = stmts;
+    transformer.transform_block(body);
+    if transformer.needs_async && sig.asyncness.is_none() {
+        sig.asyncness = Some(syn::token::Async::default());
     }
 }
 
-/// Transform `where` identifiers to `r#where` in token stream
+/// Rewrite a path or method segment named `where` without changing where clauses.
 fn transform_where_tokens(input: TokenStream) -> TokenStream {
-    use proc_macro2::{TokenStream as TokenStream2, TokenTree, Ident};
+    use proc_macro2::{Group, Ident, TokenStream as TokenStream2, TokenTree};
 
     let input2: TokenStream2 = input.into();
 
     fn transform(stream: TokenStream2) -> TokenStream2 {
-        stream.into_iter().map(|token| {
-            match token {
-                TokenTree::Ident(ident) if ident == "where" => {
-                    // Check if it's likely a method call (preceded by . or ::)
-                    // We transform all `where` to `r#where` - Rust will error if misused
-                    TokenTree::Ident(Ident::new_raw("where", ident.span()))
+        let mut previous = None;
+        let mut before_previous = None;
+        stream
+            .into_iter()
+            .map(|token| {
+                let member = previous == Some('.')
+                    || (previous == Some(':') && before_previous == Some(':'));
+                before_previous = previous;
+                previous = match &token {
+                    TokenTree::Punct(punct) => Some(punct.as_char()),
+                    _ => None,
+                };
+                match token {
+                    TokenTree::Ident(ident) if member && ident == "where" => {
+                        TokenTree::Ident(Ident::new_raw("where", ident.span()))
+                    }
+                    TokenTree::Group(group) => {
+                        let mut transformed =
+                            Group::new(group.delimiter(), transform(group.stream()));
+                        transformed.set_span(group.span());
+                        TokenTree::Group(transformed)
+                    }
+                    other => other,
                 }
-                TokenTree::Group(group) => {
-                    let transformed = transform(group.stream());
-                    TokenTree::Group(proc_macro2::Group::new(group.delimiter(), transformed))
-                }
-                other => other
-            }
-        }).collect()
+            })
+            .collect()
     }
 
     TokenStream::from(transform(input2))
@@ -792,7 +801,11 @@ pub fn url(input: TokenStream) -> TokenStream {
 // Additional Laravel Helper Macros
 // =============================================================================
 
-/// Get the current datetime
+/// Get the current instant, format it in UTC or look up a named zone.
+///
+/// The expansion uses Jiff in the caller. A named zone returns
+/// `Result<jiff::Zoned, jiff::Error>`. Use RF's `now()` or `Date::now()`
+/// for a clock that can be fixed within the current test scope.
 ///
 /// # Example
 ///
@@ -1837,7 +1850,7 @@ pub fn derive_job(input: TokenStream) -> TokenStream {
 /// # Example
 ///
 /// ```ignore
-/// use rf_macros::routes;
+/// use rf::prelude::*;
 ///
 /// routes! {
 ///     get "/posts" => post_controller::index,
@@ -1885,34 +1898,23 @@ pub fn resource(input: TokenStream) -> TokenStream {
     laravel_macros::resource_impl(input)
 }
 
-/// Define database migrations with Laravel-style syntax
-///
-/// # Example
+/// Build a reversible migration for use with `Migrator::add_migration`.
+/// The `rf` prelude provides the required `rf_orm` import.
 ///
 /// ```ignore
-/// use rf_macros::migration;
-///
-/// migration! {
-///     create_table users {
-///         id: primary,
-///         email: string unique,
-///         name: string,
-///         password: string,
-///         role: string = "user",
-///         timestamps,
-///     }
-/// }
-///
-/// migration! {
+/// use rf::prelude::*;
+/// let mut migrator = Migrator::new(db);
+/// migrator.add_migration(migration! {
 ///     create_table posts {
 ///         id: primary,
-///         user_id: integer,
-///         title: string,
-///         body: string,
+///         title: string unique,
+///         body: text nullable,
 ///         published: bool = false,
+///         views: integer = 0,
 ///         timestamps,
 ///     }
-/// }
+/// });
+/// let report = migrator.run_checked().await?;
 /// ```
 #[proc_macro]
 pub fn migration(input: TokenStream) -> TokenStream {

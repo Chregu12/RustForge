@@ -177,8 +177,10 @@ pub struct TokenInfo {
     pub name: Option<String>,
     pub scopes: Vec<String>,
     pub revoked: bool,
-    pub expires_at: chrono::DateTime<chrono::Utc>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: time::OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: time::OffsetDateTime,
 }
 
 /// List user's clients - GET /oauth/clients
@@ -221,7 +223,8 @@ pub struct ClientInfo {
     pub personal_access_client: bool,
     pub password_client: bool,
     pub revoked: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: time::OffsetDateTime,
 }
 
 /// Create client - POST /oauth/clients

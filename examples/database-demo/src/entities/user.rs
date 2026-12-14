@@ -1,10 +1,10 @@
 #![allow(dead_code)] // demonstration code showcasing the framework API, not every item is exercised
-// User entity
+                     // User entity
 
-use chrono::{DateTime, Utc};
 use rf_orm::{Set, SoftDelete};
 use sea_orm::{entity::prelude::*, ActiveValue};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// User model
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
@@ -26,14 +26,17 @@ pub struct Model {
     pub password_hash: String,
 
     /// Created timestamp
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 
     /// Updated timestamp
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 
     /// Soft delete timestamp
     #[sea_orm(nullable)]
-    pub deleted_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub deleted_at: Option<OffsetDateTime>,
 }
 
 /// Relations
@@ -45,13 +48,13 @@ impl ActiveModelBehavior for ActiveModel {}
 /// Implement soft delete trait
 impl SoftDelete for ActiveModel {
     fn soft_delete(&mut self) {
-        self.deleted_at = Set(Some(Utc::now()));
-        self.updated_at = Set(Utc::now());
+        self.deleted_at = Set(Some(OffsetDateTime::now_utc()));
+        self.updated_at = Set(OffsetDateTime::now_utc());
     }
 
     fn restore(&mut self) {
         self.deleted_at = Set(None);
-        self.updated_at = Set(Utc::now());
+        self.updated_at = Set(OffsetDateTime::now_utc());
     }
 
     fn is_deleted(&self) -> bool {

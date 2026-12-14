@@ -1,7 +1,7 @@
 //! Request watcher for HTTP request monitoring
 
 use crate::{Entry, EntryType, Storage};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -20,8 +20,8 @@ pub struct RequestInfo {
     pub ip_address: String,
     pub user_id: Option<String>,
     pub session_id: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub completed_at: Timestamp,
 }
 
 impl RequestInfo {
@@ -41,8 +41,8 @@ impl RequestInfo {
             ip_address: ip_address.into(),
             user_id: None,
             session_id: None,
-            started_at: Utc::now(),
-            completed_at: Utc::now(),
+            started_at: Timestamp::now(),
+            completed_at: Timestamp::now(),
         }
     }
 
@@ -55,7 +55,7 @@ impl RequestInfo {
     /// Set duration
     pub fn with_duration(mut self, duration_ms: u64) -> Self {
         self.duration_ms = duration_ms;
-        self.completed_at = self.started_at + chrono::Duration::milliseconds(duration_ms as i64);
+        self.completed_at = self.started_at + jiff::SignedDuration::from_millis(duration_ms as i64);
         self
     }
 
@@ -120,7 +120,7 @@ impl RequestWatcher {
             info.status = status;
             info.duration_ms = duration_ms;
             info.completed_at =
-                info.started_at + chrono::Duration::milliseconds(duration_ms as i64);
+                info.started_at + jiff::SignedDuration::from_millis(duration_ms as i64);
 
             let entry = Entry::new(
                 EntryType::Request,

@@ -228,6 +228,12 @@ mod tests {
 
         assert!(gate.allows(&admin, "admin").await);
         assert!(gate.denies(&user, "admin").await);
+        gate.define("owner", |user: &GateUser| {
+            let owns_record = user.id == 2;
+            async move { owns_record }
+        });
+        assert!(gate.denies(&admin, "owner").await);
+        assert!(gate.allows(&user, "owner").await);
     }
 
     #[tokio::test]

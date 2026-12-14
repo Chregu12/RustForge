@@ -12,8 +12,10 @@ pub struct Model {
     pub notifiable_id: i64,
     pub notifiable_type: String,
     pub data: Json,
-    pub read_at: Option<DateTimeUtc>,
-    pub created_at: DateTimeUtc,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub read_at: Option<TimeDateTimeWithTimeZone>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: TimeDateTimeWithTimeZone,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -21,18 +23,8 @@ pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
 
-/// Portable migration SQL for creating the notifications table.
-///
-/// Uses `TEXT` for the `data` column so the migration runs on both SQLite
-/// (the framework default) and PostgreSQL without modification.  SQLite maps
-/// any unknown type name such as `JSONB` to NUMERIC affinity, which is wrong
-/// for JSON string storage and can corrupt bare-number or boolean JSON values.
-/// `TEXT` gives the correct TEXT affinity on SQLite and is fully accepted by
-/// PostgreSQL as well (JSON is serialised as a text string either way).
-///
-/// If you are targeting PostgreSQL exclusively and want the native binary-JSON
-/// type with its indexing / operator benefits, use [`MIGRATION_SQL_POSTGRES`]
-/// instead.
+/// SQLite schema. TEXT affinity keeps JSON payloads intact, even bare numbers.
+/// On PostgreSQL use [`MIGRATION_SQL_POSTGRES`] to match the entity's column types.
 pub const MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS notifications (
     id UUID PRIMARY KEY,
@@ -49,13 +41,8 @@ CREATE INDEX idx_notifications_read_at ON notifications(read_at);
 CREATE INDEX idx_notifications_created_at ON notifications(created_at DESC);
 "#;
 
-/// PostgreSQL-specific migration SQL that uses the native `JSONB` column type
-/// for the `data` field.  Provides binary-JSON storage with GIN indexing
-/// support and PostgreSQL JSON operators.
-///
-/// Do **not** run this on SQLite — `JSONB` is silently accepted there but
-/// gives NUMERIC affinity instead of the required TEXT affinity.  Use the
-/// portable [`MIGRATION_SQL`] on SQLite or when targeting multiple backends.
+/// PostgreSQL schema with native JSON and absolute instants. Existing naive
+/// timestamps need a separate migration using the original storage time zone.
 pub const MIGRATION_SQL_POSTGRES: &str = r#"
 CREATE TABLE IF NOT EXISTS notifications (
     id UUID PRIMARY KEY,
@@ -63,8 +50,8 @@ CREATE TABLE IF NOT EXISTS notifications (
     notifiable_id BIGINT NOT NULL,
     notifiable_type VARCHAR NOT NULL,
     data JSONB NOT NULL,
-    read_at TIMESTAMP NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    read_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
@@ -85,20 +72,65 @@ mod tests {
             notifiable_type: "User".to_string(),
             data: serde_json::json!({"key": "value"}),
             read_at: None,
-            created_at: DateTimeUtc::from(chrono::Utc::now()),
+            created_at: time::OffsetDateTime::now_utc(),
         };
 
         assert_eq!(notification.notifiable_id, 1);
         assert_eq!(notification.notifiable_type, "User");
     }
 
-    /// Verify MIGRATION_SQL works on SQLite and stores the JSON payload with
-    /// correct TEXT affinity (JSONB is Postgres-only and maps to NUMERIC affinity
-    /// on SQLite, which is wrong for JSON string storage).
-    ///
-    /// This test FAILS before the fix (col type = "JSONB") and PASSES after
-    /// ("TEXT").  It also exercises a full JSON round-trip via raw SQL so that
-    /// data-integrity is proven end-to-end on the framework's default DB backend.
+    fn legacy_notification() -> Model {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "type": "Receipt", "notifiable_id": 8,
+            "notifiable_type": "User", "data": {"total": 42},
+            "created_at": "2026-10-25T02:30:00.123456+02:00",
+            "read_at": "2026-10-25T02:30:00.123456+01:00"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn notification_json_uses_rfc3339() {
+        let model = legacy_notification();
+        assert_eq!((model.read_at.unwrap() - model.created_at).whole_hours(), 1);
+        let mut payload = serde_json::to_value(&model).unwrap();
+        assert_eq!(payload["created_at"], "2026-10-25T02:30:00.123456+02:00");
+        assert_eq!(payload["read_at"], "2026-10-25T02:30:00.123456+01:00");
+        payload.as_object_mut().unwrap().remove("read_at");
+        let unread: Model = serde_json::from_value(payload).unwrap();
+        assert!(unread.read_at.is_none());
+        assert!(serde_json::to_value(unread).unwrap()["read_at"].is_null());
+    }
+
+    async fn check_entity(db: &impl sea_orm::ConnectionTrait) {
+        let model = legacy_notification();
+        Entity::insert(ActiveModel::from(model.clone()))
+            .exec(db)
+            .await
+            .unwrap();
+        let stored = Entity::find_by_id(model.id).one(db).await.unwrap();
+        assert_eq!(stored, Some(model));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires temporary PostgreSQL via scripts/check-service-tests.py"]
+    async fn postgres_notification_round_trip() {
+        use sea_orm::{ConnectionTrait, Database, TransactionTrait};
+        let url = std::env::var("RF_NOTIFICATIONS_TEST_POSTGRES_URL").unwrap();
+        let db = Database::connect(url).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let schema = format!("rf_notifications_{}", Uuid::new_v4().simple());
+        tx.execute_unprepared(&format!(
+            "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}"
+        ))
+        .await
+        .unwrap();
+        tx.execute_unprepared(MIGRATION_SQL_POSTGRES).await.unwrap();
+        check_entity(&tx).await;
+        tx.rollback().await.unwrap();
+    }
+
+    /// Verify the entity round trip as well as the raw SQLite TEXT affinity.
     #[tokio::test]
     async fn test_migration_sql_sqlite_text_affinity_and_roundtrip() {
         use sea_orm::{ConnectionTrait, Database, DbBackend, Statement, Value};
@@ -108,17 +140,23 @@ mod tests {
             .expect("in-memory SQLite must open");
 
         // Execute each statement individually — SQLite's C API is single-statement.
-        for raw in MIGRATION_SQL.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            db.execute(Statement::from_string(DbBackend::Sqlite, raw.to_string()))
+        for raw in MIGRATION_SQL
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            db.execute_raw(Statement::from_string(DbBackend::Sqlite, raw.to_string()))
                 .await
                 .expect("every MIGRATION_SQL statement must succeed on SQLite");
         }
+
+        check_entity(&db).await;
 
         // 1. Assert the `data` column's declared type via PRAGMA.
         //    Before fix: "JSONB" (NUMERIC affinity — wrong for JSON).
         //    After fix:  "TEXT" (TEXT affinity — correct, portable).
         let pragma_rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "PRAGMA table_info(notifications)".to_string(),
             ))
@@ -145,20 +183,21 @@ mod tests {
         //    back as the same string.  With correct TEXT affinity the value is
         //    stored and returned verbatim; with NUMERIC affinity a bare-number
         //    JSON value such as `42` would be coerced to an integer at rest.
-        let payload = r#"{"title":"Invoice Paid","message":"Invoice #7 paid","data":{"amount":99.99}}"#;
-        db.execute(Statement::from_sql_and_values(
+        let payload =
+            r#"{"title":"Invoice Paid","message":"Invoice #7 paid","data":{"amount":99.99}}"#;
+        db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"INSERT INTO notifications
                    (id, type, notifiable_id, notifiable_type, data, read_at, created_at)
                VALUES
                    (lower(hex(randomblob(16))), 'Test', 1, 'User', ?, NULL, CURRENT_TIMESTAMP)"#,
-            [Value::String(Some(Box::new(payload.to_string())))],
+            [Value::String(Some(payload.to_string()))],
         ))
         .await
         .expect("INSERT must succeed");
 
         let result_row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT data FROM notifications WHERE notifiable_id = 1".to_string(),
             ))

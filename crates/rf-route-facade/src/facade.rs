@@ -565,15 +565,14 @@ mod tests {
 
     #[test]
     fn test_route_resource() {
-        // Clear any existing routes
-        global_router().clear();
+        let _guard = crate::registry::isolated_router();
 
         Route::resource("posts", "PostController");
 
         let routes = global_router().routes();
 
         // Should have 8 routes (index, create, store, show, edit, update, patch update, destroy)
-        assert!(routes.len() >= 8);
+        assert_eq!(routes.len(), 8);
 
         // Check some route names
         let names: Vec<Option<String>> = routes.iter().map(|r| r.name.clone()).collect();
@@ -584,7 +583,7 @@ mod tests {
 
     #[test]
     fn test_route_api_resource() {
-        global_router().clear();
+        let _guard = crate::registry::isolated_router();
 
         Route::api_resource("users", "UserController");
 
@@ -592,7 +591,7 @@ mod tests {
 
         // Should have 6 routes (index, store, show, update, patch update, destroy)
         // No create or edit routes
-        assert!(routes.len() >= 6);
+        assert_eq!(routes.len(), 6);
 
         let names: Vec<Option<String>> = routes.iter().map(|r| r.name.clone()).collect();
         assert!(names.contains(&Some("users.index".to_string())));

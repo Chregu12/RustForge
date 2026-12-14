@@ -4,7 +4,7 @@
 //! using the jsonwebtoken crate. It supports both access tokens (short-lived) and
 //! refresh tokens (long-lived) for a complete authentication flow.
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -37,16 +37,19 @@ impl Claims {
         email: String,
         name: String,
         token_type: TokenType,
-        expiration: Duration,
+        expiration: SignedDuration,
     ) -> Self {
-        let now = Utc::now();
-        let exp = (now + expiration).timestamp();
+        let now = Timestamp::now();
+        let exp = now
+            .checked_add(expiration)
+            .unwrap_or(Timestamp::UNIX_EPOCH)
+            .as_second();
 
         Self {
             sub: user_id.to_string(),
             email,
             name,
-            iat: now.timestamp(),
+            iat: now.as_second(),
             exp,
             token_type,
             jti: uuid::Uuid::new_v4().to_string(),
@@ -55,13 +58,13 @@ impl Claims {
 
     /// Check if the token is expired
     pub fn is_expired(&self) -> bool {
-        let now = Utc::now().timestamp();
-        self.exp < now
+        let now = Timestamp::now().as_second();
+        self.exp <= now
     }
 
-    /// Get expiration as DateTime
-    pub fn expires_at(&self) -> DateTime<Utc> {
-        DateTime::from_timestamp(self.exp, 0).unwrap_or_else(Utc::now)
+    /// Get the expiration instant as a UTC timestamp.
+    pub fn expires_at(&self) -> Timestamp {
+        Timestamp::from_second(self.exp).unwrap_or(Timestamp::UNIX_EPOCH)
     }
 
     /// Get user ID as i64
@@ -104,9 +107,9 @@ pub struct JwtConfig {
     /// Secret key for signing tokens
     pub secret: String,
     /// Access token expiration duration (default: 15 minutes)
-    pub access_token_ttl: Duration,
+    pub access_token_ttl: SignedDuration,
     /// Refresh token expiration duration (default: 7 days)
-    pub refresh_token_ttl: Duration,
+    pub refresh_token_ttl: SignedDuration,
     /// Issuer name
     pub issuer: Option<String>,
     /// Audience
@@ -118,8 +121,8 @@ impl Default for JwtConfig {
         Self {
             secret: std::env::var("JWT_SECRET")
                 .unwrap_or_else(|_| "your-secret-key-change-in-production".to_string()),
-            access_token_ttl: Duration::minutes(15),
-            refresh_token_ttl: Duration::days(7),
+            access_token_ttl: SignedDuration::from_mins(15),
+            refresh_token_ttl: SignedDuration::from_hours(168),
             issuer: None,
             audience: None,
         }
@@ -136,13 +139,13 @@ impl JwtConfig {
     }
 
     /// Set access token TTL
-    pub fn with_access_ttl(mut self, ttl: Duration) -> Self {
+    pub fn with_access_ttl(mut self, ttl: SignedDuration) -> Self {
         self.access_token_ttl = ttl;
         self
     }
 
     /// Set refresh token TTL
-    pub fn with_refresh_ttl(mut self, ttl: Duration) -> Self {
+    pub fn with_refresh_ttl(mut self, ttl: SignedDuration) -> Self {
         self.refresh_token_ttl = ttl;
         self
     }
@@ -200,7 +203,7 @@ impl JwtService {
             access_token,
             refresh_token,
             token_type: "Bearer".to_string(),
-            expires_in: self.config.access_token_ttl.num_seconds(),
+            expires_in: self.config.access_token_ttl.as_secs(),
         })
     }
 
@@ -296,12 +299,12 @@ impl JwtService {
 
     /// Get the access token TTL in seconds
     pub fn access_token_ttl_seconds(&self) -> i64 {
-        self.config.access_token_ttl.num_seconds()
+        self.config.access_token_ttl.as_secs()
     }
 
     /// Get the refresh token TTL in seconds
     pub fn refresh_token_ttl_seconds(&self) -> i64 {
-        self.config.refresh_token_ttl.num_seconds()
+        self.config.refresh_token_ttl.as_secs()
     }
 }
 
@@ -339,17 +342,21 @@ mod tests {
         assert!(!pair.access_token.is_empty());
         assert!(!pair.refresh_token.is_empty());
         assert_eq!(pair.token_type, "Bearer");
+        assert_eq!(pair.expires_in, 15 * 60);
 
         // Validate both tokens
         let access_claims = service
             .validate_access_token(&pair.access_token)
             .expect("Failed to validate access token");
         assert_eq!(access_claims.token_type, TokenType::Access);
+        assert_eq!(access_claims.exp - access_claims.iat, pair.expires_in);
+        assert_eq!(access_claims.expires_at().as_second(), access_claims.exp);
 
         let refresh_claims = service
             .validate_refresh_token(&pair.refresh_token)
             .expect("Failed to validate refresh token");
         assert_eq!(refresh_claims.token_type, TokenType::Refresh);
+        assert_eq!(refresh_claims.exp - refresh_claims.iat, 7 * 24 * 60 * 60);
     }
 
     #[test]
@@ -400,9 +407,17 @@ mod tests {
             "test@example.com".to_string(),
             "Test User".to_string(),
             TokenType::Access,
-            Duration::seconds(-1), // Already expired
+            SignedDuration::from_secs(-1), // Already expired
         );
 
         assert!(claims.is_expired());
+        let invalid = Claims::new(
+            1,
+            "test@example.com".into(),
+            "Test User".into(),
+            TokenType::Access,
+            SignedDuration::MAX,
+        );
+        assert!(invalid.is_expired());
     }
 }

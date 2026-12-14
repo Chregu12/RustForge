@@ -125,7 +125,6 @@ mod tests {
 
     #[derive(Debug)]
     struct TestPost {
-        id: i32,
         user_id: i32,
     }
 
@@ -146,10 +145,10 @@ mod tests {
         PolicyService::register::<TestPost, TestPostPolicy, TestUser>(TestPostPolicy);
 
         let user = TestUser { id: 1 };
-        let post = TestPost { id: 1, user_id: 1 };
+        let post = TestPost { user_id: 1 };
 
         assert!(user.can("update", &post).unwrap());
-        assert!(!user.can("update", &TestPost { id: 2, user_id: 2 }).unwrap());
+        assert!(!user.can("update", &TestPost { user_id: 2 }).unwrap());
     }
 
     #[test]
@@ -157,8 +156,9 @@ mod tests {
         PolicyService::register::<TestPost, TestPostPolicy, TestUser>(TestPostPolicy);
 
         let user = TestUser { id: 1 };
-        let other_post = TestPost { id: 2, user_id: 2 };
+        let other_post = TestPost { user_id: 2 };
 
+        assert!(!user.cannot("delete", &TestPost { user_id: 1 }).unwrap());
         assert!(user.cannot("delete", &other_post).unwrap());
     }
 
@@ -167,8 +167,8 @@ mod tests {
         PolicyService::register::<TestPost, TestPostPolicy, TestUser>(TestPostPolicy);
 
         let user = TestUser { id: 1 };
-        let post = TestPost { id: 1, user_id: 1 };
-        let other_post = TestPost { id: 2, user_id: 2 };
+        let post = TestPost { user_id: 1 };
+        let other_post = TestPost { user_id: 2 };
 
         assert!(user.authorize("update", &post).is_ok());
         assert!(user.authorize("update", &other_post).is_err());

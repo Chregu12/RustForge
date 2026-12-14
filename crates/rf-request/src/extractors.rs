@@ -8,34 +8,39 @@
 use crate::{error::RequestError, upload::UploadedFile, Request};
 use axum::{
     body::Body,
-    extract::{multipart::MultipartError, DefaultBodyLimit, FromRequest, Multipart, Request as AxumRequest},
-    http::{Request as HttpRequest, StatusCode},
+    extract::{
+        multipart::MultipartError, DefaultBodyLimit, FromRequest, Multipart, Request as AxumRequest,
+    },
+    http::{header::CONTENT_TYPE, Request as HttpRequest, StatusCode},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{collections::HashMap, error::Error};
 
 /// Extractor marker for the [`Request`] type (the impl below is what does the work).
 pub struct RequestExtractor;
 
-/// One shared ceiling for every request body — JSON, urlencoded AND multipart —
-/// so a large file upload is bounded by the SAME limit as a JSON payload rather
+/// One shared ceiling for parsed request bodies: JSON, urlencoded and multipart,
+/// so a large file upload is bounded by the same limit as a JSON payload rather
 /// than falling under axum's much smaller 2 MiB `DefaultBodyLimit`.
 const MAX_BODY_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
 
-/// Map an `axum` body error from [`axum::body::to_bytes`] to a [`RequestError`].
-///
-/// `to_bytes` wraps the body in `http_body_util::Limited`; when the body exceeds
-/// `MAX_BODY_SIZE` the inner error is a [`http_body_util::LengthLimitError`]. That
-/// case becomes [`RequestError::PayloadTooLarge`] (→ 413) so an oversize body is
-/// distinguishable from a malformed one (→ 400).
+/// A body may already be wrapped by a limit imposed by upstream middleware.
+fn caused_by_length_limit(mut cause: Option<&(dyn Error + 'static)>) -> bool {
+    while let Some(error) = cause {
+        if error.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+/// Distinguish a failed body read from an exceeded body limit.
 fn map_body_error(err: axum::Error) -> RequestError {
-    let inner = err.into_inner();
-    if inner.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
-        RequestError::PayloadTooLarge(format!(
-            "Request body exceeds the {MAX_BODY_SIZE} byte limit"
-        ))
+    if caused_by_length_limit(err.source()) {
+        RequestError::PayloadTooLarge("Request body exceeds the size limit".into())
     } else {
-        RequestError::InvalidBody(inner.to_string())
+        RequestError::InvalidBody(err.to_string())
     }
 }
 
@@ -43,10 +48,8 @@ fn map_body_error(err: axum::Error) -> RequestError {
 /// axum assigns to a field/stream that exceeds the configured body limit (rather
 /// than flattening every multipart failure to a generic 400).
 fn map_multipart_error(err: MultipartError) -> RequestError {
-    if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        RequestError::PayloadTooLarge(format!(
-            "Uploaded file exceeds the {MAX_BODY_SIZE} byte limit"
-        ))
+    if err.status() == StatusCode::PAYLOAD_TOO_LARGE || caused_by_length_limit(err.source()) {
+        RequestError::PayloadTooLarge("Multipart body exceeds the size limit".into())
     } else {
         RequestError::InvalidBody(err.to_string())
     }
@@ -68,8 +71,9 @@ fn merge_urlencoded(fields: &mut HashMap<String, Value>, input: &str) {
 ///
 /// The returned inner request is rebuilt with its original headers/method/uri/
 /// extensions. For JSON and urlencoded bodies the buffered bytes are re-inserted
-/// as the body, so a downstream body extractor still sees the real body; the
-/// multipart path is drained and rebuilt with an empty body.
+/// as the body, so a downstream body extractor still sees the real body. The
+/// multipart path is drained and rebuilt with an empty body. Other body types
+/// are passed through for downstream handlers to read.
 pub async fn parse_request<S>(
     req: AxumRequest,
     state: &S,
@@ -80,12 +84,13 @@ where
     {
         let (parts, body) = req.into_parts();
 
-        let content_type = parts
+        let media_type = parts
             .headers
-            .get("content-type")
+            .get(CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+            .and_then(|value| value.split(';').next())
+            .unwrap_or_default()
+            .trim();
 
         // Captured so we can rebuild `inner` after the body/parts are consumed.
         let method = parts.method.clone();
@@ -115,7 +120,7 @@ where
         let mut buffered_body: Option<axum::body::Bytes> = None;
 
         // 2. Body, by content type (body values override query on key collision).
-        if content_type.contains("application/json") {
+        if media_type.eq_ignore_ascii_case("application/json") {
             let bytes = axum::body::to_bytes(body, MAX_BODY_SIZE)
                 .await
                 .map_err(map_body_error)?;
@@ -136,14 +141,14 @@ where
                 }
             }
             buffered_body = Some(bytes);
-        } else if content_type.contains("application/x-www-form-urlencoded") {
+        } else if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
             let bytes = axum::body::to_bytes(body, MAX_BODY_SIZE)
                 .await
                 .map_err(map_body_error)?;
             let text = String::from_utf8_lossy(&bytes);
             merge_urlencoded(&mut fields, &text);
             buffered_body = Some(bytes);
-        } else if content_type.contains("multipart/form-data") {
+        } else if media_type.eq_ignore_ascii_case("multipart/form-data") {
             // Hand the (parts, body) to axum's Multipart extractor. axum's own
             // multipart ceiling is its 2 MiB `DefaultBodyLimit`; raise it to the
             // SAME `MAX_BODY_SIZE` as the JSON/urlencoded paths so file uploads —
@@ -178,8 +183,9 @@ where
                     fields.insert(name, Value::String(text));
                 }
             }
+        } else {
+            return Ok((fields, files, HttpRequest::from_parts(parts, body)));
         }
-        // Any other content type: no body fields (query params still apply).
 
         // Rebuild the inner request (headers/method/uri/extensions preserved). For
         // JSON and urlencoded bodies we RE-INSERT the buffered bytes so a

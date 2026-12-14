@@ -97,7 +97,7 @@ pub async fn migration(name: &str) -> Result<()> {
     );
 
     // Generate timestamp
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let timestamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
     let migration_name = name.to_snake_case();
 
     // Canonical convention: a timestamped directory with up.sql + down.sql.
@@ -122,10 +122,7 @@ pub async fn migration(name: &str) -> Result<()> {
     println!("  {} Created: {}", "✓".green(), down_file);
     println!();
     println!("{}", "Migration generated successfully!".green().bold());
-    println!(
-        "Run {} to apply migrations",
-        "forge migrate".cyan()
-    );
+    println!("Run {} to apply migrations", "forge migrate".cyan());
 
     Ok(())
 }
@@ -160,13 +157,15 @@ pub async fn command(name: &str) -> Result<()> {
 fn generate_model_content(model_name: &str, table_name: &str) -> Result<String> {
     let template = r#"use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct {{model_name}} {
     pub id: i32,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
     // Add your fields here
 }
 
@@ -338,52 +337,6 @@ fn generate_migration_sql(name: &str) -> (String, String) {
              -- TODO: Reverse the up migration.\n"
         );
         (up, down)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::generate_migration_sql;
-
-    #[test]
-    fn migration_sql_create_table_emits_plain_sql() {
-        let (up, down) = generate_migration_sql("create_posts_table");
-        // up.sql must be canonical plain-SQL (no sqlx/sea-orm Rust code)
-        assert!(
-            up.contains("CREATE TABLE IF NOT EXISTS posts"),
-            "up.sql must CREATE TABLE posts; got:\n{up}"
-        );
-        assert!(
-            up.contains("id INTEGER PRIMARY KEY AUTOINCREMENT"),
-            "up.sql must include id column; got:\n{up}"
-        );
-        assert!(
-            up.contains("DB::statement"),
-            "up.sql must reference the canonical runner; got:\n{up}"
-        );
-        // No Rust code in the SQL file
-        assert!(
-            !up.contains("use sqlx"),
-            "up.sql must not contain sqlx Rust code"
-        );
-        assert!(
-            !up.contains("SqlitePool"),
-            "up.sql must not contain sqlx Rust code"
-        );
-
-        assert!(
-            down.contains("DROP TABLE IF EXISTS posts"),
-            "down.sql must DROP TABLE posts; got:\n{down}"
-        );
-    }
-
-    #[test]
-    fn migration_sql_generic_emits_todo_skeleton() {
-        let (up, down) = generate_migration_sql("add_email_column");
-        assert!(up.contains("-- Up migration:"), "up.sql must be a comment skeleton");
-        assert!(up.contains("TODO"), "up.sql skeleton must contain a TODO");
-        assert!(down.contains("-- Down migration:"), "down.sql must be a comment skeleton");
-        assert!(!up.contains("SqlitePool"), "skeleton must not contain sqlx code");
     }
 }
 
@@ -1231,18 +1184,18 @@ impl {{policy_name}} {
 
 fn generate_event_content(event_name: &str) -> Result<String> {
     let template = r#"use serde::{Deserialize, Serialize};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct {{event_name}} {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     // Add your event data fields here
 }
 
 impl {{event_name}} {
     pub fn new() -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             // Initialize fields
         }
     }
@@ -1917,4 +1870,59 @@ pub async fn controller_interactive() -> Result<()> {
     ]);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_migration_sql;
+
+    #[test]
+    fn migration_sql_create_table_emits_plain_sql() {
+        let (up, down) = generate_migration_sql("create_posts_table");
+        // up.sql must be canonical plain-SQL (no sqlx/sea-orm Rust code)
+        assert!(
+            up.contains("CREATE TABLE IF NOT EXISTS posts"),
+            "up.sql must CREATE TABLE posts; got:\n{up}"
+        );
+        assert!(
+            up.contains("id INTEGER PRIMARY KEY AUTOINCREMENT"),
+            "up.sql must include id column; got:\n{up}"
+        );
+        assert!(
+            up.contains("DB::statement"),
+            "up.sql must reference the canonical runner; got:\n{up}"
+        );
+        // No Rust code in the SQL file
+        assert!(
+            !up.contains("use sqlx"),
+            "up.sql must not contain sqlx Rust code"
+        );
+        assert!(
+            !up.contains("SqlitePool"),
+            "up.sql must not contain sqlx Rust code"
+        );
+
+        assert!(
+            down.contains("DROP TABLE IF EXISTS posts"),
+            "down.sql must DROP TABLE posts; got:\n{down}"
+        );
+    }
+
+    #[test]
+    fn migration_sql_generic_emits_todo_skeleton() {
+        let (up, down) = generate_migration_sql("add_email_column");
+        assert!(
+            up.contains("-- Up migration:"),
+            "up.sql must be a comment skeleton"
+        );
+        assert!(up.contains("TODO"), "up.sql skeleton must contain a TODO");
+        assert!(
+            down.contains("-- Down migration:"),
+            "down.sql must be a comment skeleton"
+        );
+        assert!(
+            !up.contains("SqlitePool"),
+            "skeleton must not contain sqlx code"
+        );
+    }
 }

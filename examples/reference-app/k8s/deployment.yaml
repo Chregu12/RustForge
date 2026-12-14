@@ -2,19 +2,19 @@
 # RustForge Reference Application — Kubernetes Deployment
 # =============================================================================
 #
-# 2-replica Deployment with:
+# Single-replica Deployment with:
 #   - ConfigMap + Secret env injection
 #   - Readiness probe on /health/ready  (gates traffic; blocks pod rollout)
 #   - Liveness probe  on /health/live   (restarts the pod on hang)
-#   - Persistent SQLite volume          (1 Gi RWO — single-writer)
+#   - Persistent SQLite volume          (1 Gi ReadWriteOnce)
 #   - Resource requests/limits sized for a small reference workload
 #
-# NOTE ON SQLITE + REPLICAS: SQLite with a RWO volume supports only one writer
-# at a time. For >1 replica set DATABASE_URL to a network-accessible store
-# (Postgres via rf-orm SeaORM, tracked in VISION_GAP.md) or use a ReadWriteMany
-# NFS/CephFS PVC. The 2-replica count here assumes a shared RWX volume or that
-# only one replica actually writes (the others serve from the in-memory cache).
+# Recreate stops the old pod before starting its replacement so that updates
+# do not share the SQLite volume. To run multiple replicas, use a shared
+# Postgres database, shared upload storage and RollingUpdate. For file mail
+# delivery, mount the same persistent mailbox on all workers.
 #
+# Before applying, replace the image reference with the digest built for your cluster.
 # Apply:
 #   kubectl apply -f examples/reference-app/k8s/
 #
@@ -28,22 +28,19 @@ metadata:
   namespace: default
   labels:
     app: reference-app
-    version: "1.0.0-rc.1"
+    version: "1.0.0-rc.3"
 spec:
-  replicas: 2
+  replicas: 1
   selector:
     matchLabels:
       app: reference-app
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: Recreate
   template:
     metadata:
       labels:
         app: reference-app
-        version: "1.0.0-rc.1"
+        version: "1.0.0-rc.3"
       annotations:
         # Redeploy on config change: `kubectl rollout restart deployment/reference-app`
         prometheus.io/scrape: "true"
@@ -58,7 +55,7 @@ spec:
 
       containers:
         - name: reference-app
-          image: rustforge/reference-app:latest
+          image: rustforge/reference-app:1.0.0-rc.3
           imagePullPolicy: IfNotPresent
 
           ports:
@@ -75,8 +72,7 @@ spec:
 
           # ── Readiness Probe ───────────────────────────────────────────────
           # rf-health /health/ready — Kubernetes routes traffic here only when
-          # this returns 200. Fails during startup (schema migration) so
-          # initialDelaySeconds gives the migration a head start.
+          # this returns 200. The listener opens after startup migrations.
           readinessProbe:
             httpGet:
               path: /health/ready
@@ -112,25 +108,20 @@ spec:
 
           # ── Volume mounts ─────────────────────────────────────────────────
           volumeMounts:
-            # Persistent SQLite database (single-writer; see note above)
+            # Persist SQLite, local uploads and the file mailbox across pod replacement.
             - name: app-data
               mountPath: /app/data
-            # FileMailer writes .eml files here (fallback when SMTP_HOST absent)
-            - name: mailbox
-              mountPath: /tmp/rustforge-mailbox
 
       volumes:
         - name: app-data
           persistentVolumeClaim:
             claimName: reference-app-data
-        - name: mailbox
-          emptyDir: {}
 
       restartPolicy: Always
 
 ---
 # PersistentVolumeClaim for SQLite data directory.
-# Single-writer (ReadWriteOnce). Adjust storageClassName for your cluster.
+# Adjust storageClassName for your cluster.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

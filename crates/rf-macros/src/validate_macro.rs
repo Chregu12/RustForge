@@ -110,7 +110,7 @@ fn base_rule(ty: &str) -> Option<Ident> {
         "float" | "decimal" | "number" => "NumericRule",
         "date" | "datetime" => "DateRule",
         "array" => "ArrayRule",
-        "bool" | "boolean" => return None, // present-only (no boolean rule yet)
+        "bool" | "boolean" => "BooleanRule",
         _ => return None,
     };
     Some(Ident::new(name, proc_macro2::Span::call_site()))
@@ -268,7 +268,7 @@ pub fn validate_impl(input: TokenStream) -> TokenStream {
         }
 
         // Unknown type keyword -> clear compile error.
-        if base_rule(&ty).is_none() && !matches!(ty.as_str(), "bool" | "boolean") {
+        let Some(base) = base_rule(&ty) else {
             let msg = format!(
                 "validate!: unknown field type `{}` (expected string/text/email/url/uuid/ip/int/float/decimal/date/array/bool/image/file)",
                 ty
@@ -276,7 +276,7 @@ pub fn validate_impl(input: TokenStream) -> TokenStream {
             return syn::Error::new(field.ty.span(), msg)
                 .to_compile_error()
                 .into();
-        }
+        };
 
         let mut rule_exprs: Vec<TokenStream2> = Vec::new();
 
@@ -285,9 +285,7 @@ pub fn validate_impl(input: TokenStream) -> TokenStream {
             rule_exprs.push(boxed(quote! { rf_validation::rules::RequiredRule }));
         }
         // Base type rule.
-        if let Some(base) = base_rule(&ty) {
-            rule_exprs.push(boxed(quote! { rf_validation::rules::#base }));
-        }
+        rule_exprs.push(boxed(quote! { rf_validation::rules::#base }));
 
         // Modifiers.
         for op in &field.ops {

@@ -152,7 +152,7 @@ impl Broadcaster for RedisBroadcaster {
             if let Some(uid) = &user_id {
                 let presence_data = serde_json::json!({
                     "user_id": uid,
-                    "joined_at": chrono::Utc::now().to_rfc3339(),
+                    "joined_at": jiff::Timestamp::now().to_string(),
                 });
 
                 let _: () = conn
@@ -260,11 +260,11 @@ impl Broadcaster for RedisBroadcaster {
         for (user_id, data_json) in presence_data {
             if let Ok(data) = serde_json::from_str::<serde_json::Value>(&data_json) {
                 if let Some(joined_str) = data.get("joined_at").and_then(|v| v.as_str()) {
-                    if let Ok(joined_at) = chrono::DateTime::parse_from_rfc3339(joined_str) {
+                    if let Ok(joined_at) = joined_str.parse::<jiff::Timestamp>() {
                         presence_list.push(PresenceInfo {
                             user_id,
                             user_info: None,
-                            joined_at: joined_at.into(),
+                            joined_at,
                         });
                     }
                 }
@@ -300,18 +300,19 @@ mod tests {
     use crate::SimpleEvent;
     use serde_json::json;
 
-    // Note: These tests require a running Redis instance
-    // Run with: docker run -d -p 6379:6379 redis
+    async fn test_broadcaster() -> RedisBroadcaster {
+        let url = std::env::var("RF_BROADCAST_TEST_REDIS_URL")
+            .expect("set RF_BROADCAST_TEST_REDIS_URL to an isolated Redis instance");
+        RedisBroadcaster::new(&url)
+            .await
+            .expect("connect to the isolated broadcast test Redis instance")
+    }
 
     #[tokio::test]
+    #[ignore = "requires RF_BROADCAST_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_redis_subscribe_unsubscribe() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_subscribe_unsubscribe: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let broadcaster = RedisBroadcaster::new("redis://localhost").await.unwrap();
-        let channel = Channel::public("test");
+        let broadcaster = test_broadcaster().await;
+        let channel = Channel::public(format!("rf-test-{}", uuid::Uuid::new_v4()));
         let conn_id = "conn-1".to_string();
 
         // Subscribe
@@ -328,14 +329,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_BROADCAST_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_redis_presence_channel() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_presence_channel: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let broadcaster = RedisBroadcaster::new("redis://localhost").await.unwrap();
-        let channel = Channel::presence("chat");
+        let broadcaster = test_broadcaster().await;
+        let channel = Channel::presence(format!("rf-test-{}", uuid::Uuid::new_v4()));
 
         // Subscribe user
         broadcaster
@@ -360,14 +357,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_BROADCAST_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_redis_broadcast() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_broadcast: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let broadcaster = RedisBroadcaster::new("redis://localhost").await.unwrap();
-        let channel = Channel::public("users");
+        let broadcaster = test_broadcaster().await;
+        let channel = Channel::public(format!("rf-test-{}", uuid::Uuid::new_v4()));
 
         // Subscribe
         broadcaster
@@ -380,17 +373,17 @@ mod tests {
 
         let result = broadcaster.broadcast(&channel, &event).await;
         assert!(result.is_ok());
+        broadcaster
+            .unsubscribe(&channel, &"conn-1".to_string())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_BROADCAST_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_redis_connections() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_connections: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let broadcaster = RedisBroadcaster::new("redis://localhost").await.unwrap();
-        let channel = Channel::public("test");
+        let broadcaster = test_broadcaster().await;
+        let channel = Channel::public(format!("rf-test-{}", uuid::Uuid::new_v4()));
 
         broadcaster
             .subscribe(&channel, "conn-1".to_string(), None)
@@ -411,5 +404,9 @@ mod tests {
 
         let connections = broadcaster.connections(&channel).await.unwrap();
         assert_eq!(connections.len(), 1);
+        broadcaster
+            .unsubscribe(&channel, &"conn-2".to_string())
+            .await
+            .unwrap();
     }
 }

@@ -65,6 +65,10 @@ impl DatabaseManager {
     /// # }
     /// ```
     pub async fn connect(config: DatabaseConfig) -> DbResult<Self> {
+        #[cfg(not(feature = "sqlite"))]
+        crate::config::require_database_url(&config.url)
+            .map_err(|error| DbError::InvalidConfig(error.into()))?;
+
         info!("Connecting to database: {}", mask_password(&config.url));
 
         // Build connection options
@@ -249,6 +253,7 @@ mod tests {
         assert_eq!(parse_log_level("invalid"), log::LevelFilter::Info);
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn test_connect_sqlite_memory() {
         let config = DatabaseConfig::default();
@@ -261,6 +266,7 @@ mod tests {
         assert!(db.close().await.is_ok());
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn test_connection_reference() {
         let config = DatabaseConfig::default();

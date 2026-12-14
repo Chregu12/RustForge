@@ -5,7 +5,7 @@
 pub mod event_manager;
 pub mod facade;
 
-pub use event_manager::{EventManager, GLOBAL_EVENT, EventListenerFn};
+pub use event_manager::{EventListenerFn, EventManager, GLOBAL_EVENT};
 pub use facade::EventFacade;
 
 use async_trait::async_trait;
@@ -112,10 +112,7 @@ impl EventDispatcher {
 
         let boxed: Box<dyn EventListener> = Box::new(TypedListener::new(listener));
 
-        listeners
-            .entry(type_id)
-            .or_default()
-            .push(boxed);
+        listeners.entry(type_id).or_default().push(boxed);
 
         // Sort by priority (descending)
         if let Some(list) = listeners.get_mut(&type_id) {
@@ -156,7 +153,7 @@ impl Default for EventDispatcher {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventRecord {
     pub event_name: String,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
     pub listener_count: usize,
 }
 
@@ -164,7 +161,7 @@ impl EventRecord {
     pub fn new(event_name: String, listener_count: usize) -> Self {
         Self {
             event_name,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             listener_count,
         }
     }
@@ -187,7 +184,8 @@ mod tests {
 
     #[async_trait]
     impl EventListenerFor<TestEvent> for TestListener {
-        async fn handle(&self, _event: &TestEvent) -> EventResult<()> {
+        async fn handle(&self, event: &TestEvent) -> EventResult<()> {
+            assert_eq!(event.message, "test");
             let mut called = self.called.write().await;
             *called = true;
             Ok(())

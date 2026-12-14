@@ -6,7 +6,6 @@ use syn::{Expr, Lit, Meta};
 
 /// A validation rule with its parameters
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum ValidationRule {
     // String Rules
     Required,
@@ -84,36 +83,36 @@ pub enum ValidationRule {
 }
 
 impl ValidationRule {
-    /// Parse validation rules from a Meta
-    pub fn from_meta(meta: &Meta) -> Result<Vec<Self>, syn::Error> {
-        let mut rules = Vec::new();
-
+    /// Parse one field-level rule.
+    pub fn from_meta(meta: &Meta) -> Result<Self, syn::Error> {
         match meta {
-            Meta::Path(path) => {
-                // Simple attributes like #[validate(required)]
-                if let Some(ident) = path.get_ident() {
-                    let rule = Self::parse_simple_rule(ident.to_string())?;
-                    rules.push(rule);
-                }
+            Meta::Path(path) if path.get_ident().is_some() => {
+                Self::parse_simple_rule(path.get_ident().unwrap().to_string())
+                    .map_err(|error| syn::Error::new_spanned(meta, error.to_string()))
             }
-            Meta::List(list) => {
-                // Parse nested attributes like #[validate(required, email, max = 255)]
-                for nested in list.parse_args_with(
-                    syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-                )? {
-                    rules.extend(Self::from_meta(&nested)?);
-                }
+            Meta::NameValue(pair) if pair.path.get_ident().is_some() => {
+                Self::parse_name_value_rule(pair.path.get_ident().unwrap().to_string(), &pair.value)
+                    .map_err(|error| syn::Error::new_spanned(meta, error.to_string()))
             }
-            Meta::NameValue(nv) => {
-                // Parse name-value pairs like #[validate(max = 255)]
-                if let Some(ident) = nv.path.get_ident() {
-                    let rule = Self::parse_name_value_rule(ident.to_string(), &nv.value)?;
-                    rules.push(rule);
-                }
-            }
+            _ => Err(syn::Error::new_spanned(
+                meta,
+                "Expected a validation rule or rule = value",
+            )),
         }
+    }
 
-        Ok(rules)
+    pub fn is_marker(&self) -> bool {
+        matches!(self, Self::Nested | Self::Nullable | Self::String)
+    }
+
+    pub fn is_presence_check(&self) -> bool {
+        matches!(
+            self,
+            Self::Required
+                | Self::RequiredIf { .. }
+                | Self::RequiredUnless { .. }
+                | Self::RequiredWith(_)
+        )
     }
 
     /// Parse simple rules (no parameters)
@@ -135,6 +134,7 @@ impl ValidationRule {
             "negative" => Ok(Self::Negative),
             "date" => Ok(Self::Date),
             "nullable" => Ok(Self::Nullable),
+            "nested" => Ok(Self::Nested),
             _ => Err(syn::Error::new_spanned(
                 name.clone(),
                 format!("Unknown validation rule: {}", name),
@@ -186,10 +186,46 @@ impl ValidationRule {
                 Ok(Self::Exists { table, column })
             }
             "unique" => Self::extract_unique(value),
-            "required_with" => {
-                let field = Self::extract_string(value)?;
-                Ok(Self::RequiredWith(field))
+            "between" | "digits_between" => {
+                let [min, max] = Self::pair(value)?;
+                let (min, max) = (Self::extract_int(min)?, Self::extract_int(max)?);
+                if min > max {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "Minimum must not exceed maximum",
+                    ));
+                }
+                if name == "between" {
+                    Ok(Self::Between { min, max })
+                } else {
+                    Ok(Self::DigitsBetween { min, max })
+                }
             }
+            "between_dates" => {
+                let [start, end] = Self::pair(value)?;
+                Ok(Self::BetweenDates {
+                    start: Self::extract_string(start)?,
+                    end: Self::extract_string(end)?,
+                })
+            }
+            "required_if" | "required_unless" => {
+                let [field, expected] = Self::pair(value)?;
+                let field = Self::extract_field(field)?;
+                let value = Self::extract_string(expected)?;
+                if name == "required_if" {
+                    Ok(Self::RequiredIf { field, value })
+                } else {
+                    Ok(Self::RequiredUnless { field, value })
+                }
+            }
+            "unique_ignore" => match Self::extract_unique(value)? {
+                rule @ Self::UniqueIgnore { .. } => Ok(rule),
+                _ => Err(syn::Error::new_spanned(
+                    value,
+                    "Expected [table, column, id_field]",
+                )),
+            },
+            "required_with" => Ok(Self::RequiredWith(Self::extract_field(value)?)),
             _ => Err(syn::Error::new_spanned(
                 name.clone(),
                 format!("Unknown validation rule: {}", name),
@@ -212,7 +248,7 @@ impl ValidationRule {
     }
 
     /// Extract string value from expression
-    fn extract_string(expr: &Expr) -> Result<String, syn::Error> {
+    pub(crate) fn extract_string(expr: &Expr) -> Result<String, syn::Error> {
         match expr {
             Expr::Lit(lit) => {
                 if let Lit::Str(s) = &lit.lit {
@@ -223,6 +259,26 @@ impl ValidationRule {
             }
             _ => Err(syn::Error::new_spanned(expr, "Expected string literal")),
         }
+    }
+
+    fn pair(expr: &Expr) -> Result<[&Expr; 2], syn::Error> {
+        if let Expr::Array(array) = expr {
+            if array.elems.len() == 2 {
+                return Ok([&array.elems[0], &array.elems[1]]);
+            }
+        }
+        Err(syn::Error::new_spanned(
+            expr,
+            "Expected an array with two values",
+        ))
+    }
+
+    fn extract_field(expr: &Expr) -> Result<String, syn::Error> {
+        let name = Self::extract_string(expr)?;
+        if syn::parse_str::<syn::Ident>(&name).is_err() {
+            return Err(syn::Error::new_spanned(expr, "Expected a field identifier"));
+        }
+        Ok(name)
     }
 
     /// Parse the `unique = ...` attribute value into either a plain [`Unique`]
@@ -240,7 +296,7 @@ impl ValidationRule {
             if arr.elems.len() == 3 {
                 let table = Self::extract_string(&arr.elems[0])?;
                 let column = Self::extract_string(&arr.elems[1])?;
-                let id = Self::extract_string(&arr.elems[2])?;
+                let id = Self::extract_field(&arr.elems[2])?;
                 return Ok(Self::UniqueIgnore { table, column, id });
             }
         }

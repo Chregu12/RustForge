@@ -266,7 +266,6 @@ mod tests {
 
     #[derive(Clone, Debug)]
     struct TestUser {
-        id: i64,
         role: String,
         permissions: Vec<String>,
     }
@@ -287,13 +286,11 @@ mod tests {
         });
 
         let admin = TestUser {
-            id: 1,
             role: "admin".to_string(),
             permissions: vec![],
         };
 
         let user = TestUser {
-            id: 2,
             role: "user".to_string(),
             permissions: vec![],
         };
@@ -308,18 +305,15 @@ mod tests {
         let gate: Gate<TestUser> = Gate::new();
 
         gate.define("edit-posts", |user| {
-            let permissions = user.permissions.clone();
-            async move { permissions.iter().any(|p| p == "edit_posts") }
+            std::future::ready(user.has_permission("edit_posts"))
         });
 
         let editor = TestUser {
-            id: 1,
             role: "user".to_string(),
             permissions: vec!["edit_posts".to_string()],
         };
 
         let viewer = TestUser {
-            id: 2,
             role: "user".to_string(),
             permissions: vec!["view_posts".to_string()],
         };
@@ -338,13 +332,11 @@ mod tests {
         });
 
         let admin = TestUser {
-            id: 1,
             role: "admin".to_string(),
             permissions: vec![],
         };
 
         let user = TestUser {
-            id: 2,
             role: "user".to_string(),
             permissions: vec![],
         };
@@ -367,19 +359,16 @@ mod tests {
         });
 
         let admin = TestUser {
-            id: 1,
             role: "admin".to_string(),
             permissions: vec![],
         };
 
         let editor = TestUser {
-            id: 2,
             role: "editor".to_string(),
             permissions: vec![],
         };
 
         let user = TestUser {
-            id: 3,
             role: "user".to_string(),
             permissions: vec![],
         };
@@ -394,22 +383,18 @@ mod tests {
         let gate: Gate<TestUser> = Gate::new();
 
         gate.define("verified", |user| {
-            let permissions = user.permissions.clone();
-            async move { permissions.iter().any(|p| p == "verified") }
+            std::future::ready(user.has_permission("verified"))
         });
         gate.define("active", |user| {
-            let permissions = user.permissions.clone();
-            async move { permissions.iter().any(|p| p == "active") }
+            std::future::ready(user.has_permission("active"))
         });
 
         let verified_active = TestUser {
-            id: 1,
             role: "user".to_string(),
             permissions: vec!["verified".to_string(), "active".to_string()],
         };
 
         let only_verified = TestUser {
-            id: 2,
             role: "user".to_string(),
             permissions: vec!["verified".to_string()],
         };
@@ -459,7 +444,6 @@ mod tests {
         let gate: Gate<TestUser> = Gate::new();
 
         let user = TestUser {
-            id: 1,
             role: "admin".to_string(),
             permissions: vec![],
         };

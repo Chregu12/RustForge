@@ -25,7 +25,7 @@ thiserror = "1.0"
 anyhow = "1.0"
 
 # Time
-chrono = { version = "0.4", features = ["serde"] }
+jiff.workspace = true
 
 # Utils
 uuid = { version = "1.10", features = ["v4", "serde"] }

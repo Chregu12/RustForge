@@ -103,37 +103,45 @@ impl FieldError {
     }
 }
 
-/// Convert validator::ValidationErrors to our ValidationErrors
+/// Keep nested errors addressable by form clients, e.g. `contacts.1.email`.
 impl From<validator::ValidationErrors> for ValidationErrors {
     fn from(errors: validator::ValidationErrors) -> Self {
-        let mut validation_errors = ValidationErrors::new();
+        let mut result = Self::new();
+        result.collect_fields("", errors);
+        result
+    }
+}
 
-        for (field, field_errors) in errors.field_errors() {
-            for error in field_errors {
-                let mut field_error = FieldError::new(
-                    error.code.to_string(),
-                    error
-                        .message
-                        .as_ref()
-                        .map(|m| m.to_string())
-                        .unwrap_or_else(|| format!("Validation failed for field '{}'", field)),
-                );
+impl ValidationErrors {
+    fn collect_fields(&mut self, prefix: &str, errors: validator::ValidationErrors) {
+        use validator::ValidationErrorsKind::{Field, List, Struct};
 
-                // validator's params are HashMap<Cow<str>, Value>, convert to HashMap<String, Value>
-                if !error.params.is_empty() {
-                    let converted_params: HashMap<String, serde_json::Value> = error
-                        .params
-                        .iter()
-                        .map(|(k, v)| (k.to_string(), v.clone()))
-                        .collect();
-                    field_error.params = Some(converted_params);
+        for (name, kind) in errors.into_errors() {
+            let path = format!("{prefix}{name}");
+            match kind {
+                Struct(child) => self.collect_fields(&format!("{path}."), *child),
+                List(children) => {
+                    for (index, child) in children {
+                        self.collect_fields(&format!("{path}.{index}."), *child);
+                    }
                 }
-
-                validation_errors.add(field, field_error);
+                Field(errors) => {
+                    let target = self.errors.entry(path.clone()).or_default();
+                    for error in errors {
+                        let message = error.message.map(|m| m.into_owned()).unwrap_or_else(|| {
+                            format!("Validation failed for field '{path}'")
+                        });
+                        let mut field = FieldError::new(error.code, message);
+                        if !error.params.is_empty() {
+                            field.params = Some(
+                                error.params.into_iter().map(|(k, v)| (k.into_owned(), v)).collect(),
+                            );
+                        }
+                        target.push(field);
+                    }
+                }
             }
         }
-
-        validation_errors
     }
 }
 

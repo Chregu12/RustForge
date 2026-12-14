@@ -57,7 +57,7 @@ impl RateLimiter {
         })?;
 
         let redis_key = format!("rate_limit:{}", key);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let window_start = now - window.as_millis() as i64;
 
         // Remove old entries outside the window
@@ -133,7 +133,7 @@ impl RateLimiter {
         })?;
 
         let redis_key = format!("rate_limit:{}", key);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let window_start = now - window.as_millis() as i64;
 
         // Remove old entries
@@ -162,7 +162,7 @@ impl RateLimiter {
         })?;
 
         let redis_key = format!("rate_limit:{}", key);
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
         let window_start = now - window.as_millis() as i64;
 
         // Remove old entries

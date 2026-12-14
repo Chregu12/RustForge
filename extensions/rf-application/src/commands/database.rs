@@ -782,7 +782,7 @@ async fn generate_schema_dump(
     dump.push_str("-- Database Schema Dump\n");
     dump.push_str(&format!(
         "-- Generated at: {}\n",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
+        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S")
     ));
     dump.push_str(&format!("-- Database: {}\n\n", db_connection));
 
@@ -814,7 +814,7 @@ async fn generate_schema_dump(
         };
 
         let rows = db
-            .query_all(sea_orm::Statement::from_string(backend, schema_query))
+            .query_all_raw(sea_orm::Statement::from_string(backend, schema_query))
             .await
             .map_err(|e| {
                 CommandError::Message(format!("Fehler beim Abrufen des Schemas: {}", e))
@@ -883,7 +883,7 @@ async fn get_all_tables(
     };
 
     let rows = db
-        .query_all(sea_orm::Statement::from_string(backend, query))
+        .query_all_raw(sea_orm::Statement::from_string(backend, query))
         .await
         .map_err(|e| CommandError::Message(format!("Fehler beim Abrufen der Tabellen: {}", e)))?;
 
@@ -921,7 +921,7 @@ async fn drop_table(
         }
     };
 
-    db.execute(sea_orm::Statement::from_string(backend, query))
+    db.execute_raw(sea_orm::Statement::from_string(backend, query))
         .await
         .map_err(|e| {
             CommandError::Message(format!("Fehler beim Löschen der Tabelle {}: {}", table, e))
@@ -940,7 +940,7 @@ async fn generate_dump(
     dump.push_str("-- Database Dump\n");
     dump.push_str(&format!(
         "-- Generated at: {}\n",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
+        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S")
     ));
     dump.push_str(&format!("-- Database: {}\n\n", db_connection));
 
@@ -972,7 +972,7 @@ async fn generate_dump(
         };
 
         let rows = db
-            .query_all(sea_orm::Statement::from_string(backend, schema_query))
+            .query_all_raw(sea_orm::Statement::from_string(backend, schema_query))
             .await
             .map_err(|e| {
                 CommandError::Message(format!("Fehler beim Abrufen des Schemas: {}", e))
@@ -1081,7 +1081,7 @@ impl FoundryCommand for DbShowCommand {
                     "#,
                     [table_name.clone().into()],
                 );
-                let query_result = db.query_all(stmt).await.map_err(|e| {
+                let query_result = db.query_all_raw(stmt).await.map_err(|e| {
                     CommandError::Message(format!(
                         "Fehler bei der Abfrage des Tabellenschemas: {}",
                         e
@@ -1113,7 +1113,7 @@ impl FoundryCommand for DbShowCommand {
                     db.get_database_backend(),
                     format!("PRAGMA table_info('{}')", table_name),
                 );
-                let query_result = db.query_all(stmt).await.map_err(|e| {
+                let query_result = db.query_all_raw(stmt).await.map_err(|e| {
                     CommandError::Message(format!(
                         "Fehler bei der Abfrage des Tabellenschemas: {}",
                         e
@@ -1191,11 +1191,11 @@ impl FoundryCommand for DbShowCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
     use crate::stubs::{
         InMemoryCacheStore, InMemoryEventBus, InMemoryQueue, InMemoryStorage,
         SimpleValidationService,
     };
+    use async_trait::async_trait;
     use rf_plugins::{ArtifactPort, ExecutionOptions, MigrationPort, SeedPort, SeedRun};
     use serde_json::Value;
     use std::sync::atomic::{AtomicUsize, Ordering};

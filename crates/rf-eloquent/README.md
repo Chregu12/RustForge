@@ -194,7 +194,7 @@ Hook into model lifecycle with events:
 impl ModelEvents for User {
     async fn creating(&mut self) -> EventResult {
         // Called before insert
-        self.created_at = Utc::now();
+        self.created_at = jiff::Timestamp::now();
         Ok(())
     }
 
@@ -206,7 +206,7 @@ impl ModelEvents for User {
 
     async fn updating(&mut self) -> EventResult {
         // Called before update
-        self.updated_at = Utc::now();
+        self.updated_at = jiff::Timestamp::now();
         Ok(())
     }
 

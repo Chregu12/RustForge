@@ -356,24 +356,27 @@ impl HorizonFacade {
 mod tests {
     use super::*;
 
+    // Each test owns the global facade through its final assertion. Otherwise
+    // another test can reset it between add_supervisor() and status().
+    fn isolated_horizon() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        HorizonFacade::reset();
+        HorizonFacade::init();
+        guard
+    }
+
     #[test]
     fn test_horizon_facade_init() {
-        // Reset to clear any previous test state
-        HorizonFacade::reset();
-
-        // Now init fresh
-        HorizonFacade::init();
-
+        let _guard = isolated_horizon();
         let status = HorizonFacade::status();
-        // Note: In a parallel test environment, other tests might have added supervisors
-        // so we just check it's initialized
+        assert_eq!(status.total_supervisors, 0);
         assert!(!status.is_paused);
     }
 
     #[test]
     fn test_horizon_facade_pause_continue() {
-        HorizonFacade::reset();
-        HorizonFacade::init();
+        let _guard = isolated_horizon();
 
         HorizonFacade::pause().unwrap();
         assert!(HorizonFacade::is_paused());
@@ -384,8 +387,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_add_supervisor() {
-        HorizonFacade::reset();
-        HorizonFacade::init();
+        let _guard = isolated_horizon();
 
         let supervisor = Supervisor::new("test-supervisor", "default");
         HorizonFacade::add_supervisor(supervisor).unwrap();
@@ -396,8 +398,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_supervisors() {
-        HorizonFacade::reset();
-        HorizonFacade::init();
+        let _guard = isolated_horizon();
 
         let supervisor = Supervisor::new("test-supervisor", "default");
         HorizonFacade::add_supervisor(supervisor).unwrap();
@@ -409,8 +410,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_worker_registry() {
-        HorizonFacade::reset();
-        HorizonFacade::init();
+        let _guard = isolated_horizon();
 
         let registry = HorizonFacade::worker_registry();
         block_on(async {
@@ -420,8 +420,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_recent_jobs_stats() {
-        HorizonFacade::reset();
-        HorizonFacade::init();
+        let _guard = isolated_horizon();
 
         let stats = HorizonFacade::recent_jobs_stats();
         assert_eq!(stats.total, 0);
@@ -430,8 +429,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_clear_metrics() {
-        HorizonFacade::reset();
-        HorizonFacade::init();
+        let _guard = isolated_horizon();
 
         HorizonFacade::clear_metrics().unwrap();
 

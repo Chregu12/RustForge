@@ -14,6 +14,10 @@
 //! storage manager), so there is exactly one source of truth shared by the
 //! prelude facade and the `storage!` macro.
 //!
+//! The default `s3` feature forwards to `rf-storage/s3`. For a local-only
+//! build, disable default features here and on other dependencies enabling S3.
+//! Selecting an unregistered disk always yields an error on use.
+//!
 //! # Recommended Usage
 //!
 //! Prefer the consolidated `rf` crate (`use rf::Storage;`). When depending on

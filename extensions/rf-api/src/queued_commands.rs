@@ -280,7 +280,7 @@ impl JobDispatch {
             job_id,
             command,
             queue,
-            dispatched_at: chrono::Utc::now().to_rfc3339(),
+            dispatched_at: jiff::Timestamp::now().to_string(),
             scheduled_at: None,
         }
     }

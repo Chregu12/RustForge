@@ -1,7 +1,7 @@
 //! Query watcher for database query monitoring
 
 use crate::{Entry, EntryType, Storage};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -12,7 +12,7 @@ pub struct QueryInfo {
     pub bindings: Vec<String>,
     pub duration_ms: f64,
     pub connection: String,
-    pub executed_at: DateTime<Utc>,
+    pub executed_at: Timestamp,
 }
 
 impl QueryInfo {
@@ -23,7 +23,7 @@ impl QueryInfo {
             bindings: Vec::new(),
             duration_ms: 0.0,
             connection: connection.into(),
-            executed_at: Utc::now(),
+            executed_at: Timestamp::now(),
         }
     }
 

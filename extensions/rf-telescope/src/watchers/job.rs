@@ -1,7 +1,7 @@
 //! Job watcher for monitoring queued jobs
 
 use crate::{Entry, EntryType, Storage};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -22,11 +22,11 @@ pub struct JobInfo {
     pub queue: String,
     pub payload: serde_json::Value,
     pub status: JobStatus,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl JobInfo {
@@ -41,7 +41,7 @@ impl JobInfo {
             completed_at: None,
             duration_ms: None,
             error: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -54,18 +54,22 @@ impl JobInfo {
     /// Mark job as processing
     pub fn processing(mut self) -> Self {
         self.status = JobStatus::Processing;
-        self.started_at = Some(Utc::now());
+        self.started_at = Some(Timestamp::now());
         self
     }
 
     /// Mark job as completed
     pub fn completed(mut self) -> Self {
         self.status = JobStatus::Completed;
-        self.completed_at = Some(Utc::now());
+        self.completed_at = Some(Timestamp::now());
 
         if let Some(started) = self.started_at {
-            self.duration_ms =
-                Some((self.completed_at.unwrap() - started).num_milliseconds() as u64);
+            self.duration_ms = Some(
+                self.completed_at
+                    .unwrap()
+                    .duration_since(started)
+                    .as_millis() as u64,
+            );
         }
 
         self
@@ -74,12 +78,16 @@ impl JobInfo {
     /// Mark job as failed
     pub fn failed(mut self, error: impl Into<String>) -> Self {
         self.status = JobStatus::Failed;
-        self.completed_at = Some(Utc::now());
+        self.completed_at = Some(Timestamp::now());
         self.error = Some(error.into());
 
         if let Some(started) = self.started_at {
-            self.duration_ms =
-                Some((self.completed_at.unwrap() - started).num_milliseconds() as u64);
+            self.duration_ms = Some(
+                self.completed_at
+                    .unwrap()
+                    .duration_since(started)
+                    .as_millis() as u64,
+            );
         }
 
         self

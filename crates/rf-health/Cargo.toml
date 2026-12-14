@@ -12,11 +12,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 axum.workspace = true
 
 # Optional database support
-sqlx = { workspace = true, optional = true }
+sqlx = { workspace = true, optional = true, features = ["sqlite"] }
 
 # Optional Redis support
 redis = { workspace = true, optional = true }

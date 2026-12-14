@@ -366,13 +366,10 @@ impl Worker {
                 "Retrying job"
             );
 
-            // Calculate exponential backoff
-            let backoff_multiplier = 2u64.pow(payload.attempt);
-            let delay_seconds = payload.backoff_seconds * backoff_multiplier;
-
-            // Update available_at for delayed retry
-            let delay = chrono::Duration::seconds(delay_seconds as i64);
-            payload.available_at = chrono::Utc::now() + delay;
+            let now = jiff::Timestamp::now();
+            payload.available_at =
+                crate::serialization::retry_at(now, payload.backoff_seconds, payload.attempt);
+            let delay_seconds = payload.available_at.duration_since(now).as_secs();
 
             // Re-queue the SAME payload (not a DummyJob!)
             // This preserves all job data and metadata

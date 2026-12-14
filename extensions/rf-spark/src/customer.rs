@@ -1,7 +1,13 @@
 //! Customer management
 
-use crate::{SparkError, SparkResult};
+use crate::{parse_id, SparkError, SparkResult, StripeClient};
 use serde::{Deserialize, Serialize};
+use stripe_core::{
+    customer::{
+        CreateCustomer, DeleteCustomer, RetrieveCustomer, RetrieveCustomerReturned, UpdateCustomer,
+    },
+    CustomerId,
+};
 
 /// Customer information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,13 +39,27 @@ pub async fn create_or_get(
 
 /// Get a customer by ID
 pub async fn get_customer(client: &stripe::Client, customer_id: &str) -> SparkResult<Customer> {
-    use stripe::Customer as StripeCustomer;
+    let customer = retrieve(client, customer_id).await?;
+    Ok(convert_customer(customer))
+}
 
-    let customer = StripeCustomer::retrieve(client, &customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?, &[])
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+pub(crate) async fn retrieve(
+    client: &stripe::Client,
+    customer_id: &str,
+) -> SparkResult<stripe_core::Customer> {
+    match RetrieveCustomer::new(parse_id::<CustomerId>(customer_id)?)
+        .send(client)
+        .await?
+    {
+        RetrieveCustomerReturned::Customer(customer) => Ok(customer),
+        RetrieveCustomerReturned::DeletedCustomer(_) => {
+            Err(SparkError::CustomerNotFound(customer_id.to_owned()))
+        }
+    }
+}
 
-    Ok(Customer {
+fn convert_customer(customer: stripe_core::Customer) -> Customer {
+    Customer {
         id: customer.id.to_string(),
         email: customer.email.unwrap_or_default(),
         name: customer.name,
@@ -49,8 +69,8 @@ pub async fn get_customer(client: &stripe::Client, customer_id: &str) -> SparkRe
             .map(|pm| pm.id().to_string()),
         balance: customer.balance.unwrap_or(0),
         currency: customer.currency.map(|c| c.to_string()),
-        created: customer.created.unwrap_or(0),
-    })
+        created: customer.created,
+    }
 }
 
 /// Create a new customer
@@ -59,25 +79,11 @@ pub async fn create_customer(
     email: &str,
     name: Option<&str>,
 ) -> SparkResult<Customer> {
-    use stripe::{CreateCustomer, Customer as StripeCustomer};
-
-    let mut params = CreateCustomer::new();
-    params.email = Some(email);
-    params.name = name;
-
-    let customer = StripeCustomer::create(client, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-    Ok(Customer {
-        id: customer.id.to_string(),
-        email: customer.email.unwrap_or_default(),
-        name: customer.name,
-        default_payment_method: None,
-        balance: 0,
-        currency: None,
-        created: customer.created.unwrap_or(0),
-    })
+    let mut params = CreateCustomer::new().email(email);
+    if let Some(name) = name {
+        params = params.name(name);
+    }
+    Ok(convert_customer(params.send(client).await?))
 }
 
 /// Update customer
@@ -87,57 +93,31 @@ pub async fn update_customer(
     email: Option<&str>,
     name: Option<&str>,
 ) -> SparkResult<Customer> {
-    use stripe::{Customer as StripeCustomer, UpdateCustomer};
-
-    let mut params = UpdateCustomer::default();
-    params.email = email;
-    params.name = name;
-
-    let customer = StripeCustomer::update(client, &customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-    Ok(Customer {
-        id: customer.id.to_string(),
-        email: customer.email.unwrap_or_default(),
-        name: customer.name,
-        default_payment_method: customer
-            .invoice_settings
-            .and_then(|s| s.default_payment_method)
-            .map(|pm| pm.id().to_string()),
-        balance: customer.balance.unwrap_or(0),
-        currency: customer.currency.map(|c| c.to_string()),
-        created: customer.created.unwrap_or(0),
-    })
+    let mut params = UpdateCustomer::new(parse_id::<CustomerId>(customer_id)?);
+    if let Some(email) = email {
+        params = params.email(email);
+    }
+    if let Some(name) = name {
+        params = params.name(name);
+    }
+    Ok(convert_customer(params.send(client).await?))
 }
 
 /// Delete customer
 pub async fn delete_customer(client: &stripe::Client, customer_id: &str) -> SparkResult<()> {
-    use stripe::Customer as StripeCustomer;
-
-    StripeCustomer::delete(client, &customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
+    DeleteCustomer::new(parse_id::<CustomerId>(customer_id)?)
+        .send(client)
+        .await?;
     Ok(())
 }
 
 /// Apply a coupon to customer
 pub async fn apply_coupon(
-    client: &stripe::Client,
+    client: &StripeClient,
     customer_id: &str,
     coupon_code: &str,
 ) -> SparkResult<()> {
-    use stripe::{Customer as StripeCustomer, UpdateCustomer};
-
-    let mut params = UpdateCustomer::default();
-    params.coupon = Some(coupon_code.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-
-    StripeCustomer::update(client, &customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-    Ok(())
+    client.apply_coupon(customer_id, coupon_code).await
 }
 
 /// Create a billing portal session
@@ -146,15 +126,12 @@ pub async fn create_billing_portal_session(
     customer_id: &str,
     return_url: &str,
 ) -> SparkResult<String> {
-    use stripe::{BillingPortalSession, CreateBillingPortalSession};
-
-    let mut params = CreateBillingPortalSession::new(customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-    params.return_url = Some(return_url);
-
-    let session = BillingPortalSession::create(client, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
+    let customer = parse_id::<CustomerId>(customer_id)?;
+    let session = stripe_billing::billing_portal_session::CreateBillingPortalSession::new()
+        .customer(customer.to_string())
+        .return_url(return_url)
+        .send(client)
+        .await?;
     Ok(session.url)
 }
 
@@ -169,20 +146,18 @@ pub async fn adjust_balance(
     client: &stripe::Client,
     customer_id: &str,
     amount: i64,
-    _description: Option<&str>,
+    description: Option<&str>,
 ) -> SparkResult<i64> {
-    use stripe::{Customer as StripeCustomer, CreateCustomerBalanceTransaction};
-
-    let params = CreateCustomerBalanceTransaction::new(amount, stripe::Currency::USD);
-
-    let transaction = StripeCustomer::create_balance_transaction(
-        client,
-        &customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?,
-        params,
-    )
-    .await
-    .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
+    use stripe_core::customer_balance_transaction::CreateCustomerCustomerBalanceTransaction;
+    let mut params = CreateCustomerCustomerBalanceTransaction::new(
+        parse_id::<CustomerId>(customer_id)?,
+        amount,
+        stripe_types::Currency::USD,
+    );
+    if let Some(description) = description {
+        params = params.description(description);
+    }
+    let transaction = params.send(client).await?;
     Ok(transaction.ending_balance)
 }
 

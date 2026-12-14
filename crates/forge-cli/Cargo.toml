@@ -34,11 +34,13 @@ toml = "0.8"
 # File operations
 tokio = { version = "1.0", features = ["full"] }
 fs_extra = "1.3"
+pathdiff = "0.2"
 
 # String manipulation
 Inflector = "0.11"
 regex = "1.10"
-chrono = "0.4"
+jiff.workspace = true
+time.workspace = true
 
 # RustForge
 rf-cli-gen = { path = "../../extensions/rf-cli-gen" }

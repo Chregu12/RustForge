@@ -21,8 +21,8 @@ futures = { workspace = true, optional = true }
 memcache = { version = "0.17", optional = true }
 
 # Database support
-sea-orm = { workspace = true, optional = true }
-chrono = { workspace = true, optional = true }
+sea-orm = { workspace = true, optional = true, features = ["sqlx-sqlite"] }
+time = { workspace = true, optional = true }
 
 # File cache support
 md5 = { version = "0.7", optional = true }
@@ -34,7 +34,7 @@ rand = { version = "0.8", optional = true }
 default = []
 redis-backend = ["redis", "deadpool-redis", "futures"]
 memcached = ["dep:memcache"]
-database = ["sea-orm", "chrono", "rand"]
+database = ["sea-orm", "time", "rand"]
 file = ["md5"]
 all-backends = ["redis-backend", "memcached", "database", "file"]
 

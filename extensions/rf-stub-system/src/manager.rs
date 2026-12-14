@@ -1,9 +1,8 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
 use std::path::{Path, PathBuf};
 use std::collections::HashMap;
 use tokio::fs;
 use tracing::debug;
-use tera::{Tera, Context};
+use tera::Context;
 
 use crate::error::{Result, StubError};
 use crate::stub::{Stub, StubType, DefaultStubs};
@@ -13,7 +12,6 @@ use crate::variables::StubVariables;
 /// Manager for loading and rendering stubs
 pub struct StubManager {
     custom_stubs_dir: PathBuf,
-    tera: Tera,
     custom_stubs: HashMap<String, Stub>,
 }
 
@@ -22,7 +20,6 @@ impl StubManager {
     pub fn new(custom_stubs_dir: impl AsRef<Path>) -> Self {
         Self {
             custom_stubs_dir: custom_stubs_dir.as_ref().to_path_buf(),
-            tera: Tera::default(),
             custom_stubs: HashMap::new(),
         }
     }
@@ -121,7 +118,7 @@ impl StubManager {
         tera_context.insert("studly_plural", &studly_plural);
 
         // Render the template
-        let rendered = Tera::one_off(&stub.content, &tera_context, false)?;
+        let rendered = rf_view::template_builtins::render_once(&stub.content, &tera_context, false)?;
 
         Ok(rendered)
     }
@@ -236,6 +233,25 @@ mod tests {
         let stub = manager.get_stub("model").unwrap();
         assert!(stub.is_custom);
         assert!(stub.content.contains("CUSTOM"));
+    }
+
+    #[tokio::test]
+    async fn custom_stub_uses_tera_compatibility_builtins() {
+        let temp_dir = TempDir::new().unwrap();
+        fs::write(
+            temp_dir.path().join("model.stub"),
+            r#"{% include "missing" ignore missing %}{{ "Café Noir" | slugify }}|{{ 0 | date }}|{{ [1] | concat(with=[2]) | join(sep=",") }}"#,
+        )
+        .await
+        .unwrap();
+
+        let mut manager = StubManager::new(temp_dir.path());
+        manager.load_custom_stubs().await.unwrap();
+        let output = manager
+            .render("model", StubContext::new("Post"))
+            .await
+            .unwrap();
+        assert_eq!(output, "cafe-noir|1970-01-01|1,2");
     }
 
     #[tokio::test]

@@ -148,7 +148,6 @@ pub fn parse_with_param(with_param: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[derive(Debug, Clone, Serialize)]
     struct Post {

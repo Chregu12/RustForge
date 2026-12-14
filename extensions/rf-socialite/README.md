@@ -1,383 +1,81 @@
 # rf-socialite
 
-OAuth2 and social login for RustForge - Laravel Socialite equivalent for Rust.
-
-## Features
-
-- **Multiple OAuth2 Providers**: GitHub, Google, Facebook, Twitter, and custom providers
-- **PKCE Support**: Enhanced security with Proof Key for Code Exchange
-- **State Management**: Built-in CSRF protection
-- **Account Linking**: Link social accounts to existing users
-- **Token Refresh**: Automatic token refresh support
-- **Type-Safe**: Full type safety with comprehensive error handling
-- **Laravel-Compatible API**: Similar API to Laravel Socialite
-
-## Installation
-
-Add to your `Cargo.toml`:
-
-```toml
-[dependencies]
-rf-socialite = "0.1"
-```
-
-## Quick Start
-
-### Basic Usage
-
-```rust
-use rf_socialite::*;
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Create a driver
-    let driver = Socialite::driver(Provider::GitHub)
-        .client_id("your-client-id")
-        .client_secret("your-client-secret")
-        .redirect_url("http://localhost:8000/auth/github/callback")
-        .build()?;
-
-    // Get authorization URL
-    let auth_url = driver.redirect()?;
-    println!("Redirect user to: {}", auth_url);
-
-    // After callback, exchange code for user
-    let user = driver.user_from_code("authorization-code").await?;
-    println!("Logged in as: {}", user.name);
-
-    Ok(())
-}
-```
-
-### Using the Manager
-
-```rust
-use rf_socialite::*;
-
-// Load configuration from environment
-let manager = SocialiteManager::from_env();
-
-// Generate state for CSRF protection
-let state = manager.generate_state();
-
-// Get driver with state
-let mut driver = manager.github()?
-    .state(state)
-    .with_pkce()  // Enable PKCE
-    .build()?;
-
-// Redirect to provider
-let auth_url = driver.redirect()?;
-```
-
-## Configuration
-
-Set environment variables:
-
-```bash
-# GitHub
-GITHUB_CLIENT_ID=your-github-client-id
-GITHUB_CLIENT_SECRET=your-github-client-secret
-GITHUB_REDIRECT_URI=http://localhost:8000/auth/github/callback
-
-# Google
-GOOGLE_CLIENT_ID=your-google-client-id
-GOOGLE_CLIENT_SECRET=your-google-client-secret
-GOOGLE_REDIRECT_URI=http://localhost:8000/auth/google/callback
-
-# Facebook
-FACEBOOK_CLIENT_ID=your-facebook-app-id
-FACEBOOK_CLIENT_SECRET=your-facebook-app-secret
-FACEBOOK_REDIRECT_URI=http://localhost:8000/auth/facebook/callback
-```
-
-Or configure programmatically:
-
-```rust
-use rf_socialite::*;
-
-let config = SocialiteConfig::new()
-    .with_github(ProviderConfig::new(
-        "github-client-id",
-        "github-client-secret",
-        "http://localhost:8000/auth/github/callback",
-    ))
-    .with_google(ProviderConfig::new(
-        "google-client-id",
-        "google-client-secret",
-        "http://localhost:8000/auth/google/callback",
-    ));
-
-let manager = SocialiteManager::new(config);
-```
-
-## Supported Providers
-
-### GitHub
-
-```rust
-let driver = manager.github()?.build()?;
-```
-
-Default scopes: `user:email`
-
-### Google
-
-```rust
-let driver = manager.google()?.build()?;
-```
-
-Default scopes: `userinfo.email`, `userinfo.profile`
-
-### Facebook
-
-```rust
-let driver = manager.facebook()?.build()?;
-```
-
-Default scopes: `email`, `public_profile`
-
-### Twitter
-
-```rust
-let driver = manager.twitter()?.build()?;
-```
-
-### Custom Provider
-
-```rust
-use rf_socialite::providers::GenericProvider;
-
-let custom = GenericProvider {
-    name: "custom".to_string(),
-    authorize_url: "https://custom.com/oauth/authorize".to_string(),
-    token_url: "https://custom.com/oauth/token".to_string(),
-    user_url: "https://custom.com/api/user".to_string(),
-    scopes: vec!["read".to_string()],
-};
-
-let driver = Socialite::driver(Provider::Generic(custom)).build()?;
-```
-
-## PKCE (Proof Key for Code Exchange)
-
-PKCE adds an extra layer of security, especially for public clients:
-
-```rust
-let mut driver = manager.github()?
-    .with_pkce()
-    .build()?;
-
-let auth_url = driver.redirect()?;  // Includes code_challenge
-let user = driver.user_from_code(code).await?;  // Sends code_verifier
-```
-
-## State Management
-
-Protect against CSRF attacks with state tokens:
-
-```rust
-let manager = SocialiteManager::from_env();
-
-// Generate state
-let state = manager.generate_state();
-
-// Use in OAuth flow
-let mut driver = manager.github()?
-    .state(state.clone())
-    .build()?;
-
-// Verify on callback
-if !manager.verify_state(&received_state) {
-    return Err("Invalid state");
-}
-```
-
-## Account Linking
-
-Link social accounts to existing users:
-
-```rust
-use rf_socialite::*;
-
-async fn find_or_create_user(social_user: &User) -> Result<LocalUser> {
-    // Check if social account exists
-    if let Some(account) = SocialAccount::find_by_provider(
-        &social_user.provider,
-        &social_user.id
-    ).await? {
-        return LocalUser::find(account.user_id).await;
-    }
-
-    // Check if user with email exists
-    if let Some(email) = &social_user.email {
-        if let Some(user) = LocalUser::find_by_email(email).await? {
-            // Link to existing user
-            link_social_account(&user, social_user).await?;
-            return Ok(user);
-        }
-    }
-
-    // Create new user
-    let user = LocalUser::create_from_social(social_user).await?;
-    link_social_account(&user, social_user).await?;
-    Ok(user)
-}
-
-async fn link_social_account(user: &LocalUser, social: &User) -> Result<()> {
-    let account = SocialAccount::new(
-        user.id,
-        &social.provider,
-        &social.id,
-        &social.token,
-    );
-    account.save().await?;
-    Ok(())
-}
-```
-
-### Database Schema
-
-Create a `social_accounts` table:
-
-```sql
-CREATE TABLE social_accounts (
-    id BIGSERIAL PRIMARY KEY,
-    user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    provider VARCHAR(50) NOT NULL,
-    provider_user_id VARCHAR(255) NOT NULL,
-    access_token TEXT NOT NULL,
-    refresh_token TEXT,
-    expires_at TIMESTAMP WITH TIME ZONE,
-    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-
-    CONSTRAINT unique_provider_user UNIQUE (provider, provider_user_id)
-);
-
-CREATE INDEX idx_social_accounts_user_id ON social_accounts(user_id);
-```
-
-## Token Refresh
-
-Automatically refresh expired tokens:
-
-```rust
-async fn get_valid_token(account: &SocialAccount) -> Result<String> {
-    if !account.needs_refresh() {
-        return Ok(account.access_token.clone());
-    }
-
-    if let Some(refresh_token) = &account.refresh_token {
-        let manager = SocialiteManager::from_env();
-        let driver = manager.driver(&account.provider)?.build()?;
-
-        let new_token = driver.refresh_token(refresh_token).await?;
-        account.update_token(&new_token.access_token).await?;
-
-        return Ok(new_token.access_token);
-    }
-
-    Err(Error::TokenExpired)
-}
-```
-
-## Web Framework Integration
-
-### Axum Example
-
-```rust
-use axum::{Router, routing::get, extract::{Path, Query, State}};
-use rf_socialite::*;
-
-struct AppState {
-    socialite: SocialiteManager,
-}
-
-fn create_routes() -> Router {
-    Router::new()
-        .route("/auth/:provider", get(auth_redirect))
-        .route("/auth/:provider/callback", get(auth_callback))
-        .with_state(AppState {
-            socialite: SocialiteManager::from_env(),
-        })
-}
-
-async fn auth_redirect(
-    Path(provider): Path<String>,
-    State(app): State<AppState>,
-) -> Result<Redirect> {
-    let url = routes::redirect_to_provider(&app.socialite, &provider, true)?;
-    Ok(Redirect::to(&url))
-}
-
-async fn auth_callback(
-    Path(provider): Path<String>,
-    Query(params): Query<CallbackParams>,
-    State(app): State<AppState>,
-) -> Result<Redirect> {
-    let user = routes::handle_callback(&app.socialite, &provider, params).await?;
-    let local_user = find_or_create_user(&user).await?;
-    create_session(&local_user);
-    Ok(Redirect::to("/dashboard"))
-}
-```
-
-## Laravel Socialite Compatibility
-
-rf-socialite provides a similar API to Laravel Socialite:
-
-| Laravel Socialite | rf-socialite |
-|------------------|--------------|
-| `Socialite::driver('github')->redirect()` | `manager.github()?.build()?.redirect()?` |
-| `Socialite::driver('github')->user()` | `driver.user_from_code(code).await?` |
-| `$user->getId()` | `user.id` |
-| `$user->getName()` | `user.name` |
-| `$user->getEmail()` | `user.email` |
-| `$user->getAvatar()` | `user.avatar` |
-
-## Security Best Practices
-
-1. **Always use HTTPS** in production for redirect URIs
-2. **Enable PKCE** for public clients (SPAs, mobile apps)
-3. **Verify state tokens** to prevent CSRF attacks
-4. **Encrypt tokens** in your database
-5. **Use short-lived states** (default: 10 minutes)
-6. **Validate redirect URIs** match configured values
-7. **Rate limit** OAuth callbacks
-
-## Examples
-
-See the `examples/` directory for more:
-
-- `basic_oauth.rs` - Basic OAuth flow
-- `web_integration.rs` - Web framework integration
-
-Run examples:
-
-```bash
-cargo run --example basic_oauth
-cargo run --example web_integration
-```
-
-## Testing
-
-Run tests:
-
-```bash
-cargo test --package rf-socialite
-```
-
-## Contributing
-
-Contributions welcome! Please check the [contributing guidelines](../../CONTRIBUTING.md).
-
-## License
+This [beta extension](../../docs/TIERS.md#oauth-crate-landscape) handles
+OAuth 2.0 client redirects, code exchange and provider profile requests.
+Your application owns the HTTP routes, browser session and local accounts.
+
+## Browser sign-in
+
+Use the [session-bound helpers](src/routes.rs) as a pair. They bind a
+one-time state value to the provider and a digest of the session identifier.
+Each attempt has its own S256 PKCE verifier, including when one browser
+starts two sign-ins.
+
+### Configure once
+
+Use the package from this checkout at `extensions/rf-socialite`. Register
+your HTTPS callback address with the provider. For Google, configure
+`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` and `GOOGLE_REDIRECT_URI`.
+Optional `GOOGLE_SCOPES` accepts comma-separated scopes.
+
+Create `SocialiteManager::from_env()` at startup and keep the manager in
+application state. Check `manager.driver("google")` for configuration
+errors before accepting sign-ins. The [configuration](src/config.rs)
+also recognizes the `GITHUB`, `FACEBOOK` and `TWITTER` prefixes.
+
+### Handle two HTTP requests
+
+On both routes, obtain the current browser's unpredictable session ID from
+the server's session store. With [RF sessions](../../docs/SESSIONS.md),
+attach `rf::session_scope`, read `Session::id()` and reject a missing ID.
+Never take the session ID from a callback parameter.
+
+| Request | Application action |
+| --- | --- |
+| Start | Call `rf_socialite::routes::redirect_to_provider_for_session(&manager, "google", &session_id)`. Redirect the browser to the returned URL. |
+| Callback | Parse the query as `rf_socialite::routes::CallbackParams`. Call `rf_socialite::routes::handle_callback_for_session(&manager, "google", &session_id, params).await`. |
+
+On success, identify the local account by provider and provider user ID
+under your application's linking policy. Rotate the session ID after
+login. The returned [`User`](src/user.rs) includes an access token. Keep
+it out of logs and browser responses.
+
+Missing, expired, reused or mismatched state stops the callback before
+code exchange. A matching callback consumes the attempt even on denial or
+failure. To retry, start a new sign-in.
+
+## Limits and migration
+
+- The [state store](src/state.rs) holds up to 4,096 entries per manager.
+  Clones share the store within one process. Login state expires in ten
+  minutes. New redirects return an error at capacity. A restart discards
+  open attempts. Keep a login and its callback on the same replica.
+- The previous `redirect_to_provider` and `handle_callback` helpers now
+  require matching provider state and retain the verifier when PKCE is
+  enabled. They lack browser binding. Migrate both routes together. The
+  session-bound helpers reject state created by the older pair.
+- Direct [driver](src/driver.rs) users handle state and session binding
+  themselves. Preserve the driver that generated the PKCE challenge through
+  the exchange. The [generic provider](src/providers/generic.rs) uses this
+  lower-level interface. `Driver::refresh_token` requires an explicit call.
+- [`AccountLinker`](src/account_linking.rs) describes a linking strategy.
+  The application must persist account associations and protect tokens.
+- Verify the configured provider's responses before release. The driver
+  expects a JSON token response and a profile with a top-level string
+  `id`. Provider presets alone do not establish compatibility with every
+  response format.
+
+## Verification
+
+From the workspace root, `cargo test --locked -p rf-socialite --lib`
+runs the package's unit tests. The [route tests](src/routes.rs) use
+dummy credentials and inspect token form parameters before any HTTP
+request. They cover parallel logins, session and provider mismatches,
+retries and simultaneous callbacks. The [store tests](src/state.rs)
+cover expiry and capacity.
+
+See the [OAuth setup guide](../../docs/security/OAUTH_SETUP.md) for
+deployment decisions and the [security policy](../../SECURITY.md) for
+private reporting.
 
 Licensed under MIT or Apache-2.0.
-
-## Related
-
-- [rf-auth](../rf-auth) - Authentication system
-- [rf-session](../rf-session) - Session management
-- [Laravel Socialite](https://laravel.com/docs/socialite) - The PHP inspiration

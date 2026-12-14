@@ -65,10 +65,7 @@ pub struct StatsUpdate {
 }
 
 /// WebSocket handler
-pub async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     ws.on_upgrade(|socket| handle_socket(socket, state))
 }
 
@@ -96,7 +93,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
             _ = heartbeat_interval.tick() => {
                 // Send heartbeat
                 let heartbeat = WsUpdate::Heartbeat {
-                    timestamp: chrono::Utc::now().timestamp(),
+                    timestamp: jiff::Timestamp::now().as_second(),
                 };
                 let msg = serde_json::to_string(&heartbeat).unwrap_or_default();
                 if sender.send(Message::Text(msg.into())).await.is_err() {

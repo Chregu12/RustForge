@@ -288,36 +288,32 @@ query {
 }
 ```
 
-### 4. DataLoader (N+1 Prevention)
+### 4. DataLoader
 
-Prevent N+1 queries with efficient batch loading:
+Implement `rf_graphql::Loader<K>` for your batch lookup. Its `load` method
+receives distinct keys and returns a `HashMap` of the values it found.
+See the [loader tests](src/dataloader.rs) for an implementation and examples
+of overlapping requests.
 
-```rust
-use rf_graphql::dataloader::BatchLoader;
+Construct the loader with `DataLoader::new(loader, tokio::spawn)` and use
+`load_one(key).await` or `load_many(keys).await` in resolvers. Concurrent
+lookups for the same key share the pending result, including lookups that
+arrive while the batch runs. A missing key returns `None` from `load_one`.
+A batch error is returned as `LoadError::Loader(error)` to callers waiting on
+that batch. Waiters receive `LoadError::DispatchCancelled` if the dispatch
+task ends before delivering their result. Subsequent requests can retry.
 
-struct UserLoader {
-    db: Database,
-}
+Use `DataLoader::with_cache(loader, tokio::spawn, HashMapCache::new())` to
+retain successful values. Attach a cached loader to the request when
+results depend on the caller or when the cache should expire after the
+request. The hash-map cache grows with the number of successful keys
+until it is cleared or dropped. The default `NoCache` only coalesces
+overlapping lookups.
 
-#[async_trait::async_trait]
-impl BatchLoader<ID, User> for UserLoader {
-    type Error = String;
-
-    async fn batch_load(&self, keys: &[ID]) -> Result<HashMap<ID, User>, Self::Error> {
-        // Single database query for all keys
-        self.db.get_users_by_ids(keys)
-            .map(|users| users.into_iter()
-                .map(|u| (u.id.clone(), u))
-                .collect())
-    }
-}
-
-// Register in schema
-let loader = DataLoader::new(UserLoader { db: db.clone() }, tokio::spawn);
-let schema = Schema::build(QueryRoot, MutationRoot, EmptySubscription)
-    .data(loader)
-    .finish();
-```
+When migrating from the upstream DataLoader, import `Loader`, `DataLoader`
+and the cache policy types from `rf_graphql` or `rf_graphql::dataloader`.
+The replacement supports `NoCache` and `HashMapCache`. Code using an
+upstream custom cache factory or LRU cache must choose a supported policy.
 
 ### 5. Pagination
 
@@ -609,23 +605,18 @@ type Mutation {
 
 ## 🛠️ Advanced Features
 
-### Custom Scalars
+### Date and time scalars
+
+RF enables the `time` feature of `async-graphql`. Add `time = "0.3"` to your
+application for direct access to its types. A field of type
+`time::OffsetDateTime` uses the existing RFC 3339 scalar.
 
 ```rust
-use async_graphql::Scalar;
+use async_graphql::SimpleObject;
 
-#[derive(Clone)]
-struct DateTime(chrono::DateTime<chrono::Utc>);
-
-#[Scalar]
-impl ScalarType for DateTime {
-    fn parse(value: Value) -> InputValueResult<Self> {
-        // Parse implementation
-    }
-
-    fn to_value(&self) -> Value {
-        Value::String(self.0.to_rfc3339())
-    }
+#[derive(SimpleObject)]
+struct AuditEvent {
+    occurred_at: time::OffsetDateTime,
 }
 ```
 

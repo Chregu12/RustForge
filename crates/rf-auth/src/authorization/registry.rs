@@ -291,10 +291,7 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct Comment {
-        id: i64,
-        post_id: i64,
         user_id: i64,
-        content: String,
     }
 
     struct CommentPolicy;
@@ -361,15 +358,12 @@ mod tests {
             published: true,
         };
 
-        let comment = Comment {
-            id: 1,
-            post_id: 1,
-            user_id: 1,
-            content: "Great post!".to_string(),
-        };
+        let comment = Comment { user_id: 1 };
+        let other_comment = Comment { user_id: 2 };
 
         assert!(registry.check(&user, "update", &post).await);
         assert!(registry.check(&user, "update", &comment).await);
+        assert!(!registry.check(&user, "update", &other_comment).await);
     }
 
     #[tokio::test]

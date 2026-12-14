@@ -8,6 +8,8 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 
 /// Best-effort extraction of a human-readable message from a caught panic
@@ -116,57 +118,90 @@ impl Worker {
     /// executes its handler, and reports the outcome to the queue backend
     /// (`complete`/`retry`/`fail`). Returns `Ok(true)` if a job was processed,
     /// `Ok(false)` if every configured queue was empty (a safe no-op).
+    /// Backend errors are propagated, including errors while saving the outcome.
     pub async fn work_once(&self) -> QueueResult<bool> {
         for queue_name in &self.queue_names {
             if let Some(metadata) = self.queue.reserve(queue_name).await? {
-                self.process_job(metadata).await;
+                self.process_job(metadata).await?;
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// Start processing jobs
+    /// Run until a backend fails, finishing work already reserved by peers.
     pub async fn start(self) -> QueueResult<()> {
-        let worker = Arc::new(self);
-        let mut handles = vec![];
-
-        for _ in 0..worker.concurrency {
-            let worker_clone = Arc::clone(&worker);
-            let handle = tokio::spawn(async move { worker_clone.run_loop().await });
-            handles.push(handle);
-        }
-
-        // Wait for all workers
-        for handle in handles {
-            handle
-                .await
-                .map_err(|e| QueueError::WorkerError(e.to_string()))??;
-        }
-
-        Ok(())
+        self.run_until(std::future::pending()).await
     }
 
-    async fn run_loop(&self) -> QueueResult<()> {
+    /// Finish current reservations when the shutdown future resolves.
+    ///
+    /// Once shutdown is observed, no new reserve calls start. Never cancel a
+    /// reserve in progress: the backend may already have transferred ownership.
+    /// Unreserved jobs stay queued. The caller must await this method to drain.
+    pub async fn run_until(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> QueueResult<()> {
+        if self.concurrency == 0 || self.queue_names.is_empty() {
+            return Err(QueueError::ConfigError(
+                "A worker needs at least one task and one queue".into(),
+            ));
+        }
+        let worker = Arc::new(self);
+        let (stop, receiver) = watch::channel(false);
+        let mut handles = JoinSet::new();
+        for _ in 0..worker.concurrency {
+            let worker = Arc::clone(&worker);
+            let receiver = receiver.clone();
+            handles.spawn(async move { worker.run_loop(receiver).await });
+        }
+
+        tokio::pin!(shutdown);
+        let mut error = None;
+        let mut stopping = false;
+        while !handles.is_empty() {
+            tokio::select! {
+                _ = &mut shutdown, if !stopping => {
+                    stopping = true;
+                    stop.send_replace(true);
+                }
+                Some(result) = handles.join_next() => {
+                    let outcome = result.unwrap_or_else(|e| Err(QueueError::WorkerError(e.to_string())));
+                    if let Err(cause) = outcome {
+                        error.get_or_insert(cause);
+                        stopping = true;
+                        stop.send_replace(true);
+                    }
+                }
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    async fn run_loop(&self, mut stop: watch::Receiver<bool>) -> QueueResult<()> {
         loop {
             let mut processed = false;
-
-            // Try each queue
             for queue_name in &self.queue_names {
+                if *stop.borrow() {
+                    return Ok(());
+                }
                 if let Some(metadata) = self.queue.reserve(queue_name).await? {
                     processed = true;
-                    self.process_job(metadata).await;
+                    self.process_job(metadata).await?;
                 }
             }
 
-            // Sleep if no jobs processed
             if !processed {
-                sleep(self.poll_interval).await;
+                tokio::select! {
+                    _ = sleep(self.poll_interval) => {}
+                    _ = stop.changed() => return Ok(()),
+                }
             }
         }
     }
 
-    async fn process_job(&self, mut metadata: JobMetadata) {
+    async fn process_job(&self, mut metadata: JobMetadata) -> QueueResult<()> {
         let job_id = metadata.id.clone();
         let job_type = metadata.job_type.clone();
 
@@ -189,8 +224,7 @@ impl Worker {
             Some(h) => h,
             None => {
                 tracing::error!(job_type = %job_type, "No handler registered for job type");
-                let _ = self.queue.fail(&job_id, "No handler registered").await;
-                return;
+                return self.queue.fail(&job_id, "No handler registered").await;
             }
         };
 
@@ -198,30 +232,30 @@ impl Worker {
         // poison-pill job cannot unwind out of the drain loop and kill the
         // worker. `catch_unwind` turns a panic into an `Err` payload; we route
         // it through the same failure path a returned `Err` takes, so
-        // `process_job` always returns normally and the loop survives.
+        // a job panic follows the normal retry/dead-letter policy.
         let start = std::time::Instant::now();
         let timeout_secs = metadata.timeout_secs.max(1);
         let handler_future = AssertUnwindSafe(handler(metadata.data.clone())).catch_unwind();
-        let result = match tokio::time::timeout(Duration::from_secs(timeout_secs), handler_future)
-            .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(panic)) => Err(QueueError::JobFailed(format!(
-                "job panicked: {}",
-                panic_message(panic)
-            ))),
-            Err(_) => Err(QueueError::Timeout(timeout_secs)),
-        };
+        let result =
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), handler_future).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(panic)) => Err(QueueError::JobFailed(format!(
+                    "job panicked: {}",
+                    panic_message(panic)
+                ))),
+                Err(_) => Err(QueueError::Timeout(timeout_secs)),
+            };
         let duration = start.elapsed();
 
         match result {
             Ok(_) => {
+                self.queue.complete(&job_id).await?;
                 tracing::info!(
                     job_id = %job_id,
                     duration_ms = duration.as_millis(),
                     "Job completed successfully"
                 );
-                let _ = self.queue.complete(&job_id).await;
+                Ok(())
             }
             Err(e) => {
                 let error_msg = e.to_string();
@@ -245,10 +279,10 @@ impl Worker {
                         max_retries = metadata.max_retries,
                         "Retrying job"
                     );
-                    let _ = self.queue.retry(metadata).await;
+                    self.queue.retry(metadata).await
                 } else {
                     tracing::error!(job_id = %job_id, "Max retries exceeded, job failed permanently");
-                    let _ = self.queue.fail(&job_id, &error_msg).await;
+                    self.queue.fail(&job_id, &error_msg).await
                 }
             }
         }
@@ -257,22 +291,6 @@ impl Worker {
 
 #[cfg(test)]
 mod tests {
-
-    #[cfg(test)]
-    #[cfg(feature = "redis-backend")]
-    async fn redis_available() -> bool {
-        use redis::AsyncCommands;
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        match redis::Client::open(redis_url.as_str()) {
-            Ok(client) => match client.get_multiplexed_async_connection().await {
-                Ok(mut conn) => conn.ping::<_, String>().await.is_ok(),
-                Err(_) => false,
-            },
-            Err(_) => false,
-        }
-    }
-
     use super::*;
     use crate::job::Job;
     use crate::memory::MemoryQueue;

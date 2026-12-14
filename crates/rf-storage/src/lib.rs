@@ -8,6 +8,11 @@
 //! - Local filesystem storage
 //! - In-memory storage for testing
 //! - Async file operations
+//! - S3-compatible storage via the default `s3` feature
+//!
+//! Set `default-features = false` on `rf-storage` and any facade enabling
+//! `s3` to build without the AWS SDK. Local and memory drivers stay available.
+//! Cargo combines features across dependencies.
 //!
 //! # Quick Start
 //!
@@ -36,6 +41,8 @@ pub mod facade;
 mod local;
 mod manager;
 mod memory;
+pub mod prelude;
+#[cfg(feature = "s3")]
 mod s3;
 /// FileService wrapper over the rf-plugins StoragePort contract.
 /// Only available when the `"plugins"` feature is enabled.
@@ -51,16 +58,8 @@ pub use facade::StorageFacade;
 pub use local::LocalStorage;
 pub use manager::StorageManager;
 pub use memory::MemoryStorage;
+#[cfg(feature = "s3")]
 pub use s3::{S3Config, S3Storage};
 pub use storage::Storage;
-pub use storage_manager::{StorageManagerFacade, GLOBAL_STORAGE};
+pub use storage_manager::{StorageDisk, StorageManagerFacade, GLOBAL_STORAGE};
 pub use stream::{detect_content_type, extract_file_name, FileStream};
-
-/// Prelude module for convenient imports
-pub mod prelude {
-    pub use crate::{
-        detect_content_type, extract_file_name, AsyncBridge, BridgedStorage, FileStream,
-        LocalStorage, MemoryStorage, S3Config, S3Storage, Storage, StorageError, StorageManager,
-        StorageResult,
-    };
-}

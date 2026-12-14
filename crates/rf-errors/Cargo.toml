@@ -26,7 +26,7 @@ owo-colors = "4.1"
 sentry = { version = "0.34", optional = true, default-features = false, features = ["backtrace", "contexts", "panic", "tracing"] }
 
 # Time handling
-chrono = { version = "0.4", features = ["serde"] }
+jiff.workspace = true
 
 # UUID for error IDs
 uuid = { version = "1.11", features = ["v4", "serde"] }

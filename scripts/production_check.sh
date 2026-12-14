@@ -1,9 +1,45 @@
 #!/usr/bin/env bash
 
-# RustForge Production Verification Script
-# This script performs comprehensive checks to ensure the framework is production-ready
+# Local evidence for a release review. Neither mode approves a deployment.
 
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+if [[ $# == 1 && $1 == --postgres-local ]]; then
+    # Exercise one build throughout. Cargo uses the same output name for
+    # releases built with different features, so keep a private copy.
+    for command in cargo python3 redis-server redis-cli; do
+        command -v "$command" >/dev/null || { echo "Missing $command" >&2; exit 1; }
+    done
+    cargo audit --version
+    if [[ -z "${RF_PG_BIN:-}" ]] && ! command -v pg_config >/dev/null; then
+        echo "Set RF_PG_BIN to the directory containing PostgreSQL server tools." >&2
+        exit 1
+    fi
+    pg_bin="${RF_PG_BIN:-$(pg_config --bindir)}"
+    for command in initdb pg_ctl psql pg_dump pg_restore createdb; do
+        [[ -x "$pg_bin/$command" ]] || { echo "Missing $pg_bin/$command" >&2; exit 1; }
+    done
+    unset SMOKE_PORT
+    python3 scripts/check-reference-dependencies.py
+    cargo build --locked --release -p reference-app --no-default-features
+    work="$(mktemp -d)"
+    binary="$work/reference-app"
+    trap 'rm -f "$binary"; rmdir "$work"' EXIT
+    cp "${CARGO_TARGET_DIR:-target}/release/reference-app" "$binary"
+    python3 scripts/reference-app-smoke.py "$binary" --postgres-bin "$pg_bin"
+    python3 scripts/reference-app-replicas.py "$binary" --postgres-bin "$pg_bin"
+    python3 scripts/reference-app-load.py "$binary" --postgres-bin "$pg_bin" --rounds 10
+    echo "PostgreSQL and local file checks passed. Review workspace audits and staging separately."
+    exit 0
+elif (( $# )); then
+    echo "Usage: bash scripts/production_check.sh [--postgres-local]" >&2
+    [[ $# == 1 && $1 == --help ]] && exit 0
+    exit 2
+fi
+
+logs="$(mktemp -d)"
+echo "Workspace check logs in $logs"
 
 # Colors for output
 RED='\033[0;31m'
@@ -85,40 +121,39 @@ fi
 
 # 3. Build all crates
 print_check "Building all crates..."
-if cargo build --workspace --all-features 2>&1 | tee /tmp/build.log; then
+if cargo build --locked --workspace --all-features 2>&1 | tee "$logs/build.log"; then
     print_success "All crates built successfully"
 else
-    print_error "Build failed. Check /tmp/build.log for details"
-    cat /tmp/build.log
+    print_error "Build failed. Check $logs/build.log for details"
 fi
 
 # 4. Build release
 print_check "Building release version..."
-if cargo build --workspace --all-features --release 2>&1 | tee /tmp/build-release.log; then
+if cargo build --locked --workspace --all-features --release 2>&1 | tee "$logs/build-release.log"; then
     print_success "Release build successful"
 else
-    print_error "Release build failed. Check /tmp/build-release.log for details"
+    print_error "Release build failed. Check $logs/build-release.log for details"
 fi
 
 # 5. Run tests
 print_check "Running test suite..."
-if cargo test --workspace --all-features 2>&1 | tee /tmp/test.log; then
+if cargo test --locked --workspace --all-features 2>&1 | tee "$logs/test.log"; then
     print_success "All tests passed"
 else
-    print_error "Some tests failed. Check /tmp/test.log for details"
+    print_error "Some tests failed. Check $logs/test.log for details"
 fi
 
 # 6. Run clippy
 print_check "Running clippy (strict mode)..."
-if cargo clippy --workspace --all-features --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.log; then
+if cargo clippy --locked --workspace --all-features --all-targets -- -D warnings 2>&1 | tee "$logs/clippy.log"; then
     print_success "Clippy checks passed (zero warnings)"
 else
-    print_warning "Clippy found issues. Check /tmp/clippy.log for details"
+    print_warning "Clippy found issues. Check $logs/clippy.log for details"
 fi
 
 # 7. Check formatting
 print_check "Checking code formatting..."
-if cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log; then
+if cargo fmt --all -- --check 2>&1 | tee "$logs/fmt.log"; then
     print_success "Code formatting is correct"
 else
     print_warning "Code formatting issues found. Run 'cargo fmt' to fix"
@@ -126,27 +161,32 @@ fi
 
 # 8. Build documentation
 print_check "Building documentation..."
-if cargo doc --workspace --all-features --no-deps 2>&1 | tee /tmp/doc.log; then
+if cargo doc --locked --workspace --all-features --no-deps 2>&1 | tee "$logs/doc.log"; then
     print_success "Documentation built successfully"
 else
-    print_error "Documentation build failed. Check /tmp/doc.log for details"
+    print_error "Documentation build failed. Check $logs/doc.log for details"
 fi
 
 # 9. Security audit
 print_check "Running security audit..."
-if command_exists cargo-audit; then
-    if cargo audit 2>&1 | tee /tmp/audit.log; then
-        print_success "Security audit passed (no vulnerabilities)"
+if cargo audit --version; then
+    if cargo audit 2>&1 | tee "$logs/audit.log"; then
+        print_success "Configured workspace audit passed"
     else
-        print_error "Security vulnerabilities found. Check /tmp/audit.log for details"
+        print_error "Workspace audit failed. Check $logs/audit.log for details"
     fi
 else
-    print_warning "cargo-audit not installed. Run: cargo install cargo-audit"
+    print_error "Missing cargo-audit"
+fi
+if cargo deny --locked check 2>&1 | tee "$logs/deny.log"; then
+    print_success "Dependency policy passed"
+else
+    print_error "Dependency policy check failed. Check $logs/deny.log for details"
 fi
 
 # 10. Check dependencies
 print_check "Checking dependencies..."
-if cargo tree --workspace --all-features > /tmp/deps.log 2>&1; then
+if cargo tree --locked --workspace --all-features > "$logs/deps.log" 2>&1; then
     print_success "Dependency tree generated"
 else
     print_warning "Could not generate dependency tree"
@@ -155,8 +195,8 @@ fi
 # 11. Check for outdated dependencies
 if command_exists cargo-outdated; then
     print_check "Checking for outdated dependencies..."
-    if cargo outdated --root-deps-only > /tmp/outdated.log 2>&1; then
-        OUTDATED_COUNT=$(wc -l < /tmp/outdated.log)
+    if cargo outdated --root-deps-only > "$logs/outdated.log" 2>&1; then
+        OUTDATED_COUNT=$(wc -l < "$logs/outdated.log")
         if [ "$OUTDATED_COUNT" -gt 5 ]; then
             print_warning "$OUTDATED_COUNT outdated dependencies found"
         else
@@ -169,15 +209,17 @@ fi
 
 # 12. Check binary size
 print_check "Checking binary sizes..."
-if [ -f "target/release/foundry" ]; then
-    BINARY_SIZE=$(du -h target/release/foundry | cut -f1)
-    print_success "Binary size: $BINARY_SIZE"
-elif [ -f "target/release/foundry.exe" ]; then
-    BINARY_SIZE=$(du -h target/release/foundry.exe | cut -f1)
-    print_success "Binary size: $BINARY_SIZE"
-else
-    print_warning "Release binary not found"
-fi
+for name in forge reference-app; do
+    binary="${CARGO_TARGET_DIR:-target}/release/$name"
+    if [[ -f "$binary.exe" && ! -f "$binary" ]]; then
+        binary="$binary.exe"
+    fi
+    if [[ -f "$binary" ]]; then
+        print_success "$name size in bytes: $(wc -c < "$binary")"
+    else
+        print_error "Release binary not found at $binary"
+    fi
+done
 
 # 13. Check for TODO/FIXME comments
 print_check "Checking for TODO/FIXME comments..."
@@ -200,7 +242,7 @@ fi
 # 15. Check test coverage (if tarpaulin is installed)
 if command_exists cargo-tarpaulin; then
     print_check "Generating test coverage report..."
-    if cargo tarpaulin --workspace --all-features --out Xml > /tmp/coverage.log 2>&1; then
+    if cargo tarpaulin --workspace --all-features --out Xml > "$logs/coverage.log" 2>&1; then
         print_success "Coverage report generated"
     else
         print_warning "Could not generate coverage report"
@@ -263,14 +305,17 @@ fi
 # 21. Check Docker support
 print_check "Checking for Dockerfile..."
 if [ -f "Dockerfile" ]; then
-    print_success "Dockerfile found"
+    if cmp -s Dockerfile examples/reference-app/Dockerfile; then
+        print_success "Dockerfile matches the reference application"
+    else
+        print_error "Root Dockerfile differs from examples/reference-app/Dockerfile"
+    fi
     if command_exists docker; then
         print_check "Testing Docker build..."
-        if docker build -t rustforge-test . > /tmp/docker-build.log 2>&1; then
+        if docker build --iidfile "$logs/image-id" . > "$logs/docker-build.log" 2>&1; then
             print_success "Docker image builds successfully"
-            docker rmi rustforge-test > /dev/null 2>&1 || true
         else
-            print_warning "Docker build failed. Check /tmp/docker-build.log"
+            print_error "Docker build failed. Check $logs/docker-build.log"
         fi
     else
         print_warning "Docker not installed, skipping build test"
@@ -300,7 +345,7 @@ echo -e "${RED}Failed:${NC} $FAILED"
 
 if [ $FAILED -eq 0 ]; then
     echo -e "\n${GREEN}✓ Production verification completed successfully!${NC}"
-    echo -e "${GREEN}The framework is ready for production deployment.${NC}"
+    echo "Review warnings, the selected build and staging checks before deploying."
     exit 0
 else
     echo -e "\n${RED}✗ Production verification failed!${NC}"

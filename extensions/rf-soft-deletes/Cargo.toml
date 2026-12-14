@@ -6,9 +6,9 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-sea-orm = { workspace = true }
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 async-trait = { workspace = true }
-chrono = { workspace = true }
+time.workspace = true
 thiserror = { workspace = true }
 
 [dev-dependencies]

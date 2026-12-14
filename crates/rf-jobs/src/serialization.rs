@@ -5,7 +5,7 @@
 
 use crate::error::JobError;
 use crate::job::Job;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -37,13 +37,26 @@ pub struct SerializedJob {
     pub backoff_seconds: u64,
 
     /// When the job was originally queued
-    pub queued_at: DateTime<Utc>,
+    pub queued_at: Timestamp,
 
     /// When the job becomes available for processing
-    pub available_at: DateTime<Utc>,
+    pub available_at: Timestamp,
 
     /// Job timeout in seconds
     pub timeout_seconds: u64,
+}
+
+// Restored jobs may contain arbitrarily large counters. Preserve a zero
+// backoff and never let an overflowing delay wrap to a time in the past.
+pub(crate) fn retry_at(now: Timestamp, base_seconds: u64, attempt: u32) -> Timestamp {
+    if base_seconds == 0 {
+        return now;
+    }
+    2_u64
+        .checked_pow(attempt)
+        .and_then(|factor| base_seconds.checked_mul(factor))
+        .and_then(|seconds| now.checked_add(Duration::from_secs(seconds)).ok())
+        .unwrap_or(Timestamp::MAX)
 }
 
 impl SerializedJob {
@@ -57,7 +70,7 @@ impl SerializedJob {
     ///
     /// Returns `JobError::SerializationError` if the job cannot be serialized to JSON.
     pub fn from_job<J: Job>(job: J) -> Result<Self, JobError> {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         Ok(Self {
             id: uuid::Uuid::new_v4(),
@@ -80,8 +93,9 @@ impl SerializedJob {
     /// * `job` - The job to serialize
     /// * `delay` - How long to delay execution
     pub fn from_job_delayed<J: Job>(job: J, delay: Duration) -> Result<Self, JobError> {
-        let now = Utc::now();
-        let delay_chrono = chrono::Duration::from_std(delay)
+        let now = Timestamp::now();
+        let available_at = now
+            .checked_add(delay)
             .map_err(|e| JobError::Custom(format!("Invalid delay duration: {}", e)))?;
 
         Ok(Self {
@@ -93,7 +107,7 @@ impl SerializedJob {
             max_attempts: job.max_attempts(),
             backoff_seconds: job.backoff().as_secs(),
             queued_at: now,
-            available_at: now + delay_chrono,
+            available_at,
             timeout_seconds: job.timeout().as_secs(),
         })
     }
@@ -119,7 +133,7 @@ impl SerializedJob {
 
     /// Check if job is ready to be processed
     pub fn is_available(&self) -> bool {
-        Utc::now() >= self.available_at
+        Timestamp::now() >= self.available_at
     }
 
     /// Check if job has more retry attempts
@@ -129,14 +143,8 @@ impl SerializedJob {
 
     /// Increment attempt counter and update available_at for retry
     pub fn prepare_for_retry(&mut self) {
-        self.attempts += 1;
-
-        // Calculate exponential backoff
-        let backoff_multiplier = 2u64.pow(self.attempts);
-        let delay_seconds = self.backoff_seconds * backoff_multiplier;
-
-        let delay = chrono::Duration::seconds(delay_seconds as i64);
-        self.available_at = Utc::now() + delay;
+        self.attempts = self.attempts.saturating_add(1);
+        self.available_at = retry_at(Timestamp::now(), self.backoff_seconds, self.attempts);
     }
 
     /// Create a retry copy of this job with incremented attempt count
@@ -153,10 +161,9 @@ impl SerializedJob {
 
     /// Calculate time until job is available
     pub fn time_until_available(&self) -> Option<Duration> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         if self.available_at > now {
-            let duration = self.available_at - now;
-            duration.to_std().ok()
+            Duration::try_from(self.available_at.duration_since(now)).ok()
         } else {
             None
         }
@@ -216,6 +223,31 @@ mod tests {
         fn backoff(&self) -> Duration {
             Duration::from_secs(30)
         }
+    }
+
+    #[test]
+    fn persisted_redis_payload_keeps_nanoseconds_and_utc_instants() {
+        let job = TestJob {
+            value: 7,
+            name: "queued".into(),
+        };
+        let mut row = serde_json::to_value(SerializedJob::from_job(job).unwrap()).unwrap();
+        row["queued_at"] = "2026-10-25T02:30:00.123456789+02:00".into();
+        row["available_at"] = "2026-10-25T02:30:00.123456789+01:00".into();
+        let decoded: SerializedJob = serde_json::from_value(row).unwrap();
+        assert_eq!(
+            decoded
+                .available_at
+                .duration_since(decoded.queued_at)
+                .as_secs(),
+            3600
+        );
+        assert_eq!(
+            decoded.queued_at.to_string(),
+            "2026-10-25T00:30:00.123456789Z"
+        );
+        let encoded = serde_json::to_value(decoded).unwrap();
+        assert_eq!(encoded["available_at"], "2026-10-25T01:30:00.123456789Z");
     }
 
     #[test]
@@ -336,6 +368,21 @@ mod tests {
 
         assert_eq!(serialized.attempts, 2);
         assert!(serialized.available_at > first_retry_available_at);
+    }
+
+    #[test]
+    fn retry_timestamps_do_not_wrap() {
+        let now = Timestamp::UNIX_EPOCH;
+        assert_eq!(retry_at(now, 0, u32::MAX), now);
+        assert_eq!(retry_at(now, 5, 3).as_second(), 40);
+        assert_eq!(retry_at(now, 1, u32::MAX), Timestamp::MAX);
+        assert_eq!(retry_at(now, u64::MAX, 1), Timestamp::MAX);
+        assert_eq!(retry_at(Timestamp::MAX, 2, 0), Timestamp::MAX);
+        let job = TestJob {
+            value: 7,
+            name: "overflow".into(),
+        };
+        assert!(SerializedJob::from_job_delayed(job, Duration::MAX).is_err());
     }
 
     #[test]

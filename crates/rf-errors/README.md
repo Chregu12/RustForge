@@ -274,7 +274,7 @@ The crate includes **90 comprehensive tests** covering:
 
 ## Examples
 
-See the [integration tests](tests/integration_test.rs) for comprehensive usage examples.
+See the [crate documentation](src/lib.rs) for usage examples.
 
 ## Documentation
 

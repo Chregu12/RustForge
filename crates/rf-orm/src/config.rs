@@ -77,7 +77,11 @@ pub struct DatabaseConfig {
 impl Default for DatabaseConfig {
     fn default() -> Self {
         Self {
-            url: "sqlite::memory:".to_string(),
+            url: if cfg!(feature = "sqlite") {
+                "sqlite::memory:".into()
+            } else {
+                String::new()
+            },
             max_connections: default_max_connections(),
             min_connections: default_min_connections(),
             connect_timeout: default_connect_timeout(),
@@ -91,6 +95,17 @@ impl Default for DatabaseConfig {
 
 fn default_max_connections() -> u32 {
     10
+}
+
+#[cfg(not(feature = "sqlite"))]
+pub(crate) fn require_database_url(url: &str) -> Result<(), &'static str> {
+    if url.trim().is_empty() {
+        return Err("database is not configured; provide a database URL");
+    }
+    if url.starts_with("sqlite:") || matches!(url, "default" | ":memory:") {
+        return Err("SQLite support is disabled");
+    }
+    Ok(())
 }
 
 fn default_min_connections() -> u32 {
@@ -153,7 +168,10 @@ mod tests {
     #[test]
     fn test_default_config() {
         let config = DatabaseConfig::default();
+        #[cfg(feature = "sqlite")]
         assert_eq!(config.url, "sqlite::memory:");
+        #[cfg(not(feature = "sqlite"))]
+        assert!(config.url.is_empty());
         assert_eq!(config.max_connections, 10);
         assert_eq!(config.min_connections, 2);
         assert_eq!(config.log_level, "info");

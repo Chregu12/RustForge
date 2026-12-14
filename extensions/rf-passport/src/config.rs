@@ -1,7 +1,7 @@
 //! Configuration for OAuth2 Passport
 
-use chrono::Duration;
 use serde::{Deserialize, Serialize};
+use time::Duration;
 
 /// Passport configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,8 +191,7 @@ impl PassportConfig {
 
     /// Get personal access token lifetime as Duration
     pub fn personal_access_token_duration(&self) -> Option<Duration> {
-        self.personal_access_token_lifetime
-            .map(Duration::seconds)
+        self.personal_access_token_lifetime.map(Duration::seconds)
     }
 }
 
@@ -224,6 +223,6 @@ mod tests {
     fn test_duration_conversion() {
         let config = PassportConfig::default();
         let duration = config.access_token_duration();
-        assert_eq!(duration.num_seconds(), 3600);
+        assert_eq!(duration.whole_seconds(), 3600);
     }
 }

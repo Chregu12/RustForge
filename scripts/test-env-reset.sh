@@ -14,7 +14,7 @@ cd "$PROJECT_ROOT"
 
 # Stop and remove everything
 echo "🧹 Cleaning up old containers and volumes..."
-docker-compose -f docker-compose.test.yml down -v
+docker compose -f docker-compose.test.yml -f docker-compose.ci.yml down -v
 
 # Start fresh
 echo ""

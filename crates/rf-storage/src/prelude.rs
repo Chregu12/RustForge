@@ -1,6 +1,7 @@
 //! # rf-storage Prelude
 //!
-//! This prelude module re-exports the most commonly used types and traits from rf-storage.
+//! Local and in-memory drivers are always available. Enable the default
+//! `s3` feature to include `S3Config` and `S3Storage`.
 //!
 //! ## Usage
 //!
@@ -8,11 +9,9 @@
 //! use rf_storage::prelude::*;
 //! ```
 
-// Re-export commonly used items
-pub use crate:: error::{StorageError, StorageResult};
-pub use crate:: local::LocalStorage;
-pub use crate:: manager::StorageManager;
-pub use crate:: memory::MemoryStorage;
-pub use crate:: s3::{S3Config, S3Storage};
-pub use crate:: storage::Storage;
-pub use crate:: stream::{detect_content_type, extract_file_name, FileStream};
+pub use crate::{
+    detect_content_type, extract_file_name, AsyncBridge, BridgedStorage, FileStream, LocalStorage,
+    MemoryStorage, Storage, StorageDisk, StorageError, StorageManager, StorageResult,
+};
+#[cfg(feature = "s3")]
+pub use crate::{S3Config, S3Storage};

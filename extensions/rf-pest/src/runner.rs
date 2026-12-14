@@ -194,8 +194,6 @@ pub fn run_tests() -> RunResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_fn::test;
-    use crate::expect::expect;
 
     #[test]
     fn test_runner_creation() {

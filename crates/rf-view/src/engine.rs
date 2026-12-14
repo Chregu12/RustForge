@@ -23,7 +23,8 @@ impl ViewEngine {
     /// ViewEngine::init("templates/**/*").expect("Failed to initialize views");
     /// ```
     pub fn init(glob_pattern: &str) -> ViewResult<()> {
-        let tera = Tera::new(glob_pattern).map_err(|e| ViewError::InitError(e.to_string()))?;
+        let mut tera = Tera::new(glob_pattern).map_err(|e| ViewError::InitError(e.to_string()))?;
+        crate::template_builtins::register(&mut tera);
 
         let mut engine = VIEW_ENGINE
             .write()
@@ -201,7 +202,6 @@ impl ViewEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
 
     #[test]
     fn test_view_engine_api() {

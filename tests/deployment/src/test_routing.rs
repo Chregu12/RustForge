@@ -207,8 +207,8 @@ mod tests {
 
     #[test]
     fn signed_url_with_expiry() {
-        use chrono::Utc;
-        let expires = Utc::now() + chrono::Duration::hours(1);
+        use jiff::Timestamp;
+        let expires = Timestamp::now() + jiff::SignedDuration::from_hours(1);
         let signed = SignedUrl::new("https://example.com/file", "secret", Some(expires));
         assert!(!signed.is_expired());
         assert!(signed.verify("secret"));

@@ -127,9 +127,9 @@ impl QueueManager {
         let job_id = payload.id;
 
         // Set available_at to future time
-        payload.available_at = chrono::Utc::now()
-            + chrono::Duration::from_std(delay)
-                .map_err(|_| QueueError::InvalidConfig("Invalid delay duration".into()))?;
+        payload.available_at = jiff::Timestamp::now()
+            .checked_add(delay)
+            .map_err(|_| QueueError::InvalidConfig("Invalid delay duration".into()))?;
 
         self.push_to_delayed_queue(payload).await?;
 
@@ -199,7 +199,7 @@ impl QueueManager {
         })?;
 
         let json = serde_json::to_string(&payload)?;
-        let score = payload.available_at.timestamp();
+        let score = payload.available_at.as_second();
 
         conn.zadd::<_, _, _, ()>("queue:delayed", json, score)
             .await?;
@@ -304,7 +304,7 @@ impl QueueManager {
             )))
         })?;
 
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
 
         // Get all jobs with score <= now
         let jobs: Vec<String> = conn.zrangebyscore("queue:delayed", 0, now).await?;
@@ -494,12 +494,10 @@ mod tests {
     /// Check if Redis is available for testing
     async fn redis_available() -> bool {
         match redis::Client::open("redis://localhost:6379") {
-            Ok(client) => {
-                match client.get_multiplexed_async_connection().await {
-                    Ok(_) => true,
-                    Err(_) => false,
-                }
-            }
+            Ok(client) => match client.get_multiplexed_async_connection().await {
+                Ok(_) => true,
+                Err(_) => false,
+            },
             Err(_) => false,
         }
     }

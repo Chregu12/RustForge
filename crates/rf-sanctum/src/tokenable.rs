@@ -2,8 +2,8 @@
 
 use crate::{repository::TokenRepository, NewToken, PersonalAccessToken, SanctumError};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
 use sea_orm::DatabaseConnection;
+use time::{Duration, OffsetDateTime};
 
 /// Trait for models that can issue personal access tokens
 #[async_trait]
@@ -31,7 +31,7 @@ pub trait Tokenable: Send + Sync + Sized {
         &self,
         name: &str,
         abilities: Vec<&str>,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<OffsetDateTime>,
         db: &DatabaseConnection,
     ) -> Result<NewToken, SanctumError> {
         let repo = TokenRepository::new(db);
@@ -50,7 +50,7 @@ pub trait Tokenable: Send + Sync + Sized {
         &self,
         name: &str,
         abilities: Vec<&str>,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<OffsetDateTime>,
         user_agent: Option<String>,
         ip_address: Option<String>,
         db: &DatabaseConnection,
@@ -76,7 +76,7 @@ pub trait Tokenable: Send + Sync + Sized {
         hours: i64,
         db: &DatabaseConnection,
     ) -> Result<NewToken, SanctumError> {
-        let expires_at = Utc::now() + Duration::hours(hours);
+        let expires_at = OffsetDateTime::now_utc() + Duration::hours(hours);
         self.create_token(name, abilities, Some(expires_at), db)
             .await
     }

@@ -40,6 +40,20 @@ use std::path::PathBuf;
 /// Guard against runaway `@include` / `@extends` recursion.
 const MAX_DEPTH: usize = 32;
 
+tokio::task_local! {
+    static HEAD_RENDERER: fn() -> String;
+}
+
+/// Enable `@head` in the built-in renderer for the duration of one request.
+/// The callback must return trusted, HTML-encoded tags. Template data stays
+/// escaped and never passes through the directive parser a second time.
+pub async fn with_head_renderer<F: std::future::Future>(
+    renderer: fn() -> String,
+    future: F,
+) -> F::Output {
+    HEAD_RENDERER.scope(renderer, future).await
+}
+
 /// A rendered (or to-be-rendered) template response.
 ///
 /// Rendering happens lazily in [`IntoResponse::into_response`] so the helper can
@@ -97,6 +111,7 @@ impl ViewResponse {
     /// Supports `{{ var }}` interpolation plus Blade-style control flow and
     /// layout inheritance — see the module-level [`render_document`] for the full
     /// directive set (`@if`/`@foreach`/`@extends`/`@section`/`@yield`/`@include`).
+    /// [`with_head_renderer`] enables the standalone `@head` directive.
     pub fn render(&self) -> Result<String, String> {
         // Prefer the real rf-view Tera engine when it has been initialized AND
         // it actually knows this template: full expression evaluation, filters,
@@ -327,6 +342,20 @@ fn render_block(
         }
 
         if bytes[i] == b'@' {
+            // Accept @head on its own line or between tags. Leave addresses
+            // and longer words such as name@head.example and @heading intact.
+            if starts(tpl, i, "@head")
+                && (i == 0 || bytes[i - 1] == b'>' || bytes[i - 1].is_ascii_whitespace())
+                && bytes
+                    .get(i + 5)
+                    .is_none_or(|b| *b == b'<' || b.is_ascii_whitespace())
+            {
+                if let Ok(html) = HEAD_RENDERER.try_with(|render| render()) {
+                    out.push_str(&html);
+                    i += 5;
+                    continue;
+                }
+            }
             // @if( ... ) ... @endif
             if starts(tpl, i, "@if(") {
                 let (cond, after) = read_paren(tpl, i + 3)
@@ -729,6 +758,19 @@ mod tests {
         let tpl = "<h1>{{ title }}</h1><p>{{ user.name }}</p>";
         let out = render(tpl, json!({"title": "Hi", "user": {"name": "Ada"}}));
         assert_eq!(out, "<h1>Hi</h1><p>Ada</p>");
+    }
+
+    #[tokio::test]
+    async fn head_only_expands_scoped_template_directives() {
+        let tpl = "<head>@head</head> a@head.example a@head @heading @head-suffix {{ user }}";
+        let data = json!({"user": "@head <hi>"});
+        with_head_renderer(|| "<title>A &amp; B</title>".to_owned(), async {
+            assert_eq!(
+                render(tpl, data),
+                "<head><title>A &amp; B</title></head> a@head.example a@head @heading @head-suffix @head &lt;hi&gt;"
+            );
+        }).await;
+        assert_eq!(render("@head", json!({})), "@head");
     }
 
     #[test]

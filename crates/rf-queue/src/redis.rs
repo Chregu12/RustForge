@@ -11,6 +11,9 @@
 //! - **Failed Jobs**: Failed jobs tracked separately
 //! - **Connection Pooling**: Efficient connection management
 //!
+//! Redis must allow `EVAL` for atomic promotion of due jobs. Retry backoff
+//! starts at one minute and doubles up to 12 hours.
+//!
 //! ## Example
 //!
 //! ```no_run
@@ -48,6 +51,11 @@ use async_trait::async_trait;
 use deadpool_redis::{Config, Pool, Runtime};
 #[cfg(feature = "redis-backend")]
 use redis::AsyncCommands;
+
+#[cfg(feature = "redis-backend")]
+const JOB_METADATA_TTL_SECONDS: u64 = 24 * 60 * 60;
+#[cfg(feature = "redis-backend")]
+const MAX_RETRY_DELAY_SECONDS: u64 = JOB_METADATA_TTL_SECONDS / 2;
 
 #[cfg(feature = "redis-backend")]
 /// Redis queue backend
@@ -95,7 +103,7 @@ impl RedisQueue {
             .await
             .map_err(|e| QueueError::ConnectionError(e.to_string()))?;
 
-        tracing::info!(redis_url = %redis_url, prefix = %prefix, "Redis queue initialized");
+        tracing::info!(prefix = %prefix, "Redis queue initialized");
 
         Ok(Self {
             pool,
@@ -139,38 +147,35 @@ impl RedisQueue {
         let delayed_key = self.delayed_key(queue);
         let queue_key = self.queue_key(queue);
 
-        // Get all delayed jobs with score <= now (timestamp)
-        let now = chrono::Utc::now().timestamp();
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        const BATCH_SIZE: usize = 100;
+        // Both keys are updated in one Redis operation. Write to the ready list
+        // before removing from the delayed set, since a script error does not
+        // roll back commands that already ran.
+        const PROMOTE: &str = r#"
+            local jobs = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, ARGV[2])
+            if #jobs > 0 then
+                redis.call('LPUSH', KEYS[2], unpack(jobs))
+                redis.call('ZREM', KEYS[1], unpack(jobs))
+            end
+            return #jobs
+        "#;
 
         loop {
-            // Get jobs ready to execute (with score <= now)
-            let jobs: Vec<(String, f64)> = conn
-                .zrangebyscore_withscores(&delayed_key, 0, now)
+            let promoted: usize = redis::cmd("EVAL")
+                .arg(PROMOTE)
+                .arg(2)
+                .arg(&delayed_key)
+                .arg(&queue_key)
+                .arg(now)
+                .arg(BATCH_SIZE)
+                .query_async(&mut *conn)
                 .await
                 .map_err(|e| QueueError::Backend(e.to_string()))?;
-
-            if jobs.is_empty() {
-                break;
+            if promoted > 0 {
+                tracing::debug!(%queue, promoted, "Moved delayed jobs to ready queue");
             }
-
-            // Move first job to ready queue
-            if let Some((job_data, _score)) = jobs.first() {
-                // Remove from delayed set
-                let removed: i32 = conn
-                    .zrem(&delayed_key, job_data)
-                    .await
-                    .map_err(|e| QueueError::Backend(e.to_string()))?;
-
-                if removed > 0 {
-                    // Add to ready queue
-                    let _: () = conn
-                        .lpush(&queue_key, job_data)
-                        .await
-                        .map_err(|e| QueueError::Backend(e.to_string()))?;
-
-                    tracing::debug!(queue = %queue, "Moved delayed job to ready queue");
-                }
-            } else {
+            if promoted < BATCH_SIZE {
                 break;
             }
         }
@@ -198,14 +203,14 @@ impl Queue for RedisQueue {
 
         // Store job data
         let job_key = self.job_key(&job_id);
-        conn.set_ex::<_, _, ()>(&job_key, job_data, 86400) // 24 hours TTL
+        conn.set_ex::<_, _, ()>(&job_key, job_data, JOB_METADATA_TTL_SECONDS)
             .await
             .map_err(|e| QueueError::Backend(e.to_string()))?;
 
         // If delayed, add to delayed sorted set
         if let Some(execute_at) = metadata.execute_at {
             let delayed_key = self.delayed_key(&queue_name);
-            let score = execute_at.timestamp() as f64;
+            let score = execute_at.unix_timestamp() as f64;
 
             conn.zadd::<_, _, _, ()>(&delayed_key, &job_data_str, score)
                 .await
@@ -376,9 +381,9 @@ impl Queue for RedisQueue {
                 .map_err(|e| QueueError::ConnectionError(e.to_string()))?;
 
             let processing_key = self.processing_key(&metadata.queue);
-            let current_data = metadata
-                .to_bytes()
-                .and_then(|b| String::from_utf8(b).map_err(|e| QueueError::SerializationError(e.to_string())))?;
+            let current_data = metadata.to_bytes().and_then(|b| {
+                String::from_utf8(b).map_err(|e| QueueError::SerializationError(e.to_string()))
+            })?;
 
             let _: i64 = redis::cmd("LREM")
                 .arg(&processing_key)
@@ -391,11 +396,15 @@ impl Queue for RedisQueue {
 
         metadata.mark_attempt();
 
-        // Calculate exponential backoff delay, capping the exponent to prevent overflow.
-        // At attempt 63+ the cap kicks in and keeps the delay at ~4.6×10^15 seconds (effectively infinite).
-        let exp = (metadata.attempts.saturating_sub(1)).min(62);
-        let delay_secs = (2u64.pow(exp)).saturating_mul(60); // 1min, 2min, 4min, etc.
-        let execute_at = chrono::Utc::now() + chrono::Duration::seconds(delay_secs as i64);
+        // Leave at least half the metadata lifetime for the retried job to be
+        // reserved and acknowledged after it becomes due.
+        let exp = metadata.attempts.saturating_sub(1);
+        let delay_secs = 2_u64
+            .saturating_pow(exp)
+            .saturating_mul(60)
+            .min(MAX_RETRY_DELAY_SECONDS);
+        let execute_at =
+            time::OffsetDateTime::now_utc() + time::Duration::seconds(delay_secs as i64);
         metadata.execute_at = Some(execute_at);
 
         tracing::info!(
@@ -450,6 +459,14 @@ impl Queue for RedisQueue {
 }
 
 #[cfg(all(test, feature = "redis-backend"))]
+pub(crate) fn redis_test_settings() -> (String, String) {
+    let url = std::env::var("RF_QUEUE_TEST_REDIS_URL")
+        .expect("set RF_QUEUE_TEST_REDIS_URL to an isolated test Redis instance");
+    let prefix = format!("rf-queue-test-{}", uuid::Uuid::new_v4());
+    (url, prefix)
+}
+
+#[cfg(all(test, feature = "redis-backend"))]
 mod tests {
     use super::*;
     use crate::job::Job;
@@ -473,137 +490,211 @@ mod tests {
         }
     }
 
-    async fn create_test_queue() -> RedisQueue {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        RedisQueue::new(&redis_url, "test").await.unwrap()
+    struct TestRedis {
+        url: String,
+        prefix: String,
+    }
+
+    impl TestRedis {
+        fn from_env() -> Self {
+            let (url, prefix) = redis_test_settings();
+            Self { url, prefix }
+        }
+
+        async fn connect(&self) -> RedisQueue {
+            RedisQueue::new(&self.url, &self.prefix)
+                .await
+                .expect("connect to the isolated test Redis instance")
+        }
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_redis_push_and_reserve() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_push_and_reserve: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let queue = create_test_queue().await;
-        queue.clear("default").await.unwrap();
-
+        let queue = TestRedis::from_env().connect().await;
         let job = TestJob {
-            message: "test".to_string(),
+            message: "test".into(),
         };
+        let job_id = queue.push(JobMetadata::new(&job).unwrap()).await.unwrap();
 
-        let metadata = JobMetadata::new(&job).unwrap();
-        let job_id = queue.push(metadata).await.unwrap();
+        let reserved = queue.reserve("default").await.unwrap().unwrap();
+        assert_eq!(reserved.id, job_id);
+        assert_eq!(reserved.job_type, "test_job");
+        assert_eq!(queue.size("default").await.unwrap(), 0);
 
-        let reserved = queue.reserve("default").await.unwrap();
-        assert!(reserved.is_some());
-
-        let reserved_metadata = reserved.unwrap();
-        assert_eq!(reserved_metadata.id, job_id);
-        assert_eq!(reserved_metadata.job_type, "test_job");
+        queue.complete(&job_id).await.unwrap();
+        let mut connection = queue.pool.get().await.unwrap();
+        let processing: usize = connection
+            .llen(queue.processing_key("default"))
+            .await
+            .unwrap();
+        assert_eq!(processing, 0);
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_redis_queue_size() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_queue_size: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let queue = create_test_queue().await;
-        queue.clear("default").await.unwrap();
-
+        let queue = TestRedis::from_env().connect().await;
         assert_eq!(queue.size("default").await.unwrap(), 0);
 
         let job = TestJob {
-            message: "test".to_string(),
+            message: "test".into(),
         };
-
-        let metadata = JobMetadata::new(&job).unwrap();
-        queue.push(metadata).await.unwrap();
+        queue.push(JobMetadata::new(&job).unwrap()).await.unwrap();
 
         assert_eq!(queue.size("default").await.unwrap(), 1);
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_redis_delayed_jobs() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_delayed_jobs: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let queue = create_test_queue().await;
-        queue.clear("default").await.unwrap();
-
+        let queue = TestRedis::from_env().connect().await;
         let job = TestJob {
-            message: "delayed".to_string(),
+            message: "delayed".into(),
         };
+        let metadata = JobMetadata::new_delayed(&job, Duration::from_secs(3600)).unwrap();
+        let job_id = queue.push(metadata).await.unwrap();
 
-        let metadata = JobMetadata::new_delayed(&job, Duration::from_secs(2)).unwrap();
-        queue.push(metadata).await.unwrap();
+        queue.move_delayed_jobs("default").await.unwrap();
+        assert_eq!(queue.size("default").await.unwrap(), 0);
 
-        // Should not be available immediately
-        let reserved = queue.reserve("default").await.unwrap();
-        assert!(reserved.is_none());
+        // Make the queued job eligible without waiting for a wall-clock deadline.
+        let mut connection = queue.pool.get().await.unwrap();
+        let delayed_key = queue.delayed_key("default");
+        let delayed: Vec<String> = connection.zrange(&delayed_key, 0, -1).await.unwrap();
+        assert_eq!(delayed.len(), 1);
+        let _: usize = connection
+            .zadd(
+                &delayed_key,
+                &delayed[0],
+                time::OffsetDateTime::now_utc().unix_timestamp() - 1,
+            )
+            .await
+            .unwrap();
+        drop(connection);
 
-        // Wait for delay
-        tokio::time::sleep(Duration::from_secs(3)).await;
-
-        // Should now be available
-        let reserved = queue.reserve("default").await.unwrap();
-        assert!(reserved.is_some());
+        let reserved = queue.reserve("default").await.unwrap().unwrap();
+        assert_eq!(reserved.id, job_id);
+        assert_eq!(queue.size("default").await.unwrap(), 0);
+        queue.complete(&job_id).await.unwrap();
     }
 
     #[tokio::test]
-    async fn test_redis_job_persistence() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_job_persistence: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let queue = create_test_queue().await;
-        queue.clear("default").await.unwrap();
-
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
+    async fn test_redis_delayed_promotion_keeps_the_job_if_ready_list_write_fails() {
+        let queue = TestRedis::from_env().connect().await;
         let job = TestJob {
-            message: "persistent".to_string(),
+            message: "due".into(),
         };
-
-        let metadata = JobMetadata::new(&job).unwrap();
-        queue.push(metadata).await.unwrap();
-
-        // Create new queue instance (simulate restart)
-        drop(queue);
-        let queue = create_test_queue().await;
-
-        // Job should still be there
-        let reserved = queue.reserve("default").await.unwrap();
-        assert!(reserved.is_some());
-        assert_eq!(reserved.unwrap().job_type, "test_job");
-    }
-
-    #[tokio::test]
-    async fn test_redis_retry_with_backoff() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_retry_with_backoff: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let queue = create_test_queue().await;
-        queue.clear("default").await.unwrap();
-
-        let job = TestJob {
-            message: "retry".to_string(),
-        };
-
         let mut metadata = JobMetadata::new(&job).unwrap();
+        metadata.execute_at = Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(1));
+        let job_id = queue.push(metadata).await.unwrap();
 
-        // First retry
-        queue.retry(metadata.clone()).await.unwrap();
-        assert_eq!(metadata.attempts, 0); // Not incremented until retry
+        let ready_key = queue.queue_key("default");
+        let delayed_key = queue.delayed_key("default");
+        let mut connection = queue.pool.get().await.unwrap();
+        let _: () = connection.set(&ready_key, "not a list").await.unwrap();
+        assert!(matches!(
+            queue.move_delayed_jobs("default").await,
+            Err(QueueError::Backend(_))
+        ));
+        let delayed: usize = connection.zcard(&delayed_key).await.unwrap();
+        assert_eq!(delayed, 1);
 
-        // Job should be delayed
-        let reserved = queue.reserve("default").await.unwrap();
-        assert!(reserved.is_none()); // Not available yet due to backoff
+        let _: usize = connection.del(&ready_key).await.unwrap();
+        let (first, second) = tokio::join!(
+            queue.move_delayed_jobs("default"),
+            queue.move_delayed_jobs("default")
+        );
+        first.unwrap();
+        second.unwrap();
+        let delayed: usize = connection.zcard(&delayed_key).await.unwrap();
+        assert_eq!(delayed, 0);
+        assert_eq!(queue.size("default").await.unwrap(), 1);
+        assert_eq!(queue.reserve("default").await.unwrap().unwrap().id, job_id);
+        queue.complete(&job_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
+    async fn test_redis_job_survives_queue_reconnect() {
+        let redis = TestRedis::from_env();
+        let queue = redis.connect().await;
+        let job = TestJob {
+            message: "persistent".into(),
+        };
+        let job_id = queue.push(JobMetadata::new(&job).unwrap()).await.unwrap();
+
+        // Keep the namespace when creating a new queue client and pool.
+        drop(queue);
+        let queue = redis.connect().await;
+        let reserved = queue.reserve("default").await.unwrap().unwrap();
+        assert_eq!(reserved.id, job_id);
+        queue.complete(&job_id).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
+    async fn test_redis_retry_with_backoff() {
+        let queue = TestRedis::from_env().connect().await;
+        let job = TestJob {
+            message: "retry".into(),
+        };
+        let job_id = queue.push(JobMetadata::new(&job).unwrap()).await.unwrap();
+        let reserved = queue.reserve("default").await.unwrap().unwrap();
+        let before_retry = time::OffsetDateTime::now_utc().unix_timestamp();
+        queue.retry(reserved).await.unwrap();
+        let after_retry = time::OffsetDateTime::now_utc().unix_timestamp();
+
+        let mut connection = queue.pool.get().await.unwrap();
+        let processing: usize = connection
+            .llen(queue.processing_key("default"))
+            .await
+            .unwrap();
+        assert_eq!(processing, 0);
+        let delayed: Vec<(String, i64)> = connection
+            .zrange_withscores(queue.delayed_key("default"), 0, -1)
+            .await
+            .unwrap();
+        let [(data, scheduled_at)] = delayed.as_slice() else {
+            panic!("expected exactly one delayed retry");
+        };
+        let retry = JobMetadata::from_bytes(data.as_bytes()).unwrap();
+        assert_eq!(retry.id, job_id);
+        assert_eq!(retry.attempts, 1);
+        assert_eq!(retry.execute_at.unwrap().unix_timestamp(), *scheduled_at);
+        assert!((before_retry + 60..=after_retry + 60).contains(scheduled_at));
+        assert_eq!(queue.size("default").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
+    async fn test_redis_high_attempt_count_has_a_bounded_backoff() {
+        let queue = TestRedis::from_env().connect().await;
+        let job = TestJob {
+            message: "retry".into(),
+        };
+        let mut metadata = JobMetadata::new(&job).unwrap();
+        metadata.max_retries = u32::MAX;
+        metadata.attempts = u32::MAX - 1;
+        let job_id = queue.push(metadata).await.unwrap();
+        let reserved = queue.reserve("default").await.unwrap().unwrap();
+        let before_retry = time::OffsetDateTime::now_utc().unix_timestamp();
+        queue.retry(reserved).await.unwrap();
+        let after_retry = time::OffsetDateTime::now_utc().unix_timestamp();
+
+        let mut connection = queue.pool.get().await.unwrap();
+        let delayed: Vec<(String, i64)> = connection
+            .zrange_withscores(queue.delayed_key("default"), 0, -1)
+            .await
+            .unwrap();
+        let [(data, scheduled_at)] = delayed.as_slice() else {
+            panic!("expected exactly one delayed retry");
+        };
+        let retry = JobMetadata::from_bytes(data.as_bytes()).unwrap();
+        assert_eq!(retry.id, job_id);
+        assert_eq!(retry.attempts, u32::MAX);
+        let max_backoff = MAX_RETRY_DELAY_SECONDS as i64;
+        assert!((before_retry + max_backoff..=after_retry + max_backoff).contains(scheduled_at));
     }
 }

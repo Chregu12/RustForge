@@ -54,7 +54,7 @@
 //! # }
 //! ```
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use thiserror::Error;
@@ -111,7 +111,7 @@ pub enum AttributeValue {
     Integer(i64),
     Float(f64),
     Boolean(bool),
-    DateTime(DateTime<Utc>),
+    DateTime(Timestamp),
     Json(serde_json::Value),
     Null,
 }
@@ -158,7 +158,7 @@ impl AttributeValue {
     }
 
     /// Convert to DateTime or error
-    pub fn as_datetime(&self) -> AttributeResult<DateTime<Utc>> {
+    pub fn as_datetime(&self) -> AttributeResult<Timestamp> {
         match self {
             AttributeValue::DateTime(dt) => Ok(*dt),
             _ => Err(AttributeError::ConversionError(
@@ -313,7 +313,6 @@ impl AttributeBag {
 
 /// Common accessor implementations
 pub mod common_accessors {
-    
 
     /// Uppercase accessor
     pub fn uppercase(value: &str) -> String {

@@ -1,8 +1,8 @@
 //! Personal Access Token model
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 
 /// Personal Access Token stored in database
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,12 +13,16 @@ pub struct PersonalAccessToken {
     pub name: String,
     pub token: String, // SHA256 hash
     pub abilities: Vec<String>,
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub user_agent: Option<String>,      // Device/browser user agent
-    pub last_used_ip: Option<String>,    // Last IP address used
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    pub user_agent: Option<String>,   // Device/browser user agent
+    pub last_used_ip: Option<String>, // Last IP address used
 }
 
 /// New token with plaintext value (only returned once)
@@ -52,7 +56,7 @@ impl PersonalAccessToken {
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
-            expires_at < Utc::now()
+            expires_at < OffsetDateTime::now_utc()
         } else {
             false
         }
@@ -135,9 +139,9 @@ impl PersonalAccessToken {
     /// Check if token was recently used (within last N minutes)
     pub fn is_recently_used(&self, minutes: i64) -> bool {
         if let Some(last_used) = self.last_used_at {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             let diff = now - last_used;
-            diff.num_minutes() <= minutes
+            diff.whole_minutes() <= minutes
         } else {
             false
         }
@@ -172,8 +176,8 @@ mod tests {
             abilities: vec!["read:posts".to_string(), "write:posts".to_string()],
             last_used_at: None,
             expires_at: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
             user_agent: None,
             last_used_ip: None,
         };
@@ -196,8 +200,8 @@ mod tests {
             abilities: vec!["*".to_string()],
             last_used_at: None,
             expires_at: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
             user_agent: None,
             last_used_ip: None,
         };
@@ -218,8 +222,8 @@ mod tests {
             abilities: vec![],
             last_used_at: None,
             expires_at: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
             user_agent: Some("Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X)".to_string()),
             last_used_ip: Some("192.168.1.1".to_string()),
         };
@@ -238,8 +242,8 @@ mod tests {
             abilities: vec![],
             last_used_at: None,
             expires_at: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
             user_agent: Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36".to_string()),
             last_used_ip: None,
         };

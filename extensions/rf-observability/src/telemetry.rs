@@ -1,121 +1,139 @@
-//! OpenTelemetry telemetry initialization and management
+//! OpenTelemetry tracing with OTLP/gRPC export.
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::config::OtelConfig;
-use anyhow::{Context, Result};
-use opentelemetry::{global, KeyValue};
-use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::{runtime, trace as sdktrace, Resource};
-use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
+use crate::config::{ObservabilityConfig, OtelConfig};
+use anyhow::{ensure, Context, Result};
+use opentelemetry::{global, trace::TracerProvider};
+use opentelemetry_otlp::{
+    tonic_types::transport::ClientTlsConfig, SpanExporter, WithExportConfig, WithTonicConfig,
+};
+use opentelemetry_sdk::{
+    error::OTelSdkError,
+    trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider},
+    Resource,
+};
 use tracing::info;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Registry};
 
-/// Guard that ensures `init_telemetry` is a no-op on repeated calls.
-/// The first call sets this to `()` after the subscriber is installed.
-static TELEMETRY_INIT: OnceLock<()> = OnceLock::new();
+// Own only the provider installed by this crate. Never shut down a caller's
+// existing provider when subscriber installation fails or tracing is disabled.
+static PROVIDER: Mutex<Option<SdkTracerProvider>> = Mutex::new(None);
 
-/// Initialize a real OpenTelemetry OTLP tracing pipeline.
-///
-/// This constructs a batch [`TracerProvider`](opentelemetry_sdk::trace::TracerProvider)
-/// with an OTLP/tonic span exporter pointed at `config.endpoint`, applies the configured
-/// sampling ratio, installs it as the process-wide global tracer provider, and wires the
-/// resulting tracer into the `tracing` subscriber via a `tracing-opentelemetry` layer so
-/// that `tracing` spans are actually exported over OTLP.
-///
-/// After this returns, spans created through either the `tracing` macros or the
-/// OpenTelemetry API are recorded and batched for export to the collector.
-///
-/// # Idempotency
-///
-/// Repeated calls (e.g. during tests or hot-reload) are a graceful no-op:
-/// only the first invocation installs the global subscriber.  Subsequent calls
-/// return `Ok(())` immediately without re-building the OTLP pipeline.
-///
-/// # Runtime
-///
-/// Must be called from within a Tokio runtime — the batch span processor spawns a
-/// background export task (this mirrors the `opentelemetry-otlp` `install_batch` contract).
-pub fn init_telemetry(config: &OtelConfig) -> Result<()> {
-    // Idempotency guard – return immediately on repeated calls so the process
-    // does not attempt to install a second global subscriber (which would
-    // error or panic).
-    if TELEMETRY_INIT.get().is_some() {
-        return Ok(());
-    }
-    // Clamp the sample rate into the valid [0.0, 1.0] probability range so a
-    // misconfigured value can never panic or produce an invalid sampler.
-    let sample_rate = config.sample_rate.clamp(0.0, 1.0);
-
-    let service_name =
-        std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "rustforge".to_string());
-
-    // Build the OTLP/tonic exporter targeting the configured collector endpoint.
-    // The tonic transport connects lazily, so construction succeeds even when no
-    // collector is currently reachable.
-    let exporter = opentelemetry_otlp::new_exporter()
-        .tonic()
+fn build_exporter(config: &OtelConfig) -> Result<SpanExporter> {
+    let endpoint: http::Uri = config.endpoint.parse().context("Invalid OTLP endpoint")?;
+    let https = endpoint.scheme_str() == Some("https");
+    ensure!(
+        endpoint.host().is_some() && (https || endpoint.scheme_str() == Some("http")),
+        "Use an HTTP or HTTPS URL for the OTLP endpoint"
+    );
+    ensure!(
+        !config.use_tls || https,
+        "OTLP TLS requires an HTTPS endpoint"
+    );
+    ensure!(config.timeout_seconds > 0, "OTLP timeout must be positive");
+    let mut exporter = SpanExporter::builder()
+        .with_tonic()
         .with_endpoint(config.endpoint.clone())
         .with_timeout(Duration::from_secs(config.timeout_seconds));
+    if https {
+        exporter = exporter.with_tls_config(ClientTlsConfig::new().with_webpki_roots());
+    }
+    exporter.build().context("Failed to configure OTLP export")
+}
 
-    let trace_config = sdktrace::config()
-        .with_sampler(sdktrace::Sampler::ParentBased(Box::new(
-            sdktrace::Sampler::TraceIdRatioBased(sample_rate),
-        )))
-        .with_resource(Resource::new(vec![KeyValue::new(SERVICE_NAME, service_name)]));
+/// Install a subscriber and a batch OTLP/gRPC exporter once per process.
+/// Call inside a Tokio runtime. Flush spans with [`shutdown_telemetry`] before
+/// stopping that runtime. The first successful initialization owns the settings.
+pub fn init_telemetry(config: &OtelConfig) -> Result<()> {
+    install(&ObservabilityConfig {
+        otel: config.clone(),
+        ..ObservabilityConfig::from_env()
+    })
+}
 
-    // `install_batch` builds the provider, installs it as the global tracer
-    // provider, and returns a tracer bound to it.
-    let tracer = opentelemetry_otlp::new_pipeline()
-        .tracing()
-        .with_exporter(exporter)
-        .with_trace_config(trace_config)
-        .install_batch(runtime::Tokio)
-        .context("Failed to build OTLP batch tracing pipeline")?;
-
-    // Bridge `tracing` spans into the OpenTelemetry pipeline and install a
-    // subscriber that both prints logs and exports spans over OTLP.
-    let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
-    Registry::default()
-        .with(env_filter)
-        .with(otel_layer)
-        .with(tracing_subscriber::fmt::layer())
-        .try_init()
-        .context("Failed to install OpenTelemetry tracing subscriber")?;
-
-    // Mark as initialised so subsequent calls short-circuit cleanly.
-    TELEMETRY_INIT.set(()).ok();
-
-    info!(
-        endpoint = %config.endpoint,
-        sample_rate,
-        "OpenTelemetry OTLP tracing pipeline installed"
+pub(crate) fn install(settings: &ObservabilityConfig) -> Result<()> {
+    let config = &settings.otel;
+    let mut installed = PROVIDER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Telemetry initialization lock poisoned"))?;
+    if installed.is_some() {
+        return Ok(());
+    }
+    tokio::runtime::Handle::try_current().context("OTLP requires a Tokio runtime")?;
+    ensure!(
+        config.sample_rate.is_finite(),
+        "OTLP sample rate must be finite"
     );
-
+    let sample_rate = config.sample_rate.clamp(0.0, 1.0);
+    let batch_settings = &config.batch_config;
+    ensure!(
+        batch_settings.scheduled_delay_millis > 0
+            && batch_settings.max_export_batch_size > 0
+            && batch_settings.max_export_batch_size <= batch_settings.max_queue_size,
+        "OTLP batch size and delay must be positive and the batch must fit the queue"
+    );
+    let batch = BatchConfigBuilder::default()
+        .with_max_queue_size(batch_settings.max_queue_size)
+        .with_scheduled_delay(Duration::from_millis(batch_settings.scheduled_delay_millis))
+        .with_max_export_batch_size(batch_settings.max_export_batch_size)
+        .build();
+    let processor = BatchSpanProcessor::builder(build_exporter(config)?)
+        .with_batch_config(batch)
+        .build();
+    let resource = Resource::builder()
+        .with_service_name(settings.service_name.clone())
+        .with_attribute(opentelemetry::KeyValue::new(
+            "deployment.environment.name",
+            settings.environment.clone(),
+        ))
+        .build();
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
+            sample_rate,
+        ))))
+        .with_resource(resource)
+        .with_span_processor(processor)
+        .build();
+    let tracer = provider.tracer("rustforge");
+    let subscriber = Registry::default()
+        .with(EnvFilter::try_new(&settings.log_level).unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(tracing_opentelemetry::layer().with_tracer(tracer));
+    if settings.log_json {
+        subscriber
+            .with(tracing_subscriber::fmt::layer().json())
+            .try_init()
+    } else {
+        subscriber.with(tracing_subscriber::fmt::layer()).try_init()
+    }
+    .context("Failed to install OpenTelemetry tracing subscriber")?;
+    global::set_tracer_provider(provider.clone());
+    *installed = Some(provider);
+    info!(sample_rate, "OpenTelemetry OTLP tracing pipeline installed");
     Ok(())
 }
 
-/// Shutdown OpenTelemetry and flush all pending spans
+/// Flush the batch processor without blocking the runtime driving the gRPC channel.
+/// Repeated calls are safe. The global subscriber remains installed after shutdown.
 pub async fn shutdown_telemetry() -> Result<()> {
-    info!("Shutting down OpenTelemetry...");
-
-    // Shutdown global tracer provider
-    global::shutdown_tracer_provider();
-
-    info!("OpenTelemetry shutdown complete");
-    Ok(())
+    let provider = PROVIDER
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Telemetry initialization lock poisoned"))?
+        .clone();
+    let Some(provider) = provider else {
+        return Ok(());
+    };
+    match tokio::task::spawn_blocking(move || provider.shutdown()).await? {
+        Ok(()) | Err(OTelSdkError::AlreadyShutdown) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Initialize tracing subscriber with OpenTelemetry layer
 pub fn init_tracing_subscriber(env_filter: &str, json_format: bool) -> Result<()> {
     let filter = EnvFilter::try_new(env_filter).unwrap_or_else(|_| EnvFilter::new("info"));
 
-    // Simplified: JSON/text logging without OpenTelemetry layer for now
-    // Full integration requires compatible OpenTelemetry tracing-opentelemetry versions
     if json_format {
         Registry::default()
             .with(filter)

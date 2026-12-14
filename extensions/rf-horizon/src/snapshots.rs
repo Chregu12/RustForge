@@ -1,6 +1,6 @@
 //! Metric snapshots for historical data and graphing
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use crate::metrics::QueueMetrics;
 /// A point-in-time snapshot of queue metrics
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricSnapshot {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub queues: HashMap<String, QueueSnapshot>,
 }
 
@@ -19,7 +19,7 @@ impl MetricSnapshot {
     /// Create a new snapshot
     pub fn new() -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             queues: HashMap::new(),
         }
     }
@@ -32,7 +32,7 @@ impl MetricSnapshot {
             .collect();
 
         Self {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             queues,
         }
     }
@@ -160,8 +160,8 @@ impl SnapshotStore {
     /// Get snapshots within a time range
     pub async fn range(
         &self,
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
+        from: Timestamp,
+        to: Timestamp,
     ) -> Vec<MetricSnapshot> {
         self.snapshots
             .read()
@@ -174,15 +174,15 @@ impl SnapshotStore {
 
     /// Get snapshots for the last N minutes
     pub async fn last_minutes(&self, minutes: i64) -> Vec<MetricSnapshot> {
-        let from = Utc::now() - chrono::Duration::minutes(minutes);
-        let to = Utc::now();
+        let from = Timestamp::now() - jiff::SignedDuration::from_mins(minutes);
+        let to = Timestamp::now();
         self.range(from, to).await
     }
 
     /// Get snapshots for the last N hours
     pub async fn last_hours(&self, hours: i64) -> Vec<MetricSnapshot> {
-        let from = Utc::now() - chrono::Duration::hours(hours);
-        let to = Utc::now();
+        let from = Timestamp::now() - jiff::SignedDuration::from_hours(hours);
+        let to = Timestamp::now();
         self.range(from, to).await
     }
 
@@ -210,8 +210,8 @@ impl SnapshotStore {
     pub async fn queue_time_series(
         &self,
         queue_name: &str,
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
+        from: Timestamp,
+        to: Timestamp,
     ) -> Vec<QueueDataPoint> {
         let snapshots = self.range(from, to).await;
 
@@ -237,8 +237,8 @@ impl SnapshotStore {
     pub async fn queue_stats(
         &self,
         queue_name: &str,
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
+        from: Timestamp,
+        to: Timestamp,
     ) -> Option<QueueStats> {
         let data_points = self.queue_time_series(queue_name, from, to).await;
 
@@ -296,7 +296,7 @@ impl Default for SnapshotStore {
 /// A single data point in a time series
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueDataPoint {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub pending: u64,
     pub processing: u64,
     pub completed: u64,
@@ -311,8 +311,8 @@ pub struct QueueDataPoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueStats {
     pub queue_name: String,
-    pub from: DateTime<Utc>,
-    pub to: DateTime<Utc>,
+    pub from: Timestamp,
+    pub to: Timestamp,
     pub total_completed: u64,
     pub total_failed: u64,
     pub avg_throughput: f64,
@@ -408,14 +408,14 @@ mod tests {
         let store = SnapshotStore::new(10);
         let metrics = HashMap::new();
 
-        let start = Utc::now();
+        let start = Timestamp::now();
 
         for _ in 0..5 {
             store.take_snapshot(&metrics).await;
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         }
 
-        let end = Utc::now();
+        let end = Timestamp::now();
 
         let snapshots = store.range(start, end).await;
         assert_eq!(snapshots.len(), 5);
@@ -431,14 +431,14 @@ mod tests {
         queue_metrics.throughput_per_minute = 5.0;
         metrics.insert("test".to_string(), queue_metrics);
 
-        let start = Utc::now();
+        let start = Timestamp::now();
 
         for _ in 0..3 {
             store.take_snapshot(&metrics).await;
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         }
 
-        let end = Utc::now();
+        let end = Timestamp::now();
 
         let time_series = store.queue_time_series("test", start, end).await;
         assert_eq!(time_series.len(), 3);
@@ -456,14 +456,14 @@ mod tests {
         queue_metrics.throughput_per_minute = 10.5;
         metrics.insert("test".to_string(), queue_metrics);
 
-        let start = Utc::now();
+        let start = Timestamp::now();
 
         for _ in 0..5 {
             store.take_snapshot(&metrics).await;
             tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
         }
 
-        let end = Utc::now();
+        let end = Timestamp::now();
 
         let stats = store.queue_stats("test", start, end).await;
         assert!(stats.is_some());

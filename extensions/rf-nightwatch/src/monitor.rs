@@ -1,6 +1,6 @@
 //! Event monitoring
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -31,7 +31,7 @@ pub struct Event {
     pub id: String,
     pub event_type: EventType,
     pub message: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -45,7 +45,7 @@ impl Event {
             id: Uuid::new_v4().to_string(),
             event_type,
             message: message.to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             metadata: None,
             duration_ms: None,
         }
@@ -81,9 +81,7 @@ impl Monitor {
 
     /// Get the global monitor
     pub fn global() -> Arc<Self> {
-        MONITOR
-            .get_or_init(|| Arc::new(Self::new(10000)))
-            .clone()
+        MONITOR.get_or_init(|| Arc::new(Self::new(10000))).clone()
     }
 
     /// Record an event

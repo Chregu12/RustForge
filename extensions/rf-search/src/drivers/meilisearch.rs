@@ -364,6 +364,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn document_fields_preserve_the_model_identity() {
+        let model = TestModel {
+            id: "post-1".into(),
+            title: "First".into(),
+            content: "Body".into(),
+        };
+        let document = model.to_searchable();
+        assert_eq!(document.id, model.search_id());
+        assert_eq!(document.title, model.title);
+        assert_eq!(document.content, model.content);
+    }
+
     #[tokio::test]
     async fn test_meilisearch_driver_creation() {
         let result = MeilisearchDriver::new("http://localhost:7700", Some("masterKey"));

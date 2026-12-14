@@ -10,8 +10,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
-chrono = { workspace = true }
-sea-orm = { workspace = true }
+jiff.workspace = true
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 axum = { workspace = true }
 
 [dev-dependencies]

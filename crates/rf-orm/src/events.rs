@@ -162,8 +162,8 @@ impl Default for EventObserver {
 /// #     #[sea_orm(table_name = "posts")]
 /// #     pub struct Model {
 /// #         #[sea_orm(primary_key)] pub id: i32,
-/// #         pub created_at: DateTimeUtc,
-/// #         pub updated_at: DateTimeUtc,
+/// #         pub created_at: TimeDateTimeWithTimeZone,
+/// #         pub updated_at: TimeDateTimeWithTimeZone,
 /// #     }
 /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)] pub enum Relation {}
 /// #     impl ActiveModelBehavior for ActiveModel {}
@@ -177,10 +177,10 @@ macro_rules! timestamps {
         #[async_trait::async_trait]
         impl $crate::events::ModelEvents for $model {
             async fn before_create(&mut self) -> $crate::events::EventResult {
-                use chrono::Utc;
                 use sea_orm::ActiveValue::Set;
+                use time::OffsetDateTime;
 
-                let now = Utc::now();
+                let now = OffsetDateTime::now_utc();
                 if self.$created_at.is_not_set() {
                     self.$created_at = Set(now);
                 }
@@ -192,10 +192,10 @@ macro_rules! timestamps {
             }
 
             async fn before_update(&mut self) -> $crate::events::EventResult {
-                use chrono::Utc;
                 use sea_orm::ActiveValue::Set;
+                use time::OffsetDateTime;
 
-                self.$updated_at = Set(Utc::now());
+                self.$updated_at = Set(OffsetDateTime::now_utc());
 
                 Ok(())
             }

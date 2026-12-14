@@ -26,8 +26,9 @@ rf-maintenance = { path = "../rf-maintenance" }
 rf-health = { path = "../../crates/rf-health" }
 rf-env = { path = "../rf-env" }
 rf-assets = { path = "../rf-assets" }
-chrono.workspace = true
-sea-orm.workspace = true
+jiff.workspace = true
+time.workspace = true
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 sea-query = "0.31"
 rand = "0.8"
 sha2 = "0.10"

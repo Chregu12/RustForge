@@ -198,15 +198,25 @@ impl TestResponse {
         self
     }
 
-    /// Assert JSON contains a specific path
+    /// Assert a JSON string by key, dotted path or JSON pointer.
+    /// A literal top-level key always takes precedence.
     pub async fn assert_json_path(mut self, path: &str, expected: &str) -> Self {
         let json: serde_json::Value = self.json().await;
 
-        let value = json.get(path);
-        assert!(value.is_some(), "JSON missing path: {}", path);
-
-        let value_str = value.unwrap().as_str().unwrap_or("");
-        assert_eq!(value_str, expected, "JSON path mismatch for {}", path);
+        let value = json.get(path).or_else(|| {
+            if path.starts_with('/') {
+                return json.pointer(path);
+            }
+            path.split('.').try_fold(&json, |current, key| {
+                if current.is_array() {
+                    current.get(key.parse::<usize>().ok()?)
+                } else {
+                    current.get(key)
+                }
+            })
+        });
+        let actual = value.unwrap_or_else(|| panic!("JSON missing path: {path}"));
+        assert_eq!(actual.as_str(), Some(expected), "JSON path mismatch for {path}");
 
         self
     }
@@ -296,13 +306,18 @@ mod tests {
     #[tokio::test]
     async fn test_json_path() {
         async fn handler() -> Json<serde_json::Value> {
-            Json(json!({"user": {"name": "Alice", "age": 30}}))
+            Json(json!({
+                "user": {"name": "Alice", "roles": ["member"]},
+                "user.name": "literal"
+            }))
         }
 
         let app = Router::new().route("/user", get(handler));
         let client = HttpTester::new(app);
 
-        // Note: This is a simplified test. Real path navigation would need more work
-        // For now we test single-level paths
+        client.get("/user").await.assert_ok()
+            .assert_json_path("user.name", "literal").await
+            .assert_json_path("/user/name", "Alice").await
+            .assert_json_path("user.roles.0", "member").await;
     }
 }

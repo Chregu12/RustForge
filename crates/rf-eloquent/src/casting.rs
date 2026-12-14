@@ -13,7 +13,7 @@
 //!     id: i64,
 //!     title: String,
 //!     metadata: serde_json::Value,
-//!     published_at: chrono::DateTime<chrono::Utc>,
+//!     published_at: jiff::Timestamp,
 //!     views: i64,
 //! }
 //!
@@ -27,7 +27,7 @@
 //! }
 //! ```
 
-use chrono::{DateTime, NaiveDateTime, Utc};
+use jiff::{civil::DateTime, Timestamp};
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -221,7 +221,7 @@ pub enum CastedValue {
     Float(f64),
     Boolean(bool),
     Json(serde_json::Value),
-    DateTime(DateTime<Utc>),
+    DateTime(Timestamp),
     Array(Vec<CastedValue>),
     Null,
 }
@@ -405,21 +405,21 @@ pub fn cast_value(value: &str, cast_type: CastType) -> CastResult<CastedValue> {
             Ok(CastedValue::Json(json))
         }
         CastType::DateTime => {
-            let dt = DateTime::parse_from_rfc3339(value)
-                .map(|dt| dt.with_timezone(&Utc))
+            let dt = value
+                .parse::<Timestamp>()
                 .or_else(|_| {
-                    NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S")
-                        .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
+                    DateTime::strptime("%Y-%m-%d %H:%M:%S", value)?
+                        .to_zoned(jiff::tz::TimeZone::UTC)
+                        .map(|zoned| zoned.timestamp())
                 })
                 .map_err(|e| CastError::InvalidDate(e.to_string()))?;
             Ok(CastedValue::DateTime(dt))
         }
         CastType::Date => {
-            // Parse as date and convert to DateTime at midnight
-            let dt =
-                NaiveDateTime::parse_from_str(&format!("{} 00:00:00", value), "%Y-%m-%d %H:%M:%S")
-                    .map(|ndt| DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc))
-                    .map_err(|e| CastError::InvalidDate(e.to_string()))?;
+            let dt = jiff::civil::Date::strptime("%Y-%m-%d", value)
+                .and_then(|date| date.at(0, 0, 0, 0).to_zoned(jiff::tz::TimeZone::UTC))
+                .map(|zoned| zoned.timestamp())
+                .map_err(|e| CastError::InvalidDate(e.to_string()))?;
             Ok(CastedValue::DateTime(dt))
         }
         CastType::Encrypted => {
@@ -478,8 +478,8 @@ pub fn uncast_value(value: CastedValue, cast_type: CastType) -> CastResult<Strin
         (CastedValue::Float(f), CastType::Float) => Ok(f.to_string()),
         (CastedValue::Boolean(b), CastType::Boolean) => Ok(b.to_string()),
         (CastedValue::Json(j), CastType::Json) => Ok(j.to_string()),
-        (CastedValue::DateTime(dt), CastType::DateTime) => Ok(dt.to_rfc3339()),
-        (CastedValue::DateTime(dt), CastType::Date) => Ok(dt.format("%Y-%m-%d").to_string()),
+        (CastedValue::DateTime(dt), CastType::DateTime) => Ok(dt.to_string()),
+        (CastedValue::DateTime(dt), CastType::Date) => Ok(dt.strftime("%Y-%m-%d").to_string()),
         (CastedValue::String(s), CastType::Encrypted) => {
             #[cfg(feature = "encryption")]
             {

@@ -62,3 +62,8 @@ impl From<sea_orm::DbErr> for CashierError {
 
 /// Result type for Cashier operations
 pub type CashierResult<T> = Result<T, CashierError>;
+
+pub(crate) fn parse_id<T: std::str::FromStr>(id: &str) -> CashierResult<T> {
+    id.parse()
+        .map_err(|_| CashierError::StripeError("Invalid Stripe ID format".into()))
+}

@@ -23,7 +23,7 @@
 use crate::error::QueueError;
 use crate::job::{Job, JobPayload};
 use crate::queue::QueueManager;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
@@ -64,9 +64,9 @@ pub struct BatchState {
     pub failed: u64,
     pub status: BatchStatus,
     pub allow_failures: bool,
-    pub created_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
     pub errors: Vec<String>,
 }
 
@@ -190,7 +190,7 @@ impl JobBatch {
             failed: 0,
             status: BatchStatus::Pending,
             allow_failures: self.allow_failures,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             started_at: None,
             completed_at: None,
             errors: Vec::new(),
@@ -261,7 +261,7 @@ impl QueueManager {
     ) -> Result<(), QueueError> {
         let mut state = self.load_batch_state(batch_id).await?;
         if state.started_at.is_none() && status == BatchStatus::Processing {
-            state.started_at = Some(Utc::now());
+            state.started_at = Some(Timestamp::now());
         }
         state.status = status;
         self.save_batch_state(&state).await?;
@@ -283,8 +283,8 @@ impl QueueManager {
             data: job.data.clone(),
             attempt: 0,
             max_attempts: 3,
-            dispatched_at: Utc::now(),
-            available_at: Utc::now(),
+            dispatched_at: Timestamp::now(),
+            available_at: Timestamp::now(),
             backoff_seconds: 60,
         };
 
@@ -327,7 +327,7 @@ impl QueueManager {
             } else {
                 BatchStatus::Completed
             };
-            state.completed_at = Some(Utc::now());
+            state.completed_at = Some(Timestamp::now());
         }
 
         // Save updated state
@@ -364,7 +364,7 @@ impl QueueManager {
         // Check if batch should fail immediately (unless failures are allowed)
         if !state.allow_failures {
             state.status = BatchStatus::Failed;
-            state.completed_at = Some(Utc::now());
+            state.completed_at = Some(Timestamp::now());
         } else if state.pending == 0 {
             // All jobs done, determine final status
             state.status = if state.failed > 0 && !state.allow_failures {
@@ -372,7 +372,7 @@ impl QueueManager {
             } else {
                 BatchStatus::Completed
             };
-            state.completed_at = Some(Utc::now());
+            state.completed_at = Some(Timestamp::now());
         }
 
         // Save updated state
@@ -387,7 +387,7 @@ impl QueueManager {
         let mut state = self.load_batch_state(batch_id).await?;
         if state.status == BatchStatus::Pending || state.status == BatchStatus::Processing {
             state.status = BatchStatus::Cancelled;
-            state.completed_at = Some(Utc::now());
+            state.completed_at = Some(Timestamp::now());
             self.save_batch_state(&state).await?;
         }
         Ok(())
@@ -490,7 +490,7 @@ mod tests {
             failed: 0,
             status: BatchStatus::Pending,
             allow_failures: false,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             started_at: None,
             completed_at: None,
             errors: Vec::new(),

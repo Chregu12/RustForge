@@ -92,11 +92,9 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
     /// [`Jobs::set_queue`](crate::Jobs::set_queue) (until then it is an in-memory
     /// queue).
     ///
-    /// Unlike [`Job::dispatch`], this is **synchronous** and drives the async
-    /// enqueue on the deadlock-safe [`AsyncBridge`](rf_async_bridge::AsyncBridge),
-    /// so it is safe to call from plain sync code *and* from inside an existing
-    /// Tokio runtime (an Axum handler, a spawned task, `#[tokio::main]`) without
-    /// a "runtime within a runtime" panic.
+    /// This blocks the caller while a bridge runtime enqueues the job. In an
+    /// async runtime, use [`crate::Jobs::dispatch_async`] to keep the backend's
+    /// pool maintenance and other tasks running.
     fn dispatch_now(&self) -> Result<String, QueueError>
     where
         Self: Sized,
@@ -187,10 +185,12 @@ pub struct JobMetadata {
     pub timeout_secs: u64,
 
     /// When the job was created
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: time::OffsetDateTime,
 
     /// When the job should be executed (for delayed jobs)
-    pub execute_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub execute_at: Option<time::OffsetDateTime>,
 
     /// Last error message
     pub last_error: Option<String>,
@@ -212,7 +212,7 @@ impl JobMetadata {
             max_retries: job.max_retries(),
             priority: job.priority(),
             timeout_secs: job.timeout().as_secs(),
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
             execute_at: None,
             last_error: None,
         })
@@ -221,15 +221,18 @@ impl JobMetadata {
     /// Create delayed job metadata
     pub fn new_delayed<J: Job>(job: &J, delay: Duration) -> Result<Self, QueueError> {
         let mut metadata = Self::new(job)?;
-        metadata.execute_at = Some(chrono::Utc::now() + chrono::Duration::from_std(delay)
-            .map_err(|e| QueueError::SerializationError(format!("Invalid delay duration: {}", e)))?);
+        let execute_at = time::Duration::try_from(delay)
+            .ok()
+            .and_then(|delay| metadata.created_at.checked_add(delay))
+            .ok_or_else(|| QueueError::SerializationError("Delay is out of range".into()))?;
+        metadata.execute_at = Some(execute_at);
         Ok(metadata)
     }
 
     /// Check if job should be executed now
     pub fn should_execute(&self) -> bool {
         if let Some(execute_at) = self.execute_at {
-            chrono::Utc::now() >= execute_at
+            time::OffsetDateTime::now_utc() >= execute_at
         } else {
             true
         }
@@ -313,6 +316,23 @@ mod tests {
 
         assert_eq!(metadata.id, decoded.id);
         assert_eq!(metadata.job_type, decoded.job_type);
+    }
+
+    #[test]
+    fn persisted_metadata_preserves_legacy_timestamps_and_missing_delay() {
+        let job = TestJob { message: "old job".to_string() };
+        let mut row = serde_json::to_value(JobMetadata::new(&job).unwrap()).unwrap();
+        row["created_at"] = "2026-03-29T01:59:59.123456789+01:00".into();
+        row["execute_at"] = "2026-03-29T01:00:00Z".into();
+        let restored = JobMetadata::from_bytes(&serde_json::to_vec(&row).unwrap()).unwrap();
+        assert_eq!(restored.created_at.nanosecond(), 123_456_789);
+        assert_eq!((restored.execute_at.unwrap() - restored.created_at).whole_nanoseconds(), 876_543_211);
+        let encoded: serde_json::Value = serde_json::from_slice(&restored.to_bytes().unwrap()).unwrap();
+        assert!(encoded["created_at"].is_string());
+        assert!(encoded["execute_at"].is_string());
+        row.as_object_mut().unwrap().remove("execute_at");
+        assert!(serde_json::from_value::<JobMetadata>(row).unwrap().execute_at.is_none());
+        assert!(JobMetadata::new_delayed(&job, Duration::MAX).is_err());
     }
 
     #[test]

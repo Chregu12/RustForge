@@ -564,3 +564,68 @@ async fn failed_list_is_empty_initially_and_grows_on_fail() {
         "error text preserved in dead-letter"
     );
 }
+
+#[tokio::test]
+async fn shutdown_finishes_reserved_work_and_leaves_waiting_jobs_queued() {
+    use tokio::sync::Notify;
+    let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
+    for label in ["first", "next"] {
+        OkJob {
+            label: label.into(),
+            prio: 0,
+        }
+        .dispatch(&queue)
+        .await
+        .unwrap();
+    }
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let finished = Arc::new(Notify::new());
+    let worker = Worker::new(queue.clone()).handle::<OkJob>({
+        let (started, release, finished) = (started.clone(), release.clone(), finished.clone());
+        move |job| {
+            let (started, release, finished) = (started.clone(), release.clone(), finished.clone());
+            Box::pin(async move {
+                assert_eq!(job.label, "first");
+                started.notify_one();
+                release.notified().await;
+                finished.notify_one();
+                Ok(())
+            })
+        }
+    });
+    let stop = Arc::new(Notify::new());
+    let task = tokio::spawn(worker.run_until({
+        let stop = stop.clone();
+        async move {
+            started.notified().await;
+            stop.notify_one();
+        }
+    }));
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        stop.notified().await;
+        assert!(!task.is_finished());
+        release.notify_one();
+        task.await.unwrap().unwrap();
+        finished.notified().await;
+    })
+    .await
+    .unwrap();
+    assert_eq!(queue.size("default").await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn shutdown_wakes_idle_workers_without_waiting_for_poll_interval() {
+    use std::time::Duration;
+    let worker = Worker::new(Arc::new(MemoryQueue::new()))
+        .concurrency(3)
+        .poll_interval(Duration::from_secs(3600));
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        worker.run_until(tokio::task::yield_now()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}

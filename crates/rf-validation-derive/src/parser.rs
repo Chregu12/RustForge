@@ -1,26 +1,24 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
 //! Parser for struct and field attributes
 //!
 //! This module extracts validation information from derive input.
 
 use crate::rules::ValidationRule;
-use syn::{Attribute, Data, DeriveInput, Field, Fields, GenericArgument, PathArguments, Type};
+use syn::{Data, DeriveInput, Field, Fields, GenericArgument, Meta, PathArguments, Type};
 
 /// Information about a struct to be validated
 #[derive(Debug)]
 pub struct StructInfo {
     pub name: syn::Ident,
     pub fields: Vec<FieldInfo>,
+    pub generics: syn::Generics,
 }
 
 /// Information about a field to be validated
 #[derive(Debug)]
-#[allow(dead_code)]
 pub struct FieldInfo {
     pub name: syn::Ident,
     pub ty: Type,
-    pub rules: Vec<ValidationRule>,
-    pub custom_message: Option<String>,
+    pub rules: Vec<(ValidationRule, Option<String>)>,
     pub is_optional: bool,
 }
 
@@ -52,7 +50,11 @@ impl StructInfo {
             }
         };
 
-        Ok(Self { name, fields })
+        Ok(Self {
+            name,
+            fields,
+            generics: input.generics.clone(),
+        })
     }
 }
 
@@ -60,124 +62,138 @@ impl FieldInfo {
     /// Parse field information from Field
     /// Returns None if field has no validation attributes
     pub fn from_field(field: &Field) -> Result<Option<Self>, syn::Error> {
-        let name = field.ident.as_ref()
-            .ok_or_else(|| syn::Error::new_spanned(
-                field,
-                "Validate derive only supports named struct fields, not tuple fields",
-            ))?
+        let name = field
+            .ident
+            .as_ref()
+            .ok_or_else(|| {
+                syn::Error::new_spanned(
+                    field,
+                    "Validate derive only supports named struct fields, not tuple fields",
+                )
+            })?
             .clone();
         let ty = field.ty.clone();
 
         // Check if field type is Option<T>
         let is_optional = Self::is_option_type(&ty);
 
-        // Find all #[validate(...)] attributes
-        let validate_attrs: Vec<&Attribute> = field
+        let mut rules = Vec::new();
+        for attr in field
             .attrs
             .iter()
             .filter(|attr| attr.path().is_ident("validate"))
-            .collect();
-
-        if validate_attrs.is_empty() {
-            return Ok(None);
-        }
-
-        let mut all_rules = Vec::new();
-        let mut custom_message = None;
-
-        for attr in validate_attrs {
+        {
             match &attr.meta {
-                syn::Meta::Path(_) => {
-                    // #[validate] - nested validation
-                    all_rules.push(ValidationRule::Nested);
-                }
-                syn::Meta::List(_) | syn::Meta::NameValue(_) => {
-                    // Parse rules from the attribute
-                    let rules = ValidationRule::from_meta(&attr.meta)?;
-                    all_rules.extend(rules);
-                }
-            }
-
-            // Check for custom message in the same attribute
-            // #[validate(required, message = "Custom message")]
-            if let syn::Meta::List(list) = &attr.meta {
-                for nested in list.parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )? {
-                    if let syn::Meta::NameValue(nv) = nested {
-                        if nv.path.is_ident("message") {
-                            if let syn::Expr::Lit(lit) = &nv.value {
-                                if let syn::Lit::Str(s) = &lit.lit {
-                                    custom_message = Some(s.value());
+                Meta::Path(_) => rules.push((ValidationRule::Nested, None)),
+                Meta::List(list) => {
+                    let items = list.parse_args_with(
+                        syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
+                    )?;
+                    let mut attribute_rules = Vec::new();
+                    let mut message = None;
+                    for item in items {
+                        if let Meta::NameValue(pair) = &item {
+                            if pair.path.is_ident("message") {
+                                if message.is_some() {
+                                    return Err(syn::Error::new_spanned(
+                                        item,
+                                        "Duplicate validation message",
+                                    ));
                                 }
+                                message = Some(ValidationRule::extract_string(&pair.value)?);
+                                continue;
                             }
                         }
+                        attribute_rules.push(ValidationRule::from_meta(&item)?);
                     }
+                    if attribute_rules.is_empty() {
+                        return Err(syn::Error::new_spanned(list, "Expected a validation rule"));
+                    }
+                    if message.is_some() && attribute_rules.iter().all(ValidationRule::is_marker) {
+                        return Err(syn::Error::new_spanned(
+                            list,
+                            "A validation message requires a field-level rule",
+                        ));
+                    }
+                    rules.extend(
+                        attribute_rules
+                            .into_iter()
+                            .map(|rule| (rule, message.clone())),
+                    );
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "Expected #[validate] or #[validate(...)]",
+                    ))
                 }
             }
         }
 
+        if rules
+            .iter()
+            .filter(|(rule, _)| matches!(rule, ValidationRule::Nested))
+            .count()
+            > 1
+        {
+            return Err(syn::Error::new_spanned(
+                field,
+                "Duplicate nested validation rule",
+            ));
+        }
+        if rules.is_empty() {
+            return Ok(None);
+        }
+        if !is_optional
+            && rules
+                .iter()
+                .any(|(rule, _)| matches!(rule, ValidationRule::Nullable))
+        {
+            return Err(syn::Error::new_spanned(
+                field,
+                "Nullable validation requires Option<T>",
+            ));
+        }
         Ok(Some(Self {
             name,
             ty,
-            rules: all_rules,
-            custom_message,
+            rules,
             is_optional,
         }))
     }
 
-    /// Check if a type is Option<T>
     fn is_option_type(ty: &Type) -> bool {
-        if let Type::Path(type_path) = ty {
-            if let Some(segment) = type_path.path.segments.last() {
-                if segment.ident == "Option" {
-                    return true;
-                }
-            }
-        }
-        false
+        type_name(ty).is_some_and(|name| name == "Option")
     }
 
-    /// Extract the inner type from Option<T>
-    pub fn inner_type(&self) -> Option<&Type> {
-        if !self.is_optional {
-            return None;
-        }
-
-        if let Type::Path(type_path) = &self.ty {
-            if let Some(segment) = type_path.path.segments.last() {
-                if segment.ident == "Option" {
+    pub fn value_type(&self) -> &Type {
+        if self.is_optional {
+            if let Type::Path(path) = &self.ty {
+                if let Some(segment) = path.path.segments.last() {
                     if let PathArguments::AngleBracketed(args) = &segment.arguments {
-                        if let Some(GenericArgument::Type(inner_ty)) = args.args.first() {
-                            return Some(inner_ty);
+                        if let Some(GenericArgument::Type(inner)) = args.args.first() {
+                            return inner;
                         }
                     }
                 }
             }
         }
-
-        None
+        &self.ty
     }
+}
 
-    /// Check if field has the `required` rule
-    pub fn is_required(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|r| matches!(r, ValidationRule::Required))
-    }
-
-    /// Check if field is nullable (has `nullable` attribute)
-    pub fn is_nullable(&self) -> bool {
-        self.rules
-            .iter()
-            .any(|r| matches!(r, ValidationRule::Nullable))
+pub fn type_name(ty: &Type) -> Option<&syn::Ident> {
+    match ty {
+        Type::Path(path) => path.path.segments.last().map(|segment| &segment.ident),
+        Type::Reference(reference) => type_name(&reference.elem),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use syn::parse_quote;
+    use syn::{parse::Parser, parse_quote, Attribute};
 
     #[test]
     fn test_parse_simple_struct() {
@@ -223,7 +239,28 @@ mod tests {
         assert_eq!(info.fields.len(), 1);
         assert!(matches!(
             info.fields[0].rules.first(),
-            Some(ValidationRule::Nested)
+            Some((ValidationRule::Nested, _))
         ));
+    }
+
+    #[test]
+    fn unsupported_and_malformed_rules_are_errors() {
+        let attributes: [Attribute; 9] = [
+            parse_quote!(#[validate(unrecognized(required))]),
+            parse_quote!(#[validate(unknown::required)]),
+            parse_quote!(#[validate(required_if = ["mode"])]),
+            parse_quote!(#[validate(required_with = "not-a-field")]),
+            parse_quote!(#[validate(digits_between = [5, 3])]),
+            parse_quote!(#[validate(required, message = 2)]),
+            parse_quote!(#[validate(message = "unused")]),
+            parse_quote!(#[validate(nested, message = "unused")]),
+            parse_quote!(#[validate(nullable)]),
+        ];
+        for attribute in attributes {
+            let field = Field::parse_named
+                .parse2(quote::quote!(#attribute value: String))
+                .unwrap();
+            assert!(FieldInfo::from_field(&field).is_err(), "{attribute:?}");
+        }
     }
 }

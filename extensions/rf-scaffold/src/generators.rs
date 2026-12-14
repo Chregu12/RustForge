@@ -2,7 +2,7 @@
 
 use crate::{ModelOptions, ScaffoldEngine, ScaffoldResult};
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::Serialize;
 use std::path::PathBuf;
 
@@ -183,7 +183,7 @@ impl<'a> MigrationGenerator<'a> {
         let up_content = self.engine.render("migration_up", &data).await?;
         let down_content = self.engine.render("migration_down", &data).await?;
 
-        let timestamp = Utc::now().format("%Y%m%d%H%M%S");
+        let timestamp = Timestamp::now().strftime("%Y%m%d%H%M%S");
         let dir_name = format!("{}_{}", timestamp, snake_name);
         let dir_path = self.engine.base_path().join("migrations").join(&dir_name);
 
@@ -228,7 +228,7 @@ impl<'a> MigrationGenerator<'a> {
         let up_content = self.engine.render("migration_model_up", &data).await?;
         let down_content = self.engine.render("migration_model_down", &data).await?;
 
-        let timestamp = Utc::now().format("%Y%m%d%H%M%S");
+        let timestamp = Timestamp::now().strftime("%Y%m%d%H%M%S");
         let dir_name = format!("{}_{}", timestamp, naming.to_snake_case(&migration_name));
         let dir_path = self.engine.base_path().join("migrations").join(&dir_name);
 
@@ -359,12 +359,12 @@ fn map_type_to_sql_type(rust_type: &str) -> String {
         "f32" | "f64" => "REAL NOT NULL".to_string(),
         // SQLite stores booleans as INTEGER (0/1)
         "bool" => "INTEGER NOT NULL".to_string(),
-        "DateTime<Utc>" | "NaiveDateTime" => "TIMESTAMP NOT NULL".to_string(),
+        "Timestamp" | "NaiveDateTime" => "TIMESTAMP NOT NULL".to_string(),
         // Optional variants — nullable columns
         "Option<String>" => "TEXT".to_string(),
         "Option<i32>" | "Option<i64>" | "Option<bool>" => "INTEGER".to_string(),
         "Option<f32>" | "Option<f64>" => "REAL".to_string(),
-        "Option<DateTime<Utc>>" | "Option<NaiveDateTime>" => "TIMESTAMP".to_string(),
+        "Option<Timestamp>" | "Option<NaiveDateTime>" => "TIMESTAMP".to_string(),
         _ => "TEXT".to_string(),
     }
 }
@@ -383,7 +383,7 @@ mod tests {
         assert_eq!(map_type_to_sql_type("bool"), "INTEGER NOT NULL");
         assert_eq!(map_type_to_sql_type("f32"), "REAL NOT NULL");
         assert_eq!(map_type_to_sql_type("f64"), "REAL NOT NULL");
-        assert_eq!(map_type_to_sql_type("DateTime<Utc>"), "TIMESTAMP NOT NULL");
+        assert_eq!(map_type_to_sql_type("Timestamp"), "TIMESTAMP NOT NULL");
         assert_eq!(map_type_to_sql_type("Option<String>"), "TEXT");
         assert_eq!(map_type_to_sql_type("Option<i64>"), "INTEGER");
         // Unknown types default to nullable TEXT
@@ -497,7 +497,10 @@ mod tests {
             .collect();
         entries.sort_by_key(|e| e.file_name());
 
-        assert!(!entries.is_empty(), "at least one migration directory must exist");
+        assert!(
+            !entries.is_empty(),
+            "at least one migration directory must exist"
+        );
         let migration_dir = entries[0].path();
 
         let up_sql = migration_dir.join("up.sql");

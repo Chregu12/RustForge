@@ -2,26 +2,21 @@
 //! Browser control and automation
 
 use crate::{DuskError, DuskResult};
-use fantoccini::{Client, ClientBuilder, Locator};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+use thirtyfour::{By, WebDriver};
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 
 /// Browser types supported
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BrowserType {
+    #[default]
     Chrome,
     Firefox,
     Safari,
     Edge,
-}
-
-impl Default for BrowserType {
-    fn default() -> Self {
-        Self::Chrome
-    }
 }
 
 /// Browser configuration
@@ -103,7 +98,7 @@ impl BrowserConfig {
 
 /// Main browser automation struct
 pub struct Browser {
-    client: Arc<RwLock<Option<Client>>>,
+    client: Arc<RwLock<Option<WebDriver>>>,
     config: BrowserConfig,
 }
 
@@ -115,63 +110,38 @@ impl Browser {
 
     /// Create a new browser with custom configuration
     pub async fn with_config(config: BrowserConfig) -> DuskResult<Self> {
+        let (browser_name, options) = match config.browser_type {
+            BrowserType::Chrome => ("chrome", Some("goog:chromeOptions")),
+            BrowserType::Firefox => ("firefox", Some("moz:firefoxOptions")),
+            BrowserType::Safari => ("safari", None),
+            BrowserType::Edge => ("MicrosoftEdge", Some("ms:edgeOptions")),
+        };
         let mut caps = serde_json::Map::new();
-
-        match config.browser_type {
-            BrowserType::Chrome => {
-                let mut chrome_opts = serde_json::Map::new();
-                let mut args = vec![];
-
-                if config.headless {
-                    args.push("--headless");
-                    args.push("--disable-gpu");
+        caps.insert("browserName".into(), browser_name.into());
+        if let Some(options) = options {
+            let mut args = Vec::new();
+            match config.browser_type {
+                BrowserType::Chrome => {
+                    if config.headless {
+                        args.extend(["--headless", "--disable-gpu"]);
+                    }
+                    args.extend(["--no-sandbox", "--disable-dev-shm-usage"]);
                 }
-
-                args.push("--no-sandbox");
-                args.push("--disable-dev-shm-usage");
-
-                chrome_opts.insert(
-                    "args".to_string(),
-                    serde_json::Value::Array(
-                        args.into_iter()
-                            .map(|s| serde_json::Value::String(s.to_string()))
-                            .collect(),
-                    ),
-                );
-
-                caps.insert(
-                    "goog:chromeOptions".to_string(),
-                    serde_json::Value::Object(chrome_opts),
-                );
+                BrowserType::Firefox if config.headless => args.push("-headless"),
+                BrowserType::Edge if config.headless => args.push("--headless"),
+                _ => {}
             }
-            BrowserType::Firefox => {
-                let mut firefox_opts = serde_json::Map::new();
-                let mut args = vec![];
-
-                if config.headless {
-                    args.push("-headless");
-                }
-
-                firefox_opts.insert(
-                    "args".to_string(),
-                    serde_json::Value::Array(
-                        args.into_iter()
-                            .map(|s| serde_json::Value::String(s.to_string()))
-                            .collect(),
-                    ),
-                );
-
-                caps.insert(
-                    "moz:firefoxOptions".to_string(),
-                    serde_json::Value::Object(firefox_opts),
-                );
-            }
-            _ => {}
+            caps.insert(options.into(), serde_json::json!({ "args": args }));
         }
 
-        let client = ClientBuilder::native()
-            .capabilities(caps)
-            .connect(&config.webdriver_url)
+        let mut webdriver_url = reqwest::Url::parse(&config.webdriver_url)
+            .map_err(|e| DuskError::WebDriverError(e.to_string()))?;
+        if !webdriver_url.path().ends_with('/') {
+            // WebDriver joins command paths relative to the configured endpoint.
+            let path = format!("{}/", webdriver_url.path());
+            webdriver_url.set_path(&path);
+        }
+        let client = WebDriver::new(webdriver_url.as_str(), caps)
             .await
             .map_err(|e| DuskError::WebDriverError(e.to_string()))?;
 
@@ -179,18 +149,6 @@ impl Browser {
             client: Arc::new(RwLock::new(Some(client))),
             config,
         })
-    }
-
-    /// Get client reference
-    async fn with_client<F, T>(&self, f: F) -> DuskResult<T>
-    where
-        F: FnOnce(&Client) -> futures::future::BoxFuture<'_, DuskResult<T>>,
-    {
-        let guard = self.client.read().await;
-        let client = guard
-            .as_ref()
-            .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
-        f(client).await
     }
 
     /// Navigate to a URL
@@ -222,7 +180,7 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         let element = client
-            .find(Locator::Css(selector))
+            .find(By::Css(selector))
             .await
             .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
 
@@ -242,7 +200,7 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         let element = client
-            .find(Locator::Css(selector))
+            .find(By::Css(selector))
             .await
             .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
 
@@ -262,7 +220,7 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         let element = client
-            .find(Locator::Css(selector))
+            .find(By::Css(selector))
             .await
             .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
 
@@ -295,7 +253,7 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         let element = client
-            .find(Locator::Css(selector))
+            .find(By::Css(selector))
             .await
             .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
 
@@ -324,7 +282,7 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         let element = client
-            .find(Locator::Css(selector))
+            .find(By::Css(selector))
             .await
             .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
 
@@ -370,7 +328,7 @@ impl Browser {
                 .as_ref()
                 .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-            if client.find(Locator::Css(selector)).await.is_ok() {
+            if client.find(By::Css(selector)).await.is_ok() {
                 return Ok(self);
             }
 
@@ -467,7 +425,7 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         let screenshot = client
-            .screenshot()
+            .screenshot_as_png()
             .await
             .map_err(|e| DuskError::ScreenshotError(e.to_string()))?;
 
@@ -491,6 +449,7 @@ impl Browser {
         client
             .execute(script, vec![])
             .await
+            .map(|result| result.json().clone())
             .map_err(|e| DuskError::BrowserError(e.to_string()))
     }
 
@@ -616,11 +575,9 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         let element = client
-            .find(Locator::Css(selector))
+            .find(By::Css(selector))
             .await
-            .map_err(|_| {
-                DuskError::AssertionFailed(format!("Element '{}' not found", selector))
-            })?;
+            .map_err(|_| DuskError::AssertionFailed(format!("Element '{}' not found", selector)))?;
 
         let is_displayed = element
             .is_displayed()
@@ -644,7 +601,7 @@ impl Browser {
             .as_ref()
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-        if client.find(Locator::Css(selector)).await.is_ok() {
+        if client.find(By::Css(selector)).await.is_ok() {
             return Err(DuskError::AssertionFailed(format!(
                 "Element '{}' is present but should not be",
                 selector
@@ -662,7 +619,7 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         let element = client
-            .find(Locator::Css(selector))
+            .find(By::Css(selector))
             .await
             .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
 
@@ -711,7 +668,7 @@ impl Browser {
         let mut guard = self.client.write().await;
         if let Some(client) = guard.take() {
             client
-                .close()
+                .quit()
                 .await
                 .map_err(|e| DuskError::BrowserError(e.to_string()))?;
         }

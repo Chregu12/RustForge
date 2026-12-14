@@ -138,7 +138,7 @@ fn add_rate_limit_headers(headers: &mut HeaderMap, result: &LimitResult) {
     if let Ok(value) = HeaderValue::from_str(&result.remaining.to_string()) {
         headers.insert("X-RateLimit-Remaining", value);
     }
-    if let Ok(value) = HeaderValue::from_str(&result.reset_at.timestamp().to_string()) {
+    if let Ok(value) = HeaderValue::from_str(&result.reset_at.as_second().to_string()) {
         headers.insert("X-RateLimit-Reset", value);
     }
 }
@@ -180,7 +180,7 @@ mod tests {
             limit: 5,
             remaining: 3,
             reset_after: 60,
-            reset_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+            reset_at: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60),
             retry_after: None,
         };
 
@@ -200,7 +200,7 @@ mod tests {
             limit: 10,
             remaining: 0,
             reset_after: 60,
-            reset_at: chrono::Utc::now() + chrono::Duration::seconds(60),
+            reset_at: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60),
             retry_after: Some(60),
         };
 

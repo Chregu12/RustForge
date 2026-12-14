@@ -105,10 +105,10 @@ pub fn derive_job(input: TokenStream) -> TokenStream {
         .unwrap_or_default();
 
     let expanded = quote! {
-        #[::rf_queue::async_trait::async_trait]
-        impl #impl_generics ::rf_queue::Job for #name #ty_generics #where_clause {
-            async fn handle(&self) -> ::std::result::Result<(), ::rf_queue::QueueError> {
-                <Self as ::rf_queue::JobHandler>::handle(self).await
+        #[rf_queue::async_trait::async_trait]
+        impl #impl_generics rf_queue::Job for #name #ty_generics #where_clause {
+            async fn handle(&self) -> ::std::result::Result<(), rf_queue::QueueError> {
+                <Self as rf_queue::JobHandler>::handle(self).await
             }
 
             #job_type_impl

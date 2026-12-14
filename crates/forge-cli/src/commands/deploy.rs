@@ -16,6 +16,12 @@ use colored::Colorize;
 use rf_deploy::{DockerComposeBuilder, DockerfileBuilder, KubernetesBuilder};
 use std::fs;
 
+fn write_new(path: &str, contents: &str) -> Result<()> {
+    use std::io::Write;
+    fs::File::create_new(path)?.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
 /// Generate deployment configuration files for the current project.
 pub async fn generate(
     app_name: &str,
@@ -31,11 +37,24 @@ pub async fn generate(
 
     // --- Dockerfile -------------------------------------------------------
     let dockerfile = DockerfileBuilder::new()
-        .rust_version("1.82")
+        .binary(app_name)
         .port(port)
         .build()?;
 
-    fs::write("Dockerfile", &dockerfile)?;
+    if (with_postgres.is_some() && app_name == "postgres") || (with_redis && app_name == "redis") {
+        anyhow::bail!("Choose a different binary name. The selected name is already a service.");
+    }
+    let mut paths = vec!["Dockerfile", "docker-compose.yml"];
+    if kubernetes {
+        paths.extend(["k8s/deployment.yaml", "k8s/service.yaml"]);
+    }
+    for path in paths {
+        if std::path::Path::new(path).try_exists()? {
+            anyhow::bail!("Deployment file already exists at {path}. No files were written.");
+        }
+    }
+
+    write_new("Dockerfile", &dockerfile)?;
     println!("  {} Dockerfile", "created".green());
 
     // --- docker-compose.yml -----------------------------------------------
@@ -45,13 +64,14 @@ pub async fn generate(
 
     if let Some(pg_version) = with_postgres {
         compose_builder = compose_builder.postgres_service(pg_version);
+        println!("Set POSTGRES_PASSWORD to a random URL-safe value before running Compose.");
     }
     if with_redis {
         compose_builder = compose_builder.redis_service();
     }
 
     let compose_yaml = compose_builder.build()?;
-    fs::write("docker-compose.yml", &compose_yaml)?;
+    write_new("docker-compose.yml", &compose_yaml)?;
     println!("  {} docker-compose.yml", "created".green());
 
     // --- Kubernetes manifests (optional) ----------------------------------
@@ -67,8 +87,8 @@ pub async fn generate(
         let service_yaml = k8s.build_service()?;
 
         fs::create_dir_all("k8s")?;
-        fs::write("k8s/deployment.yaml", &deployment_yaml)?;
-        fs::write("k8s/service.yaml", &service_yaml)?;
+        write_new("k8s/deployment.yaml", &deployment_yaml)?;
+        write_new("k8s/service.yaml", &service_yaml)?;
         println!("  {} k8s/deployment.yaml", "created".green());
         println!("  {} k8s/service.yaml", "created".green());
 

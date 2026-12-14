@@ -233,7 +233,7 @@ impl ShardManager {
     ///             db.get_database_backend(),
     ///             "SELECT 1".to_string(),
     ///         );
-    ///         db.execute(stmt).await?;
+    ///         db.query_one_raw(stmt).await?;
     ///         Ok(1u64)
     ///     })
     /// }).await?;
@@ -324,7 +324,7 @@ impl ShardManager {
     ///             db.get_database_backend(),
     ///             "SELECT 1".to_string(),
     ///         );
-    ///         db.execute(stmt).await?;
+    ///         db.query_one_raw(stmt).await?;
     ///         Ok::<_, sea_orm::DbErr>(1u64)
     ///     })
     /// }).await?;
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn test_shard_names() {
         let strategy = Arc::new(HashStrategy::new(vec!["shard1".into(), "shard2".into()]));
-        let mut manager = ShardManager::new(strategy);
+        let manager = ShardManager::new(strategy);
 
         // Add mock shards (using Arc<DatabaseConnection> placeholders)
         // In real tests, we'd use actual database connections

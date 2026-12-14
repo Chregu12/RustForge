@@ -11,7 +11,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 uuid.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
@@ -19,7 +19,7 @@ rf-domain = { path = "../rf-domain" }
 rf-plugins = { path = "../rf-plugins" }
 rf-jobs = { path = "../../crates/rf-jobs" }
 dotenvy.workspace = true
-sea-orm.workspace = true
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 url = "2.5"
 sea-query = "0.30"
 tokio.workspace = true
@@ -28,7 +28,7 @@ rf-storage = { path = "../../crates/rf-storage" }
 regex = "1.10"
 reqwest = { version = "0.12", features = ["json"] }
 toml.workspace = true
-sqlx.workspace = true
+sqlx = { workspace = true, features = ["sqlite"] }
 
 
 

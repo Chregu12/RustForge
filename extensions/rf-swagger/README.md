@@ -1,85 +1,63 @@
 # rf-swagger
 
-OpenAPI / Swagger UI / ReDoc integration for RustForge, built as a thin layer over
-[utoipa](https://crates.io/crates/utoipa) 4.x.
-
-## What this crate IS
-
-- A convenience re-export of `utoipa` and `utoipa::ToSchema`
-- `OpenApiBuilder` — a metadata builder (`title`, `version`, `description`, `contact`, `license`)
-  that produces a `utoipa::openapi::OpenApi` via `build()`
-- `swagger_ui(openapi)` — wraps the passed spec in a `SwaggerUi` router (Swagger UI + JSON endpoint)
-- `redoc(openapi)` — wraps the passed spec in a `Redoc` router
-
-## What this crate is NOT
-
-- **Not** an automatic route-introspecting spec generator. There is no magic scan of your
-  handler functions.
-- **Not** an alternative to annotating your handlers with `#[utoipa::path]` and deriving
-  `#[derive(utoipa::OpenApi)]`.
+This experimental extension serves a utoipa 6 OpenAPI document through
+Swagger UI and ReDoc on an Axum 0.8 router. It can be merged into
+`rf::app()` before calling `rf::serve`. Describe each operation explicitly
+with `#[utoipa::path]` and include it in `#[openapi(paths(...))]`.
 
 ## Quick start
 
-Add to `Cargo.toml`:
+Adjust the path to your checkout. Existing callers using utoipa 4 need
+to update their annotations and spec types to utoipa 6.
 
 ```toml
 [dependencies]
-rf-swagger = { path = "../rf-swagger" }
-utoipa = { version = "4", features = ["axum_extras"] }
-axum = "0.7"   # see compatibility note below
+rf-swagger = { path = "../RustForge/extensions/rf-swagger" }
+utoipa = "6"
+axum = "0.8"
 ```
 
-Annotate your handlers, derive the spec, then pass it to rf-swagger:
-
 ```rust
-use rf_swagger::{swagger_ui, OpenApiBuilder};
-use utoipa::OpenApi as UtoipaOpenApi;
+use axum::{Router, routing::get};
+use rf_swagger::{redoc, swagger_ui};
+use utoipa::OpenApi;
 
-// 1. Annotate handlers
-#[utoipa::path(
-    get,
-    path = "/users",
-    responses((status = 200, description = "list of users"))
-)]
-async fn list_users() -> &'static str { "[]" }
+#[utoipa::path(get, path = "/health", responses((status = 200, description = "OK")))]
+async fn health() -> &'static str { "ok" }
 
-// 2. Collect into an OpenApi struct
-#[derive(utoipa::OpenApi)]
-#[openapi(paths(list_users))]
+#[derive(OpenApi)]
+#[openapi(paths(health))]
 struct ApiDoc;
 
-// 3. Build spec and pass to rf-swagger
 let spec = ApiDoc::openapi();
-let swagger = rf_swagger::swagger_ui(spec);
-
-// 4. Merge into your axum 0.7 router
-// let app = axum::Router::new()
-//     .route("/users", axum::routing::get(list_users))
-//     .merge(swagger);
+let app: Router = Router::new()
+    .route("/health", get(health))
+    .merge(swagger_ui(spec.clone()))
+    .merge(redoc(spec));
 ```
 
-## Using OpenApiBuilder
+| URL | Response |
+| --- | --- |
+| `/api-docs/openapi.json` | The supplied OpenAPI document |
+| `/swagger-ui/` | Interactive view with bundled Swagger UI assets |
+| `/redoc` | ReDoc HTML for the same specification |
 
-`OpenApiBuilder` covers the `info` block only. To add paths, use utoipa derive and merge:
+Swagger UI assets come from a Cargo dependency, so the build needs no
+additional JavaScript download. Check external script requirements for
+ReDoc when serving documentation on an isolated network. Add access
+controls to the documentation routes if the specification is private.
 
-```rust
-use rf_swagger::OpenApiBuilder;
+## Metadata
 
-let info_spec = OpenApiBuilder::new("My API", "1.0.0")
-    .description("My great API")
-    .contact("Alice", "alice@example.com")
-    .license("MIT", "https://opensource.org/licenses/MIT")
-    .build();
-```
+Use `OpenApiBuilder::new("Posts", "1.0").description("Post API").build()`
+for a metadata-only document. For endpoint descriptions, use the derived
+document in the example above.
 
-## Axum compatibility
+## Verification
 
-`utoipa-swagger-ui 6.x` and `utoipa-redoc 3.x` target **axum 0.7**. The `SwaggerUi` and `Redoc`
-types returned by this crate implement `Into<axum::Router>` for axum 0.7.
+Run `cargo test --locked -p rf-swagger` from the workspace root. The
+[router test](src/lib.rs) checks HTML and CSS responses and compares the
+JSON response with the supplied specification. The crate example also
+compiles as a documentation test.
 
-Upgrading to axum 0.8 integration requires `utoipa-swagger-ui 7.x` / `utoipa-redoc 4.x`,
-which in turn require utoipa 5.x. That is tracked as a future upgrade.
-
-## License
-
-MIT OR Apache-2.0
+Licensed under MIT OR Apache-2.0.

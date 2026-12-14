@@ -119,7 +119,9 @@ impl SesMailer {
         let from = &mail.from;
 
         if from.email.is_empty() {
-            return Err(MailError::InvalidMessage("Missing 'from' address".to_string()));
+            return Err(MailError::InvalidMessage(
+                "Missing 'from' address".to_string(),
+            ));
         }
 
         // Build form data for AWS SES
@@ -161,7 +163,10 @@ impl SesMailer {
 
         // Reply-to
         if let Some(reply_to) = &mail.reply_to {
-            params.insert("ReplyToAddresses.member.1".to_string(), reply_to.email.clone());
+            params.insert(
+                "ReplyToAddresses.member.1".to_string(),
+                reply_to.email.clone(),
+            );
         }
 
         // Subject
@@ -239,15 +244,15 @@ impl SesMailer {
 
     /// Sign AWS request with Signature Version 4 (proper HMAC-SHA256)
     async fn sign_request(&self, _body: &str) -> MailResult<String> {
-        use chrono::Utc;
         use hmac::{Hmac, Mac};
+        use jiff::Timestamp;
         use sha2::{Digest, Sha256};
 
         type HmacSha256 = Hmac<Sha256>;
 
-        let now = Utc::now();
-        let date_stamp = now.format("%Y%m%d").to_string();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let now = Timestamp::now();
+        let date_stamp = now.strftime("%Y%m%d").to_string();
+        let amz_date = now.strftime("%Y%m%dT%H%M%SZ").to_string();
 
         // Create credential scope
         let credential_scope = format!("{}/{}/ses/aws4_request", date_stamp, self.config.region);

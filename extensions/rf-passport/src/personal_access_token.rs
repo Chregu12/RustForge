@@ -5,8 +5,8 @@ use crate::{
     token::TokenRepository,
 };
 use async_trait::async_trait;
-use chrono::Utc;
 use sea_orm::DatabaseConnection;
+use time::OffsetDateTime;
 
 /// Trait for models that can create personal access tokens
 #[async_trait]
@@ -32,10 +32,10 @@ pub trait HasApiTokens {
         let token_repo = TokenRepository::new(db);
 
         let expires_at = if let Some(lifetime) = config.personal_access_token_duration() {
-            Utc::now() + lifetime
+            OffsetDateTime::now_utc() + lifetime
         } else {
             // Far future expiration (100 years)
-            Utc::now() + chrono::Duration::days(36500)
+            OffsetDateTime::now_utc() + time::Duration::days(36500)
         };
 
         let access_token = token_repo
@@ -52,7 +52,10 @@ pub trait HasApiTokens {
     }
 
     /// Get all personal access tokens
-    async fn tokens(&self, db: &DatabaseConnection) -> PassportResult<Vec<crate::token::OAuthAccessToken>> {
+    async fn tokens(
+        &self,
+        db: &DatabaseConnection,
+    ) -> PassportResult<Vec<crate::token::OAuthAccessToken>> {
         let user_id = self.get_id();
         let token_repo = TokenRepository::new(db);
         token_repo.find_tokens_by_user(user_id).await

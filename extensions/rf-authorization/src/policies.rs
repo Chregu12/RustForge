@@ -332,7 +332,6 @@ mod tests {
     }
 
     struct TestPost {
-        id: i64,
         author_id: i64,
         published: bool,
     }
@@ -381,7 +380,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 1,
             published: true,
         };
@@ -404,7 +402,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 2,
             published: true,
         };
@@ -438,12 +435,10 @@ mod tests {
             is_admin: false,
         };
         let published_post = TestPost {
-            id: 1,
             author_id: 2,
             published: true,
         };
         let unpublished_post = TestPost {
-            id: 2,
             author_id: 2,
             published: false,
         };
@@ -462,7 +457,6 @@ mod tests {
             is_admin: false,
         };
         let own_unpublished = TestPost {
-            id: 1,
             author_id: 1,
             published: false,
         };
@@ -479,7 +473,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 1,
             published: true,
         };
@@ -506,7 +499,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 2,
             published: true,
         };
@@ -546,7 +538,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 1,
             published: true,
         };

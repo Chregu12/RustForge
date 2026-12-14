@@ -21,7 +21,7 @@ rf-async-bridge = { path = "../rf-async-bridge" }
 rf-metrics = { path = "../rf-metrics", optional = true }
 
 # SeaORM
-sea-orm = { workspace = true, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "macros"] }
+sea-orm.workspace = true
 
 # Async
 tokio.workspace = true
@@ -34,17 +34,15 @@ serde_json.workspace = true
 once_cell.workspace = true
 
 # Synchronous SQLite driver backing the sync `DB` facade (no async runtime needed).
-# 0.32 pins libsqlite3-sys 0.30 to match sqlx (via sea-orm), so both share a
-# single bundled SQLite build instead of conflicting.
-rusqlite = { version = "0.32", features = ["bundled"] }
+# Keep the bundled SQLite binding shared by SQLx, rusqlite and r2d2_sqlite.
+rusqlite = { version = "0.43", optional = true, features = ["bundled"] }
 
 # r2d2 connection pool for the SQLite backend of the concurrent global DB.
-# r2d2_sqlite 0.25 targets rusqlite 0.32, keeping a single bundled SQLite.
-r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2 = { version = "0.8", optional = true }
+r2d2_sqlite = { version = "0.38", optional = true }
 
 # Async Postgres driver for the Postgres backend of the DB facade.
-# The workspace already declares sqlx 0.8 with postgres + sqlite features.
+# The SQLite feature also enables the matching SQLx driver.
 sqlx = { workspace = true }
 
 # Error handling
@@ -56,7 +54,8 @@ tracing.workspace = true
 log = "0.4"
 
 # Time
-chrono.workspace = true
+jiff.workspace = true
+time.workspace = true
 
 # Performance optimization
 parking_lot = "0.12"
@@ -69,16 +68,16 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 # path = "examples/basic_usage.rs"
 # 
 [features]
-default = []
-# Migration support (separate feature to avoid build time increase)
-migrate = ["sea-orm-migration"]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite", "dep:r2d2", "dep:r2d2_sqlite", "sea-orm/sqlx-sqlite", "sqlx/sqlite"]
+# The synchronous DB facade supports SQLite and PostgreSQL. Applications
+# connecting through SeaORM can also opt in to its MySQL driver.
+mysql = ["sea-orm/sqlx-mysql"]
+# The migration manager is native to RF. This flag exposes the legacy error variant.
+migrate = []
 metrics = ["rf-metrics"]
 # Enable integration tests that require a live database connection
 integration-tests = []
-
-[dependencies.sea-orm-migration]
-version = "0.12"
-optional = true
 
 [package.metadata.rustforge]
 tier = "stable"

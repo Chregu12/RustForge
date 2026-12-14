@@ -5,6 +5,120 @@ use fs_extra::dir::{self, CopyOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+// Only startup differs between the two generated applications. Keep controllers
+// and routes in the runnable blog example so they cannot drift independently.
+const POSTGRES_MAIN: &str = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let url = std::env::var("DATABASE_URL").map_err(|_| "Set DATABASE_URL to a PostgreSQL URL")?;
+    DB::connection(&url).map_err(|_| "Cannot connect to PostgreSQL using DATABASE_URL")?;
+    DB::statement(
+        "CREATE TABLE IF NOT EXISTS posts (id BIGSERIAL PRIMARY KEY, title TEXT, body TEXT)",
+    )?;
+    routes();
+    rf::run("127.0.0.1:3000")?;
+    Ok(())
+}"#;
+
+/// Generate the README application from a checkout. The user may keep
+/// both directories together and move them without editing the dependency.
+pub fn minimal(destination: &Path, framework: Option<&Path>, postgres: bool) -> Result<()> {
+    let name = destination
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("Expected a new directory with a valid Cargo package name")?;
+    anyhow::ensure!(
+        name.starts_with(|c: char| c.is_ascii_lowercase())
+            && is_valid_project_name(name)
+            && !matches!(name, "test" | "build" | "deps" | "examples" | "incremental"),
+        "Use a lowercase project name starting with a letter. Digits, hyphens and underscores are allowed."
+    );
+
+    let default_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = framework.unwrap_or(&default_root);
+    let rf = root
+        .join("crates/rf")
+        .canonicalize()
+        .context("Cannot find crates/rf. Pass --framework <RustForge checkout>")?;
+    anyhow::ensure!(
+        rf.join("Cargo.toml").is_file(),
+        "Missing crates/rf/Cargo.toml"
+    );
+    let source = fs::read_to_string(root.join("examples/blog-slice/src/main.rs"))
+        .context("Missing blog-slice application in the RustForge checkout")?;
+    let (application, _) = source
+        .split_once("#[cfg(test)]")
+        .context("Cannot separate blog-slice from its test module")?;
+    // Skip the example's workspace-specific cargo run command.
+    let start = application
+        .find("use rf::prelude::*;")
+        .context("Missing RF prelude in the blog-slice example")?;
+    let application = application[start..].trim_end();
+    let (application, features) = if postgres {
+        let (shared, _) = application
+            .split_once("\nfn main()")
+            .context("Missing blog-slice entry point")?;
+        (
+            format!("{shared}\n{POSTGRES_MAIN}"),
+            ", default-features = false",
+        )
+    } else {
+        (application.to_owned(), "")
+    };
+    let toolchain = fs::read(root.join("rust-toolchain.toml"))?;
+    // Seed dependency resolution from the tested workspace. Cargo will prune
+    // unrelated packages and add the new application on the first build.
+    let lockfile = fs::read(root.join("Cargo.lock"))?;
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .context("Parent directory must exist")?;
+    let path = pathdiff::diff_paths(&rf, parent.join(name))
+        .context("Create the application on the same volume as RustForge")?;
+    let path = toml::Value::String(path.to_str().context("Expected a UTF-8 path")?.into());
+    let manifest = format!(
+        r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rf = {{ path = {path}{features} }}
+
+# Keep the build-time SQLx macro loadable on macOS even when debug
+# information is disabled or the application binary is stripped.
+[profile.dev.package.sqlx-macros]
+strip = "none"
+
+[profile.release.package.sqlx-macros]
+strip = "none"
+
+[workspace]
+"#
+    );
+
+    // Claim only a new directory. Never reuse or overwrite existing files.
+    fs::create_dir(destination)
+        .with_context(|| format!("Cannot create new directory {}", destination.display()))?;
+    fs::create_dir(destination.join("src"))?;
+    fs::write(destination.join("src/main.rs"), format!("{application}\n"))?;
+    fs::write(destination.join("Cargo.toml"), manifest)?;
+    fs::write(destination.join("Cargo.lock"), lockfile)?;
+    fs::write(destination.join("rust-toolchain.toml"), toolchain)?;
+    fs::write(destination.join(".gitignore"), "/target/\n.env\n")?;
+    if postgres {
+        println!("Created {} with PostgreSQL.", destination.display());
+        println!(
+            "Set DATABASE_URL to a dedicated PostgreSQL database. Startup creates the posts table."
+        );
+    } else {
+        println!("Created {} with in-memory SQLite.", destination.display());
+    }
+    println!("Run cargo run from that directory, then open http://127.0.0.1:3000/posts");
+    Ok(())
+}
+
 pub async fn run(name: &str) -> Result<()> {
     println!(
         "{}",
@@ -221,7 +335,7 @@ fn init_git_repo(name: &str) -> Result<()> {
 
     println!("  {} Initializing git repository...", "•".cyan());
 
-    let output = Command::new("git").args(&["init", name]).output();
+    let output = Command::new("git").args(["init", name]).output();
 
     if output.is_ok() {
         println!("  {} Git repository initialized", "✓".green());
@@ -254,8 +368,9 @@ tokio = {{ version = "1.0", features = ["full"] }}
 axum = "0.7"
 serde = {{ version = "1.0", features = ["derive"] }}
 serde_json = "1.0"
-sqlx = {{ version = "0.7", features = ["runtime-tokio-rustls", "sqlite", "chrono"] }}
-chrono = {{ version = "0.4", features = ["serde"] }}
+sqlx = {{ version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "sqlite", "time"] }}
+time = {{ version = "0.3", features = ["serde-well-known"] }}
+jiff = {{ version = "0.2", features = ["serde"] }}
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"

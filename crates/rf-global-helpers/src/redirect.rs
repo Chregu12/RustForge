@@ -2,17 +2,16 @@
 //!
 //! This module provides Laravel-style redirect functions with support for
 //! flash messages, input flashing, and error messages.
+//!
+//! Install `rf_web::session_scope` on both endpoints for one-request flash
+//! data. Without it, an Axum middleware can read `FlashData` from the response
+//! extensions. A redirect by itself does not create a session or set cookies.
 
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::http::{StatusCode, header};
+use rf_web::SessionFacade as Session;
+use serde_json::Value;
 use std::collections::HashMap;
-use once_cell::sync::Lazy;
-use parking_lot::RwLock;
-
-/// Flash message storage (simplified - in production this would use sessions)
-static FLASH_MESSAGES: Lazy<RwLock<HashMap<String, FlashData>>> = Lazy::new(|| {
-    RwLock::new(HashMap::new())
-});
 
 /// Flash data stored in session
 #[derive(Debug, Clone, Default)]
@@ -83,13 +82,7 @@ impl RedirectResponse {
             path.push('?');
             let query = params
                 .iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{}={}",
-                        urlencoding::encode(k),
-                        urlencoding::encode(v)
-                    )
-                })
+                .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
                 .collect::<Vec<_>>()
                 .join("&");
             path.push_str(&query);
@@ -203,25 +196,29 @@ impl RedirectResponse {
 
 impl IntoResponse for RedirectResponse {
     fn into_response(self) -> Response {
-        // Store flash data (in production, this would use sessions)
-        // For now, we use a simple static storage
-        let session_id = uuid::Uuid::new_v4().to_string();
-        FLASH_MESSAGES.write().insert(session_id.clone(), self.flash_data);
-
-        // Create redirect response
-        let redirect = Redirect::to(&self.to);
-        let mut response = redirect.into_response();
-
-        // Set custom status if not the default
-        if self.status != StatusCode::SEE_OTHER {
-            *response.status_mut() = self.status;
+        let mut response = Redirect::to(&self.to).into_response();
+        *response.status_mut() = self.status;
+        let flash = self.flash_data;
+        if flash.messages.is_empty() && flash.old_input.is_empty() && flash.errors.is_empty() {
+            return response;
+        }
+        if !rf_web::in_session_scope() {
+            response.extensions_mut().insert(flash);
+            return response;
         }
 
-        // Add session cookie (simplified)
-        if let Ok(cookie) = format!("session_id={}", session_id).parse() {
-            response.headers_mut().insert(header::SET_COOKIE, cookie);
+        let mut fields: HashMap<String, Value> = flash
+            .messages
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect();
+        if !flash.old_input.is_empty() {
+            fields.insert("_old_input".into(), serde_json::json!(flash.old_input));
         }
-
+        if !flash.errors.is_empty() {
+            fields.insert("errors".into(), serde_json::json!(flash.errors));
+        }
+        Session::flash_many(fields);
         response
     }
 }
@@ -252,19 +249,54 @@ pub fn back() -> RedirectResponse {
     RedirectResponse::back()
 }
 
-/// Get flash data for a session (helper for testing).
+/// Inspect flash data for the active session only.
 pub fn get_flash_data(session_id: &str) -> Option<FlashData> {
-    FLASH_MESSAGES.read().get(session_id).cloned()
+    if Session::id().as_deref() != Some(session_id) {
+        return None;
+    }
+    let mut fields = Session::flashed();
+    if fields.is_empty() {
+        return None;
+    }
+    let mut flash = FlashData::default();
+    if let Some(input) = fields.remove("_old_input") {
+        flash.old_input = serde_json::from_value(input).unwrap_or_default();
+    }
+    if let Some(errors) = fields.remove("errors") {
+        flash.errors = serde_json::from_value(errors).unwrap_or_default();
+    }
+    for (key, value) in fields {
+        if let Value::String(text) = value {
+            flash.messages.insert(key, text);
+        }
+    }
+    Some(flash)
 }
 
-/// Clear flash data for a session.
+/// Clear flash values for the active session only.
 pub fn clear_flash_data(session_id: &str) {
-    FLASH_MESSAGES.write().remove(session_id);
+    if Session::id().as_deref() == Some(session_id) {
+        Session::clear_flash();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unscoped_redirects_only_carry_data_on_the_response() {
+        let response = redirect("/form").with_success("saved").into_response();
+        assert!(response.headers().get("set-cookie").is_none());
+        assert_eq!(
+            response.extensions().get::<FlashData>().unwrap().messages["success"],
+            "saved"
+        );
+        assert!(get_flash_data("unrelated").is_none());
+        let plain = redirect("/form").into_response();
+        assert!(plain.extensions().get::<FlashData>().is_none());
+        assert!(plain.headers().get("set-cookie").is_none());
+    }
 
     #[test]
     fn test_redirect_to() {
@@ -281,8 +313,7 @@ mod tests {
 
     #[test]
     fn test_redirect_with_message() {
-        let response = RedirectResponse::to("/posts")
-            .with("success", "Post created!");
+        let response = RedirectResponse::to("/posts").with("success", "Post created!");
 
         assert_eq!(
             response.flash_data.messages.get("success"),
@@ -292,11 +323,10 @@ mod tests {
 
     #[test]
     fn test_redirect_with_errors() {
-        let response = RedirectResponse::to("/form")
-            .with_errors(vec![
-                ("email", vec!["Invalid email"]),
-                ("password", vec!["Too short"]),
-            ]);
+        let response = RedirectResponse::to("/form").with_errors(vec![
+            ("email", vec!["Invalid email"]),
+            ("password", vec!["Too short"]),
+        ]);
 
         assert_eq!(response.flash_data.errors.len(), 2);
         assert!(response.flash_data.errors.contains_key("email"));
@@ -318,16 +348,14 @@ mod tests {
 
     #[test]
     fn test_redirect_status() {
-        let response = RedirectResponse::to("/new-location")
-            .status(StatusCode::MOVED_PERMANENTLY);
+        let response = RedirectResponse::to("/new-location").status(StatusCode::MOVED_PERMANENTLY);
 
         assert_eq!(response.status, StatusCode::MOVED_PERMANENTLY);
     }
 
     #[test]
     fn test_redirect_with_success() {
-        let response = RedirectResponse::to("/posts")
-            .with_success("Created successfully!");
+        let response = RedirectResponse::to("/posts").with_success("Created successfully!");
 
         assert_eq!(
             response.flash_data.messages.get("success"),

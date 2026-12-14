@@ -1,8 +1,14 @@
 //! Docker Compose file generation
 
 use crate::{SailConfig, SailError, SailResult, Service};
+use noyalib::compat::serde_yaml as yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// YAML value for volume and network definitions. Use this in place of
+/// `serde_yaml::Value` when building a [`ComposeConfig`] by hand.
+/// Nested mappings use string keys, as in Compose files.
+pub use yaml::Value as ComposeValue;
 
 /// Docker Compose configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -10,9 +16,9 @@ pub struct ComposeConfig {
     pub version: String,
     pub services: HashMap<String, ComposeService>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub volumes: Option<HashMap<String, serde_yaml::Value>>,
+    pub volumes: Option<HashMap<String, ComposeValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub networks: Option<HashMap<String, serde_yaml::Value>>,
+    pub networks: Option<HashMap<String, ComposeValue>>,
 }
 
 /// Docker Compose service definition
@@ -86,7 +92,7 @@ impl<'a> ComposeGenerator<'a> {
             depends_on.push(svc_name);
 
             for (vol_name, _) in svc_volumes {
-                volumes.insert(vol_name.to_string(), serde_yaml::Value::Null);
+                volumes.insert(vol_name.to_string(), ComposeValue::Null);
             }
         }
 
@@ -106,7 +112,7 @@ impl<'a> ComposeGenerator<'a> {
             networks: None,
         };
 
-        serde_yaml::to_string(&compose).map_err(|e| SailError::ConfigError(e.to_string()))
+        yaml::to_string(&compose).map_err(|e| SailError::ConfigError(e.to_string()))
     }
 
     /// Generate the app service configuration
@@ -228,6 +234,49 @@ mod tests {
         assert!(yaml.contains("services:"));
         assert!(yaml.contains("postgres:"));
         assert!(yaml.contains("redis:"));
+    }
+
+    #[test]
+    fn compose_preserves_strings_and_volume_declarations() {
+        let config = SailConfig::new("web").env("MESSAGE", "ok: yes # literal\nsecond line");
+        let output = ComposeGenerator::new(&config).generate().unwrap();
+        let compose: ComposeConfig = yaml::from_str(&output).unwrap();
+        assert_eq!(compose.version, "3.8");
+        let web = &compose.services["web"];
+        assert_eq!(web.ports.as_ref().unwrap(), &["8000:8000"]);
+        assert!(web
+            .environment
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|line| line == "MESSAGE=ok: yes # literal\nsecond line"));
+        let volumes = compose.volumes.unwrap();
+        assert!(volumes["postgres_data"].is_null());
+        assert!(volumes["redis_data"].is_null());
+        assert!(compose.networks.is_none());
+    }
+
+    #[test]
+    fn custom_volume_and_network_options_round_trip() {
+        let source = r#"
+version: "3.8"
+services: {}
+volumes:
+  cache:
+    driver: local
+    labels:
+      build: "007"
+networks:
+  edge:
+    external: true
+"#;
+        let compose: ComposeConfig = yaml::from_str(source).unwrap();
+        let output = yaml::to_string(&compose).unwrap();
+        let parsed: ComposeConfig = yaml::from_str(&output).unwrap();
+        let cache = &parsed.volumes.as_ref().unwrap()["cache"];
+        assert_eq!(cache["labels"]["build"].as_str(), Some("007"));
+        let edge = &parsed.networks.as_ref().unwrap()["edge"];
+        assert_eq!(edge["external"].as_bool(), Some(true));
     }
 
     #[test]

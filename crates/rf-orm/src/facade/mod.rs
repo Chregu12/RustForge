@@ -13,6 +13,32 @@ pub use query_builder::{escape_like, LazyCollection, PaginatedResult, QueryBuild
 use serde::Serialize;
 use serde_json::Value;
 
+/// Error from an Eloquent-style lookup that requires a row.
+#[derive(Debug, thiserror::Error)]
+pub enum LookupError {
+    /// The query succeeded and returned no rows.
+    #[error("No record found in {table}")]
+    NotFound { table: String },
+    /// The query or row decoding failed.
+    #[error("{0}")]
+    Query(String),
+}
+
+impl From<LookupError> for rf_core::AppError {
+    fn from(error: LookupError) -> Self {
+        match error {
+            LookupError::NotFound { table } => Self::NotFound { resource: table },
+            LookupError::Query(error) => Self::from(error),
+        }
+    }
+}
+
+impl From<LookupError> for String {
+    fn from(error: LookupError) -> Self {
+        error.to_string()
+    }
+}
+
 /// Trait for converting data to JSON Value.
 ///
 /// This enables struct-based updates without requiring `json!()` macro:

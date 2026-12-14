@@ -97,34 +97,91 @@ impl CheckoutBuilder {
     /// Create the checkout session
     pub async fn create(self, customer_id: &str) -> CashierResult<CheckoutSession> {
         let client = crate::config::get_config().stripe_client();
-
-        let mode = match self.mode {
-            CheckoutMode::Payment => stripe::CheckoutSessionMode::Payment,
-            CheckoutMode::Subscription => stripe::CheckoutSessionMode::Subscription,
-            CheckoutMode::Setup => stripe::CheckoutSessionMode::Setup,
-        };
-
-        let line_item = stripe::CreateCheckoutSessionLineItems {
-            price: Some(self.price),
-            quantity: Some(self.quantity as u64),
-            ..Default::default()
-        };
-
-        let mut params = stripe::CreateCheckoutSession::new();
-        params.customer = Some(customer_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?);
-        params.mode = Some(mode);
-        params.line_items = Some(vec![line_item]);
-        params.success_url = self.success_url.as_deref();
-        params.cancel_url = self.cancel_url.as_deref();
-        params.allow_promotion_codes = Some(self.allow_promotion_codes);
-
-        let session = stripe::CheckoutSession::create(&client, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
-
+        let session = self.request(customer_id)?.send(&client).await?;
         Ok(CheckoutSession {
             id: session.id.to_string(),
             url: session.url.unwrap_or_default(),
         })
+    }
+
+    fn request(
+        self,
+        customer_id: &str,
+    ) -> CashierResult<stripe_checkout::checkout_session::CreateCheckoutSession> {
+        let mode = match self.mode {
+            CheckoutMode::Payment => stripe_checkout::CheckoutSessionMode::Payment,
+            CheckoutMode::Subscription => stripe_checkout::CheckoutSessionMode::Subscription,
+            CheckoutMode::Setup => stripe_checkout::CheckoutSessionMode::Setup,
+        };
+
+        use stripe_checkout::checkout_session::{
+            CreateCheckoutSession, CreateCheckoutSessionLineItems,
+        };
+        let customer: stripe_core::CustomerId = crate::errors::parse_id(customer_id)?;
+        let mut params = CreateCheckoutSession::new()
+            .customer(customer.to_string())
+            .mode(mode);
+        if !matches!(self.mode, CheckoutMode::Setup) {
+            let mut line = CreateCheckoutSessionLineItems::new();
+            line.price = Some(self.price);
+            line.quantity = Some(
+                u64::try_from(self.quantity)
+                    .map_err(|_| CashierError::Other("Invalid checkout quantity".into()))?,
+            );
+            params = params
+                .line_items(vec![line])
+                .allow_promotion_codes(self.allow_promotion_codes);
+        }
+        if let Some(url) = self.success_url {
+            params = params.success_url(url);
+        }
+        if let Some(url) = self.cancel_url {
+            params = params.cancel_url(url);
+        }
+        if !self.metadata.is_empty() {
+            params = params.metadata(self.metadata);
+        }
+        Ok(params)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stripe::StripeRequest;
+
+    #[test]
+    fn checkout_encodes_quantities_and_does_not_charge_setup_sessions() {
+        let checkout = CheckoutBuilder::new(1, "price_test")
+            .as_subscription()
+            .quantity(3)
+            .allow_promotion_codes()
+            .with_metadata("plan", "pro")
+            .request("cus_test")
+            .unwrap()
+            .build();
+        assert_eq!(checkout.path, "/checkout/sessions");
+        let form = checkout
+            .body
+            .unwrap()
+            .replace("%5B", "[")
+            .replace("%5D", "]");
+        assert!(form.contains("line_items[0][price]=price_test"), "{form}");
+        assert!(form.contains("line_items[0][quantity]=3"), "{form}");
+        assert!(form.contains("metadata[plan]=pro"), "{form}");
+        assert!(form.contains("mode=subscription"), "{form}");
+        assert!(form.contains("allow_promotion_codes=true"), "{form}");
+        let setup = CheckoutBuilder::new(1, "unused")
+            .as_setup()
+            .request("cus_test")
+            .unwrap()
+            .build();
+        let form = setup.body.unwrap();
+        assert!(!form.contains("line_items"));
+        assert!(form.contains("mode=setup"));
+        assert!(CheckoutBuilder::new(1, "price_test")
+            .quantity(-1)
+            .request("cus_test")
+            .is_err());
     }
 }

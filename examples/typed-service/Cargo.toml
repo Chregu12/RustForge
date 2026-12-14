@@ -12,7 +12,7 @@ rf-orm          = { path = "../../crates/rf-orm" }
 # ValidatedJson extractor + Validate trait re-export
 rf-validation   = { path = "../../crates/rf-validation" }
 # sea-orm types needed directly (Statement, DbBackend, Value, ConnectionTrait)
-sea-orm         = { workspace = true }
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 # HTTP framework
 axum            = { workspace = true }
 tokio           = { workspace = true }
@@ -24,5 +24,5 @@ async-trait     = { workspace = true }
 # Error helpers
 thiserror       = { workspace = true }
 anyhow          = { workspace = true }
-# Validate derive macro (validator = "0.18" with derive feature)
-validator       = { version = "0.18", features = ["derive"] }
+# Use the same Validate trait and derive as the framework.
+validator.workspace = true

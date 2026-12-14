@@ -30,7 +30,7 @@
 //! }
 //! ```
 
-use crate::facade::query_builder::QueryBuilder;
+use crate::facade::{LookupError, QueryBuilder};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -125,17 +125,32 @@ pub trait Model: Sized {
             .await
     }
 
-    /// Find a record by ID or fail
+    /// Fetch a typed row. A missing ID is `Ok(None)`. A row that does not
+    /// match the model's schema is an error and must not turn into a 404.
+    async fn find_typed<V: Into<Value>>(id: V) -> Result<Option<Self>, String>
+    where
+        Self: serde::de::DeserializeOwned,
+    {
+        Self::find(id)
+            .await?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| format!("could not decode row from {}: {error}", Self::TABLE))
+    }
+
+    /// Find a record by ID. In an `AppResult` handler, `?` maps a missing row
+    /// to HTTP 404 and query failures to HTTP 500.
     ///
     /// # Examples
     ///
     /// ```rust,ignore
     /// let user = User::find_or_fail(1).await?; // Returns error if not found
     /// ```
-    async fn find_or_fail<V: Into<Value>>(id: V) -> Result<Value, String> {
+    async fn find_or_fail<V: Into<Value>>(id: V) -> Result<Value, LookupError> {
         Self::find(id)
-            .await?
-            .ok_or_else(|| format!("{} not found", Self::TABLE))
+            .await
+            .map_err(LookupError::Query)?
+            .ok_or_else(|| LookupError::NotFound { table: Self::TABLE.into() })
     }
 
     /// Create a new record
@@ -330,7 +345,7 @@ pub trait Model: Sized {
 
     /// Laravel-style alias for `find_or_fail`
     #[allow(non_snake_case)]
-    async fn findOrFail<V: Into<Value>>(id: V) -> Result<Value, String> {
+    async fn findOrFail<V: Into<Value>>(id: V) -> Result<Value, LookupError> {
         Self::find_or_fail(id).await
     }
 

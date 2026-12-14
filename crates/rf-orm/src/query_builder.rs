@@ -1,3 +1,4 @@
+use sea_orm::ExprTrait;
 use sea_orm::{
     sea_query::{
         Expr, LockBehavior, LockType,
@@ -534,7 +535,7 @@ where
         // Note: SeaORM has limitations with raw selects in Select<E>
         // For true raw selects, users should use Statement::from_sql_and_values
         // This is a workaround that adds the expression to the query
-        self.select = self.select.column_as(Expr::cust(raw_sql), raw_sql);
+        self.select = self.select.column_as(Expr::cust(raw_sql.to_owned()), raw_sql.to_owned());
         self
     }
 
@@ -562,7 +563,7 @@ where
     /// # }
     /// ```
     pub fn where_raw(mut self, raw_sql: &str) -> Self {
-        self.select = self.select.filter(Expr::cust(raw_sql));
+        self.select = self.select.filter(Expr::cust(raw_sql.to_owned()));
         self
     }
 
@@ -591,7 +592,7 @@ where
     /// # }
     /// ```
     pub fn or_where_raw(mut self, raw_sql: &str) -> Self {
-        let condition = Condition::any().add(Expr::cust(raw_sql));
+        let condition = Condition::any().add(Expr::cust(raw_sql.to_owned()));
         self.select = self.select.filter(condition);
         self
     }
@@ -625,7 +626,7 @@ where
     /// ```
     pub fn where_raw_with_bindings(mut self, raw_sql: &str, bindings: Vec<Value>) -> Self {
         // Create custom expression with bindings
-        let mut expr = Expr::cust(raw_sql);
+        let mut expr = Expr::cust(raw_sql.to_owned());
         for binding in bindings {
             expr = expr.add(binding);
         }
@@ -660,7 +661,7 @@ where
         // Use custom expression for ORDER BY
         // SeaORM's order_by expects a ColumnTrait, not a SimpleExpr
         // This is a documented limitation - for complex ORDER BY use raw SQL
-        self.select = self.select.order_by(Expr::cust(raw_sql), Order::Asc);
+        self.select = self.select.order_by(Expr::cust(raw_sql.to_owned()), Order::Asc);
         self
     }
 
@@ -701,7 +702,7 @@ where
         // Use custom expression for GROUP BY
         // SeaORM's group_by expects a ColumnTrait, not a SimpleExpr
         // This is a documented limitation - for complex GROUP BY use raw SQL
-        self.select = self.select.group_by(Expr::cust(raw_sql));
+        self.select = self.select.group_by(Expr::cust(raw_sql.to_owned()));
         self
     }
 
@@ -1457,7 +1458,7 @@ where
     /// ```
     pub fn having_raw(mut self, raw_sql: &str) -> Self {
         // Use custom expression for HAVING clause
-        self.select = self.select.having(Expr::cust(raw_sql));
+        self.select = self.select.having(Expr::cust(raw_sql.to_owned()));
         self
     }
 
@@ -1489,7 +1490,7 @@ where
     /// ```
     pub fn or_having_raw(mut self, raw_sql: &str) -> Self {
         // Use OR condition for HAVING
-        let condition = Condition::any().add(Expr::cust(raw_sql));
+        let condition = Condition::any().add(Expr::cust(raw_sql.to_owned()));
         self.select = self.select.having(condition);
         self
     }
@@ -1882,7 +1883,7 @@ where
         page: u64,
         per_page: u64,
     ) -> Result<PaginatedResults<E::Model>, sea_orm::DbErr> {
-        let per_page = per_page.max(1);
+        let per_page = Ord::max(per_page, 1);
         // Calculate total count
         let count_query = Self::from_select(self.select.clone(), self.db.clone());
         let total = count_query.count().await?;
@@ -2255,7 +2256,6 @@ mod tests {
 // Integration tests (require database connection)
 #[cfg(all(test, feature = "integration-tests"))]
 mod integration_tests {
-    use super::*;
 
     // TODO: Add full integration tests with actual database
     // These would test:

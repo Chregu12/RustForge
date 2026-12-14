@@ -57,20 +57,18 @@ see `docs/TIERS.md`.
 
 **Path:** `examples/reference-app/`
 
-The canonical end-to-end application that exercises every stable-core surface
-in a single runnable binary: JWT auth (register + login + `GET /me`), full
-CRUD with `Model!`/`create!`/`find!`/`update!`/`delete!`, inline migrations via
-`DB::statement()`, `validate!` DSL, `Cache` facade (MemoryCache default),
-`Storage` facade (MemoryStorage default), `MemoryQueue` + `Worker` for
-background jobs, `Mail` facade (FileMailer default), health check (`GET /health`
-via `rf-health`), and Prometheus metrics (`GET /metrics` via `rf-metrics`).
+The [reference API](../../examples/reference-app/README.md) includes JWT
+authentication, post ownership, validation, inline migrations, post caching,
+private uploads and a transactional SQL queue for welcome mail. It exposes
+readiness, liveness and Prometheus metrics.
 
 **Surfaces:** routing, request globals, validation, ORM, auth/JWT, cache, storage,
 queue, mail, health, metrics, logging.
 
-**Backends:** defaults to in-memory SQLite, MemoryCache, MemoryStorage, and FileMailer
-— runs with zero external services. Switch backends by setting environment variables:
-`DATABASE_URL=postgres://...` for Postgres, `SMTP_HOST=...` for real SMTP.
+Development defaults to in-memory SQLite, a local cache, local files and
+a file mailbox. Configure `DATABASE_URL` for persistence, `RF_POSTS_REDIS_URL`
+for a shared cache, `RF_STORAGE_DISK=s3` for a private bucket and `SMTP_HOST`
+for a TLS relay. See the reference API guide for required credentials.
 
 ```bash
 cargo run -p reference-app
@@ -87,8 +85,11 @@ POST   /posts           Authorization: Bearer <token>
 GET    /posts/{id}
 PUT    /posts/{id}      Authorization: Bearer <token>
 DELETE /posts/{id}      Authorization: Bearer <token>
-POST   /upload          multipart/form-data, field "file"
+POST   /upload          Authorization: Bearer <token>, multipart field "file"
+GET    /storage/{id}    Authorization: Bearer <owner token>
 GET    /health
+GET    /health/ready
+GET    /health/live
 GET    /metrics
 ```
 
@@ -551,8 +552,8 @@ Set `PORT=<n>` to override where supported (reference-app respects `PORT`).
 
 ## Next Steps
 
-- **[Migration Guide](Migration-Guide)** — Laravel concept → RustForge equivalent
-- **[Quick Start](Quick-Start)** — build your first app
-- **[API Documentation](API-Documentation)** — detailed API reference
+- **[Migration Guide](Migration-Guide.md)** — Laravel concept → RustForge equivalent
+- **[Quick Start](Quick-Start.md)** — build your first app
+- **[API Documentation](API-Documentation.md)** — detailed API reference
 - `docs/STABLE_CORE.md` — the definitive v1 API contract with entry points per capability
 - `docs/COOKBOOK.md` — task-oriented recipes with CI-verified code snippets

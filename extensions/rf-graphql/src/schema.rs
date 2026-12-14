@@ -120,8 +120,8 @@ impl<'a> ContextExt for Context<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_schema, GraphQLSchema, SchemaBuilder};
-    use async_graphql::{EmptyMutation, EmptySubscription, Object, SimpleObject, ID};
+    use super::{build_schema, SchemaBuilder};
+    use async_graphql::{Object, SimpleObject, ID};
 
     #[derive(SimpleObject, Clone)]
     struct User {
@@ -135,6 +135,13 @@ mod tests {
     impl QueryRoot {
         async fn hello(&self) -> &str {
             "Hello, world!"
+        }
+
+        async fn user(&self) -> User {
+            User {
+                id: ID::from("1"),
+                name: "Ada".to_string(),
+            }
         }
     }
 
@@ -162,8 +169,11 @@ mod tests {
     #[tokio::test]
     async fn test_build_schema() {
         let schema = build_schema(QueryRoot, MutationRoot);
-        let query = r#"{ hello }"#;
-        let result = schema.execute(query).await;
-        assert!(result.errors.is_empty());
+        let result = schema.execute("{ hello user { id name } }").await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.data.into_json().unwrap(),
+            serde_json::json!({"hello": "Hello, world!", "user": {"id": "1", "name": "Ada"}})
+        );
     }
 }

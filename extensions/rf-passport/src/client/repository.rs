@@ -63,7 +63,9 @@ impl<'a> ClientRepository<'a> {
             .ok_or(PassportError::ClientNotFound)?;
 
         if client.revoked {
-            return Err(PassportError::InvalidClient("Client has been revoked".to_string()));
+            return Err(PassportError::InvalidClient(
+                "Client has been revoked".to_string(),
+            ));
         }
 
         Ok(client)
@@ -108,7 +110,7 @@ impl<'a> ClientRepository<'a> {
     /// Update client
     pub async fn update(&self, client: model::Model) -> PassportResult<model::Model> {
         let mut active: model::ActiveModel = client.into();
-        active.updated_at = Set(chrono::Utc::now());
+        active.updated_at = Set(time::OffsetDateTime::now_utc());
         let updated = active.update(self.db).await?;
         Ok(updated)
     }
@@ -122,7 +124,7 @@ impl<'a> ClientRepository<'a> {
 
         let mut active: model::ActiveModel = client.into();
         active.revoked = Set(true);
-        active.updated_at = Set(chrono::Utc::now());
+        active.updated_at = Set(time::OffsetDateTime::now_utc());
         active.update(self.db).await?;
 
         Ok(())

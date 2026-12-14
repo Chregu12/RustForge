@@ -7,9 +7,9 @@ use crate::{
     grants::authorization_code::TokenResponse,
     token::TokenRepository,
 };
-use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
+use time::OffsetDateTime;
 
 /// Refresh token grant request
 #[derive(Debug, Deserialize)]
@@ -113,7 +113,7 @@ impl<'a> RefreshTokenGrant<'a> {
         }
 
         // Create new access token
-        let access_expires_at = Utc::now() + self.config.access_token_duration();
+        let access_expires_at = OffsetDateTime::now_utc() + self.config.access_token_duration();
 
         let access_token = token_repo
             .create_access_token(
@@ -126,7 +126,7 @@ impl<'a> RefreshTokenGrant<'a> {
             .await?;
 
         // Create new refresh token
-        let refresh_expires_at = Utc::now() + self.config.refresh_token_duration();
+        let refresh_expires_at = OffsetDateTime::now_utc() + self.config.refresh_token_duration();
         let new_refresh_token = token_repo
             .create_refresh_token(access_token.id.clone(), refresh_expires_at)
             .await?;

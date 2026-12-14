@@ -1,6 +1,6 @@
 //! Worker process monitoring and registry
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub enum WorkerProcessStatus {
 pub struct CurrentJob {
     pub id: String,
     pub name: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub progress: Option<u8>, // 0-100
 }
 
@@ -32,7 +32,7 @@ impl CurrentJob {
         Self {
             id: id.into(),
             name: name.into(),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             progress: None,
         }
     }
@@ -50,7 +50,7 @@ impl CurrentJob {
 
     /// Get elapsed time in seconds
     pub fn elapsed_seconds(&self) -> i64 {
-        (Utc::now() - self.started_at).num_seconds()
+        Timestamp::now().duration_since(self.started_at).as_secs()
     }
 }
 
@@ -63,12 +63,12 @@ pub struct WorkerProcess {
     pub queue: String,
     pub status: WorkerProcessStatus,
     pub current_job: Option<CurrentJob>,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub jobs_processed: u64,
     pub jobs_failed: u64,
-    pub memory_usage: u64,  // MB
-    pub cpu_usage: f32,     // Percentage
-    pub pid: Option<u32>,   // Process ID
+    pub memory_usage: u64, // MB
+    pub cpu_usage: f32,    // Percentage
+    pub pid: Option<u32>,  // Process ID
 }
 
 impl WorkerProcess {
@@ -86,7 +86,7 @@ impl WorkerProcess {
             queue: queue.into(),
             status: WorkerProcessStatus::Idle,
             current_job: None,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             jobs_processed: 0,
             jobs_failed: 0,
             memory_usage: 0,
@@ -170,7 +170,7 @@ impl WorkerProcess {
 
     /// Get uptime in seconds
     pub fn uptime_seconds(&self) -> i64 {
-        (Utc::now() - self.started_at).num_seconds()
+        Timestamp::now().duration_since(self.started_at).as_secs()
     }
 }
 
@@ -191,10 +191,7 @@ impl WorkerRegistry {
 
     /// Register a worker
     pub async fn register(&self, worker: WorkerProcess) {
-        self.workers
-            .write()
-            .await
-            .insert(worker.id.clone(), worker);
+        self.workers.write().await.insert(worker.id.clone(), worker);
     }
 
     /// Unregister a worker

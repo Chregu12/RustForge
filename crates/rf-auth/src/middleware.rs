@@ -6,7 +6,9 @@ use crate::auth_manager::{with_auth_scope, AuthManager};
 use crate::jwt::JwtManager;
 use crate::Claims;
 use axum::{
+    body::HttpBody,
     extract::{Extension, Request},
+    http::{header::CONNECTION, HeaderValue, Version},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -35,6 +37,19 @@ pub async fn auth_scope(req: Request, next: Next) -> Response {
 
 // ── Shared JWT validation + scope setup ───────────────────────────────────────
 
+fn unauthorized(req: &Request) -> Response {
+    let mut response = AppError::Unauthorized.into_response();
+    // A guard can reject an upload before its body has arrived. In HTTP/1
+    // the server may then close the connection with unread bytes. Tell the
+    // client before it sends another request on that connection.
+    if matches!(req.version(), Version::HTTP_10 | Version::HTTP_11) && !req.body().is_end_stream() {
+        response
+            .headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
+}
+
 /// Core JWT validation + auth-scope setup shared by [`require_auth`] and
 /// [`require_auth_with`].
 ///
@@ -54,13 +69,13 @@ async fn jwt_require_auth_inner(jwt: Arc<JwtManager>, mut req: Request, next: Ne
 
     let token = match token {
         Some(t) if !t.is_empty() => t,
-        _ => return AppError::Unauthorized.into_response(),
+        _ => return unauthorized(&req),
     };
 
     // Validate JWT signature + expiry. Any failure → 401.
     let claims = match jwt.validate_token(&token) {
         Ok(c) => c,
-        Err(_) => return AppError::Unauthorized.into_response(),
+        Err(_) => return unauthorized(&req),
     };
 
     // Insert validated Claims into request extensions so that handlers using
@@ -125,7 +140,7 @@ pub async fn require_auth(req: Request, next: Next) -> Response {
     let jwt = req.extensions().get::<Arc<JwtManager>>().cloned();
     match jwt {
         Some(jwt) => jwt_require_auth_inner(jwt, req, next).await,
-        None => AppError::Unauthorized.into_response(),
+        None => unauthorized(&req),
     }
 }
 
@@ -282,6 +297,43 @@ mod tests {
     use crate::{Claims, JwtManager};
 
     const TEST_SECRET: &str = "test-secret-key-min-32-characters-long";
+
+    #[tokio::test]
+    async fn early_rejection_closes_only_http1_connections_with_unread_bodies() {
+        use axum::{body::Body, http::StatusCode, middleware, routing::post, Router};
+        use tower::ServiceExt;
+
+        let jwt = Arc::new(JwtManager::new(TEST_SECRET).unwrap());
+        let app = Router::new()
+            .route("/upload", post(|| async { "unexpected" }))
+            .route_layer(middleware::from_fn(require_auth_with(jwt)));
+        for (version, data, close) in [
+            (Version::HTTP_10, "data", true),
+            (Version::HTTP_11, "data", true),
+            (Version::HTTP_11, "", false),
+            (Version::HTTP_2, "data", false),
+        ] {
+            for token in [None, Some("Bearer invalid")] {
+                let mut request = Request::post("/upload").version(version);
+                if let Some(token) = token {
+                    request = request.header("authorization", token);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::from(data)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(CONNECTION)
+                        .map(HeaderValue::as_bytes),
+                    close.then_some(b"close".as_slice())
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_require_role_success() {
@@ -453,14 +505,14 @@ mod tests {
     #[tokio::test]
     async fn test_require_auth_expired_jwt_returns_401() {
         use axum::{body::Body, http::Request as HttpRequest};
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use tower::ServiceExt;
 
         let jwt = Arc::new(JwtManager::new(TEST_SECRET).unwrap());
 
         // Forge an already-expired claims by backdating exp
         let mut claims = Claims::new(1, "bob@example.com".into(), vec![], 1);
-        claims.exp = (Utc::now() - Duration::hours(2)).timestamp();
+        claims.exp = (Timestamp::now() - SignedDuration::from_hours(2)).as_second();
         let token = jwt.generate_token(&claims).unwrap();
 
         let app = jwt_guarded_app(jwt);
@@ -486,8 +538,7 @@ mod tests {
         use tower::ServiceExt;
 
         let real_jwt = Arc::new(JwtManager::new(TEST_SECRET).unwrap());
-        let attacker_jwt =
-            JwtManager::new("attacker-different-secret-key-32ch!!").unwrap();
+        let attacker_jwt = JwtManager::new("attacker-different-secret-key-32ch!!").unwrap();
 
         // Token signed by attacker with a different key
         let claims = Claims::new(99, "attacker@evil.com".into(), vec!["admin".into()], 24);
@@ -588,12 +639,7 @@ mod tests {
             .route_layer(axum::middleware::from_fn(require_auth_with(jwt)));
 
         let resp = app
-            .oneshot(
-                HttpRequest::builder()
-                    .uri("/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(HttpRequest::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
 

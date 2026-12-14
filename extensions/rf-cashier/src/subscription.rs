@@ -1,8 +1,46 @@
 //! Subscription management
 
 use crate::errors::{CashierError, CashierResult};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use stripe_billing::{
+    subscription::{
+        CancelSubscription, RetrieveSubscription, UpdateSubscription, UpdateSubscriptionItems,
+    },
+    SubscriptionId,
+};
+use time::OffsetDateTime;
+
+fn cancellation_timestamp(seconds: i64) -> CashierResult<OffsetDateTime> {
+    let timestamp = OffsetDateTime::from_unix_timestamp(seconds).map_err(|error| {
+        CashierError::StripeError(format!(
+            "Invalid subscription cancellation timestamp: {error}"
+        ))
+    })?;
+    if !(0..=9999).contains(&timestamp.year()) {
+        return Err(CashierError::StripeError(
+            "Subscription cancellation timestamp cannot be represented as RFC 3339".into(),
+        ));
+    }
+    Ok(timestamp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use time::format_description::well_known::Rfc3339;
+
+    #[test]
+    fn cancellation_dates_must_fit_rfc3339() {
+        let epoch = cancellation_timestamp(0).unwrap();
+        assert_eq!(epoch.format(&Rfc3339).unwrap(), "1970-01-01T00:00:00Z");
+        for seconds in [i64::MIN, i64::MAX, -62_167_219_201] {
+            assert!(matches!(
+                cancellation_timestamp(seconds),
+                Err(CashierError::StripeError(_))
+            ));
+        }
+    }
+}
 
 /// Subscription status
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,19 +54,23 @@ pub enum SubscriptionStatus {
     Trialing,
     Unpaid,
     Paused,
+    Unknown,
 }
 
-impl From<stripe::SubscriptionStatus> for SubscriptionStatus {
-    fn from(status: stripe::SubscriptionStatus) -> Self {
+impl From<stripe_billing::SubscriptionStatus> for SubscriptionStatus {
+    fn from(status: stripe_billing::SubscriptionStatus) -> Self {
         match status {
-            stripe::SubscriptionStatus::Active => SubscriptionStatus::Active,
-            stripe::SubscriptionStatus::Canceled => SubscriptionStatus::Canceled,
-            stripe::SubscriptionStatus::Incomplete => SubscriptionStatus::Incomplete,
-            stripe::SubscriptionStatus::IncompleteExpired => SubscriptionStatus::IncompleteExpired,
-            stripe::SubscriptionStatus::PastDue => SubscriptionStatus::PastDue,
-            stripe::SubscriptionStatus::Trialing => SubscriptionStatus::Trialing,
-            stripe::SubscriptionStatus::Unpaid => SubscriptionStatus::Unpaid,
-            stripe::SubscriptionStatus::Paused => SubscriptionStatus::Paused,
+            stripe_billing::SubscriptionStatus::Active => SubscriptionStatus::Active,
+            stripe_billing::SubscriptionStatus::Canceled => SubscriptionStatus::Canceled,
+            stripe_billing::SubscriptionStatus::Incomplete => SubscriptionStatus::Incomplete,
+            stripe_billing::SubscriptionStatus::IncompleteExpired => {
+                SubscriptionStatus::IncompleteExpired
+            }
+            stripe_billing::SubscriptionStatus::PastDue => SubscriptionStatus::PastDue,
+            stripe_billing::SubscriptionStatus::Trialing => SubscriptionStatus::Trialing,
+            stripe_billing::SubscriptionStatus::Unpaid => SubscriptionStatus::Unpaid,
+            stripe_billing::SubscriptionStatus::Paused => SubscriptionStatus::Paused,
+            _ => SubscriptionStatus::Unknown,
         }
     }
 }
@@ -43,10 +85,14 @@ pub struct Subscription {
     pub stripe_status: SubscriptionStatus,
     pub stripe_price: Option<String>,
     pub quantity: i32,
-    pub trial_ends_at: Option<DateTime<Utc>>,
-    pub ends_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub trial_ends_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub ends_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 impl Subscription {
@@ -71,7 +117,7 @@ impl Subscription {
     /// Check if subscription has ended
     pub fn has_ended(&self) -> bool {
         if let Some(ends_at) = self.ends_at {
-            ends_at < Utc::now()
+            ends_at < OffsetDateTime::now_utc()
         } else {
             false
         }
@@ -80,7 +126,7 @@ impl Subscription {
     /// Check if subscription is on grace period
     pub fn on_grace_period(&self) -> bool {
         if let Some(ends_at) = self.ends_at {
-            ends_at > Utc::now()
+            ends_at > OffsetDateTime::now_utc()
         } else {
             false
         }
@@ -90,15 +136,14 @@ impl Subscription {
     pub async fn cancel(&mut self) -> CashierResult<()> {
         let client = crate::config::get_config().stripe_client();
 
-        let mut params = stripe::UpdateSubscription::new();
-        params.cancel_at_period_end = Some(true);
-
-        let sub = stripe::Subscription::update(&client, &self.stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
+        let id: SubscriptionId = crate::errors::parse_id(&self.stripe_id)?;
+        let sub = UpdateSubscription::new(id)
+            .cancel_at_period_end(true)
+            .send(&client)
+            .await?;
 
         if let Some(cancel_at) = sub.cancel_at {
-            self.ends_at = Some(DateTime::from_timestamp(cancel_at, 0).unwrap_or(Utc::now()));
+            self.ends_at = Some(cancellation_timestamp(cancel_at)?);
         }
 
         Ok(())
@@ -108,12 +153,11 @@ impl Subscription {
     pub async fn cancel_now(&mut self) -> CashierResult<()> {
         let client = crate::config::get_config().stripe_client();
 
-        stripe::Subscription::cancel(&client, &self.stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, stripe::CancelSubscription::default())
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
+        let id: SubscriptionId = crate::errors::parse_id(&self.stripe_id)?;
+        CancelSubscription::new(id).send(&client).await?;
 
         self.stripe_status = SubscriptionStatus::Canceled;
-        self.ends_at = Some(Utc::now());
+        self.ends_at = Some(OffsetDateTime::now_utc());
 
         Ok(())
     }
@@ -126,12 +170,11 @@ impl Subscription {
 
         let client = crate::config::get_config().stripe_client();
 
-        let mut params = stripe::UpdateSubscription::new();
-        params.cancel_at_period_end = Some(false);
-
-        stripe::Subscription::update(&client, &self.stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
+        let id: SubscriptionId = crate::errors::parse_id(&self.stripe_id)?;
+        UpdateSubscription::new(id)
+            .cancel_at_period_end(false)
+            .send(&client)
+            .await?;
 
         self.ends_at = None;
 
@@ -143,27 +186,22 @@ impl Subscription {
         let client = crate::config::get_config().stripe_client();
 
         // Get current subscription to find item ID
-        let sub = stripe::Subscription::retrieve(&client, &self.stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, &[])
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
-
-        let item_id = sub.items.data.first()
-            .ok_or_else(|| CashierError::SubscriptionNotFound("No items".to_string()))?
-            .id.to_string();
-
-        let items = vec![stripe::UpdateSubscriptionItems {
-            id: Some(item_id),
-            price: Some(price.to_string()),
-            ..Default::default()
-        }];
-
-        let mut params = stripe::UpdateSubscription::new();
-        params.items = Some(items);
-        // Proration is enabled by default, we'll skip explicit setting
-
-        stripe::Subscription::update(&client, &self.stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
+        let id: SubscriptionId = crate::errors::parse_id(&self.stripe_id)?;
+        let sub = RetrieveSubscription::new(id.clone()).send(&client).await?;
+        let mut item = UpdateSubscriptionItems::new();
+        item.id = Some(
+            sub.items
+                .data
+                .first()
+                .ok_or_else(|| CashierError::SubscriptionNotFound("No items".into()))?
+                .id
+                .to_string(),
+        );
+        item.price = Some(price.to_string());
+        UpdateSubscription::new(id)
+            .items(vec![item])
+            .send(&client)
+            .await?;
 
         self.stripe_price = Some(price.to_string());
 
@@ -174,26 +212,25 @@ impl Subscription {
     pub async fn update_quantity(&mut self, quantity: i32) -> CashierResult<()> {
         let client = crate::config::get_config().stripe_client();
 
-        let sub = stripe::Subscription::retrieve(&client, &self.stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, &[])
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
-
-        let item_id = sub.items.data.first()
-            .ok_or_else(|| CashierError::SubscriptionNotFound("No items".to_string()))?
-            .id.to_string();
-
-        let items = vec![stripe::UpdateSubscriptionItems {
-            id: Some(item_id),
-            quantity: Some(quantity as u64),
-            ..Default::default()
-        }];
-
-        let mut params = stripe::UpdateSubscription::new();
-        params.items = Some(items);
-
-        stripe::Subscription::update(&client, &self.stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
+        let id: SubscriptionId = crate::errors::parse_id(&self.stripe_id)?;
+        let sub = RetrieveSubscription::new(id.clone()).send(&client).await?;
+        let mut item = UpdateSubscriptionItems::new();
+        item.id = Some(
+            sub.items
+                .data
+                .first()
+                .ok_or_else(|| CashierError::SubscriptionNotFound("No items".into()))?
+                .id
+                .to_string(),
+        );
+        item.quantity = Some(
+            u64::try_from(quantity)
+                .map_err(|_| CashierError::Other("Invalid subscription quantity".into()))?,
+        );
+        UpdateSubscription::new(id)
+            .items(vec![item])
+            .send(&client)
+            .await?;
 
         self.quantity = quantity;
 
@@ -201,7 +238,10 @@ impl Subscription {
     }
 
     /// Find subscription by name
-    pub async fn find_by_name(_billable_id: i64, _name: &str) -> CashierResult<Option<Subscription>> {
+    pub async fn find_by_name(
+        _billable_id: i64,
+        _name: &str,
+    ) -> CashierResult<Option<Subscription>> {
         // In a real implementation, this would query the database
         // For now, return None as placeholder
         Ok(None)
@@ -224,7 +264,7 @@ pub struct SubscriptionBuilder {
     price: String,
     quantity: i32,
     trial_days: Option<i32>,
-    trial_until: Option<DateTime<Utc>>,
+    trial_until: Option<OffsetDateTime>,
     coupon: Option<String>,
     metadata: std::collections::HashMap<String, String>,
 }
@@ -257,7 +297,7 @@ impl SubscriptionBuilder {
     }
 
     /// Set trial end date
-    pub fn trial_until(mut self, until: DateTime<Utc>) -> Self {
+    pub fn trial_until(mut self, until: OffsetDateTime) -> Self {
         self.trial_until = Some(until);
         self
     }
@@ -287,6 +327,8 @@ impl SubscriptionBuilder {
 
         // This would need the customer ID from the billable
         // For now, return a placeholder error
-        Err(CashierError::Other("Subscription creation requires database integration".to_string()))
+        Err(CashierError::Other(
+            "Subscription creation requires database integration".to_string(),
+        ))
     }
 }

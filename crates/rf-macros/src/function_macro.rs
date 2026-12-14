@@ -5,7 +5,6 @@ use syn::{
     parse::{Parse, ParseStream},
     parse_macro_input,
     token::Paren,
-    visit_mut::VisitMut,
     Block, FnArg, PatType, Result, ReturnType, Token,
 };
 
@@ -56,24 +55,15 @@ impl Parse for FunctionInput {
 }
 
 pub fn function_impl(input: TokenStream) -> TokenStream {
-    let FunctionInput { args, output, mut body } = parse_macro_input!(input as FunctionInput);
+    let input = crate::transform_where_tokens(input);
+    let FunctionInput {
+        args,
+        output,
+        mut body,
+    } = parse_macro_input!(input as FunctionInput);
 
     // Apply auto-await transformation to the body
-    let mut transformer = AwaitTransformer::new();
-    for stmt in &mut body.stmts {
-        if let syn::Stmt::Expr(expr, _) = stmt {
-            transformer.visit_expr_mut(expr);
-        } else if let syn::Stmt::Local(local) = stmt {
-            if let Some(init) = &mut local.init {
-                transformer.visit_expr_mut(&mut init.expr);
-            }
-        }
-    }
-    if transformer.wrapped {
-        let mut stmts = AwaitTransformer::adapter_prelude();
-        stmts.append(&mut body.stmts);
-        body.stmts = stmts;
-    }
+    AwaitTransformer::new().transform_block(&mut body);
 
     // Convert args to closure parameters
     let closure_args = args.iter().map(|arg| match arg {

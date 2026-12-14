@@ -1,9 +1,21 @@
 //! Invoice management
 
-use crate::{SparkError, SparkResult};
-use chrono::{DateTime, Utc};
+use crate::{parse_id, stripe_timestamp, SparkError, SparkResult};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use stripe_billing::{
+    invoice::{
+        AddLinesInvoice, AddLinesInvoiceLines, CreateInvoicePendingInvoiceItemsBehavior,
+        PricingParam, UpdateInvoice,
+    },
+    invoice::{
+        CreateInvoice, CreatePreviewInvoice, FinalizeInvoiceInvoice, ListInvoice, PayInvoice,
+        RetrieveInvoice, VoidInvoiceInvoice,
+    },
+    InvoiceCollectionMethod, InvoiceId,
+};
+use stripe_core::CustomerId;
 
 /// Invoice information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -16,10 +28,10 @@ pub struct Invoice {
     pub tax: Option<Decimal>,
     pub currency: String,
     pub customer_email: Option<String>,
-    pub period_start: DateTime<Utc>,
-    pub period_end: DateTime<Utc>,
-    pub due_date: Option<DateTime<Utc>>,
-    pub paid_at: Option<DateTime<Utc>>,
+    pub period_start: Timestamp,
+    pub period_end: Timestamp,
+    pub due_date: Option<Timestamp>,
+    pub paid_at: Option<Timestamp>,
     pub hosted_invoice_url: Option<String>,
     pub pdf_url: Option<String>,
     pub lines: Vec<InvoiceLine>,
@@ -28,6 +40,7 @@ pub struct Invoice {
 /// Invoice status
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InvoiceStatus {
+    Unknown,
     Draft,
     Open,
     Paid,
@@ -35,14 +48,15 @@ pub enum InvoiceStatus {
     Uncollectible,
 }
 
-impl From<stripe::InvoiceStatus> for InvoiceStatus {
-    fn from(status: stripe::InvoiceStatus) -> Self {
+impl From<stripe_billing::InvoiceStatus> for InvoiceStatus {
+    fn from(status: stripe_billing::InvoiceStatus) -> Self {
         match status {
-            stripe::InvoiceStatus::Draft => InvoiceStatus::Draft,
-            stripe::InvoiceStatus::Open => InvoiceStatus::Open,
-            stripe::InvoiceStatus::Paid => InvoiceStatus::Paid,
-            stripe::InvoiceStatus::Void => InvoiceStatus::Void,
-            stripe::InvoiceStatus::Uncollectible => InvoiceStatus::Uncollectible,
+            stripe_billing::InvoiceStatus::Draft => InvoiceStatus::Draft,
+            stripe_billing::InvoiceStatus::Open => InvoiceStatus::Open,
+            stripe_billing::InvoiceStatus::Paid => InvoiceStatus::Paid,
+            stripe_billing::InvoiceStatus::Void => InvoiceStatus::Void,
+            stripe_billing::InvoiceStatus::Uncollectible => InvoiceStatus::Uncollectible,
+            _ => InvoiceStatus::Unknown,
         }
     }
 }
@@ -54,8 +68,8 @@ pub struct InvoiceLine {
     pub description: Option<String>,
     pub amount: Decimal,
     pub quantity: i64,
-    pub period_start: DateTime<Utc>,
-    pub period_end: DateTime<Utc>,
+    pub period_start: Timestamp,
+    pub period_end: Timestamp,
 }
 
 /// Invoice builder for creating custom invoices
@@ -117,7 +131,9 @@ impl<'a> InvoiceBuilder<'a> {
             .round_dp(0)
             .to_string()
             .parse::<i64>()
-            .map_err(|_| SparkError::InvalidRequest(format!("Invalid invoice amount: {}", amount)))?;
+            .map_err(|_| {
+                SparkError::InvalidRequest(format!("Invalid invoice amount: {}", amount))
+            })?;
         self.items.push(InvoiceItemParams {
             price_id: None,
             amount: Some(amount_cents),
@@ -153,50 +169,64 @@ impl<'a> InvoiceBuilder<'a> {
 
     /// Create the invoice
     pub async fn create(self) -> SparkResult<Invoice> {
-        use stripe::{CreateInvoice, CreateInvoiceItem, Invoice as StripeInvoice, InvoiceItem};
-
-        // Create invoice items first
-        for item in &self.items {
-            let mut params = CreateInvoiceItem::new(self.customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-
-            if let Some(ref price_id) = item.price_id {
-                params.price = Some(price_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-                params.quantity = Some(item.quantity as u64);
+        let customer = parse_id::<CustomerId>(&self.customer_id)?.to_string();
+        let mut lines = Vec::with_capacity(self.items.len());
+        let mut custom_amount = false;
+        for item in self.items {
+            let mut line = AddLinesInvoiceLines::new();
+            if let Some(price) = item.price_id {
+                let mut pricing = PricingParam::new();
+                pricing.price = Some(price);
+                line.pricing = Some(pricing);
+                line.quantity = Some(
+                    u64::try_from(item.quantity)
+                        .map_err(|_| SparkError::InvalidRequest("Invalid line quantity".into()))?,
+                );
             } else if let Some(amount) = item.amount {
-                params.amount = Some(amount);
-                params.description = Some(&item.description);
-                params.currency = Some(stripe::Currency::USD);
+                custom_amount = true;
+                line.amount = Some(amount);
+                line.description = Some(item.description);
             }
-
-            InvoiceItem::create(self.client, params)
-                .await
-                .map_err(|e| SparkError::StripeError(e.to_string()))?;
+            lines.push(line);
         }
 
-        // Create the invoice
-        let mut params = CreateInvoice::new();
-        params.customer = Some(self.customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-        params.auto_advance = Some(self.auto_advance);
-        params.collection_method = Some(match self.collection_method {
-            CollectionMethod::ChargeAutomatically => {
-                stripe::CollectionMethod::ChargeAutomatically
-            }
-            CollectionMethod::SendInvoice => stripe::CollectionMethod::SendInvoice,
-        });
-
+        let collection = match self.collection_method {
+            CollectionMethod::ChargeAutomatically => InvoiceCollectionMethod::ChargeAutomatically,
+            CollectionMethod::SendInvoice => InvoiceCollectionMethod::SendInvoice,
+        };
+        let mut params = CreateInvoice::new()
+            .customer(customer)
+            .auto_advance(false)
+            .pending_invoice_items_behavior(CreateInvoicePendingInvoiceItemsBehavior::Exclude)
+            .collection_method(collection);
+        if custom_amount {
+            params = params.currency(stripe_types::Currency::USD);
+        }
         if let Some(days) = self.days_until_due {
-            params.days_until_due = Some(days);
+            params = params.days_until_due(days);
         }
-
-        if let Some(ref desc) = self.description {
-            params.description = Some(desc);
+        if let Some(desc) = self.description {
+            params = params.description(desc);
         }
-
-        let invoice = StripeInvoice::create(self.client, params)
-            .await
-            .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-        Ok(convert_invoice(invoice))
+        // A failed line update leaves an inert draft. Never pull in pending
+        // items belonging to another transaction on the same customer.
+        let mut invoice = params.send(self.client).await?;
+        let id = invoice
+            .id
+            .clone()
+            .ok_or_else(|| SparkError::StripeError("Missing draft invoice ID".into()))?;
+        if !lines.is_empty() {
+            invoice = AddLinesInvoice::new(id.clone(), lines)
+                .send(self.client)
+                .await?;
+        }
+        if self.auto_advance {
+            invoice = UpdateInvoice::new(id)
+                .auto_advance(true)
+                .send(self.client)
+                .await?;
+        }
+        convert_invoice(invoice)
     }
 }
 
@@ -205,16 +235,11 @@ pub async fn list_invoices(
     client: &stripe::Client,
     customer_id: &str,
 ) -> SparkResult<Vec<Invoice>> {
-    use stripe::{Invoice as StripeInvoice, ListInvoices};
-
-    let mut params = ListInvoices::default();
-    params.customer = Some(customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-
-    let invoices = StripeInvoice::list(client, &params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-    Ok(invoices.data.into_iter().map(convert_invoice).collect())
+    let invoices = ListInvoice::new()
+        .customer(parse_id::<CustomerId>(customer_id)?.to_string())
+        .send(client)
+        .await?;
+    invoices.data.into_iter().map(convert_invoice).collect()
 }
 
 /// Get upcoming invoice
@@ -222,128 +247,106 @@ pub async fn get_upcoming(
     client: &stripe::Client,
     customer_id: &str,
 ) -> SparkResult<Option<Invoice>> {
-    use stripe::{Invoice as StripeInvoice, RetrieveUpcomingInvoice};
-
-    let params = RetrieveUpcomingInvoice::new(customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-
-    match StripeInvoice::upcoming(client, params).await {
-        Ok(invoice) => Ok(Some(convert_invoice(invoice))),
-        Err(stripe::StripeError::Stripe(ref e)) if e.code == Some(stripe::ErrorCode::ResourceMissing.into()) => {
+    let preview =
+        CreatePreviewInvoice::new().customer(parse_id::<CustomerId>(customer_id)?.to_string());
+    match preview.send(client).await {
+        Ok(invoice) => convert_invoice(invoice).map(Some),
+        Err(stripe::StripeError::Stripe(e, _))
+            if matches!(
+                e.code,
+                Some(
+                    stripe::ApiErrorsCode::InvoiceUpcomingNone
+                        | stripe::ApiErrorsCode::ResourceMissing
+                )
+            ) =>
+        {
             Ok(None)
         }
-        Err(e) => Err(SparkError::StripeError(e.to_string())),
+        Err(error) => Err(error.into()),
     }
 }
 
 /// Get invoice PDF URL
-pub async fn get_pdf_url(
-    client: &stripe::Client,
-    invoice_id: &str,
-) -> SparkResult<String> {
-    use stripe::Invoice as StripeInvoice;
-
-    let invoice = StripeInvoice::retrieve(client, &invoice_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?, &[])
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
+pub async fn get_pdf_url(client: &stripe::Client, invoice_id: &str) -> SparkResult<String> {
+    let invoice = RetrieveInvoice::new(parse_id::<InvoiceId>(invoice_id)?)
+        .send(client)
+        .await?;
     invoice
         .invoice_pdf
         .ok_or_else(|| SparkError::StripeError("No PDF available".to_string()))
 }
 
 /// Pay an invoice
-pub async fn pay_invoice(
-    client: &stripe::Client,
-    invoice_id: &str,
-) -> SparkResult<Invoice> {
-    use stripe::Invoice as StripeInvoice;
-
-    let invoice = StripeInvoice::pay(client, &invoice_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-    Ok(convert_invoice(invoice))
+pub async fn pay_invoice(client: &stripe::Client, invoice_id: &str) -> SparkResult<Invoice> {
+    let invoice = PayInvoice::new(parse_id::<InvoiceId>(invoice_id)?)
+        .send(client)
+        .await?;
+    convert_invoice(invoice)
 }
 
 /// Void an invoice
-pub async fn void_invoice(
-    client: &stripe::Client,
-    invoice_id: &str,
-) -> SparkResult<Invoice> {
-    use stripe::Invoice as StripeInvoice;
-
-    let invoice = StripeInvoice::void(client, &invoice_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-    Ok(convert_invoice(invoice))
+pub async fn void_invoice(client: &stripe::Client, invoice_id: &str) -> SparkResult<Invoice> {
+    let invoice = VoidInvoiceInvoice::new(parse_id::<InvoiceId>(invoice_id)?)
+        .send(client)
+        .await?;
+    convert_invoice(invoice)
 }
 
 /// Finalize a draft invoice
-pub async fn finalize_invoice(
-    client: &stripe::Client,
-    invoice_id: &str,
-) -> SparkResult<Invoice> {
-    use stripe::{Invoice as StripeInvoice, FinalizeInvoiceParams};
-
-    let params = FinalizeInvoiceParams::default();
-    let invoice = StripeInvoice::finalize(client, &invoice_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-    Ok(convert_invoice(invoice))
+pub async fn finalize_invoice(client: &stripe::Client, invoice_id: &str) -> SparkResult<Invoice> {
+    let invoice = FinalizeInvoiceInvoice::new(parse_id::<InvoiceId>(invoice_id)?)
+        .send(client)
+        .await?;
+    convert_invoice(invoice)
 }
 
 /// Convert Stripe invoice to our type
-fn convert_invoice(inv: stripe::Invoice) -> Invoice {
-    let lines: Vec<InvoiceLine> = inv
+fn convert_invoice(inv: stripe_billing::Invoice) -> SparkResult<Invoice> {
+    let lines = inv
         .lines
-        .as_ref()
-        .map(|l| {
-            l.data
-                .iter()
-                .map(|line| InvoiceLine {
-                    id: line.id.to_string(),
-                    description: line.description.clone(),
-                    amount: Decimal::from(line.amount) / Decimal::from(100),
-                    quantity: line.quantity.unwrap_or(1) as i64,
-                    period_start: DateTime::from_timestamp(
-                        line.period.as_ref().and_then(|p| p.start).unwrap_or(0),
-                        0,
-                    )
-                    .unwrap_or_else(Utc::now),
-                    period_end: DateTime::from_timestamp(
-                        line.period.as_ref().and_then(|p| p.end).unwrap_or(0),
-                        0,
-                    )
-                    .unwrap_or_else(Utc::now),
-                })
-                .collect()
+        .data
+        .into_iter()
+        .map(|line| {
+            Ok(InvoiceLine {
+                id: line.id.to_string(),
+                description: line.description,
+                amount: Decimal::from(line.amount) / Decimal::from(100),
+                quantity: line.quantity.unwrap_or(1) as i64,
+                period_start: stripe_timestamp("invoice line period start", line.period.start)?,
+                period_end: stripe_timestamp("invoice line period end", line.period.end)?,
+            })
         })
-        .unwrap_or_default();
-
-    Invoice {
-        id: inv.id.as_str().to_string(),
+        .collect::<SparkResult<Vec<_>>>()?;
+    Ok(Invoice {
+        id: inv.id.map(|id| id.to_string()).unwrap_or_default(),
         number: inv.number,
         status: inv.status.map(|s| s.into()).unwrap_or(InvoiceStatus::Draft),
-        total: Decimal::from(inv.total.unwrap_or(0)) / Decimal::from(100),
-        subtotal: Decimal::from(inv.subtotal.unwrap_or(0)) / Decimal::from(100),
-        tax: inv.tax.map(|t| Decimal::from(t) / Decimal::from(100)),
-        currency: inv.currency.map(|c| c.to_string()).unwrap_or_else(|| "usd".to_string()),
+        total: Decimal::from(inv.total) / Decimal::from(100),
+        subtotal: Decimal::from(inv.subtotal) / Decimal::from(100),
+        tax: inv.total_taxes.map(|taxes| {
+            taxes
+                .iter()
+                .map(|t| Decimal::from(t.amount))
+                .sum::<Decimal>()
+                / Decimal::from(100)
+        }),
+        currency: inv.currency.to_string(),
         customer_email: inv.customer_email,
-        period_start: DateTime::from_timestamp(inv.period_start.unwrap_or(0), 0)
-            .unwrap_or_else(Utc::now),
-        period_end: DateTime::from_timestamp(inv.period_end.unwrap_or(0), 0)
-            .unwrap_or_else(Utc::now),
-        due_date: inv.due_date.and_then(|d| DateTime::from_timestamp(d, 0)),
+        period_start: stripe_timestamp("invoice period start", inv.period_start)?,
+        period_end: stripe_timestamp("invoice period end", inv.period_end)?,
+        due_date: inv
+            .due_date
+            .map(|seconds| stripe_timestamp("invoice due date", seconds))
+            .transpose()?,
         paid_at: inv
             .status_transitions
-            .and_then(|st| st.paid_at)
-            .and_then(|ts| DateTime::from_timestamp(ts, 0)),
+            .paid_at
+            .map(|seconds| stripe_timestamp("invoice payment", seconds))
+            .transpose()?,
         hosted_invoice_url: inv.hosted_invoice_url,
         pdf_url: inv.invoice_pdf,
         lines,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -354,7 +357,7 @@ mod tests {
     fn test_invoice_status() {
         assert_eq!(
             InvoiceStatus::Paid,
-            stripe::InvoiceStatus::Paid.into()
+            stripe_billing::InvoiceStatus::Paid.into()
         );
     }
 
@@ -365,8 +368,8 @@ mod tests {
             description: Some("Monthly subscription".to_string()),
             amount: Decimal::from(1000) / Decimal::from(100),
             quantity: 1,
-            period_start: Utc::now(),
-            period_end: Utc::now(),
+            period_start: Timestamp::now(),
+            period_end: Timestamp::now(),
         };
 
         assert_eq!(line.quantity, 1);

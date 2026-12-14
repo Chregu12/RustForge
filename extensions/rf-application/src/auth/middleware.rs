@@ -300,14 +300,14 @@ mod tests {
     #[test]
     fn test_auth_user_from_claims() {
         use super::super::jwt::{Claims, TokenType};
-        use chrono::Duration;
+        use jiff::SignedDuration;
 
         let claims = Claims::new(
             1,
             "test@example.com".to_string(),
             "Test User".to_string(),
             TokenType::Access,
-            Duration::minutes(15),
+            SignedDuration::from_mins(15),
         );
 
         let auth_user = AuthUser::from_claims(claims).unwrap();

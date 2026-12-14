@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rf_domain::{CommandDescriptor, CommandKind};
 use rf_plugins::{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand};
 use serde::{Deserialize, Serialize};
@@ -12,9 +12,9 @@ pub struct ScheduledTask {
     pub expression: String, // Cron expression
     pub description: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_run: Option<DateTime<Utc>>,
+    pub last_run: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_run: Option<DateTime<Utc>>,
+    pub next_run: Option<Timestamp>,
 }
 
 // ==================== ScheduleListCommand ====================
@@ -41,38 +41,38 @@ impl ScheduleListCommand {
     }
 
     fn get_scheduled_tasks() -> Vec<ScheduledTask> {
-        let now = Utc::now();
-        let next_hour = now + chrono::Duration::hours(1);
-        let next_day = now + chrono::Duration::days(1);
+        let now = Timestamp::now();
+        let next_hour = now + jiff::SignedDuration::from_hours(1);
+        let next_day = now + jiff::SignedDuration::from_hours(24);
 
         vec![
             ScheduledTask {
                 name: "backup:database".to_string(),
                 expression: "0 2 * * *".to_string(), // Every day at 2 AM
                 description: "Erstellt ein Backup der Datenbank".to_string(),
-                last_run: Some(now - chrono::Duration::days(1)),
+                last_run: Some(now - jiff::SignedDuration::from_hours(24)),
                 next_run: Some(next_day),
             },
             ScheduledTask {
                 name: "cache:prune".to_string(),
                 expression: "*/15 * * * *".to_string(), // Every 15 minutes
                 description: "Löscht abgelaufene Cache-Einträge".to_string(),
-                last_run: Some(now - chrono::Duration::minutes(15)),
-                next_run: Some(now + chrono::Duration::minutes(15)),
+                last_run: Some(now - jiff::SignedDuration::from_mins(15)),
+                next_run: Some(now + jiff::SignedDuration::from_mins(15)),
             },
             ScheduledTask {
                 name: "queue:cleanup".to_string(),
                 expression: "0 * * * *".to_string(), // Every hour
                 description: "Bereinigt die Queue von alten Jobs".to_string(),
-                last_run: Some(now - chrono::Duration::hours(1)),
+                last_run: Some(now - jiff::SignedDuration::from_hours(1)),
                 next_run: Some(next_hour),
             },
             ScheduledTask {
                 name: "log:rotate".to_string(),
                 expression: "0 0 * * 0".to_string(), // Every Sunday at midnight
                 description: "Rotiert Log-Dateien".to_string(),
-                last_run: Some(now - chrono::Duration::weeks(1)),
-                next_run: Some(now + chrono::Duration::days(7)),
+                last_run: Some(now - jiff::SignedDuration::from_hours(168)),
+                next_run: Some(now + jiff::SignedDuration::from_hours(168)),
             },
         ]
     }
@@ -87,12 +87,12 @@ impl ScheduleListCommand {
         for task in tasks {
             let last_run = task
                 .last_run
-                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                .map(|dt| dt.strftime("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_else(|| "Never".to_string());
 
             let next_run = task
                 .next_run
-                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
+                .map(|dt| dt.strftime("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_else(|| "N/A".to_string());
 
             let line = format!(
@@ -177,7 +177,7 @@ impl ScheduleRunCommand {
 
         // Check if task is due based on next_run timestamp
         if let Some(next_run) = task.next_run {
-            let now = Utc::now();
+            let now = Timestamp::now();
             now >= next_run
         } else {
             false

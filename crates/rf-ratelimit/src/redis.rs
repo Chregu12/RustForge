@@ -65,7 +65,7 @@ impl RedisRateLimiter {
 
     /// Get current timestamp in milliseconds
     fn now_millis() -> i64 {
-        chrono::Utc::now().timestamp_millis()
+        jiff::Timestamp::now().as_millisecond()
     }
 }
 
@@ -117,7 +117,7 @@ impl RateLimiter for RedisRateLimiter {
             0
         };
 
-        let reset_at = chrono::Utc::now() + self.config.window;
+        let reset_at = jiff::Timestamp::now() + self.config.window;
         let reset_after = self.config.window.as_secs();
 
         let retry_after = if !allowed {
@@ -181,7 +181,7 @@ impl RateLimiter for RedisRateLimiter {
             .map_err(|e| RateLimitError::BackendError(e.to_string()))?;
 
         let remaining = (self.config.max_requests as i64 - count).max(0) as u64;
-        let reset_at = chrono::Utc::now() + self.config.window;
+        let reset_at = jiff::Timestamp::now() + self.config.window;
 
         Ok(LimitInfo {
             limit: self.config.max_requests,
@@ -198,8 +198,8 @@ mod tests {
 
     /// Returns true if a Redis server is reachable on localhost:6379
     async fn redis_available() -> bool {
-        let url = std::env::var("REDIS_URL")
-            .unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        let url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
         match redis::Client::open(url.as_str()) {
             Ok(client) => client.get_multiplexed_async_connection().await.is_ok(),
             Err(_) => false,

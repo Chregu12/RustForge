@@ -388,29 +388,6 @@ mod tests {
         connection_id: u32,
     }
 
-    #[derive(Clone)]
-    struct Counter {
-        count: Arc<Mutex<u32>>,
-    }
-
-    impl Counter {
-        fn new() -> Self {
-            Self {
-                count: Arc::new(Mutex::new(0)),
-            }
-        }
-
-        fn increment(&self) -> u32 {
-            let mut count = self.count.lock().unwrap();
-            *count += 1;
-            *count
-        }
-
-        fn get(&self) -> u32 {
-            *self.count.lock().unwrap()
-        }
-    }
-
     #[tokio::test]
     async fn test_scoped_instance_created_once_per_scope() {
         let mut registry = ServiceRegistry::new();
@@ -608,7 +585,8 @@ mod tests {
         let _logger: Arc<RequestLogger> = scoped.resolve().unwrap();
         assert_eq!(scoped.cached_count(), 1);
 
-        let _db: Arc<TenantDatabase> = scoped.resolve().unwrap();
+        let db: Arc<TenantDatabase> = scoped.resolve().unwrap();
+        assert_eq!(db.tenant_id, "test");
         assert_eq!(scoped.cached_count(), 2);
     }
 

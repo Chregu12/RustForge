@@ -123,7 +123,7 @@ impl DbPostService {
 
     async fn ensure_schema(&self) -> Result<(), AppError> {
         let conn = self.db.connection();
-        conn.execute(Statement::from_string(
+        conn.execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "CREATE TABLE IF NOT EXISTS posts \
              (id INTEGER PRIMARY KEY AUTOINCREMENT, \
@@ -143,12 +143,12 @@ impl PostService for DbPostService {
 
         let conn = self.db.connection();
         let result = conn
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "INSERT INTO posts (title, body) VALUES (?, ?)",
                 [
-                    Value::String(Some(Box::new(input.title.clone()))),
-                    Value::String(Some(Box::new(input.body.clone()))),
+                    Value::from(input.title.clone()),
+                    Value::from(input.body.clone()),
                 ],
             ))
             .await
@@ -166,7 +166,7 @@ impl PostService for DbPostService {
 
         let conn = self.db.connection();
         let rows = conn
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT id, title, body FROM posts ORDER BY id",
             ))

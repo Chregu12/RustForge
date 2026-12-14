@@ -329,7 +329,7 @@ where
     <PE as EntityTrait>::Column: ColumnTrait,
     PE::Model: ModelTrait,
 {
-    use sea_orm::sea_query::Query;
+    use sea_orm::sea_query::{ExprTrait, Query};
 
     // Step 1: Query pivot table to get related IDs using a subquery approach
     // We use the IN subquery pattern to load related models through the pivot table
@@ -400,7 +400,7 @@ where
         ])
         .to_owned();
 
-    db.execute(db.get_database_backend().build(&insert_stmt))
+    db.execute(&insert_stmt)
         .await?;
 
     Ok(())
@@ -583,7 +583,7 @@ where
     <FE as EntityTrait>::Column: ColumnTrait,
     <TE as EntityTrait>::Column: ColumnTrait,
 {
-    use sea_orm::sea_query::Query;
+    use sea_orm::sea_query::{ExprTrait, Query};
 
     // Implementation using subquery approach (same pattern as belongs_to_many):
     // SELECT * FROM final_table

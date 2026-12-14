@@ -48,7 +48,7 @@ pub struct SearchResult<T> {
     /// Time taken to process the search in milliseconds
     pub processing_time_ms: u64,
 
-    /// Current page (if paginated)
+    /// Zero-based page index (if paginated)
     pub page: Option<usize>,
 
     /// Items per page (if paginated)
@@ -91,7 +91,7 @@ impl<T> SearchResult<T> {
     /// Check if there are more results
     pub fn has_more_pages(&self) -> bool {
         if let (Some(page), Some(per_page)) = (self.page, self.per_page) {
-            (page * per_page) < self.total
+            per_page != 0 && page.saturating_add(1).saturating_mul(per_page) < self.total
         } else {
             false
         }

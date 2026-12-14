@@ -279,7 +279,6 @@ pub fn format_dev_error_compact(error: &RustForgeError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{ErrorContext, ErrorLocation};
     use crate::error::DatabaseError;
 
     #[test]

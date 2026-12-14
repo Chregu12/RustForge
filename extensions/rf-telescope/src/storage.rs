@@ -1,6 +1,6 @@
 //! Storage for Telescope entries
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ pub struct Entry {
     pub id: String,
     pub entry_type: EntryType,
     pub content: serde_json::Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub tags: Vec<String>,
 }
 
@@ -36,7 +36,7 @@ impl Entry {
             id: Uuid::new_v4().to_string(),
             entry_type,
             content,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             tags: Vec::new(),
         }
     }
@@ -150,7 +150,7 @@ impl Storage {
 
     /// Prune old entries
     pub async fn prune(&self, older_than_hours: i64) {
-        let cutoff = Utc::now() - Duration::hours(older_than_hours);
+        let cutoff = Timestamp::now() - SignedDuration::from_hours(older_than_hours);
         let mut entries = self.entries.write().await;
         let mut by_type = self.entries_by_type.write().await;
 
@@ -322,7 +322,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             entry_type: EntryType::Request,
             content: json!({}),
-            created_at: Utc::now() - Duration::hours(48),
+            created_at: Timestamp::now() - SignedDuration::from_hours(48),
             tags: vec![],
         };
 

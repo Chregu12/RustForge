@@ -4,7 +4,7 @@ use crate::alert::{Alert, AlertRegistry};
 use crate::check::{CheckRegistry, CheckResult};
 use crate::metrics::MetricsSnapshot;
 use crate::monitor::{Event, Monitor};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Dashboard data
@@ -14,7 +14,7 @@ pub struct Dashboard {
     pub metrics: MetricsSnapshot,
     pub alerts: Vec<AlertSummary>,
     pub recent_events: Vec<Event>,
-    pub generated_at: DateTime<Utc>,
+    pub generated_at: Timestamp,
 }
 
 /// Health summary
@@ -50,9 +50,15 @@ impl Dashboard {
         let metrics = crate::metrics::MetricsRegistry::global().snapshot();
         let recent_events = Monitor::global().recent(50);
 
-        let overall_status = if check_results.iter().all(|(_, r)| r.status == crate::check::CheckStatus::Pass) {
+        let overall_status = if check_results
+            .iter()
+            .all(|(_, r)| r.status == crate::check::CheckStatus::Pass)
+        {
             "healthy"
-        } else if check_results.iter().any(|(_, r)| r.status == crate::check::CheckStatus::Fail) {
+        } else if check_results
+            .iter()
+            .any(|(_, r)| r.status == crate::check::CheckStatus::Fail)
+        {
             "unhealthy"
         } else {
             "degraded"
@@ -82,7 +88,7 @@ impl Dashboard {
                 })
                 .collect(),
             recent_events,
-            generated_at: Utc::now(),
+            generated_at: Timestamp::now(),
         }
     }
 }

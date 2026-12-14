@@ -1,6 +1,9 @@
 # RustForge Blog Example Application
 
-A complete, production-ready blog application demonstrating RustForge's core features.
+This design sketch describes a proposed application. The directory has no
+Cargo manifest. The installation and deployment sections illustrate the plan.
+To run a blog today, use the [tested example](../../README.md#run-the-blog).
+For deployment checks see the [reference API](../reference-app/README.md).
 
 ---
 
@@ -319,7 +322,7 @@ pub struct Post {
     pub content: String,
     pub excerpt: String,
     pub cover_image: Option<String>,
-    pub published_at: Option<DateTime<Utc>>,
+    pub published_at: Option<jiff::Timestamp>,
 }
 
 impl Post {
@@ -673,7 +676,7 @@ After exploring this example:
 1. **Customize It** - Change the styling, add features
 2. **Deploy It** - Deploy to production (see deployment guide)
 3. **Build Your Own** - Use this as a template for your project
-4. **Read the Tutorials** - Dive deeper with [tutorials](/docs/tutorials/)
+4. Follow the [REST resource tutorial](../../docs/GETTING_STARTED.md#building-a-real-rest-resource).
 
 ---
 

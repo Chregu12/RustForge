@@ -495,8 +495,9 @@ mod tests {
 
     #[test]
     fn test_package_manager_creation() {
-        let pm = PackageManager::new(".");
-        assert_eq!(pm.workspace_path, PathBuf::from("."));
+        let workspace = tempdir().unwrap();
+        let pm = PackageManager::new(workspace.path());
+        assert_eq!(pm.workspace_path, workspace.path());
     }
 
     #[test]

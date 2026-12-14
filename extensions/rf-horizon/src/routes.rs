@@ -223,8 +223,8 @@ impl From<&JobPayload> for JobInfo {
             },
             attempt: payload.attempt,
             max_attempts: payload.max_attempts,
-            dispatched_at: payload.dispatched_at.to_rfc3339(),
-            available_at: payload.available_at.to_rfc3339(),
+            dispatched_at: payload.dispatched_at.to_string(),
+            available_at: payload.available_at.to_string(),
         }
     }
 }
@@ -327,7 +327,7 @@ impl From<&FailedJob> for FailedJobInfo {
             queue: failed.payload.queue.clone(),
             job_type: failed.payload.job_type.clone(),
             error: failed.error.clone(),
-            failed_at: failed.failed_at.to_rfc3339(),
+            failed_at: failed.failed_at.to_string(),
             payload: failed.payload.data.clone(),
         }
     }
@@ -447,10 +447,7 @@ async fn workers_api_handler(
 // ========== Enhanced Handler Functions ==========
 
 /// WebSocket handler for real-time updates
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> Response {
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
     crate::websocket::ws_handler(ws, State(state)).await
 }
 

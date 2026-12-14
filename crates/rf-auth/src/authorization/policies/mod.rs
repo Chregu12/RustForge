@@ -149,7 +149,6 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct TestPost {
-        id: i64,
         user_id: i64,
         published: bool,
     }
@@ -185,7 +184,6 @@ mod tests {
             is_admin: true,
         };
         let post = TestPost {
-            id: 1,
             user_id: 2,
             published: false,
         };
@@ -203,12 +201,10 @@ mod tests {
             is_admin: false,
         };
         let published_post = TestPost {
-            id: 1,
             user_id: 2,
             published: true,
         };
         let draft_post = TestPost {
-            id: 2,
             user_id: 2,
             published: false,
         };
@@ -225,12 +221,10 @@ mod tests {
             is_admin: false,
         };
         let own_post = TestPost {
-            id: 1,
             user_id: 1,
             published: true,
         };
         let other_post = TestPost {
-            id: 2,
             user_id: 2,
             published: true,
         };

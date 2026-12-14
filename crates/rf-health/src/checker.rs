@@ -75,7 +75,7 @@ pub struct CheckResult {
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub metadata: HashMap<String, serde_json::Value>,
     /// Timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 }
 
 impl CheckResult {
@@ -86,7 +86,7 @@ impl CheckResult {
             status: HealthStatus::Healthy,
             message: None,
             metadata: HashMap::new(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         }
     }
 
@@ -97,7 +97,7 @@ impl CheckResult {
             status: HealthStatus::Degraded,
             message: Some(message.into()),
             metadata: HashMap::new(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         }
     }
 
@@ -108,7 +108,7 @@ impl CheckResult {
             status: HealthStatus::Unhealthy,
             message: Some(message.into()),
             metadata: HashMap::new(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         }
     }
 
@@ -147,7 +147,7 @@ pub struct HealthResponse {
     /// Individual check results
     pub checks: Vec<CheckResult>,
     /// Timestamp
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 }
 
 impl HealthResponse {
@@ -168,7 +168,7 @@ impl HealthResponse {
         Self {
             status,
             checks,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
         }
     }
 

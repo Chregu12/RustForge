@@ -59,9 +59,7 @@ impl DatabaseChannel {
             .ok_or_else(|| NotificationError::SendError("Notification not found".to_string()))?;
 
         let mut notification: notification::ActiveModel = notification.into();
-        notification.read_at = Set(Some(
-            sea_orm::prelude::DateTimeUtc::from(chrono::Utc::now()),
-        ));
+        notification.read_at = Set(Some(time::OffsetDateTime::now_utc()));
 
         Ok(notification.update(&self.db).await?)
     }
@@ -72,9 +70,7 @@ impl DatabaseChannel {
 
         for notification in notifications {
             let mut notification: notification::ActiveModel = notification.into();
-            notification.read_at = Set(Some(sea_orm::prelude::DateTimeUtc::from(
-                chrono::Utc::now(),
-            )));
+            notification.read_at = Set(Some(time::OffsetDateTime::now_utc()));
             notification.update(&self.db).await?;
         }
 
@@ -139,7 +135,7 @@ impl NotificationChannel for DatabaseChannel {
                 "data": db_notification.data,
             })),
             read_at: Set(None),
-            created_at: Set(sea_orm::prelude::DateTimeUtc::from(chrono::Utc::now())),
+            created_at: Set(time::OffsetDateTime::now_utc()),
         };
 
         // Insert into database
@@ -195,7 +191,7 @@ mod tests {
             notifiable_type: "User".to_string(),
             data: serde_json::json!({"title": "Test"}),
             read_at: None,
-            created_at: sea_orm::prelude::DateTimeUtc::from(chrono::Utc::now()),
+            created_at: time::OffsetDateTime::now_utc(),
         };
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_exec_results([MockExecResult {

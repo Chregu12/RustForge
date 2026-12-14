@@ -32,7 +32,7 @@ impl Metric {
             name: name.into(),
             value,
             unit: unit.into(),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
             tags: HashMap::new(),
         }
     }
@@ -380,7 +380,7 @@ impl PerformanceMonitor {
             total_metrics: self.collector.get_all().await.len(),
             metric_names,
             aggregates,
-            generated_at: chrono::Utc::now().timestamp(),
+            generated_at: jiff::Timestamp::now().as_second(),
         }
     }
 }

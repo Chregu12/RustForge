@@ -3,6 +3,7 @@
 //! This module provides a thread-safe global router that can be accessed
 //! from anywhere in the application.
 
+use crate::{NamedRoute, Route as RfRoute, RouteRegistry};
 use axum::handler::Handler;
 use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response as AxumResponse};
@@ -10,8 +11,29 @@ use axum::routing::MethodRouter;
 use axum::Router;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
-use crate::{Route as RfRoute, RouteRegistry, NamedRoute};
 use std::collections::HashMap;
+use std::sync::Arc;
+
+// Each registration owns its stack. Re-registering the same path and method
+// must not let a previous builder change the replacement handler.
+type LayerFn = Box<dyn Fn(MethodRouter) -> MethodRouter + Send + Sync>;
+pub(super) type RouteLayers = Arc<RwLock<Vec<LayerFn>>>;
+
+struct HandlerEntry {
+    router: MethodRouter,
+    layers: RouteLayers,
+}
+
+impl HandlerEntry {
+    fn build(&self) -> MethodRouter {
+        // The first declared middleware is outermost, so it runs first.
+        self.layers
+            .read()
+            .iter()
+            .rev()
+            .fold(self.router.clone(), |router, layer| layer(router))
+    }
+}
 
 /// Information about a registered route
 #[derive(Debug, Clone)]
@@ -39,7 +61,7 @@ pub struct GlobalRouter {
     /// [`build_router`](Self::build_router) merges each path's per-method routers
     /// (which are, by construction, non-overlapping) into a router that actually
     /// serves traffic.
-    handlers: RwLock<HashMap<String, HashMap<Method, MethodRouter<()>>>>,
+    handlers: RwLock<HashMap<String, HashMap<Method, HandlerEntry>>>,
 }
 
 impl std::fmt::Debug for GlobalRouter {
@@ -72,12 +94,18 @@ impl GlobalRouter {
     /// Distinct methods on the same path are kept side by side and merged in
     /// [`build_router`](Self::build_router). `global_router().clear()` is the
     /// supported way to reset the registry before rebuilding.
-    fn upsert_handler(&self, path: String, method: Method, method_router: MethodRouter<()>) {
-        let mut handlers = self.handlers.write();
-        handlers
+    pub(super) fn upsert_handler(
+        &self,
+        path: String,
+        method: Method,
+        router: MethodRouter,
+        layers: RouteLayers,
+    ) {
+        self.handlers
+            .write()
             .entry(path)
             .or_default()
-            .insert(method, method_router);
+            .insert(method, HandlerEntry { router, layers });
     }
 
     /// Register a `GET` handler that will actually serve `path`.
@@ -86,7 +114,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::GET, axum::routing::get(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::GET,
+            axum::routing::get(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a `POST` handler that will actually serve `path`.
@@ -95,7 +128,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::POST, axum::routing::post(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::POST,
+            axum::routing::post(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a `PUT` handler that will actually serve `path`.
@@ -104,7 +142,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::PUT, axum::routing::put(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::PUT,
+            axum::routing::put(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a `PATCH` handler that will actually serve `path`.
@@ -113,7 +156,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::PATCH, axum::routing::patch(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::PATCH,
+            axum::routing::patch(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a `DELETE` handler that will actually serve `path`.
@@ -122,7 +170,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::DELETE, axum::routing::delete(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::DELETE,
+            axum::routing::delete(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a new route.
@@ -205,11 +258,11 @@ impl GlobalRouter {
     /// Each path's accumulated method router (from `add_get`/`add_post`/…) is
     /// mounted, producing a router ready to hand to `axum::serve`.
     /// Each path's method router is wrapped with a `route_layer` that captures the
-    /// matched path parameters (e.g. `id` in `/posts/:id`) into the implicit-request
+    /// matched path parameters (e.g. `id` in `/posts/{id}`) into the implicit-request
     /// context. Because that layer runs *after* axum's route matching, `RawPathParams`
     /// is populated by then — unlike the outer `capture_request` layer, which runs
     /// before matching and only sees query/body/multipart. A handler with no
-    /// arguments can therefore read `input::<i64>("id")` for `/posts/:id`.
+    /// arguments can therefore read `input::<i64>("id")` for `/posts/{id}`.
     ///
     /// # Framework default 404 / 405 responses
     ///
@@ -232,7 +285,7 @@ impl GlobalRouter {
             // construction (one entry per HTTP method), so `merge` never panics.
             let mut method_router = MethodRouter::new();
             for mr in methods.values() {
-                method_router = method_router.merge(mr.clone());
+                method_router = method_router.merge(mr.build());
             }
             // Framework DEFAULT: a request whose method is not registered on this
             // matched path falls through to a JSON 405 envelope instead of axum's
@@ -367,8 +420,7 @@ mod tests {
     fn test_global_router_register() {
         let router = GlobalRouter::new();
 
-        let route = RfRoute::new("/test", vec![HttpMethod::Get])
-            .name("test.route");
+        let route = RfRoute::new("/test", vec![HttpMethod::Get]).name("test.route");
 
         router.register_route(route.clone());
 
@@ -381,8 +433,7 @@ mod tests {
     fn test_global_router_get_route() {
         let router = GlobalRouter::new();
 
-        let route = RfRoute::new("/users", vec![HttpMethod::Get])
-            .name("users.index");
+        let route = RfRoute::new("/users", vec![HttpMethod::Get]).name("users.index");
 
         router.register_route(route);
 
@@ -395,8 +446,7 @@ mod tests {
     fn test_global_router_url_generation() {
         let router = GlobalRouter::new();
 
-        let route = RfRoute::new("/users/{id}", vec![HttpMethod::Get])
-            .name("users.show");
+        let route = RfRoute::new("/users/{id}", vec![HttpMethod::Get]).name("users.show");
 
         router.register_route(route);
 

@@ -2,6 +2,7 @@
 name = "rf-cashier"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.89.0"
 authors = ["RustForge Team"]
 description = "Laravel Cashier-style Stripe billing integration for RustForge"
 license = "MIT"
@@ -9,8 +10,13 @@ keywords = ["stripe", "billing", "subscription", "payments", "cashier"]
 categories = ["web-programming", "api-bindings"]
 
 [dependencies]
-# Stripe API
-stripe = { package = "async-stripe", version = "0.41", features = ["runtime-tokio-hyper-rustls"] }
+# Match the generated resource crates to the same Stripe API release.
+stripe = { package = "async-stripe", version = "=1.0.0-rc.10" }
+stripe-types = { package = "async-stripe-types", version = "=1.0.0-rc.10" }
+stripe-core = { package = "async-stripe-core", version = "=1.0.0-rc.10", features = ["customer", "payment_intent"] }
+stripe-billing = { package = "async-stripe-billing", version = "=1.0.0-rc.10", features = ["invoice", "billing_portal_session", "subscription"] }
+stripe-payment = { package = "async-stripe-payment", version = "=1.0.0-rc.10", features = ["payment_method"] }
+stripe-checkout = { package = "async-stripe-checkout", version = "=1.0.0-rc.10", features = ["checkout_session"] }
 
 # Async
 tokio = { version = "1.37", features = ["macros", "rt-multi-thread"] }
@@ -21,10 +27,10 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 # Date/Time
-chrono = { version = "0.4", features = ["serde"] }
+time.workspace = true
 
 # Database
-sea-orm = { version = "1.1", default-features = false, features = ["runtime-tokio-rustls", "macros", "with-chrono"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "macros", "with-time"] }
 
 # Error handling
 thiserror = "1.0"
@@ -42,6 +48,7 @@ sha2 = "0.10"
 hex = "0.4"
 
 [dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1.37", features = ["full", "test-util"] }
 
 [package.metadata.rustforge]

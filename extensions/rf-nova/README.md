@@ -2,7 +2,7 @@
 
 > Laravel Nova-inspired admin panel framework for RustForge
 
-[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](../LICENSE)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](../../LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.70%2B-orange.svg)](https://www.rust-lang.org)
 
 A powerful, flexible admin panel framework inspired by Laravel Nova, providing beautiful CRUD interfaces, dashboards, metrics, and more for your RustForge applications.
@@ -554,7 +554,7 @@ cargo test
 Licensed under either of:
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](../../LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](../../LICENSE-MIT))
+- MIT license ([license text](https://opensource.org/license/mit))
 
 at your option.
 

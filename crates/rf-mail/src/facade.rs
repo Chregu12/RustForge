@@ -21,6 +21,7 @@
 //! ```
 
 use once_cell::sync::Lazy;
+use crate::backends::file::DeliveryKey;
 use crate::bridge::BridgedSmtpMailer;
 use crate::{Address, FileMailer, Mail as MailMessage, MailBuilder, MemoryMailer, MailResult, Mailable, SmtpConfig};
 use std::path::PathBuf;
@@ -96,7 +97,20 @@ impl Mail {
     /// # }
     /// ```
     pub fn send<M: Mailable>(mailable: M) -> MailResult<()> {
-        deliver(mailable, None)
+        deliver(mailable, None, None)
+    }
+
+    /// Send a mailable with a stable delivery key shared by its retry attempts.
+    ///
+    /// The file transport publishes at most one `.eml` per key in the configured
+    /// mailbox while that file remains in place. The filesystem must support hard
+    /// links. Fake and SMTP transports deliver normally on each call.
+    ///
+    /// Keys must be 1–96 ASCII letters, digits, underscores, or hyphens. Use a
+    /// different key for each distinct message.
+    pub fn send_with_key<M: Mailable>(mailable: M, key: &str) -> MailResult<()> {
+        let key = DeliveryKey::parse(key)?;
+        deliver(mailable, None, Some(&key))
     }
 
     /// Create a mailer for a specific recipient
@@ -156,6 +170,11 @@ impl Mail {
             .expect("rf-mail default-from lock poisoned") = address.into();
     }
 
+    /// Get the configured sender for use in a custom `Mailable`.
+    pub fn default_from() -> String {
+        default_from()
+    }
+
     /// Configure the mailbox directory used by the default file transport.
     ///
     /// Every subsequent `Mail::to(..).send(..)` writes `.eml` files here.
@@ -194,7 +213,7 @@ impl Mail {
     /// # fn example() -> rf_mail::MailResult<()> {
     /// Mail::smtp(SmtpConfig {
     ///     host: "smtp.example.com".into(),
-    ///     port: 587,
+    ///     port: 465,
     ///     username: "user".into(),
     ///     password: "secret".into(),
     ///     from_address: "noreply@example.com".into(),
@@ -205,6 +224,15 @@ impl Mail {
     /// ```
     pub fn smtp(config: SmtpConfig) -> MailResult<()> {
         let mailer = BridgedSmtpMailer::connect_smtp(config)?;
+        *GLOBAL_SMTP_MAILER.write().unwrap() = Some(mailer);
+        Ok(())
+    }
+
+    /// Configure implicit TLS with an additional DER-encoded root certificate
+    /// for this relay. The client still verifies the configured hostname.
+    pub fn smtp_with_root_certificate(config: SmtpConfig, der: &[u8]) -> MailResult<()> {
+        let transport = crate::SmtpMailer::build(config, Some(der))?;
+        let mailer = BridgedSmtpMailer::new(transport);
         *GLOBAL_SMTP_MAILER.write().unwrap() = Some(mailer);
         Ok(())
     }
@@ -224,7 +252,11 @@ impl Mail {
 /// `Mail::fake()`. Otherwise the message is written as an `.eml` file via the
 /// global [`FileMailer`]. Delivery is synchronous and never blocks on an async
 /// runtime.
-fn deliver<M: Mailable>(mailable: M, to_override: Option<&str>) -> MailResult<()> {
+fn deliver<M: Mailable>(
+    mailable: M,
+    to_override: Option<&str>,
+    key: Option<&DeliveryKey>,
+) -> MailResult<()> {
     let mut mail = mailable.build().build()?;
 
     // `Mail::to(addr)` acts as a recipient override only when the mailable did
@@ -235,7 +267,7 @@ fn deliver<M: Mailable>(mailable: M, to_override: Option<&str>) -> MailResult<()
         }
     }
 
-    deliver_mail(mail)
+    deliver_mail_with_key(mail, key)
 }
 
 /// Route an already-built [`Mail`](crate::Mail) through the real facade transport
@@ -248,6 +280,10 @@ fn deliver<M: Mailable>(mailable: M, to_override: Option<&str>) -> MailResult<()
 /// synchronous `Mail::send` — a queued email lands as a real `.eml` (or over the
 /// configured SMTP), never swallowed by the in-memory [`crate::MemoryMailer`].
 pub fn deliver_mail(mail: MailMessage) -> MailResult<()> {
+    deliver_mail_with_key(mail, None)
+}
+
+fn deliver_mail_with_key(mail: MailMessage, key: Option<&DeliveryKey>) -> MailResult<()> {
     if let Some(fake) = crate::testing::get_fake() {
         fake.record(mail);
         return Ok(());
@@ -260,8 +296,10 @@ pub fn deliver_mail(mail: MailMessage) -> MailResult<()> {
     }
 
     let mailer = GLOBAL_FILE_MAILER.read().unwrap();
-    mailer.deliver(&mail)?;
-    Ok(())
+    match key {
+        Some(key) => mailer.deliver_once(&mail, key),
+        None => mailer.deliver(&mail).map(|_| ()),
+    }
 }
 
 pub struct Mailer {
@@ -286,7 +324,7 @@ impl Mailer {
     /// # }
     /// ```
     pub fn send<M: Mailable>(self, mailable: M) -> MailResult<()> {
-        deliver(mailable, Some(&self.to))
+        deliver(mailable, Some(&self.to), None)
     }
 
     /// Begin a fluent one-off text/HTML message to this recipient by setting its

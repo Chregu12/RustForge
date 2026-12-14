@@ -63,7 +63,7 @@ scaffold.generate_model("User", &ModelOptions {
 
 ```rust
 use serde::{Deserialize, Serialize};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -71,8 +71,8 @@ pub struct User {
     pub name: String,
     pub email: String,
     pub active: bool,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl User {
@@ -82,13 +82,13 @@ impl User {
             name,
             email,
             active,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 
     pub fn touch(&mut self) {
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
     }
 }
 ```

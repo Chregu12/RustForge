@@ -19,7 +19,7 @@
 use crate::error::QueueError;
 use crate::job::{Job, JobPayload};
 use crate::queue::QueueManager;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -48,9 +48,9 @@ pub struct ChainState {
     pub total_jobs: usize,
     pub current_index: usize,
     pub status: ChainStatus,
-    pub created_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub started_at: Option<Timestamp>,
+    pub completed_at: Option<Timestamp>,
     pub error: Option<String>,
 }
 
@@ -111,7 +111,7 @@ impl JobChain {
             total_jobs: self.jobs.len(),
             current_index: 0,
             status: ChainStatus::Pending,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             started_at: None,
             completed_at: None,
             error: None,
@@ -222,8 +222,8 @@ impl QueueManager {
             data: job.data.clone(),
             attempt: 0,
             max_attempts: 3,
-            dispatched_at: Utc::now(),
-            available_at: Utc::now(),
+            dispatched_at: Timestamp::now(),
+            available_at: Timestamp::now(),
             backoff_seconds: 60,
         };
 
@@ -251,14 +251,14 @@ impl QueueManager {
 
         // Update state
         if state.started_at.is_none() {
-            state.started_at = Some(Utc::now());
+            state.started_at = Some(Timestamp::now());
         }
         state.current_index = index + 1;
 
         if state.current_index >= state.total_jobs {
             // Chain completed
             state.status = ChainStatus::Completed;
-            state.completed_at = Some(Utc::now());
+            state.completed_at = Some(Timestamp::now());
             self.save_chain_state(&state).await?;
         } else {
             // Dispatch next job
@@ -284,7 +284,7 @@ impl QueueManager {
         let mut state = self.load_chain_state(chain_id).await?;
         state.status = ChainStatus::Failed;
         state.error = Some(error);
-        state.completed_at = Some(Utc::now());
+        state.completed_at = Some(Timestamp::now());
         self.save_chain_state(&state).await?;
         Ok(())
     }
@@ -294,7 +294,7 @@ impl QueueManager {
         let mut state = self.load_chain_state(chain_id).await?;
         if state.status == ChainStatus::Pending || state.status == ChainStatus::Running {
             state.status = ChainStatus::Cancelled;
-            state.completed_at = Some(Utc::now());
+            state.completed_at = Some(Timestamp::now());
             self.save_chain_state(&state).await?;
         }
         Ok(())
@@ -375,7 +375,7 @@ mod tests {
             total_jobs: 3,
             current_index: 0,
             status: ChainStatus::Pending,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             started_at: None,
             completed_at: None,
             error: None,

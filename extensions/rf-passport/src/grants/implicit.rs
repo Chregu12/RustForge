@@ -7,9 +7,9 @@ use crate::{
     scope::ScopeRepository,
     token::TokenRepository,
 };
-use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Implicit grant authorization request
 #[derive(Debug, Deserialize)]
@@ -79,7 +79,7 @@ impl<'a> ImplicitGrant<'a> {
 
         // Create access token
         let token_repo = TokenRepository::new(self.db);
-        let access_expires_at = Utc::now() + self.config.access_token_duration();
+        let access_expires_at = OffsetDateTime::now_utc() + self.config.access_token_duration();
 
         let access_token = token_repo
             .create_access_token(Some(user_id), client.id, scopes, access_expires_at, None)

@@ -214,8 +214,8 @@ pub fn laravel_impl(input: TokenStream) -> TokenStream {
     let (timestamp_fields, timestamp_defaults) = if model.timestamps {
         (
             quote! {
-                pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-                pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+                pub created_at: Option<jiff::Timestamp>,
+                pub updated_at: Option<jiff::Timestamp>,
             },
             quote! {
                 created_at: None,

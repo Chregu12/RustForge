@@ -3,6 +3,7 @@
 //! This module provides a working implementation of eager loading that prevents N+1 queries.
 //! It uses a value-based approach with JSON serialization to work around Rust's type system limitations.
 
+use sea_orm::sea_query::ExprTrait;
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
 };

@@ -145,7 +145,9 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_clone = counter.clone();
 
-        dispatcher.listen("test.event", move |_event| {
+        dispatcher.listen("test.event", move |event| {
+            let payload = event.as_any().downcast_ref::<TestEvent>().unwrap();
+            assert_eq!(payload.message, "Hello");
             counter_clone.fetch_add(1, Ordering::SeqCst);
         });
 

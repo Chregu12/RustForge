@@ -125,7 +125,7 @@ serde_json = "1.0"
                 ""
             },
             if options.with_database {
-                r#"sea-orm = { version = "0.12", features = ["runtime-tokio-rustls", "sqlx-sqlite", "macros"] }
+                r#"sea-orm = { version = "2.0.4", features = ["runtime-tokio-rustls", "sqlx-sqlite", "macros"] }
 "#
             } else {
                 ""

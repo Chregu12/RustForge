@@ -2,7 +2,7 @@
 
 use crate::error::{AuthError, AuthResult};
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -83,16 +83,16 @@ impl EmailVerification {
     ///
     /// Returns `AuthError::TokenGeneration` if token generation fails
     pub fn generate_token(&self, user_id: i64, email: &str) -> AuthResult<String> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let exp = now
-            + chrono::Duration::from_std(self.ttl)
+            + jiff::SignedDuration::try_from(self.ttl)
                 .map_err(|e| AuthError::TokenGeneration(format!("Invalid TTL duration: {}", e)))?;
 
         let claims = VerificationClaims {
             sub: user_id,
             email: email.to_string(),
-            exp: exp.timestamp() as usize,
-            iat: now.timestamp() as usize,
+            exp: exp.as_second() as usize,
+            iat: now.as_second() as usize,
         };
 
         encode(
@@ -160,13 +160,13 @@ impl EmailVerification {
 
     /// Check if token is expired (without full validation)
     pub fn is_expired(&self, claims: &VerificationClaims) -> bool {
-        let now = Utc::now().timestamp() as usize;
+        let now = Timestamp::now().as_second() as usize;
         claims.exp < now
     }
 
     /// Get remaining time until token expiration
     pub fn time_until_expiration(&self, claims: &VerificationClaims) -> Option<Duration> {
-        let now = Utc::now().timestamp() as usize;
+        let now = Timestamp::now().as_second() as usize;
         if claims.exp > now {
             Some(Duration::from_secs((claims.exp - now) as u64))
         } else {
@@ -186,12 +186,12 @@ impl EmailVerification {
 /// use rf_auth::AuthResult;
 /// use rf_mail::Mailer;
 /// use async_trait::async_trait;
-/// use chrono::{DateTime, Utc};
+/// use jiff::Timestamp;
 ///
 /// struct User {
 ///     id: i64,
 ///     email: String,
-///     email_verified_at: Option<DateTime<Utc>>,
+///     email_verified_at: Option<Timestamp>,
 /// }
 ///
 /// #[async_trait]
@@ -209,7 +209,7 @@ impl EmailVerification {
 ///     }
 ///
 ///     async fn mark_verified(&mut self) -> AuthResult<()> {
-///         self.email_verified_at = Some(Utc::now());
+///         self.email_verified_at = Some(Timestamp::now());
 ///         // Save to database here
 ///         Ok(())
 ///     }
@@ -373,7 +373,7 @@ If you did not create an account, please ignore this email.
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use jiff::Timestamp;
     use std::time::Duration;
 
     const TEST_SECRET: &str = "test-secret-key-must-be-32-chars-long";
@@ -456,8 +456,8 @@ mod tests {
         let claims = VerificationClaims {
             sub: 123,
             email: "test@example.com".to_string(),
-            exp: (Utc::now() - chrono::Duration::hours(1)).timestamp() as usize,
-            iat: Utc::now().timestamp() as usize,
+            exp: (Timestamp::now() - jiff::SignedDuration::from_hours(1)).as_second() as usize,
+            iat: Timestamp::now().as_second() as usize,
         };
 
         assert!(verification.is_expired(&claims));
@@ -470,8 +470,8 @@ mod tests {
         let claims = VerificationClaims {
             sub: 123,
             email: "test@example.com".to_string(),
-            exp: (Utc::now() + chrono::Duration::hours(1)).timestamp() as usize,
-            iat: Utc::now().timestamp() as usize,
+            exp: (Timestamp::now() + jiff::SignedDuration::from_hours(1)).as_second() as usize,
+            iat: Timestamp::now().as_second() as usize,
         };
 
         let remaining = verification.time_until_expiration(&claims);
@@ -483,7 +483,7 @@ mod tests {
     struct TestUser {
         id: i64,
         email: String,
-        email_verified_at: Option<DateTime<Utc>>,
+        email_verified_at: Option<Timestamp>,
     }
 
     #[async_trait]
@@ -501,7 +501,7 @@ mod tests {
         }
 
         async fn mark_verified(&mut self) -> AuthResult<()> {
-            self.email_verified_at = Some(Utc::now());
+            self.email_verified_at = Some(Timestamp::now());
             Ok(())
         }
     }

@@ -1,6 +1,6 @@
 //! Payment method management
 
-use crate::errors::{CashierError, CashierResult};
+use crate::errors::CashierResult;
 use serde::{Deserialize, Serialize};
 
 /// Payment method
@@ -20,8 +20,8 @@ pub struct CardDetails {
     pub exp_year: u32,
 }
 
-impl From<stripe::PaymentMethod> for PaymentMethod {
-    fn from(pm: stripe::PaymentMethod) -> Self {
+impl From<stripe_payment::PaymentMethod> for PaymentMethod {
+    fn from(pm: stripe_payment::PaymentMethod) -> Self {
         let card = pm.card.map(|c| CardDetails {
             brand: c.brand,
             last4: c.last4,
@@ -65,30 +65,34 @@ impl PaymentMethodBuilder {
     pub async fn attach(self, customer_id: &str) -> CashierResult<PaymentMethod> {
         let client = crate::config::get_config().stripe_client();
 
-        let params = stripe::AttachPaymentMethod {
-            customer: customer_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?,
-        };
-
-        let pm = stripe::PaymentMethod::attach(
-            &client,
-            &self.payment_method_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?,
-            params,
-        )
-        .await
-        .map_err(|e| CashierError::StripeError(e.to_string()))?;
+        let customer: stripe_core::CustomerId = crate::errors::parse_id(customer_id)?;
+        let method: stripe_payment::PaymentMethodId =
+            crate::errors::parse_id(&self.payment_method_id)?;
+        let pm = stripe_payment::payment_method::AttachPaymentMethod::new(method)
+            .customer(customer.to_string())
+            .send(&client)
+            .await?;
 
         if self.set_as_default {
-            let mut update_params = stripe::UpdateCustomer::new();
-            update_params.invoice_settings = Some(stripe::CustomerInvoiceSettings {
-                default_payment_method: Some(self.payment_method_id),
-                ..Default::default()
-            });
-
-            stripe::Customer::update(&client, &customer_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, update_params)
-                .await
-                .map_err(|e| CashierError::StripeError(e.to_string()))?;
+            set_default(&client, customer_id, &self.payment_method_id).await?;
         }
 
         Ok(PaymentMethod::from(pm))
     }
+}
+
+pub(crate) async fn set_default(
+    client: &stripe::Client,
+    customer_id: &str,
+    method: &str,
+) -> CashierResult<()> {
+    use stripe_core::customer::{UpdateCustomer, UpdateCustomerInvoiceSettings};
+    let customer: stripe_core::CustomerId = crate::errors::parse_id(customer_id)?;
+    let mut settings = UpdateCustomerInvoiceSettings::new();
+    settings.default_payment_method = Some(method.to_owned());
+    UpdateCustomer::new(customer)
+        .invoice_settings(settings)
+        .send(client)
+        .await?;
+    Ok(())
 }

@@ -4,7 +4,10 @@ use crate::{Mail, MailError, Mailer};
 use async_trait::async_trait;
 use lettre::{
     message::{header::ContentType, Mailbox, MultiPart, SinglePart},
-    transport::smtp::authentication::Credentials,
+    transport::smtp::{
+        authentication::Credentials,
+        client::{Certificate, Tls, TlsParameters},
+    },
     AsyncSmtpTransport, AsyncTransport, Message as LettreMessage, Tokio1Executor,
 };
 use serde::{Deserialize, Serialize};
@@ -12,9 +15,10 @@ use serde::{Deserialize, Serialize};
 /// Backend-level SMTP transport configuration — the struct to pass to
 /// [`crate::facade::Mail::smtp`] and [`crate::SmtpMailer::new`].
 ///
-/// All credential fields (`username`, `password`, `from_address`) are
-/// **required** and non-optional here, because the SMTP transport needs them
-/// before the first connection attempt.
+/// Supply both `username` and `password` for authenticated SMTP. Leave both
+/// strings empty for a relay without authentication. The transport starts
+/// TLS immediately on connection. Use a submissions port, typically 465.
+/// Each mailable still sets its own sender address.
 ///
 /// **Do not confuse this with [`crate::SmtpEnvConfig`]** (from
 /// `rf_mail::config`), which is the application-level, environment-variable
@@ -33,7 +37,7 @@ use serde::{Deserialize, Serialize};
 /// # fn example() -> rf_mail::MailResult<()> {
 /// Mail::smtp(SmtpConfig {
 ///     host: "smtp.example.com".into(),
-///     port: 587,
+///     port: 465,
 ///     username: "user@example.com".into(),
 ///     password: "secret".into(),
 ///     from_address: "noreply@example.com".into(),
@@ -42,7 +46,7 @@ use serde::{Deserialize, Serialize};
 /// # Ok(())
 /// # }
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SmtpConfig {
     /// SMTP server host
     pub host: String,
@@ -63,6 +67,15 @@ pub struct SmtpConfig {
     pub from_name: Option<String>,
 }
 
+impl std::fmt::Debug for SmtpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
 /// SMTP mailer backend
 ///
 /// # Example
@@ -73,7 +86,7 @@ pub struct SmtpConfig {
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let config = SmtpConfig {
 ///     host: "smtp.gmail.com".into(),
-///     port: 587,
+///     port: 465,
 ///     username: "user@gmail.com".into(),
 ///     password: "app_password".into(),
 ///     from_address: "noreply@example.com".into(),
@@ -101,14 +114,33 @@ pub struct SmtpMailer {
 impl SmtpMailer {
     /// Create new SMTP mailer
     pub async fn new(config: SmtpConfig) -> Result<Self, MailError> {
-        let credentials = Credentials::new(config.username.clone(), config.password.clone());
+        Self::build(config, None)
+    }
 
-        let transport = AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?
-            .port(config.port)
-            .credentials(credentials)
-            .build();
+    pub(crate) fn build(config: SmtpConfig, root_der: Option<&[u8]>) -> Result<Self, MailError> {
+        if !config.from_address.is_empty() {
+            config.from_address.parse::<lettre::Address>()?;
+        }
+        let mut transport =
+            AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)?.port(config.port);
+        if let Some(der) = root_der {
+            let tls = TlsParameters::builder(config.host)
+                .add_root_certificate(Certificate::from_der(der.to_vec())?)
+                .build()?;
+            transport = transport.tls(Tls::Wrapper(tls));
+        }
+        if config.username.is_empty() != config.password.is_empty() {
+            return Err(MailError::ConfigError(
+                "SMTP username and password must be supplied together".into(),
+            ));
+        }
+        if !config.username.is_empty() {
+            transport = transport.credentials(Credentials::new(config.username, config.password));
+        }
 
-        Ok(Self { transport })
+        Ok(Self {
+            transport: transport.build(),
+        })
     }
 }
 
@@ -119,11 +151,7 @@ impl Mailer for SmtpMailer {
 
         self.transport.send(lettre_message).await?;
 
-        tracing::info!(
-            to = ?mail.to,
-            subject = %mail.subject,
-            "Email sent via SMTP"
-        );
+        tracing::info!(recipients = mail.to.len(), "Email sent via SMTP");
 
         Ok(())
     }
@@ -221,6 +249,30 @@ fn convert_to_lettre(mail: &Mail) -> Result<LettreMessage, MailError> {
 mod tests {
     use super::*;
     use crate::{Address, Mail, MessageBuilder};
+
+    #[test]
+    fn smtp_rejects_partial_authentication_bad_senders_and_invalid_roots() {
+        let mut config = SmtpConfig {
+            host: "localhost".into(),
+            port: 465,
+            username: String::new(),
+            password: String::new(),
+            from_address: "sender@example.org".into(),
+            from_name: None,
+        };
+        assert!(SmtpMailer::build(config.clone(), None).is_ok());
+        assert!(SmtpMailer::build(config.clone(), Some(b"invalid")).is_err());
+        config.username = "private-login".into();
+        assert!(SmtpMailer::build(config.clone(), None).is_err());
+        config.password = "private-password".into();
+        assert!(!format!("{config:?}").contains("private-"));
+        assert!(SmtpMailer::build(config.clone(), None).is_ok());
+        config.username.clear();
+        assert!(SmtpMailer::build(config.clone(), None).is_err());
+        config.password.clear();
+        config.from_address = "invalid".into();
+        assert!(SmtpMailer::build(config, None).is_err());
+    }
 
     /// Prove that `SmtpConfig` (the backend-facing struct) is the correct type to
     /// construct for `Mail::smtp()` / `SmtpMailer::new()`, and that it is distinct

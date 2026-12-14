@@ -25,7 +25,9 @@ impl LogMailer {
     fn format_message(mail: &Mail) -> String {
         let mut output = String::new();
 
-        output.push_str("================================================================================\n");
+        output.push_str(
+            "================================================================================\n",
+        );
         output.push_str(&format!("Message ID: {}\n", mail.id));
         output.push_str(&format!(
             "From: {} <{}>\n",
@@ -73,7 +75,7 @@ impl LogMailer {
         }
 
         output.push_str(&format!("Subject: {}\n", mail.subject));
-        output.push_str(&format!("Timestamp: {}\n", chrono::Utc::now().to_rfc3339()));
+        output.push_str(&format!("Timestamp: {}\n", jiff::Timestamp::now()));
 
         if !mail.attachments.is_empty() {
             output.push_str(&format!("Attachments: {}\n", mail.attachments.len()));

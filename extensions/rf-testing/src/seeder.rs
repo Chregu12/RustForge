@@ -428,6 +428,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn running_a_dependent_seeder_also_runs_its_prerequisite() {
+        let first = Arc::new(std::sync::Mutex::new(false));
+        let second = Arc::new(std::sync::Mutex::new(false));
+        let runner = SeederRunner::new()
+            .add_seeder(Box::new(DependentSeeder { executed: second.clone() }))
+            .add_seeder(Box::new(TestSeeder { executed: first.clone() }));
+
+        runner.run_one("DependentSeeder").await.unwrap();
+        assert!(*first.lock().unwrap());
+        assert!(*second.lock().unwrap());
+    }
+
+    #[tokio::test]
     async fn test_database_seeder() {
         let executed = Arc::new(std::sync::Mutex::new(false));
         let seeder = TestSeeder {

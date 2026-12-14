@@ -185,7 +185,7 @@
 //! struct Post {
 //!     id: i64,
 //!     metadata: serde_json::Value,
-//!     published_at: chrono::DateTime<chrono::Utc>,
+//!     published_at: jiff::Timestamp,
 //! }
 //!
 //! impl HasCasts for Post {
@@ -227,11 +227,11 @@
 
 pub mod accessors;
 pub mod casting;
-pub mod observer;
 pub mod eager_loading;
 pub mod eager_loading_impl;
 pub mod eager_loading_optimized;
 pub mod events;
+pub mod observer;
 pub mod polymorphic_impl;
 pub mod query_helpers;
 pub mod relationships;
@@ -250,8 +250,8 @@ pub use accessors::{
     AttributeValue, HasAccessors, HasMutators,
 };
 pub use casting::{
-    cast_value, register_caster, set_encryption_key, uncast_value, Castable, CastError,
-    CastRegistry, CastResult, CastType, CastedValue, CustomCasterRegistry, HasCasts,
+    cast_value, register_caster, set_encryption_key, uncast_value, CastError, CastRegistry,
+    CastResult, CastType, Castable, CastedValue, CustomCasterRegistry, HasCasts,
 };
 pub use eager_loading::{
     EagerLoadBuilder, EagerLoadError, EagerLoadRelation, EagerLoadResult, EagerLoadStats,
@@ -310,8 +310,8 @@ pub mod prelude {
         AttributeValue, HasAccessors, HasMutators,
     };
     pub use super::casting::{
-        cast_value, register_caster, set_encryption_key, uncast_value, Castable, CastError,
-        CastRegistry, CastResult, CastType, CastedValue, CustomCasterRegistry, HasCasts,
+        cast_value, register_caster, set_encryption_key, uncast_value, CastError, CastRegistry,
+        CastResult, CastType, Castable, CastedValue, CustomCasterRegistry, HasCasts,
     };
     pub use super::eager_loading::{
         EagerLoadBuilder, EagerLoadError, EagerLoadRelation, EagerLoadResult, EagerLoadStats,

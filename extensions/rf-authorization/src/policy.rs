@@ -177,7 +177,6 @@ mod tests {
 
     #[derive(Debug)]
     struct TestPost {
-        id: i32,
         user_id: i32,
     }
 
@@ -200,7 +199,13 @@ mod tests {
     #[test]
     fn test_policy_registration() {
         PolicyService::register::<TestPost, TestPostPolicy, TestUser>(TestPostPolicy);
-        // If we get here without panicking, registration worked
+        let post = TestPost { user_id: 1 };
+
+        assert!(PolicyService::check::<TestUser, _>("view", None, &post).unwrap());
+        assert!(matches!(
+            PolicyService::check::<TestUser, _>("update", None, &post),
+            Err(AuthorizationError::Unauthorized(_))
+        ));
     }
 
     #[test]
@@ -211,12 +216,12 @@ mod tests {
             id: 1,
             is_admin: false,
         };
-        let post = TestPost { id: 1, user_id: 1 };
+        let post = TestPost { user_id: 1 };
 
         let can_update = PolicyService::check("update", Some(&user), &post).unwrap();
         assert!(can_update);
 
-        let other_post = TestPost { id: 2, user_id: 2 };
+        let other_post = TestPost { user_id: 2 };
         let cannot_update = PolicyService::check("update", Some(&user), &other_post).unwrap();
         assert!(!cannot_update);
     }

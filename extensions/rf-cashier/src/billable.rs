@@ -1,13 +1,20 @@
 //! Billable trait for models that can be charged
 
 use crate::checkout::CheckoutBuilder;
+use crate::errors::parse_id;
 use crate::errors::{CashierError, CashierResult};
 use crate::invoice::InvoiceBuilder;
 use crate::payment::PaymentMethodBuilder;
 use crate::portal::PortalSession;
 use crate::subscription::{Subscription, SubscriptionBuilder};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use stripe_core::{
+    customer::CreateCustomer,
+    payment_intent::{CreatePaymentIntent, CreatePaymentIntentOffSession},
+    CustomerId,
+};
+use stripe_types::Currency;
+use time::OffsetDateTime;
 
 /// Trait for models that can be billed (like User)
 #[async_trait]
@@ -36,7 +43,7 @@ pub trait Billable: Send + Sync {
     fn pm_last_four(&self) -> Option<&str>;
 
     /// Get the trial end date
-    fn trial_ends_at(&self) -> Option<DateTime<Utc>>;
+    fn trial_ends_at(&self) -> Option<OffsetDateTime>;
 
     /// Check if the billable has a Stripe customer ID
     fn has_stripe_id(&self) -> bool {
@@ -46,7 +53,7 @@ pub trait Billable: Send + Sync {
     /// Check if on trial
     fn on_trial(&self) -> bool {
         if let Some(trial_ends) = self.trial_ends_at() {
-            trial_ends > Utc::now()
+            trial_ends > OffsetDateTime::now_utc()
         } else {
             false
         }
@@ -62,47 +69,43 @@ pub trait Billable: Send + Sync {
 #[async_trait]
 pub trait BillableExt: Billable {
     /// Create or get the Stripe customer
-    async fn create_or_get_stripe_customer(&mut self) -> CashierResult<stripe::Customer> {
-        if let Some(stripe_id) = self.stripe_id() {
-            // Get existing customer
-            let client = crate::config::get_config().stripe_client();
-            let customer = stripe::Customer::retrieve(&client, &stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, &[])
-                .await
-                .map_err(|e| CashierError::StripeError(e.to_string()))?;
-            Ok(customer)
+    async fn create_or_get_stripe_customer(&mut self) -> CashierResult<stripe_core::Customer> {
+        if self.stripe_id().is_some() {
+            self.as_stripe_customer().await
         } else {
-            // Create new customer
             self.create_as_stripe_customer().await
         }
     }
 
     /// Create a new Stripe customer
-    async fn create_as_stripe_customer(&mut self) -> CashierResult<stripe::Customer> {
+    async fn create_as_stripe_customer(&mut self) -> CashierResult<stripe_core::Customer> {
         let client = crate::config::get_config().stripe_client();
 
-        let mut params = stripe::CreateCustomer::new();
-        params.email = Some(self.billable_email());
+        let mut params = CreateCustomer::new().email(self.billable_email());
         if let Some(name) = self.billable_name() {
-            params.name = Some(name);
+            params = params.name(name);
         }
-
-        let customer = stripe::Customer::create(&client, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
-
+        let customer = params.send(&client).await?;
         self.set_stripe_id(customer.id.as_ref()).await?;
 
         Ok(customer)
     }
 
     /// Get the Stripe customer
-    async fn as_stripe_customer(&self) -> CashierResult<stripe::Customer> {
+    async fn as_stripe_customer(&self) -> CashierResult<stripe_core::Customer> {
         let stripe_id = self.stripe_id().ok_or(CashierError::NotBillable)?;
         let client = crate::config::get_config().stripe_client();
 
-        stripe::Customer::retrieve(&client, &stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, &[])
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))
+        use stripe_core::customer::{RetrieveCustomer, RetrieveCustomerReturned};
+        match RetrieveCustomer::new(parse_id::<CustomerId>(stripe_id)?)
+            .send(&client)
+            .await?
+        {
+            RetrieveCustomerReturned::Customer(customer) => Ok(customer),
+            RetrieveCustomerReturned::DeletedCustomer(_) => {
+                Err(CashierError::CustomerNotFound(stripe_id.to_owned()))
+            }
+        }
     }
 
     /// Start building a new subscription
@@ -131,19 +134,23 @@ pub trait BillableExt: Billable {
     }
 
     /// Create a one-time charge
-    async fn charge(&self, amount: i64, payment_method: &str) -> CashierResult<stripe::PaymentIntent> {
+    async fn charge(
+        &self,
+        amount: i64,
+        payment_method: &str,
+    ) -> CashierResult<stripe_core::PaymentIntent> {
         let stripe_id = self.stripe_id().ok_or(CashierError::NotBillable)?;
         let client = crate::config::get_config().stripe_client();
 
-        let mut params = stripe::CreatePaymentIntent::new(amount, stripe::Currency::USD);
-        params.customer = Some(stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?);
-        params.payment_method = Some(payment_method.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?);
-        params.confirm = Some(true);
-        params.off_session = Some(stripe::PaymentIntentOffSession::exists(true));
-
-        stripe::PaymentIntent::create(&client, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))
+        let customer: CustomerId = parse_id(stripe_id)?;
+        let method: stripe_payment::PaymentMethodId = parse_id(payment_method)?;
+        Ok(CreatePaymentIntent::new(amount, Currency::USD)
+            .customer(customer.to_string())
+            .payment_method(method.to_string())
+            .confirm(true)
+            .off_session(CreatePaymentIntentOffSession::Bool(true))
+            .send(&client)
+            .await?)
     }
 
     /// Create an invoice for a one-time amount
@@ -169,39 +176,27 @@ pub trait BillableExt: Billable {
     }
 
     /// Get all payment methods
-    async fn payment_methods(&self) -> CashierResult<Vec<stripe::PaymentMethod>> {
+    async fn payment_methods(&self) -> CashierResult<Vec<stripe_payment::PaymentMethod>> {
         let stripe_id = self.stripe_id().ok_or(CashierError::NotBillable)?;
         let client = crate::config::get_config().stripe_client();
 
-        let params = stripe::ListPaymentMethods {
-            customer: Some(stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?),
-            type_: Some(stripe::PaymentMethodTypeFilter::Card),
-            ..Default::default()
-        };
-
-        let methods = stripe::PaymentMethod::list(&client, &params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
-
+        use stripe_core::customer::{ListPaymentMethodsCustomer, ListPaymentMethodsCustomerType};
+        let methods = ListPaymentMethodsCustomer::new(parse_id::<CustomerId>(stripe_id)?)
+            .type_(ListPaymentMethodsCustomerType::Card)
+            .send(&client)
+            .await?;
         Ok(methods.data)
     }
 
     /// Set the default payment method
-    async fn update_default_payment_method(&mut self, payment_method_id: &str) -> CashierResult<()> {
+    async fn update_default_payment_method(
+        &mut self,
+        payment_method_id: &str,
+    ) -> CashierResult<()> {
         let stripe_id = self.stripe_id().ok_or(CashierError::NotBillable)?;
         let client = crate::config::get_config().stripe_client();
 
-        let mut params = stripe::UpdateCustomer::new();
-        params.invoice_settings = Some(stripe::CustomerInvoiceSettings {
-            default_payment_method: Some(payment_method_id.to_string()),
-            ..Default::default()
-        });
-
-        stripe::Customer::update(&client, &stripe_id.parse().map_err(|_| CashierError::StripeError("Invalid Stripe ID format".to_string()))?, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))?;
-
-        Ok(())
+        crate::payment::set_default(&client, stripe_id, payment_method_id).await
     }
 }
 

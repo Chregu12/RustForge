@@ -3,12 +3,22 @@
 //! Provides a Laravel-style fluent query builder for database operations.
 
 use crate::facade::db_manager::{global_delete, global_insert, global_select, global_update};
+use crate::facade::LookupError;
 use serde::Serialize;
 use serde_json::Value;
 
 /// Escape character used for `LIKE ... ESCAPE` clauses built by
 /// [`escape_like`] and [`QueryBuilder::where_like_escaped`].
 const LIKE_ESCAPE_CHAR: char = '\\';
+
+fn page_offset(size: usize, page_index: usize) -> Result<usize, String> {
+    if size == 0 || i64::try_from(size).is_err() {
+        return Err("Page or chunk size must be between 1 and i64::MAX".into());
+    }
+    size.checked_mul(page_index)
+        .filter(|&offset| i64::try_from(offset).is_ok())
+        .ok_or_else(|| "Page offset exceeds the supported range".into())
+}
 
 /// Escape LIKE wildcard metacharacters in `input` so it can be matched
 /// literally inside a `LIKE ... ESCAPE '\'` pattern.
@@ -51,7 +61,13 @@ pub fn escape_like(input: &str) -> String {
 ///   `column NOT BETWEEN ? AND ?` (atomic; no precedence issue when ANDed with
 ///   other conditions).
 fn push_condition(out: &mut String, column: &str, op: &str, value: &Value, bindings: &mut Vec<Value>) {
-    if value.is_null() {
+    if let ("RAW", Value::Array(args)) = (op, value) {
+        // The SQL fragment is application code. The driver binds its values.
+        out.push('(');
+        out.push_str(column);
+        out.push(')');
+        bindings.extend_from_slice(args);
+    } else if value.is_null() {
         let op = if op == "IS NOT" || op == "!=" || op == "<>" {
             "IS NOT"
         } else {
@@ -773,19 +789,21 @@ impl QueryBuilder {
         Ok(results.into_iter().next())
     }
 
-    /// Laravel-style firstOrFail - get first or return error
+    /// Get the first row. In an `AppResult` handler, `?` maps a missing row
+    /// to HTTP 404 and query failures to HTTP 500.
     ///
     /// # Examples
     ///
     /// ```rust,ignore
-    /// let user = User::where("id", 1).firstOrFail().await?;
+    /// let user = DB::table("users").filter("id", 1).firstOrFail().await?;
     /// ```
     #[allow(non_snake_case)]
-    pub async fn firstOrFail(self) -> Result<Value, String> {
+    pub async fn firstOrFail(self) -> Result<Value, LookupError> {
         let table = self.table.clone();
         self.first()
-            .await?
-            .ok_or_else(|| format!("No record found in {}", table))
+            .await
+            .map_err(LookupError::Query)?
+            .ok_or(LookupError::NotFound { table })
     }
 
     /// Laravel-style pluck - get array of single column values
@@ -835,7 +853,7 @@ impl QueryBuilder {
         self.r#where("id", id).first().await
     }
 
-    /// Laravel-style findOrFail - find by ID or error
+    /// Find a row by ID, with the same error behavior as [`Self::firstOrFail`].
     ///
     /// # Examples
     ///
@@ -847,12 +865,8 @@ impl QueryBuilder {
     /// }
     /// ```
     #[allow(non_snake_case)]
-    pub async fn findOrFail<V: Into<Value>>(self, id: V) -> Result<Value, String> {
-        let table = self.table.clone();
-        self.r#where("id", id)
-            .first()
-            .await?
-            .ok_or_else(|| format!("Record not found in {}", table))
+    pub async fn findOrFail<V: Into<Value>>(self, id: V) -> Result<Value, LookupError> {
+        self.r#where("id", id).firstOrFail().await
     }
 
     /// Laravel-style inRandomOrder - randomize results
@@ -985,16 +999,17 @@ impl QueryBuilder {
         self.whereNotLike(column, pattern)
     }
 
-    /// Laravel-style whereRaw - add raw SQL where clause
+    /// Add an application-defined SQL condition. Use `?` placeholders for input
+    /// values and pass them as bindings. Only pass trusted SQL as the fragment.
     ///
     /// # Examples
     ///
     /// ```rust,ignore
-    /// let users = User::whereRaw("age > ? AND status = ?", vec![18, "active"]).get().await?;
+    /// let users = User::whereRaw("age > ? AND status = ?", vec![18.into(), "active".into()]).get().await?;
     /// ```
     #[allow(non_snake_case)]
-    pub fn whereRaw(mut self, sql: impl Into<String>, _bindings: Vec<Value>) -> Self {
-        self.wheres.push((sql.into(), "RAW".to_string(), Value::Null));
+    pub fn whereRaw(mut self, sql: impl Into<String>, bindings: Vec<Value>) -> Self {
+        self.wheres.push((sql.into(), "RAW".to_string(), Value::Array(bindings)));
         self
     }
 
@@ -1005,8 +1020,8 @@ impl QueryBuilder {
 
     /// Laravel-style orWhereRaw - add raw SQL OR where clause
     #[allow(non_snake_case)]
-    pub fn orWhereRaw(mut self, sql: impl Into<String>, _bindings: Vec<Value>) -> Self {
-        self.or_wheres.push((sql.into(), "RAW".to_string(), Value::Null));
+    pub fn orWhereRaw(mut self, sql: impl Into<String>, bindings: Vec<Value>) -> Self {
+        self.or_wheres.push((sql.into(), "RAW".to_string(), Value::Array(bindings)));
         self
     }
 
@@ -1081,6 +1096,8 @@ impl QueryBuilder {
 
     /// Laravel-style chunk - process records in chunks
     ///
+    /// The chunk size must be positive. Use a stable order when paginating.
+    ///
     /// # Examples
     ///
     /// ```rust,ignore
@@ -1095,11 +1112,12 @@ impl QueryBuilder {
     where
         F: FnMut(Vec<Value>) -> bool,
     {
-        let mut page = 1;
+        let mut page_index = 0;
         loop {
+            let offset = page_offset(size, page_index)?;
             let results = self.clone()
                 .limit(size)
-                .offset((page - 1) * size)
+                .offset(offset)
                 .get()
                 .await?;
 
@@ -1107,12 +1125,13 @@ impl QueryBuilder {
                 break;
             }
 
-            let should_continue = callback(results);
-            if !should_continue {
+            let last_chunk = results.len() < size;
+            if !callback(results) || last_chunk {
                 break;
             }
 
-            page += 1;
+            page_index = page_index.checked_add(1)
+                .ok_or_else(|| "Page offset exceeds the supported range".to_string())?;
         }
         Ok(())
     }
@@ -1142,12 +1161,15 @@ impl QueryBuilder {
     }
 
     /// Laravel-style lazy - returns an iterator for memory-efficient processing
-    /// Note: In async Rust, this returns a stream-like paginated iterator
+    ///
+    /// The chunk size must be positive. Use a stable order when paginating.
     pub async fn lazy(self, chunk_size: usize) -> Result<LazyCollection, String> {
+        page_offset(chunk_size, 0)?;
         Ok(LazyCollection {
             builder: self,
             chunk_size,
-            current_page: 0,
+            page_index: 0,
+            finished: false,
             current_items: vec![],
         })
     }
@@ -1193,50 +1215,7 @@ impl QueryBuilder {
     /// ```
     #[allow(non_snake_case)]
     pub fn toSql(&self) -> String {
-        let mut sql = format!("{} {} FROM {}",
-            if self.distinct { "SELECT DISTINCT" } else { "SELECT" },
-            if self.select_columns.is_empty() {
-                "*".to_string()
-            } else {
-                self.select_columns.join(", ")
-            },
-            self.table
-        );
-
-        if !self.wheres.is_empty() {
-            let conditions: Vec<String> = self.wheres.iter()
-                .map(|(col, op, val)| format!("{} {} {:?}", col, op, val))
-                .collect();
-            sql.push_str(&format!(" WHERE {}", conditions.join(" AND ")));
-        }
-
-        if !self.or_wheres.is_empty() {
-            let or_conditions: Vec<String> = self.or_wheres.iter()
-                .map(|(col, op, val)| format!("{} {} {:?}", col, op, val))
-                .collect();
-            sql.push_str(&format!(" OR {}", or_conditions.join(" OR ")));
-        }
-
-        if !self.group_by.is_empty() {
-            sql.push_str(&format!(" GROUP BY {}", self.group_by.join(", ")));
-        }
-
-        if !self.order_by.is_empty() {
-            let orders: Vec<String> = self.order_by.iter()
-                .map(|(col, dir)| format!("{} {}", col, dir))
-                .collect();
-            sql.push_str(&format!(" ORDER BY {}", orders.join(", ")));
-        }
-
-        if let Some(limit) = self.limit_value {
-            sql.push_str(&format!(" LIMIT {}", limit));
-        }
-
-        if let Some(offset) = self.offset_value {
-            sql.push_str(&format!(" OFFSET {}", offset));
-        }
-
-        sql
+        self.build_select_sql().0
     }
 
     /// snake_case alias for toSql
@@ -1508,7 +1487,7 @@ impl QueryBuilder {
     /// ```
     pub async fn touch(self) -> Result<u64, String> {
         self.update(serde_json::json!({
-            "updated_at": chrono::Utc::now().to_rfc3339()
+            "updated_at": jiff::Timestamp::now().to_string()
         })).await
     }
 
@@ -1757,13 +1736,17 @@ impl QueryBuilder {
         if !where_clause.is_empty() {
             sql.push_str(&format!(" WHERE {}", where_clause));
         }
-        let rows = global_select(&sql, &bindings)?;
-        let count = rows
+        Self::select_count(&sql, &bindings)
+    }
+
+    fn select_count(sql: &str, bindings: &[Value]) -> Result<usize, String> {
+        let rows = global_select(sql, bindings)?;
+        rows
             .first()
             .and_then(|row| row.get("count"))
             .and_then(Value::as_u64)
-            .unwrap_or(0);
-        Ok(count as usize)
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or_else(|| "Query count exceeds the supported range or could not be read".into())
     }
 
     /// Check if any records exist
@@ -1772,7 +1755,9 @@ impl QueryBuilder {
         Ok(count > 0)
     }
 
-    /// Paginate results
+    /// Paginate results. Page zero is treated as page one and a page size of
+    /// zero as one item per page. Totals count the grouped or distinct rows
+    /// before paging.
     ///
     /// # Examples
     ///
@@ -1785,11 +1770,20 @@ impl QueryBuilder {
     ///         .paginate(15, 1).await.unwrap();
     /// }
     /// ```
-    pub async fn paginate(self, per_page: usize, page: usize) -> Result<PaginatedResult, String> {
+    pub async fn paginate(mut self, per_page: usize, page: usize) -> Result<PaginatedResult, String> {
         let per_page = per_page.max(1);
-        let offset = (page.saturating_sub(1)) * per_page;
+        let page = page.max(1);
+        let offset = page_offset(per_page, page - 1)?;
         let data = self.clone().limit(per_page).offset(offset).get().await?;
-        let total = self.count().await?;
+        let total = if self.distinct || !self.group_by.is_empty() || !self.having.is_empty() {
+            self.order_by.clear();
+            self.limit_value = None;
+            self.offset_value = None;
+            let (sql, bindings) = self.build_select_sql();
+            Self::select_count(&format!("SELECT COUNT(*) AS count FROM ({sql}) AS page_rows"), &bindings)?
+        } else {
+            self.count().await?
+        };
 
         Ok(PaginatedResult {
             data,
@@ -1854,35 +1848,52 @@ pub struct PaginatedResult {
 pub struct LazyCollection {
     builder: QueryBuilder,
     chunk_size: usize,
-    current_page: usize,
+    page_index: usize,
+    finished: bool,
     current_items: Vec<Value>,
 }
 
 impl LazyCollection {
-    /// Get the next item from the lazy collection
-    pub async fn next(&mut self) -> Option<Value> {
-        if self.current_items.is_empty() {
-            // Fetch next chunk
-            self.current_page += 1;
-            let results = self.builder.clone()
+    /// Get the next item, returning query errors. Retrying after a failed fetch
+    /// requests the same chunk.
+    pub async fn try_next(&mut self) -> Result<Option<Value>, String> {
+        if self.current_items.is_empty() && !self.finished {
+            let offset = page_offset(self.chunk_size, self.page_index)?;
+            let mut results = self.builder.clone()
                 .limit(self.chunk_size)
-                .offset((self.current_page - 1) * self.chunk_size)
+                .offset(offset)
                 .get()
-                .await
-                .ok()?;
+                .await?;
 
-            if results.is_empty() {
-                return None;
+            self.finished = results.len() < self.chunk_size;
+            if !self.finished {
+                self.page_index = self.page_index.checked_add(1)
+                    .ok_or_else(|| "Page offset exceeds the supported range".to_string())?;
             }
-
+            results.reverse(); // For efficient pop()
             self.current_items = results;
-            self.current_items.reverse(); // For efficient pop()
         }
 
-        self.current_items.pop()
+        Ok(self.current_items.pop())
     }
 
-    /// Collect all items into a vector
+    /// Get the next item, treating query errors as the end of iteration.
+    /// Use [Self::try_next] if the caller needs the error.
+    pub async fn next(&mut self) -> Option<Value> {
+        self.try_next().await.unwrap_or(None)
+    }
+
+    /// Collect all items, returning any query error.
+    pub async fn try_collect(mut self) -> Result<Vec<Value>, String> {
+        let mut all = Vec::new();
+        while let Some(item) = self.try_next().await? {
+            all.push(item);
+        }
+        Ok(all)
+    }
+
+    /// Collect items up to exhaustion or the first query error.
+    /// Use [Self::try_collect] if the caller needs the error.
     pub async fn collect(mut self) -> Vec<Value> {
         let mut all = Vec::new();
         while let Some(item) = self.next().await {
@@ -1896,7 +1907,7 @@ impl LazyCollection {
     where
         F: FnMut(Value) -> bool,
     {
-        while let Some(item) = self.next().await {
+        while let Some(item) = self.try_next().await? {
             if !callback(item) {
                 break;
             }
@@ -1919,7 +1930,7 @@ mod tests {
     #[test]
     fn test_query_builder_where() {
         let builder = QueryBuilder::new("users")
-            .where_clause("active", "=", serde_json::json!(true));
+            .r#where("active", serde_json::json!(true));
 
         assert_eq!(builder.where_clauses().len(), 1);
         assert_eq!(builder.where_clauses()[0].0, "active");
@@ -1937,8 +1948,8 @@ mod tests {
     #[test]
     fn test_query_builder_chaining() {
         let builder = QueryBuilder::new("users")
-            .where_clause("active", "=", serde_json::json!(true))
-            .where_clause("verified", "=", serde_json::json!(true))
+            .r#where("active", serde_json::json!(true))
+            .r#where("verified", serde_json::json!(true))
             .limit(10)
             .offset(5)
             .order_by("created_at", "desc");
@@ -1963,7 +1974,7 @@ mod tests {
         crate::DB::statement("DELETE FROM qb_rows").unwrap();
         crate::DB::insert("INSERT INTO qb_rows (id, active) VALUES (1, 1), (2, 0)", &[]).unwrap();
         let rows = QueryBuilder::new("qb_rows")
-            .where_clause("active", "=", serde_json::json!(1))
+            .r#where("active", serde_json::json!(1))
             .get()
             .await
             .unwrap();

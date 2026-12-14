@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rf_domain::{CommandDescriptor, CommandKind};
 use rf_plugins::{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,7 @@ struct FailedJob {
     name: String,
     error: String,
     retry_count: u32,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     payload: serde_json::Value,
 }
 
@@ -65,21 +65,21 @@ impl QueueFailedCommand {
                 name: "send_email".to_string(),
                 error: "SMTP connection timeout".to_string(),
                 retry_count: 3,
-                created_at: Utc::now() - chrono::Duration::hours(2),
+                created_at: Timestamp::now() - jiff::SignedDuration::from_hours(2),
                 payload: json!({"to": "user@example.com", "subject": "Welcome"}),
             },
             FailedJob {
                 name: "process_upload".to_string(),
                 error: "File not found: /tmp/upload_123.jpg".to_string(),
                 retry_count: 1,
-                created_at: Utc::now() - chrono::Duration::minutes(30),
+                created_at: Timestamp::now() - jiff::SignedDuration::from_mins(30),
                 payload: json!({"file_id": "123", "user_id": 456}),
             },
             FailedJob {
                 name: "generate_report".to_string(),
                 error: "Database query timeout".to_string(),
                 retry_count: 5,
-                created_at: Utc::now() - chrono::Duration::days(1),
+                created_at: Timestamp::now() - jiff::SignedDuration::from_hours(24),
                 payload: json!({"report_type": "monthly", "period": "2025-01"}),
             },
         ];
@@ -106,7 +106,7 @@ impl QueueFailedCommand {
         ];
 
         for job in jobs {
-            let formatted_date = job.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
+            let formatted_date = job.created_at.strftime("%Y-%m-%d %H:%M:%S").to_string();
             let line = format!(
                 "│ {:<18} │ {:<36} │ {:<9} │ {:<19} │",
                 truncate(&job.name, 18),

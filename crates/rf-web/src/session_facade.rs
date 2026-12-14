@@ -338,25 +338,18 @@ pub async fn session_scope(req: Request, next: Next) -> Response {
     // actually exists in the store AND has not expired.  An attacker can plant an
     // id before the victim visits; if we echo that id back as authenticated, they
     // know the victim's session.  An expired session is similarly rejected.
-    let session_id = match candidate_id {
-        Some(id) => {
-            let valid = SESSIONS
-                .read()
-                .unwrap()
-                .get(&id)
-                .map(|d| !d.is_expired())
-                .unwrap_or(false);
-            if valid { id } else { generate_session_id() }
-        }
-        None => generate_session_id(),
-    };
-
-    // Age flash at the start of the request so values flashed on the previous
-    // request are readable now, then gone next time.
-    {
+    // Resolve, touch and age the session together, so a sweep or regeneration
+    // cannot remove the id between the lookup and the update.
+    let session_id = {
         let mut store = SESSIONS.write().unwrap();
-        store.entry(session_id.clone()).or_default().age_flash();
-    }
+        let id = candidate_id
+            .filter(|key| store.get(key).is_some_and(|data| !data.is_expired()))
+            .unwrap_or_else(generate_session_id);
+        let data = store.entry(id.clone()).or_default();
+        data.last_activity = Instant::now();
+        data.age_flash();
+        id
+    };
 
     // Run the handler inside a task-local scope.  The RefCell lets the handler
     // call SessionFacade::regenerate() to swap the session id mid-request; we
@@ -485,10 +478,55 @@ impl SessionFacade {
     /// / [`has`](Self::has) on this client's NEXT request, then automatically
     /// cleared on the one after (aged out by [`session_scope`]).
     pub fn flash(key: impl Into<String>, value: Value) {
-        let key = key.into();
+        Self::flash_many([(key.into(), value)]);
+    }
+
+    /// Store a redirect's messages, input and errors as one session update.
+    pub fn flash_many(values: impl IntoIterator<Item = (String, Value)>) {
+        // Evaluate caller-defined iterators outside the session lock.
+        let values: Vec<_> = values.into_iter().collect();
         with_session(|s| {
-            s.data.insert(key.clone(), value);
-            s.flash_new.insert(key);
+            for (key, value) in values {
+                s.data.insert(key.clone(), value);
+                s.flash_new.insert(key);
+            }
+        });
+    }
+
+    /// Input explicitly flashed by the previous redirect.
+    pub fn old(key: &str) -> Option<String> {
+        with_session(|s| s.data.get("_old_input")?.get(key)?.as_str().map(str::to_owned))
+    }
+
+    /// Keep one currently flashed key for one further request.
+    pub fn keep(key: &str) {
+        with_session(|s| {
+            if s.flash_old.remove(key) {
+                s.flash_new.insert(key.to_owned());
+            }
+        });
+    }
+
+    /// Keep all currently flashed keys for one further request.
+    pub fn reflash() {
+        with_session(|s| s.flash_new.extend(s.flash_old.drain()));
+    }
+
+    /// Snapshot flash messages without including durable session data.
+    pub fn flashed() -> HashMap<String, Value> {
+        with_session(|s| {
+            s.flash_new.union(&s.flash_old)
+                .filter_map(|key| s.data.get(key).map(|v| (key.clone(), v.clone())))
+                .collect()
+        })
+    }
+
+    /// Remove flash values only, including any added in this request.
+    pub fn clear_flash() {
+        with_session(|s| {
+            for key in s.flash_new.drain().chain(s.flash_old.drain()) {
+                s.data.remove(&key);
+            }
         });
     }
 

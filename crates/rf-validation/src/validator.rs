@@ -5,6 +5,7 @@
 
 use crate::error::{FieldError, ValidationErrors};
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -13,8 +14,10 @@ pub type RuleResult = Result<(), String>;
 
 /// Validated data wrapper
 ///
-/// Contains the original data after successful validation.
-#[derive(Debug, Clone)]
+/// A validator result contains fields that were present and checked by rules.
+/// The wrapper serializes directly as an object with those fields.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
 pub struct ValidatedData {
     pub data: HashMap<String, Value>,
 }
@@ -67,7 +70,7 @@ pub trait Rule: Send + Sync {
     /// Validate a value
     ///
     /// Returns Ok(()) if valid, Err(message) if invalid.
-    /// The data parameter contains all fields being validated, allowing
+    /// The data parameter contains the original input, allowing
     /// for cross-field validation.
     async fn validate(&self, value: &Value, data: &HashMap<String, Value>) -> RuleResult;
 
@@ -123,6 +126,16 @@ pub struct Validator {
 }
 
 impl Validator {
+    /// Create a validator with both the input and its rules.
+    ///
+    /// In an RF controller, `Validator::make(all(), rules).validate()?`
+    /// accepts an optional `.await` before the question mark.
+    pub fn make(data: HashMap<String, Value>, rules: HashMap<&str, Vec<Box<dyn Rule>>>) -> Self {
+        let mut validator = Self::new(data);
+        validator.rules(rules);
+        validator
+    }
+
     /// Create a new validator with data to validate
     pub fn new(data: HashMap<String, Value>) -> Self {
         Self {
@@ -153,9 +166,11 @@ impl Validator {
         self
     }
 
-    /// Validate all fields
+    /// Validate the configured fields against the original input.
     ///
-    /// Returns ValidatedData on success, or ValidationErrors on failure.
+    /// On success, the result contains only input fields with at least one
+    /// rule. Missing fields that passed validation are omitted. Cross-field
+    /// rules still have access to the complete input.
     pub async fn validate(&self) -> Result<ValidatedData, ValidationErrors> {
         let mut errors = ValidationErrors::new();
 
@@ -191,7 +206,17 @@ impl Validator {
         }
 
         if errors.is_empty() {
-            Ok(ValidatedData::new(self.data.clone()))
+            let data = self
+                .rules
+                .iter()
+                .filter(|(_, rules)| !rules.is_empty())
+                .filter_map(|(field, _)| {
+                    self.data
+                        .get(field)
+                        .map(|value| (field.clone(), value.clone()))
+                })
+                .collect();
+            Ok(ValidatedData::new(data))
         } else {
             Err(errors)
         }
@@ -202,9 +227,7 @@ impl Validator {
         data: HashMap<String, Value>,
         rules: HashMap<&str, Vec<Box<dyn Rule>>>,
     ) -> Result<ValidatedData, ValidationErrors> {
-        let mut validator = Self::new(data);
-        validator.rules(rules);
-        validator.validate().await
+        Self::make(data, rules).validate().await
     }
 }
 
@@ -225,7 +248,8 @@ pub type FieldSpec = (&'static str, &'static str, bool);
 ///   - `"string"`           -> [`StringRule`](crate::rules::StringRule)
 ///   - `"integer"`          -> [`IntegerRule`](crate::rules::IntegerRule)
 ///   - `"numeric"`          -> [`NumericRule`](crate::rules::NumericRule)
-///   - `""` / `"boolean"`   -> only requiredness (no built-in boolean type rule)
+///   - `"boolean"`          -> [`BooleanRule`](crate::rules::BooleanRule)
+///   - `""`                 -> only requiredness
 ///
 /// The returned map is ready to feed straight into [`Validator::rules`], so a
 /// single model declaration drives real validation end to end:
@@ -236,7 +260,7 @@ pub type FieldSpec = (&'static str, &'static str, bool);
 /// v.validate().await?;
 /// ```
 pub fn rules_from_spec(spec: &[FieldSpec]) -> HashMap<&'static str, Vec<Box<dyn Rule>>> {
-    use crate::rules::{IntegerRule, NumericRule, RequiredRule, StringRule};
+    use crate::rules::{BooleanRule, IntegerRule, NumericRule, RequiredRule, StringRule};
 
     let mut map: HashMap<&'static str, Vec<Box<dyn Rule>>> = HashMap::new();
     for (field, keyword, required) in spec {
@@ -248,7 +272,7 @@ pub fn rules_from_spec(spec: &[FieldSpec]) -> HashMap<&'static str, Vec<Box<dyn 
             "string" => field_rules.push(Box::new(StringRule)),
             "integer" => field_rules.push(Box::new(IntegerRule)),
             "numeric" => field_rules.push(Box::new(NumericRule)),
-            // "boolean" and "" carry no built-in type rule; requiredness only.
+            "boolean" | "bool" => field_rules.push(Box::new(BooleanRule)),
             _ => {}
         }
         map.insert(*field, field_rules);
@@ -259,6 +283,8 @@ pub fn rules_from_spec(spec: &[FieldSpec]) -> HashMap<&'static str, Vec<Box<dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::{SameRule, StringRule};
+    use serde_json::json;
 
     // Simple test rule
     struct AlwaysFailRule;
@@ -308,6 +334,32 @@ mod tests {
 
         let result = validator.validate().await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn validated_data_serializes_only_present_fields_checked_by_rules() {
+        let mut validator = Validator::new(HashMap::from([
+            ("title".to_string(), json!("Draft")),
+            ("original_title".to_string(), json!("Draft")),
+            ("summary".to_string(), Value::Null),
+            ("no_rules".to_string(), json!(true)),
+            ("is_published".to_string(), json!(true)),
+        ]));
+        validator.rules(HashMap::from([
+            (
+                "title",
+                vec![Box::new(SameRule::new("original_title")) as Box<dyn Rule>],
+            ),
+            ("summary", vec![Box::new(StringRule) as Box<dyn Rule>]),
+            ("subtitle", vec![Box::new(StringRule) as Box<dyn Rule>]),
+            ("no_rules", vec![]),
+        ]));
+
+        let validated = validator.validate().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&validated).unwrap(),
+            json!({"title": "Draft", "summary": null})
+        );
     }
 
     #[tokio::test]

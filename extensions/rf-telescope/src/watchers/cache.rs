@@ -1,7 +1,7 @@
 //! Cache watcher for cache hit/miss tracking
 
 use crate::{Entry, EntryType, Storage};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -26,7 +26,7 @@ pub struct CacheInfo {
     pub ttl: Option<u64>,
     pub driver: String,
     pub tags: Vec<String>,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
 }
 
 impl CacheInfo {
@@ -39,7 +39,7 @@ impl CacheInfo {
             ttl: None,
             driver: driver.into(),
             tags: Vec::new(),
-            occurred_at: Utc::now(),
+            occurred_at: Timestamp::now(),
         }
     }
 
@@ -52,7 +52,7 @@ impl CacheInfo {
             ttl: None,
             driver: driver.into(),
             tags: Vec::new(),
-            occurred_at: Utc::now(),
+            occurred_at: Timestamp::now(),
         }
     }
 
@@ -65,7 +65,7 @@ impl CacheInfo {
             ttl: None,
             driver: driver.into(),
             tags: Vec::new(),
-            occurred_at: Utc::now(),
+            occurred_at: Timestamp::now(),
         }
     }
 
@@ -78,7 +78,7 @@ impl CacheInfo {
             ttl: None,
             driver: driver.into(),
             tags: Vec::new(),
-            occurred_at: Utc::now(),
+            occurred_at: Timestamp::now(),
         }
     }
 
@@ -91,7 +91,7 @@ impl CacheInfo {
             ttl: None,
             driver: driver.into(),
             tags: Vec::new(),
-            occurred_at: Utc::now(),
+            occurred_at: Timestamp::now(),
         }
     }
 

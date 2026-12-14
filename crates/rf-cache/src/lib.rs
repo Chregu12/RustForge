@@ -41,6 +41,35 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Cache shared between processes
+//!
+//! Enable the `redis-backend` feature, then call `CacheFacade::redis` with the
+//! same Redis URL and namespace in each process. Keep the handle in application
+//! state and call the async [`Cache`] trait directly.
+//!
+//! ```ignore
+//! use rf_cache::{Cache as _, CacheError, CacheFacade};
+//! use std::time::Duration;
+//!
+//! async fn example(url: &str) -> Result<Option<String>, CacheError> {
+//!     let cache = CacheFacade::redis(url, "my-app").await?;
+//!     cache.set("status", &"ready", Duration::from_secs(60)).await?;
+//!     cache.get("status").await
+//! }
+//! ```
+//!
+//! `Ok(None)` means the key was missing. Pool, server, and decoding failures
+//! return an error. `RedisCache::set` uses whole-second TTLs with a one-second
+//! minimum.
+//! Selecting this backend for application state leaves the process-local
+//! `CacheFacade` and `cache!` available for local values.
+//!
+//! Run the cross-process test on Unix with `redis-server` installed:
+//!
+//! ```sh
+//! cargo test --locked -p rf-cache --features redis-backend --test redis_shared_process -- --ignored
+//! ```
 
 use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};

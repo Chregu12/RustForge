@@ -87,16 +87,21 @@ impl Default for DatabaseConfig {
 
 impl DatabaseConfig {
     pub fn connection_url(&self) -> String {
-        format!(
-            "postgres://{}:{}@{}:{}/{}",
-            self.username, self.password, self.host, self.port, self.name
-        )
+        self.url_for(&self.name)
     }
 
     pub fn connection_url_without_db(&self) -> String {
+        self.url_for("postgres")
+    }
+
+    fn url_for(&self, name: &str) -> String {
         format!(
-            "postgres://{}:{}@{}:{}/postgres",
-            self.username, self.password, self.host, self.port
+            "postgres://{}:{}@{}:{}/{}",
+            urlencoding::encode(&self.username),
+            urlencoding::encode(&self.password),
+            self.host,
+            self.port,
+            urlencoding::encode(name)
         )
     }
 }
@@ -178,6 +183,21 @@ mod tests {
     fn test_sanitized_name() {
         let config = ProjectConfig::new("My-Cool App".to_string(), PathBuf::from("/tmp"));
         assert_eq!(config.sanitized_name(), "my_cool_app");
+    }
+
+    #[test]
+    fn postgres_url_preserves_credentials_and_database_as_separate_values() {
+        let config = DatabaseConfig {
+            username: "dev@local".into(),
+            password: "a:/?#@+%".into(),
+            name: "my database?#".into(),
+            ..Default::default()
+        };
+        let options: sqlx::postgres::PgConnectOptions = config.connection_url().parse().unwrap();
+        assert_eq!(options.get_username(), config.username);
+        assert_eq!(options.get_database(), Some(config.name.as_str()));
+        assert!(config.connection_url_without_db().ends_with("/postgres"));
+        assert!(!config.connection_url().contains(&config.password));
     }
 
     #[test]

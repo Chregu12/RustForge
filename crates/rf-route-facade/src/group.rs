@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn test_group_routes() {
-        global_router().clear();
+        let _guard = crate::registry::isolated_router();
 
         GroupBuilder::new()
             .prefix("/api")
@@ -358,7 +358,7 @@ mod tests {
             });
 
         let routes = global_router().routes();
-        assert!(routes.len() >= 2);
+        assert_eq!(routes.len(), 2);
 
         // Check that routes have the prefix
         let uris: Vec<String> = routes.iter().map(|r| r.uri.clone()).collect();
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn test_group_applies_middleware() {
-        global_router().clear();
+        let _guard = crate::registry::isolated_router();
 
         GroupBuilder::new().middleware("auth").routes(|group| {
             group.get("/users", "handler".to_string());
@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn test_nested_groups() {
-        global_router().clear();
+        let _guard = crate::registry::isolated_router();
 
         GroupBuilder::new()
             .prefix("/api")

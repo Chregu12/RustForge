@@ -34,7 +34,7 @@
 
 | Crate | Role |
 |---|---|
-| `rf-orm` | SeaORM-based ORM. Laravel-style query builder (`all`, `find`, `where_eq`, `where_like`, `paginate`, scopes, typed reads `all_typed()`). Eager-load builder (`with(&["relation"]).get()`). Real SQLite/Postgres/MySQL. |
+| `rf-orm` | SeaORM-based ORM. Laravel-style query builder (`all`, `find`, `where_eq`, `where_like`, `paginate`, scopes, typed reads `all_typed()`). Eager-load builder (`with(&["relation"]).get()`). The facade uses SQLite or PostgreSQL. SeaORM also offers an optional MySQL connector. |
 | `rf-eloquent` | Relation accessor builders (`HasManyBuilder`, `BelongsToBuilder`, pivot/through helpers), eager-loading optimizer, query helpers. |
 | `rf-macros` | Procedural macros: `Model!` (model struct + DB-table mapping + companion DTOs + `@` validation DSL), `create!`/`find!`/`update!`/`delete!` CRUD macros, `validate!` typed DSL, `routes!`, `#[auto_await]`/`#[await_calls]`, `#[controller]`, `rustforge!{}`, and more. |
 | `rf-model-macro` | `#[model]` attribute derive: injects SeaORM `DeriveEntityModel`, table-name pluralization, auto-timestamps. |
@@ -199,29 +199,23 @@ implementation is duplicated.
 
 ---
 
-## Design ceilings (honest limits)
+## Facade behavior
 
-These are Rust language boundaries, not planned work items. They are documented rather
-than worked around.
-
-| Ceiling | What it means | Why it is a ceiling |
-|---|---|---|
-| `Result`/`Option` visible | `.await` is hidden by `#[auto_await]`; `?`/`Result`/`Option` stay | Auto-injecting `?` requires one uniform error type across heterogeneous facades; impossible without a lossy `Box<dyn Error>` collapse and unacceptable error-span confusion |
-| `::` not `.` | Write `Post::all()`, `Mail::to(...)`, `Cache::put(...)` — not `Post.all()` | Rust has no dot-on-type syntax; static calls must use `::` |
-| Eager-only bare relation fields | `post.user` is only valid for an eagerly-hydrated `Option<User>` field populated by `with().get()` | Lazy field reads cannot be async or fallible in Rust; `post.user` for lazy loading is simply not expressible |
-| Ambient globals are request-scoped | `input()`/`file()`/`has()` return empty/`None` outside a handler | `tokio::task_local!` is not set until `capture_request` fires; a runtime condition, not a compile error |
-| `class`/`controller` as top-level keywords | These are not valid Rust items at module level | Rust's grammar admits only fixed item keywords; macro-wrapped forms (function-like proc-macros) lose IDE goto-def inside the token body |
-
----
+| Operation | RustForge behavior |
+| --- | --- |
+| Async calls | `#[controller]` and `#[auto_await]` resolve recognized calls. Explicit `.await` works on async methods. Synchronous calls such as `DB::statement` return their values directly. Use `?` for error propagation. |
+| Static methods | Write `Post::all()`, `Mail::to(...)` and `Cache::put(...)`. Chained methods use a dot. |
+| Relation fields | An eagerly hydrated relation can populate an `Option<User>` field. Use a query method when loading the relation requires database I/O. |
+| Request state | `rf::app()` installs request capture. A custom router must install the same middleware before calling `input()`, `file()` or `has()`. |
+| Controllers | Use a Rust `impl` with `#[controller]` and register callable methods on the router. String labels describe metadata. |
 
 ## Relationship to other architecture documents
 
-| Document | Content | Status |
-|---|---|---|
-| `VISION_GAP.md` (repo root) | Full per-area audit (16 areas); Re-audit 1 and Re-audit 2 scoring; gap analysis; remaining roadmap. | **Primary grounding document.** Read alongside this file. |
-| `README.md` (repo root) | North-star; quickstart; graded maturity matrix. | Current and accurate. |
-| `docs/adr/` | Architecture Decision Records for key framework choices. | Current; see table below. |
-| `docs/architecture/roadmap.md` | Deleted (cycle-3 cleanup): used "Foundry" era crate names throughout; superseded by `VISION_GAP.md`. | Removed — see tombstone in `docs/README.md`. |
+The [README](../README.md) contains a runnable application.
+The [package roster](TIERS.md) identifies the supported surface and
+[production review](PRODUCTION_READINESS.md) records tested profiles and
+remaining deployment checks. Earlier audits in [VISION_GAP.md](../VISION_GAP.md)
+describe a previous development phase.
 
 ### ADR summary
 
@@ -235,10 +229,5 @@ than worked around.
 | 006 | SeaORM as ORM choice | Active — `rf-orm` and `rf-eloquent` build on SeaORM/rusqlite |
 | 007 | Redis-backed job queue | Active — `rf-jobs` (Redis); `rf-queue` `MemoryQueue` is the in-process alternative |
 
-No ADR contradicts the current implementation.
-
----
-
-_For graded maturity on each surface, see the [README maturity matrix](../README.md#feature-maturity-matrix).
-For per-area engine analysis, gaps, and the remaining roadmap, see [`VISION_GAP.md`](../VISION_GAP.md).
-For task-oriented recipes verified against the source, see [`docs/COOKBOOK.md`](./COOKBOOK.md)._
+These records describe decisions at the time they were made. For current
+examples see the [cookbook](COOKBOOK.md) and [Laravel syntax](wiki/Laravel-Syntax.md).

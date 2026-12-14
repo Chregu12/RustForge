@@ -47,9 +47,11 @@ impl MemoryCheck {
             critical_threshold,
         }
     }
+}
 
+impl Default for MemoryCheck {
     /// Default thresholds (80% warning, 95% critical)
-    pub fn default() -> Self {
+    fn default() -> Self {
         Self::new(0.8, 0.95)
     }
 }
@@ -63,7 +65,9 @@ impl HealthCheck for MemoryCheck {
     async fn check(&self) -> CheckResult {
         use sysinfo::System;
 
-        let mut sys = System::new_all();
+        // Readiness only needs memory. Enumerating processes and CPUs on
+        // every HTTP probe can block the executor on a busy host.
+        let mut sys = System::new();
         sys.refresh_memory();
 
         let total = sys.total_memory();
@@ -124,9 +128,11 @@ impl DiskCheck {
             critical_threshold,
         }
     }
+}
 
+impl Default for DiskCheck {
     /// Default check for root (80% warning, 95% critical)
-    pub fn default() -> Self {
+    fn default() -> Self {
         Self::new("/", 0.8, 0.95)
     }
 }

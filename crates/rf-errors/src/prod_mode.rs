@@ -72,7 +72,7 @@ impl<'a> ProdErrorDisplay<'a> {
                 message,
                 code,
                 request_id: error_id,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: jiff::Timestamp::now().to_string(),
                 status: if self.include_status {
                     Some(self.error.status_code())
                 } else {

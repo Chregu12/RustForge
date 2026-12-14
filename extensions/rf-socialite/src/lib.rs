@@ -11,27 +11,16 @@
 //! - Twitter/X
 //! - Generic OAuth2
 //!
-//! # Quick Start
+//! # Browser sign-in
 //!
-//! ```rust
-//! use rf_socialite::{Socialite, Provider};
+//! Keep a [`SocialiteManager`] in application state. Start sign-in with
+//! [`routes::redirect_to_provider_for_session`]. On the callback route,
+//! supply the current browser's server-validated session identifier to
+//! [`routes::handle_callback_for_session`]. These helpers use S256 PKCE
+//! and one-time state. Manager clones share pending logins within a process.
 //!
-//! # async fn example() -> anyhow::Result<()> {
-//! let mut github = Socialite::driver(Provider::GitHub)
-//!     .client_id("your-client-id")
-//!     .client_secret("your-client-secret")
-//!     .redirect_url("http://localhost:8000/auth/callback")
-//!     .build()?;
-//!
-//! // Redirect user to provider
-//! let auth_url = github.redirect()?;
-//!
-//! // Handle callback
-//! let user = github.user_from_code("auth-code-from-callback").await?;
-//! println!("Logged in as: {}", user.name);
-//! # Ok(())
-//! # }
-//! ```
+//! [`Socialite::driver`] is a lower-level API. Callers managing drivers
+//! directly are responsible for state, session binding and verifier retention.
 
 pub mod account_linking;
 pub mod config;

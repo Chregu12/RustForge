@@ -1,6 +1,6 @@
 #![allow(dead_code)] // command scaffolding defined for upcoming subcommands, not all wired into the dispatcher yet
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use rf_domain::{CommandDescriptor, CommandKind};
 use rf_plugins::{
     AppError, CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand,
@@ -1253,7 +1253,7 @@ fn slugify(value: &str) -> String {
 }
 
 fn current_timestamp() -> String {
-    Utc::now().format("%Y%m%d%H%M%S").to_string()
+    Timestamp::now().strftime("%Y%m%d%H%M%S").to_string()
 }
 
 fn model_template(struct_name: &str) -> String {
@@ -1319,7 +1319,7 @@ fn job_template(name: &str) -> String {
 
 fn event_template(name: &str) -> String {
     format!(
-        "#![allow(dead_code)]\nuse serde::{{Deserialize, Serialize}};\nuse chrono::{{DateTime, Utc}};\n\n/// Event: {name}\n///\n/// Dieses Event wird ausgelöst, wenn ein bestimmtes Ereignis im System eintritt.\n/// Es kann von mehreren Listenern verarbeitet werden, um verschiedene\n/// Nebeneffekte (z.B. E-Mail versenden, Logging, Benachrichtigungen) auszulösen.\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct {name}Event {{\n    /// Eindeutige Event-ID\n    pub event_id: String,\n    \n    /// Zeitpunkt des Event-Auftretens\n    pub occurred_at: DateTime<Utc>,\n    \n    /// Event-spezifische Payload-Daten\n    pub payload: {name}Payload,\n}}\n\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct {name}Payload {{\n    // TODO: Füge hier die Event-spezifischen Felder hinzu\n    // Beispiel:\n    // pub user_id: i64,\n    // pub action: String,\n    // pub metadata: serde_json::Value,\n}}\n\nimpl {name}Event {{\n    /// Erstellt eine neue Event-Instanz\n    pub fn new(payload: {name}Payload) -> Self {{\n        Self {{\n            event_id: uuid::Uuid::new_v4().to_string(),\n            occurred_at: Utc::now(),\n            payload,\n        }}\n    }}\n    \n    /// Gibt den Event-Namen zurück (für Event-Bus-Routing)\n    pub fn event_name() -> &'static str {{\n        \"{name}Event\"\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn creates_event_with_unique_id() {{\n        let payload = {name}Payload {{}};\n        let event1 = {name}Event::new(payload.clone());\n        let event2 = {name}Event::new(payload);\n        \n        assert_ne!(event1.event_id, event2.event_id);\n    }}\n    \n    #[test]\n    fn event_name_is_correct() {{\n        assert_eq!({name}Event::event_name(), \"{name}Event\");\n    }}\n}}\n"
+        "#![allow(dead_code)]\nuse serde::{{Deserialize, Serialize}};\nuse jiff::Timestamp;\n\n/// Event: {name}\n///\n/// Dieses Event wird ausgelöst, wenn ein bestimmtes Ereignis im System eintritt.\n/// Es kann von mehreren Listenern verarbeitet werden, um verschiedene\n/// Nebeneffekte (z.B. E-Mail versenden, Logging, Benachrichtigungen) auszulösen.\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct {name}Event {{\n    /// Eindeutige Event-ID\n    pub event_id: String,\n    \n    /// Zeitpunkt des Event-Auftretens\n    pub occurred_at: Timestamp,\n    \n    /// Event-spezifische Payload-Daten\n    pub payload: {name}Payload,\n}}\n\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct {name}Payload {{\n    // TODO: Füge hier die Event-spezifischen Felder hinzu\n    // Beispiel:\n    // pub user_id: i64,\n    // pub action: String,\n    // pub metadata: serde_json::Value,\n}}\n\nimpl {name}Event {{\n    /// Erstellt eine neue Event-Instanz\n    pub fn new(payload: {name}Payload) -> Self {{\n        Self {{\n            event_id: uuid::Uuid::new_v4().to_string(),\n            occurred_at: Timestamp::now(),\n            payload,\n        }}\n    }}\n    \n    /// Gibt den Event-Namen zurück (für Event-Bus-Routing)\n    pub fn event_name() -> &'static str {{\n        \"{name}Event\"\n    }}\n}}\n\n#[cfg(test)]\nmod tests {{\n    use super::*;\n\n    #[test]\n    fn creates_event_with_unique_id() {{\n        let payload = {name}Payload {{}};\n        let event1 = {name}Event::new(payload.clone());\n        let event2 = {name}Event::new(payload);\n        \n        assert_ne!(event1.event_id, event2.event_id);\n    }}\n    \n    #[test]\n    fn event_name_is_correct() {{\n        assert_eq!({name}Event::event_name(), \"{name}Event\");\n    }}\n}}\n"
     )
 }
 
@@ -1332,7 +1332,7 @@ fn listener_template(name: &str) -> String {
 fn command_template(name: &str) -> String {
     let slug = slugify(name);
     format!(
-        "#![allow(dead_code)]\nuse async_trait::async_trait;\nuse rf_domain::{{CommandDescriptor, CommandKind}};\nuse rf_plugins::{{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand}};\nuse serde_json::json;\n\n/// Custom Command: {name}\n///\n/// Dieser Command kann über `foundry {slug}` ausgeführt werden.\n/// Implementiere die `execute()` Methode, um die Command-Logik zu definieren.\npub struct {name}Command {{\n    descriptor: CommandDescriptor,\n}}\n\nimpl {name}Command {{\n    pub fn new() -> Self {{\n        Self {{\n            descriptor: CommandDescriptor::builder(\"custom.{slug}\", \"{slug}\")\n                .summary(\"Custom Command: {name}\")\n                .description(\"Führt eine benutzerdefinierte Aktion aus.\")\n                .category(CommandKind::Custom)\n                .build(),\n        }}\n    }}\n}}\n\nimpl Default for {name}Command {{\n    fn default() -> Self {{\n        Self::new()\n    }}\n}}\n\n#[async_trait]\nimpl FoundryCommand for {name}Command {{\n    fn descriptor(&self) -> &CommandDescriptor {{\n        &self.descriptor\n    }}\n\n    async fn execute(&self, _ctx: CommandContext) -> Result<CommandResult, CommandError> {{\n        // TODO: Implementiere hier die Command-Logik\n        println!(\"Executing {name}Command...\");\n        \n        // Beispiel: Zugriff auf Command-Argumente\n        // let arg = ctx.args.get(0).ok_or_else(|| CommandError::Message(\"Argument fehlt\".into()))?;\n        \n        // Beispiel: Zugriff auf Config\n        // let config_value = ctx.config.get(\"SOME_KEY\");\n        \n        let message = format!(\"Command {name} erfolgreich ausgeführt\");\n        let data = json!({{\n            \"executed\": true,\n            \"timestamp\": chrono::Utc::now().to_rfc3339(),\n        }});\n\n        Ok(CommandResult {{\n            status: CommandStatus::Success,\n            message: Some(message),\n            data: Some(data),\n            error: None,\n        }})\n    }}\n}}\n"
+        "#![allow(dead_code)]\nuse async_trait::async_trait;\nuse rf_domain::{{CommandDescriptor, CommandKind}};\nuse rf_plugins::{{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand}};\nuse serde_json::json;\n\n/// Custom Command: {name}\n///\n/// Dieser Command kann über `foundry {slug}` ausgeführt werden.\n/// Implementiere die `execute()` Methode, um die Command-Logik zu definieren.\npub struct {name}Command {{\n    descriptor: CommandDescriptor,\n}}\n\nimpl {name}Command {{\n    pub fn new() -> Self {{\n        Self {{\n            descriptor: CommandDescriptor::builder(\"custom.{slug}\", \"{slug}\")\n                .summary(\"Custom Command: {name}\")\n                .description(\"Führt eine benutzerdefinierte Aktion aus.\")\n                .category(CommandKind::Custom)\n                .build(),\n        }}\n    }}\n}}\n\nimpl Default for {name}Command {{\n    fn default() -> Self {{\n        Self::new()\n    }}\n}}\n\n#[async_trait]\nimpl FoundryCommand for {name}Command {{\n    fn descriptor(&self) -> &CommandDescriptor {{\n        &self.descriptor\n    }}\n\n    async fn execute(&self, _ctx: CommandContext) -> Result<CommandResult, CommandError> {{\n        // TODO: Implementiere hier die Command-Logik\n        println!(\"Executing {name}Command...\");\n        \n        // Beispiel: Zugriff auf Command-Argumente\n        // let arg = ctx.args.get(0).ok_or_else(|| CommandError::Message(\"Argument fehlt\".into()))?;\n        \n        // Beispiel: Zugriff auf Config\n        // let config_value = ctx.config.get(\"SOME_KEY\");\n        \n        let message = format!(\"Command {name} erfolgreich ausgeführt\");\n        let data = json!({{\n            \"executed\": true,\n            \"timestamp\": jiff::Timestamp::now().to_string(),\n        }});\n\n        Ok(CommandResult {{\n            status: CommandStatus::Success,\n            message: Some(message),\n            data: Some(data),\n            error: None,\n        }})\n    }}\n}}\n"
     )
 }
 
@@ -2739,9 +2739,11 @@ mod tests {
             "expected event_id field in generated artifact"
         );
         assert!(
-            entry.1.contains("pub occurred_at: DateTime<Utc>"),
+            entry.1.contains("pub occurred_at: Timestamp"),
             "expected occurred_at field in generated artifact"
         );
+        assert!(entry.1.contains("use jiff::Timestamp;"));
+        assert!(entry.1.contains("occurred_at: Timestamp::now(),"));
     }
 
     #[tokio::test(flavor = "current_thread")]

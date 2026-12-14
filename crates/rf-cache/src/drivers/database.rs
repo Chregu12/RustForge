@@ -4,13 +4,13 @@
 
 use crate::{Cache, CacheError, CacheResult};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sea_orm::{
     entity::prelude::*, ActiveModelBehavior, ColumnTrait, DatabaseConnection, EntityTrait,
     QueryFilter, Set,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::time::Duration;
+use time::{Duration as TimeDuration, OffsetDateTime};
 
 /// Cache entry entity
 pub mod cache_entry {
@@ -22,7 +22,7 @@ pub mod cache_entry {
         #[sea_orm(primary_key, auto_increment = false)]
         pub key: String,
         pub value: Vec<u8>,
-        pub expires_at: Option<DateTime<Utc>>,
+        pub expires_at: Option<OffsetDateTime>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -62,7 +62,7 @@ impl DatabaseDriver {
     /// Clean up expired cache entries
     pub async fn cleanup_expired(&self) -> Result<u64, CacheError> {
         let result = cache_entry::Entity::delete_many()
-            .filter(cache_entry::Column::ExpiresAt.lt(Utc::now()))
+            .filter(cache_entry::Column::ExpiresAt.lt(OffsetDateTime::now_utc()))
             .exec(&self.db)
             .await
             .map_err(|e| {
@@ -92,7 +92,7 @@ impl Cache for DatabaseDriver {
             Some(e) => {
                 // Check if expired
                 if let Some(expires_at) = e.expires_at {
-                    if expires_at < Utc::now() {
+                    if expires_at < OffsetDateTime::now_utc() {
                         // Delete expired entry
                         let _ = cache_entry::Entity::delete_by_id(key).exec(&self.db).await;
                         return Ok(None);
@@ -117,7 +117,10 @@ impl Cache for DatabaseDriver {
         let serialized =
             serde_json::to_vec(value).map_err(|e| CacheError::Serialization(e.to_string()))?;
 
-        let expires_at = Utc::now() + ChronoDuration::seconds(ttl.as_secs() as i64);
+        let expires_at = TimeDuration::try_from(ttl)
+            .ok()
+            .and_then(|duration| OffsetDateTime::now_utc().checked_add(duration))
+            .ok_or_else(|| CacheError::Backend("Cache TTL is out of range".into()))?;
 
         // Create active model
         let active = cache_entry::ActiveModel {
@@ -159,7 +162,7 @@ impl Cache for DatabaseDriver {
             Some(e) => {
                 // Check if expired
                 if let Some(expires_at) = e.expires_at {
-                    if expires_at < Utc::now() {
+                    if expires_at < OffsetDateTime::now_utc() {
                         // Delete expired entry
                         let _ = cache_entry::Entity::delete_by_id(key).exec(&self.db).await;
                         return Ok(false);
@@ -244,7 +247,7 @@ mod tests {
         let schema = Schema::new(DatabaseBackend::Sqlite);
         let stmt = schema.create_table_from_entity(cache_entry::Entity);
 
-        db.execute(db.get_database_backend().build(&stmt))
+        db.execute(&stmt)
             .await
             .expect("Failed to create test table");
 

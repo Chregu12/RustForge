@@ -51,6 +51,7 @@ impl Parse for RustforgeBlock {
 }
 
 pub fn rustforge_block_impl(input: TokenStream) -> TokenStream {
+    let input = crate::transform_where_tokens(input);
     let block = parse_macro_input!(input as RustforgeBlock);
 
     let mut output_items = Vec::new();

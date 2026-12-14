@@ -119,7 +119,9 @@ fn load_config() -> Result<Value> {
             warn!(".env not found at {}", path.display());
             Ok(Value::Object(Default::default()))
         }
-        Err(err) => bail!("failed to load environment from {}: {err}", path.display()),
+        Err(err) => {
+            bail!("failed to load environment from {}: {err}", path.display());
+        }
     }
 }
 

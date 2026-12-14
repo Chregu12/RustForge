@@ -58,7 +58,7 @@ impl WebSocketMessage {
         Self {
             msg_type: MessageType::Text,
             payload: Some(Value::String(content.into())),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
             metadata: None,
         }
     }
@@ -78,7 +78,7 @@ impl WebSocketMessage {
         Ok(Self {
             msg_type: MessageType::Json,
             payload: Some(serde_json::to_value(data)?),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
             metadata: None,
         })
     }
@@ -88,7 +88,7 @@ impl WebSocketMessage {
         Self {
             msg_type: MessageType::System,
             payload: Some(Value::String(content.into())),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
             metadata: None,
         }
     }
@@ -111,7 +111,7 @@ impl WebSocketMessage {
                 "event": event_name.into(),
                 "data": data
             })),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
             metadata: None,
         }
     }
@@ -121,7 +121,7 @@ impl WebSocketMessage {
         Self {
             msg_type: MessageType::Ping,
             payload: None,
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
             metadata: None,
         }
     }
@@ -131,7 +131,7 @@ impl WebSocketMessage {
         Self {
             msg_type: MessageType::Pong,
             payload: None,
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
             metadata: None,
         }
     }

@@ -1,201 +1,34 @@
-# Security Documentation
+# Security guides
 
-Welcome to the RustForge security documentation. This directory contains comprehensive guides for implementing and understanding security features.
+Start with how the client authenticates. A JSON API with bearer tokens and a
+browser form using session cookies have different requirements. A successful
+sign-in still leaves the application responsible for deciding which records
+the user may read or change.
 
-## Quick Links
+| If you are building… | Start here |
+| --- | --- |
+| An authenticated JSON API | [Route guards, gates and policies](AUTHORIZATION.md) and the [reference app](../../examples/reference-app/README.md) |
+| Browser forms | [Session middleware](../SESSIONS.md) and [CSRF tokens and session binding](CSRF_PROTECTION.md) |
+| Login through an external provider | [OAuth client setup and callback requirements](OAUTH_SETUP.md) |
+| Per-client request limits | [Rate limiting and proxy configuration](RATE_LIMITING.md) |
+| A deployment | [Security checklist](SECURITY_BEST_PRACTICES.md#security-checklist) and [production readiness](../PRODUCTION_READINESS.md) |
 
-- **[Security Best Practices](./SECURITY_BEST_PRACTICES.md)** - Start here for overall security guidelines
-- **[Security Audit Report](../../SECURITY_AUDIT.md)** - Comprehensive security audit findings
-- **[Implementation Summary](../../SECURITY_IMPLEMENTATION_SUMMARY.md)** - Overview of all security features
+## What to verify
 
-## Guides
+- The [route tests](../../crates/rf/tests/route_middleware.rs) show how to
+  attach a JWT guard to one route or a group, then check a role. Each HTTP
+  method has its own registration.
+- The [session tests](../../crates/rf/tests/session_redirect.rs) cover
+  redirect messages and separate clients. The application must also bind
+  each CSRF token to the session that requested it.
+- The [reference API checks](../../scripts/reference-app-smoke.py) exercise
+  two users, post ownership and private uploads. The
+  [startup tests](../../examples/reference-app/tests/startup.rs) cover
+  required settings for that application.
 
-### Authentication & Authorization
+See [package tiers](../TIERS.md) for the support status of individual
+crates. The production review covers specific reference API builds.
+Review optional extensions and your deployment separately.
 
-- **[Authorization (Gates & Policies)](./AUTHORIZATION.md)**
-  - Gates for general abilities
-  - Policies for resource-specific permissions
-  - Before/after hooks
-  - Common patterns
-
-- **[OAuth Setup](./OAUTH_SETUP.md)**
-  - Provider configuration (Google, GitHub, Facebook)
-  - Integration guide
-  - Security best practices
-  - Token management
-
-### Protection Mechanisms
-
-- **[CSRF Protection](./CSRF_PROTECTION.md)**
-  - Token generation and validation
-  - Template integration
-  - AJAX/SPA usage
-  - Configuration options
-
-- **[Rate Limiting](./RATE_LIMITING.md)**
-  - Multiple strategies (IP, User, Route, Custom)
-  - Time windows configuration
-  - Exemptions and whitelists
-  - Client-side handling
-
-### General Security
-
-- **[Security Best Practices](./SECURITY_BEST_PRACTICES.md)**
-  - Password requirements
-  - Session management
-  - Input validation
-  - API security
-  - File uploads
-  - Secrets management
-  - Production checklist
-
-## Getting Started
-
-If you're new to RustForge security features, we recommend this learning path:
-
-1. **Read:** [Security Best Practices](./SECURITY_BEST_PRACTICES.md)
-2. **Implement:** [CSRF Protection](./CSRF_PROTECTION.md)
-3. **Configure:** [Rate Limiting](./RATE_LIMITING.md)
-4. **Authorize:** [Gates & Policies](./AUTHORIZATION.md)
-5. **Integrate:** [OAuth Setup](./OAUTH_SETUP.md) (if using social auth)
-6. **Review:** [Security Audit Report](../../SECURITY_AUDIT.md)
-
-## Security Features Overview
-
-### CSRF Protection
-
-Protect against Cross-Site Request Forgery attacks:
-
-```rust
-use rf_web::CsrfMiddleware;
-
-let csrf = CsrfMiddleware::new()
-    .exempt("/api/*")
-    .exempt("/webhooks/*");
-```
-
-**[Full Guide →](./CSRF_PROTECTION.md)**
-
-### Rate Limiting
-
-Prevent abuse and DDoS attacks:
-
-```rust
-use rf_ratelimit::{RateLimitLayer, RateLimitConfig, MemoryRateLimiter};
-use std::sync::Arc;
-
-let layer = RateLimitLayer::new(Arc::new(
-    MemoryRateLimiter::new(RateLimitConfig::per_minute(60))
-));
-```
-
-**[Full Guide →](./RATE_LIMITING.md)**
-
-### Authorization
-
-Control access with Gates and Policies:
-
-```rust
-// Gates - General abilities
-Gate::define("manage-users", |user| {
-    user.is_admin()
-}).await;
-
-// Policies - Resource-specific
-impl ResourcePolicy<User, Post> for PostPolicy {
-    fn update(&self, user: &User, post: &Post) -> bool {
-        user.id == post.author_id
-    }
-}
-```
-
-**[Full Guide →](./AUTHORIZATION.md)**
-
-### OAuth Integration
-
-Social authentication with multiple providers:
-
-```rust
-let mut oauth = OAuthClient::new();
-oauth.register_provider(Box::new(GoogleProvider::new(...)));
-
-let (url, state) = oauth.get_authorize_url("google").await?;
-```
-
-**[Full Guide →](./OAUTH_SETUP.md)**
-
-## Security Checklist
-
-Before deploying to production, ensure:
-
-- [ ] All default secrets replaced with strong, random secrets
-- [ ] HTTPS enforced
-- [ ] CSRF protection enabled
-- [ ] Rate limiting configured
-- [ ] Input validation implemented
-- [ ] SQL injection prevention verified (using ORM)
-- [ ] XSS prevention in templates
-- [ ] Security headers configured
-- [ ] Session security configured
-- [ ] Password policy enforced
-- [ ] Error messages don't leak sensitive information
-- [ ] Logging configured (no sensitive data logged)
-- [ ] Dependencies audited (`cargo audit`)
-- [ ] Authorization checks in place
-- [ ] OAuth providers fully implemented
-
-**[Full Checklist →](./SECURITY_BEST_PRACTICES.md#security-checklist)**
-
-## Security Audit
-
-A comprehensive security audit has been conducted. Key findings:
-
-**Grade:** B+ (GOOD, Production-Ready with Recommendations)
-
-**Strengths:**
-- Comprehensive authentication system
-- Strong password hashing (Argon2, BCrypt)
-- CSRF protection implemented
-- Rate limiting with multiple strategies
-- Authorization system (Gates & Policies)
-- OAuth with state validation
-
-**Critical Items:**
-- Complete OAuth provider implementations
-- Migrate to Redis for production sessions/rate limiting
-- Add security headers middleware
-
-**[Full Report →](../../SECURITY_AUDIT.md)**
-
-## Contributing
-
-When adding security features:
-
-1. Follow secure coding practices
-2. Include comprehensive tests
-3. Document all security implications
-4. Update this index
-5. Get security review before merging
-
-## Support
-
-For security-related questions:
-
-- Check the relevant guide in this directory
-- Review the [Security Audit Report](../../SECURITY_AUDIT.md)
-- Consult [Security Best Practices](./SECURITY_BEST_PRACTICES.md)
-
-For security vulnerabilities:
-- DO NOT open a public issue
-- Use **GitHub Security Advisories**: go to the repository's **Security** tab and click **"Report a vulnerability"**
-
-## Additional Resources
-
-- **[OWASP Top 10](https://owasp.org/Top10/)** - Web application security risks
-- **[Rust Security Advisory Database](https://rustsec.org/)** - Known vulnerabilities in Rust crates
-- **[Cargo Audit](https://github.com/RustSec/rustsec/tree/main/cargo-audit)** - Audit Cargo.lock for security issues
-
----
-
-**Last Updated:** 2025-11-08
-**Security Specialist:** Lead Developer 4
+Report suspected vulnerabilities through the
+[private reporting process](../../SECURITY.md#reporting-a-vulnerability).

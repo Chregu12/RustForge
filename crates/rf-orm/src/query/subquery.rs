@@ -404,7 +404,7 @@ where
                     values.extend(vals.clone());
                 }
                 WhereClause::Like(_, pattern) => {
-                    values.push(sea_orm::Value::String(Some(Box::new(pattern.clone()))));
+                    values.push(sea_orm::Value::String(Some(pattern.clone())));
                 }
                 WhereClause::IsNull(_) | WhereClause::IsNotNull(_) | WhereClause::Raw(_) => {
                     // No values needed

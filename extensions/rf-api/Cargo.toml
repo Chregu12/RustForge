@@ -15,7 +15,7 @@ serde_json.workspace = true
 tracing.workspace = true
 tokio.workspace = true
 bytes = "1.0"
-chrono.workspace = true
+jiff.workspace = true
 rf-application = { path = "../rf-application" }
 rf-orm = { path = "../../crates/rf-orm" }
 rf-plugins = { path = "../rf-plugins" }
@@ -28,7 +28,7 @@ uuid.workspace = true
 tower-sessions.workspace = true
 jsonwebtoken.workspace = true
 lazy_static = "1.5"
-prometheus = "0.13"
+prometheus.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
 colored = "2.1"

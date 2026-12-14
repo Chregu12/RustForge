@@ -126,6 +126,16 @@ impl AlgoliaDriver {
     }
 }
 
+fn batch_entry<T: Searchable>(item: &T) -> Result<Value> {
+    let mut document = serde_json::to_value(item.to_searchable())
+        .map_err(|e| SearchError::IndexError(e.to_string()))?;
+    let fields = document.as_object_mut().ok_or_else(|| {
+        SearchError::IndexError("Algolia documents must be JSON objects".into())
+    })?;
+    fields.insert("objectID".to_owned(), Value::String(item.search_id()));
+    Ok(json!({ "action": "addObject", "body": document }))
+}
+
 #[async_trait]
 impl SearchDriver for AlgoliaDriver {
     async fn index<T: Searchable>(&self, item: &T) -> Result<()> {
@@ -151,19 +161,7 @@ impl SearchDriver for AlgoliaDriver {
         let index_name = T::index_name();
         let url = format!("{}/batch", self.index_url(index_name));
 
-        let requests: Vec<Value> = items
-            .iter()
-            .map(|item| {
-                let mut obj = serde_json::to_value(&item.to_searchable()).unwrap_or_default();
-                if let Some(obj_map) = obj.as_object_mut() {
-                    obj_map.insert("objectID".to_string(), Value::String(item.search_id()));
-                }
-                json!({
-                    "action": "addObject",
-                    "body": obj
-                })
-            })
-            .collect();
+        let requests = items.into_iter().map(batch_entry).collect::<Result<Vec<_>>>()?;
 
         let body = json!({ "requests": requests });
 
@@ -367,6 +365,7 @@ impl ConfigurableDriver for AlgoliaDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::Serialize;
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct TestDoc {
@@ -393,6 +392,15 @@ mod tests {
         fn index_name() -> &'static str {
             "test_docs"
         }
+    }
+
+    #[test]
+    fn batch_entries_use_the_document_identity() {
+        let doc = TestDoc { id: "10".into(), title: "Post".into(), content: "Body".into() };
+        let entry = batch_entry(&doc).unwrap();
+        assert_eq!(entry["action"], "addObject");
+        assert_eq!(entry["body"]["objectID"], doc.search_id());
+        assert_eq!(entry["body"]["content"], "Body");
     }
 
     #[test]

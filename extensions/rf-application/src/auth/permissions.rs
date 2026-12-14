@@ -4,11 +4,14 @@
 //! access control throughout the application.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, Value};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, Value,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use time::OffsetDateTime;
 
+use super::database::get_timestamp;
 use super::guard::AuthError;
 
 /// Permission entity
@@ -18,14 +21,16 @@ pub struct Permission {
     pub name: String,
     pub slug: String,
     pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 impl Permission {
     /// Create a new permission (for testing/seeding)
     pub fn new(id: i64, name: impl Into<String>, slug: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Self {
             id,
             name: name.into(),
@@ -50,14 +55,16 @@ pub struct Role {
     pub name: String,
     pub slug: String,
     pub description: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 impl Role {
     /// Create a new role (for testing/seeding)
     pub fn new(id: i64, name: impl Into<String>, slug: impl Into<String>) -> Self {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         Self {
             id,
             name: name.into(),
@@ -126,7 +133,8 @@ impl PermissionService {
     ///
     /// Joins: `role_user` -> `permission_role` -> `permissions`.
     pub async fn get_user_permissions(&self, user_id: i64) -> Result<Vec<Permission>, AuthError> {
-        let sql = "SELECT DISTINCT p.id, p.name, p.slug, p.description, p.created_at, p.updated_at \
+        let sql =
+            "SELECT DISTINCT p.id, p.name, p.slug, p.description, p.created_at, p.updated_at \
                    FROM permissions p \
                    INNER JOIN permission_role pr ON pr.permission_id = p.id \
                    INNER JOIN role_user ru ON ru.role_id = pr.role_id \
@@ -134,7 +142,7 @@ impl PermissionService {
                    ORDER BY p.id";
         let rows = self
             .db
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 self.backend(),
                 sql,
                 [Value::BigInt(Some(user_id))],
@@ -155,7 +163,7 @@ impl PermissionService {
                    ORDER BY r.id";
         let rows = self
             .db
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 self.backend(),
                 sql,
                 [Value::BigInt(Some(user_id))],
@@ -190,7 +198,7 @@ impl PermissionService {
             _ => "INSERT OR IGNORE INTO role_user (role_id, user_id) VALUES (?, ?)",
         };
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 self.backend(),
                 sql,
                 [Value::BigInt(Some(role_id)), Value::BigInt(Some(user_id))],
@@ -201,13 +209,9 @@ impl PermissionService {
     }
 
     /// Remove a role from a user.
-    pub async fn remove_role_from_user(
-        &self,
-        user_id: i64,
-        role_id: i64,
-    ) -> Result<(), AuthError> {
+    pub async fn remove_role_from_user(&self, user_id: i64, role_id: i64) -> Result<(), AuthError> {
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 self.backend(),
                 "DELETE FROM role_user WHERE role_id = ? AND user_id = ?",
                 [Value::BigInt(Some(role_id)), Value::BigInt(Some(user_id))],
@@ -230,7 +234,7 @@ impl PermissionService {
             _ => "INSERT OR IGNORE INTO permission_role (permission_id, role_id) VALUES (?, ?)",
         };
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 self.backend(),
                 sql,
                 [
@@ -250,7 +254,7 @@ impl PermissionService {
         permission_id: i64,
     ) -> Result<(), AuthError> {
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 self.backend(),
                 "DELETE FROM permission_role WHERE permission_id = ? AND role_id = ?",
                 [
@@ -270,7 +274,7 @@ impl PermissionService {
         slug: String,
         description: Option<String>,
     ) -> Result<Permission, AuthError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let id = self
             .insert_named("permissions", &name, &slug, &description, now)
             .await?;
@@ -291,7 +295,7 @@ impl PermissionService {
         slug: String,
         description: Option<String>,
     ) -> Result<Role, AuthError> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let id = self
             .insert_named("roles", &name, &slug, &description, now)
             .await?;
@@ -312,17 +316,14 @@ impl PermissionService {
         name: &str,
         slug: &str,
         description: &Option<String>,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> Result<i64, AuthError> {
         let values = [
-            Value::String(Some(Box::new(name.to_string()))),
-            Value::String(Some(Box::new(slug.to_string()))),
-            match description {
-                Some(d) => Value::String(Some(Box::new(d.clone()))),
-                None => Value::String(None),
-            },
-            Value::ChronoDateTimeUtc(Some(Box::new(now))),
-            Value::ChronoDateTimeUtc(Some(Box::new(now))),
+            Value::String(Some(name.to_string())),
+            Value::String(Some(slug.to_string())),
+            Value::String(description.clone()),
+            Value::TimeDateTimeWithTimeZone(Some(now)),
+            Value::TimeDateTimeWithTimeZone(Some(now)),
         ];
         if self.backend() == DatabaseBackend::Postgres {
             let sql = format!(
@@ -331,7 +332,7 @@ impl PermissionService {
             );
             let row = self
                 .db
-                .query_one(Statement::from_sql_and_values(self.backend(), sql, values))
+                .query_one_raw(Statement::from_sql_and_values(self.backend(), sql, values))
                 .await
                 .map_err(db_err)?
                 .ok_or_else(|| AuthError::Internal("insert returned no id".into()))?;
@@ -343,7 +344,7 @@ impl PermissionService {
             );
             let res = self
                 .db
-                .execute(Statement::from_sql_and_values(self.backend(), sql, values))
+                .execute_raw(Statement::from_sql_and_values(self.backend(), sql, values))
                 .await
                 .map_err(db_err)?;
             Ok(res.last_insert_id() as i64)
@@ -357,11 +358,11 @@ impl PermissionService {
     ) -> Result<Option<Permission>, AuthError> {
         let row = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 self.backend(),
                 "SELECT id, name, slug, description, created_at, updated_at \
                  FROM permissions WHERE slug = ? LIMIT 1",
-                [Value::String(Some(Box::new(slug.to_string())))],
+                [Value::String(Some(slug.to_string()))],
             ))
             .await
             .map_err(db_err)?;
@@ -372,11 +373,11 @@ impl PermissionService {
     pub async fn find_role_by_slug(&self, slug: &str) -> Result<Option<Role>, AuthError> {
         let row = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 self.backend(),
                 "SELECT id, name, slug, description, created_at, updated_at \
                  FROM roles WHERE slug = ? LIMIT 1",
-                [Value::String(Some(Box::new(slug.to_string())))],
+                [Value::String(Some(slug.to_string()))],
             ))
             .await
             .map_err(db_err)?;
@@ -387,7 +388,7 @@ impl PermissionService {
     pub async fn get_all_permissions(&self) -> Result<Vec<Permission>, AuthError> {
         let rows = self
             .db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 self.backend(),
                 "SELECT id, name, slug, description, created_at, updated_at \
                  FROM permissions ORDER BY id"
@@ -402,7 +403,7 @@ impl PermissionService {
     pub async fn get_all_roles(&self) -> Result<Vec<Role>, AuthError> {
         let rows = self
             .db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 self.backend(),
                 "SELECT id, name, slug, description, created_at, updated_at \
                  FROM roles ORDER BY id"
@@ -419,33 +420,16 @@ fn db_err(e: sea_orm::DbErr) -> AuthError {
     AuthError::Internal(e.to_string())
 }
 
-/// Robustly read a timestamp column across backends (sqlite stores TEXT).
-fn get_timestamp(row: &QueryResult, col: &str) -> DateTime<Utc> {
-    if let Ok(dt) = row.try_get::<DateTime<Utc>>("", col) {
-        return dt;
-    }
-    if let Ok(naive) = row.try_get::<chrono::NaiveDateTime>("", col) {
-        return DateTime::from_naive_utc_and_offset(naive, Utc);
-    }
-    if let Ok(s) = row.try_get::<String>("", col) {
-        if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
-            return dt.with_timezone(&Utc);
-        }
-        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S") {
-            return DateTime::from_naive_utc_and_offset(naive, Utc);
-        }
-    }
-    Utc::now()
-}
-
 fn row_to_permission(row: &QueryResult) -> Result<Permission, AuthError> {
     Ok(Permission {
         id: row.try_get("", "id").map_err(db_err)?,
         name: row.try_get("", "name").map_err(db_err)?,
         slug: row.try_get("", "slug").map_err(db_err)?,
-        description: row.try_get::<Option<String>>("", "description").unwrap_or(None),
-        created_at: get_timestamp(row, "created_at"),
-        updated_at: get_timestamp(row, "updated_at"),
+        description: row
+            .try_get::<Option<String>>("", "description")
+            .unwrap_or(None),
+        created_at: get_timestamp(row, "created_at")?,
+        updated_at: get_timestamp(row, "updated_at")?,
     })
 }
 
@@ -454,9 +438,11 @@ fn row_to_role(row: &QueryResult) -> Result<Role, AuthError> {
         id: row.try_get("", "id").map_err(db_err)?,
         name: row.try_get("", "name").map_err(db_err)?,
         slug: row.try_get("", "slug").map_err(db_err)?,
-        description: row.try_get::<Option<String>>("", "description").unwrap_or(None),
-        created_at: get_timestamp(row, "created_at"),
-        updated_at: get_timestamp(row, "updated_at"),
+        description: row
+            .try_get::<Option<String>>("", "description")
+            .unwrap_or(None),
+        created_at: get_timestamp(row, "created_at")?,
+        updated_at: get_timestamp(row, "updated_at")?,
     })
 }
 
@@ -549,6 +535,44 @@ impl HasRole for AuthorizedUser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn permission_and_role_timestamps_round_trip_through_sqlite_and_json() {
+        let mut opts = sea_orm::ConnectOptions::new("sqlite::memory:");
+        opts.max_connections(1);
+        let db = Arc::new(sea_orm::Database::connect(opts).await.unwrap());
+        for table in ["permissions", "roles"] {
+            db.execute_unprepared(&format!(
+                "CREATE TABLE {table} (
+                    id INTEGER PRIMARY KEY, name TEXT, slug TEXT, description TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                )"
+            ))
+            .await
+            .unwrap();
+        }
+        let service = PermissionService::new(db);
+        let permission = service
+            .create_permission("Read".into(), "read".into(), None)
+            .await
+            .unwrap();
+        let role = service
+            .create_role("Admin".into(), "admin".into(), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            service.get_all_permissions().await.unwrap(),
+            vec![permission.clone()]
+        );
+        assert_eq!(service.get_all_roles().await.unwrap(), vec![role.clone()]);
+        for json in [
+            serde_json::to_value(permission).unwrap(),
+            serde_json::to_value(role).unwrap(),
+        ] {
+            assert_eq!(json["created_at"], json["updated_at"]);
+            assert!(json["created_at"].as_str().unwrap().ends_with('Z'));
+        }
+    }
 
     #[test]
     fn test_permission_creation() {

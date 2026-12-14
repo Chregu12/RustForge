@@ -230,6 +230,7 @@ where
 /// BOTH the global helpers AND a second body extractor (axum `Json`,
 /// `ValidatedJson`) reading the same body. (Multipart bodies are drained
 /// field-by-field and not re-inserted; multipart handlers use the globals/context.)
+/// Bodies of other content types pass through without buffering or parsing.
 ///
 /// ```ignore
 /// use axum::{Router, routing::post, middleware};
@@ -243,9 +244,8 @@ pub async fn capture_request(req: AxumRequest, next: Next) -> Response {
             let ctx = Arc::new(RequestContext { fields, files });
             with_request_context(ctx, next.run(inner)).await
         }
-        // An oversize body (over MAX_BODY_SIZE, whether JSON/urlencoded/multipart)
-        // is rejected as 413 Payload Too Large — the SAME ceiling for every body
-        // kind — with the framework's stable JSON envelope.
+        // Oversized JSON, urlencoded or multipart bodies are rejected as 413
+        // Payload Too Large with the framework's stable JSON envelope.
         Err(crate::error::RequestError::PayloadTooLarge(_)) => (
             StatusCode::PAYLOAD_TOO_LARGE,
             axum::Json(serde_json::json!({

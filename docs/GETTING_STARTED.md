@@ -1,115 +1,172 @@
-# Getting Started with RustForge
+# Getting started with RustForge
 
-RustForge brings Laravel-style developer experience to Rust: one `Model!`
-declaration, ambient request globals, a typed validation DSL, and real
-facades — compiled to native Rust.
+Use the [installation instructions](wiki/Installation.md) to add `rf`
+to your project. The [complete application](../README.md#the-complete-application)
+also ships as a runnable example. From the repository root, run
+`cargo run --locked -p blog-slice`, then try the [HTTP requests](wiki/Quick-Start.md).
 
-This guide is **honest**: every snippet below matches a real, current API and is
-lifted from the two shipped, CI-tested reference examples
-([`examples/blog-slice`](../examples/blog-slice/src/main.rs) and
-[`examples/rest-crud-resource`](../examples/rest-crud-resource/src/main.rs)). The
-[feature-maturity matrix](#feature-maturity-matrix) at the end grades what is
-production-ready vs. partial vs. deferred so you always know what you are
-standing on.
+## Controllers and facades
 
----
+Import `use rf::prelude::*;` and declare `Model!(Post: title, body);`. Connect
+the model to the `posts` table by creating the table in a migration. The
+[example](../examples/blog-slice/src/main.rs) uses one SQL statement at startup.
+A model declaration alone does not run migrations. See the [migration and factory guide](wiki/Laravel-Syntax.md#migrations-and-test-data).
 
-## 5-minute quickstart
+```rust
+struct Posts;
 
-We will build a tiny blog API — the exact shape of `examples/blog-slice`. Run
-that example any time with `cargo run -p blog-slice` (serves on
-`http://127.0.0.1:3000`).
+#[controller]
+impl Posts {
+    pub fn store() -> AppResult<impl IntoResponse> {
+        let data = validate! { title: string.max(100), body: string }?;
+        Ok(json(Post::create(data)?).status(StatusCode::CREATED))
+    }
+}
+```
 
-### 1. One import
+Register the handler with `Route::post("/posts", Posts::store);`.
+The free function `post("/posts", Posts::store);` also works. For a named
+route, use `Route::get("/posts/{id}", Posts::show).name("posts.show");`.
+A string like `"Posts@show"` only creates metadata. Pass a function to
+register an executable handler. Use
+`Route::get("/me", me).middleware(require_auth_with(jwt));` to apply a JWT guard.
+See the [complete setup](../README.md#protect-a-route) and
+[route groups](wiki/Laravel-Syntax.md#protecting-routes).
+
+Call `rf::run("127.0.0.1:3000")?` from `main` to start listening. The router
+captures request input before it calls your handler. A field in the matched
+path takes precedence over a body or query parameter of the same name.
+The body takes precedence over the query string.
+
+### Optional await
+
+Public controller methods are async handlers after macro expansion. They
+can use `?` directly on recognized calls. On a standalone function use
+`#[auto_await]`. Both forms preserve an explicit `.await`.
+
+```rust
+#[auto_await]
+async fn lookup(id: i64) -> AppResult<impl IntoResponse> {
+    Ok(json(serde_json::json!({
+        "post": Post::findOrFail(id)?,
+        "total": DB::table("posts").count().await?,
+    })))
+}
+```
+
+The macro recognizes call names at compile time. It passes synchronous
+values through and awaits futures. Use the qualified `serde_json::json!` path
+for nested JSON values. Arguments to `format!` with a literal format string
+and operands in standard assertions also work. With other macros, assign
+the result to a variable first. Use `#[await_calls(fetch_report)]` to include
+custom names. See the [expression tests](../crates/rf/tests/auto_await_expressions.rs)
+and [macro tests](../crates/rf-macros/tests/mixed_await.rs) for both await styles.
+
+For [file storage](wiki/Laravel-Syntax.md#storage-facade), bind a named disk
+with `let disk = Storage::disk("uploads");`. In a controller or a function
+marked `#[auto_await]`, use `disk.get(key)?` or `disk.get(key).await?`.
+In ordinary async Rust call `disk.get_async(key).await?` directly.
+
+### Validation and responses
+
+Pass the result of `validate!` to `Post::create` directly. Only submitted
+fields checked by rules are returned. A missing optional field stays absent.
+For `bool` and `boolean`, use JSON booleans, 0 or 1, or the form strings
+`"0"` and `"1"`. Validation preserves the supplied representation.
+Keep server-managed fields such as record owners out of client input.
+Use `input::<T>("key")` or `all()` if you intentionally need raw request fields.
+
+| Situation | Response |
+| --- | --- |
+| A new post is created | 201 with the stored row |
+| Malformed JSON | 400 |
+| Invalid ID via `.or_404()?` or missing row via `findOrFail` | 404 |
+| Parsed body over 10 MiB | 413 |
+| Failed `validate! { … }?` | 422 with per-field errors |
+| ORM error propagated with `?` | 500 with internal details hidden in production |
+
+### Validate a typed request
+
+Use `ValidatedJson<T>` when the handler needs a Rust struct. RF deserializes
+and checks the body before invoking the handler. The prelude supplies both
+the derive and the trait for calling `form.validate()` outside HTTP.
 
 ```rust
 use rf::prelude::*;
+
+#[derive(serde::Deserialize, Validate)]
+#[serde(crate = "serde")]
+struct Signup {
+    #[validate(email, message = "Enter a valid email")]
+    email: String,
+    #[validate(required_if = ["newsletter", "true"], date)]
+    start: Option<String>,
+    newsletter: bool,
+}
+
+async fn signup(ValidatedJson(form): ValidatedJson<Signup>) -> impl IntoResponse {
+    json(form.email).status(StatusCode::CREATED)
+}
+
+fn routes() {
+    Route::post("/signup", signup);
+}
 ```
 
-The prelude brings in everything used below: `get`/`post`/`put`/`delete` +
-`build_router`, the `capture_request` middleware, the `input`/`file`/`has`
-request globals, `validate!`, `Model!`/`create!`/`find!`/`update!`/`delete!`,
-and the `json` response helper.
+With `newsletter: true`, the request must include `start` as a calendar date
+in `YYYY-MM-DD` format. Use `#[validate]` on a field containing another
+validated struct or a list of them. The [HTTP test](../crates/rf/tests/typed_validation.rs)
+checks keys such as `contacts.1.email` and multiple messages on the same field.
 
-### 2. Declare a model
+For a form that validates while the user types, [Precognition](PRECOGNITION.md)
+uses one set of rules for the preview and the final submission. For an HTML
+page, set the title with [Head](HEAD.md) and put `@head` in the layout.
 
-One `Model!` line generates the struct, the typed CRUD surface, and (with
-`validated`) validated Create/Update DTOs:
+### Runtime and database
+
+`rf::app()` builds an axum router with request capture. Use it for an
+in-process test or add middleware before calling `rf::serve(listener, app).await?`
+on an existing Tokio runtime. The server stops accepting requests on Ctrl-C
+or Unix SIGTERM and drains in-flight HTTP requests.
+
+With default features the facade starts with in-memory SQLite. Pass a file path or a PostgreSQL URL
+to `DB::connection(&target)?` before running migrations. If opening the new
+target fails, the old connection stays active. Propagate the error to stop
+startup. The [reference app](../examples/reference-app/README.md) reads
+`DATABASE_URL` and checks persistence when `APP_ENV=production`.
+For [PostgreSQL without SQLite](PRODUCTION_BACKENDS.md#configuration),
+disable default features and connect explicitly before the first query.
+
+For several writes that must succeed together, use a synchronous closure.
 
 ```rust
-// A model backed by the real (SQLite) DB.
-Model!(Post: title, body);
+let id = DB::transaction(|| {
+    let id = DB::insert("INSERT INTO posts (title, body) VALUES (?, ?)",
+                        &["Hello".into(), "World".into()])?;
+    DB::insert("INSERT INTO audit (post_id) VALUES (?)", &[id.into()])?;
+    Ok(id)
+})?;
 ```
 
-### 3. Write a handler — no `Request` argument
+This example assumes an additional `audit` table with `id` and `post_id`.
+Returning an error rolls back both writes. Unwinding a panic does the same.
+Nested transactions are rejected. Keep the closure synchronous.
 
-Handlers are argument-less and read the request through ambient globals.
-`validate!` checks the current request; `input("field")` reads a typed value;
-`create!` persists a real row; `json(..)` builds an `application/json` response:
+For a SQLite transaction that reads a value and then writes it, use
+`DB::write_transaction(|| { /* ... */ Ok(()) })` to reserve the writer before
+the read. The closure runs once. On PostgreSQL this starts a normal
+transaction. Choose row locks or advisory locks for your particular writes.
+See the [migration example](../examples/reference-app/src/main.rs).
 
-```rust
-/// POST /posts — validate, persist a real row, return it as JSON.
-async fn create_post() -> impl axum::response::IntoResponse {
-    if validate! { title: string.max(100), body: string }.is_err() {
-        return json(serde_json::json!({"error": "validation failed"}));
-    }
-    let title: String = input("title").unwrap_or_default();
-    let body: String = input("body").unwrap_or_default();
-    match create!(Post, title = title, body = body) {
-        Ok(created) => json(created),
-        Err(e) => json(serde_json::json!({"error": e.to_string()})),
-    }
-}
+To enqueue a job alongside the write, install the
+[transactional queue](PRODUCTION_BACKENDS.md#transactional-queue) at startup
+and use `TransactionalQueue::enqueue(job)?` in the closure. The worker
+sees the job after the commit.
 
-/// GET /posts — list every post (a real SELECT).
-async fn list_posts() -> impl axum::response::IntoResponse {
-    match Post::all().await {
-        Ok(posts) => json(posts),
-        Err(e) => json(serde_json::json!({"error": e.to_string()})),
-    }
-}
-
-/// GET /posts/:id — the `:id` path param reaches the handler via `input`.
-async fn show_post() -> impl axum::response::IntoResponse {
-    let id: i64 = match input("id") {
-        Some(id) => id,
-        None => return json(serde_json::json!({"error": "invalid id"})),
-    };
-    match Post::find(id).await {
-        Ok(Some(post)) => json(post),
-        Ok(None) => json(serde_json::json!({"error": "not found"})),
-        Err(e) => json(serde_json::json!({"error": e.to_string()})),
-    }
-}
-```
-
-### 4. Wire the routes and serve
-
-Register routes with the free `get`/`post` functions, then mount the global
-router and the `capture_request` middleware (this is what makes `input`/`file`
-work inside argument-less handlers):
-
-```rust
-fn build_app() -> axum::Router {
-    post("/posts", create_post);
-    get("/posts", list_posts);
-    get("/posts/:id", show_post);
-    rf::global_router()
-        .build_router()
-        .layer(axum::middleware::from_fn(rf::web::capture_request))
-}
-
-#[tokio::main]
-async fn main() {
-    DB::statement("CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
-        .expect("create table");
-    let app = build_app();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await.expect("bind");
-    axum::serve(listener, app).await.expect("serve");
-}
-```
-
-That is a complete, real request → validate → model → response slice.
+The DB facade performs blocking operations. For manual transactions, keep
+every operation on the same OS thread through commit or rollback. Never
+span an async suspension point with a facade transaction. For explicit
+state and asynchronous database access, see [typed-service](../examples/typed-service/src/main.rs).
 
 ---
 
@@ -137,90 +194,32 @@ Model!(Article {
 });
 ```
 
-### The five verbs with status codes
+### Routing and eager loading
 
-`json(..)` returns a `ResponseBuilder`, so you can attach a REST status code.
-`find!`/`update!`/`delete!` mirror `create!`. `update!`/`delete!` report the
-number of affected rows, so `Ok(0)` cleanly maps to `404`:
-
-```rust
-/// POST /articles — 201 on success, 422 on validation failure.
-async fn store() -> impl axum::response::IntoResponse {
-    if validate! { title: string.max(200), body: string, author_id: int.min(1) }.is_err() {
-        return json(serde_json::json!({ "error": "validation failed" }))
-            .status(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-    let title: String = input("title").unwrap_or_default();
-    let body: String = input("body").unwrap_or_default();
-    let author_id: i64 = input("author_id").unwrap_or_default();
-    match create!(Article, title = title, body = body, author_id = author_id) {
-        Ok(created) => json(created).status(StatusCode::CREATED),
-        Err(e) => json(serde_json::json!({ "error": e })).status(StatusCode::INTERNAL_SERVER_ERROR),
-    }
-}
-
-/// GET /articles/:id — 200 or 404.
-async fn show() -> impl axum::response::IntoResponse {
-    let id: i64 = match input("id") {
-        Some(id) => id,
-        None => return json(serde_json::json!({ "error": "invalid id" }))
-            .status(StatusCode::BAD_REQUEST),
-    };
-    match find!(Article, id) {
-        Ok(Some(article)) => json(article).status(StatusCode::OK),
-        Ok(None) => json(serde_json::json!({ "error": "not found" })).status(StatusCode::NOT_FOUND),
-        Err(e) => json(serde_json::json!({ "error": e })).status(StatusCode::INTERNAL_SERVER_ERROR),
-    }
-}
-
-// PUT  /articles/:id -> update!(Article, id, title = .., body = .., author_id = ..)
-// DELETE /articles/:id -> delete!(Article, id), then Response::no_content() (204)
-```
-
-Routes are wired exactly as in the quickstart, adding `put` and `delete`:
+The [REST example](../examples/rest-crud-resource/src/main.rs) demonstrates
+GET, POST, PUT and DELETE. Use `/articles/{id}` for route parameters.
+For updates or deletions, a count of zero affected rows can be mapped to a
+404. For user-owned resources, include the owner in the write predicate.
 
 ```rust
-fn build_app() -> axum::Router {
-    get("/articles", index);
-    post("/articles", store);
-    get("/articles/:id", show);
-    put("/articles/:id", update);
-    delete("/articles/:id", destroy);
-    rf::global_router()
-        .build_router()
-        .layer(axum::middleware::from_fn(rf::web::capture_request))
+#[auto_await]
+async fn index() -> AppResult<impl IntoResponse> {
+    let articles = Article::with(&["author"]).get()?;
+    Ok(json(articles))
 }
 ```
 
-### Eager-loading a relation (no N+1)
-
-The typed fetch-time builder `Model::with(names).get()` runs ONE fetch plus one
-batched loader query per relation and returns typed rows with the relation
-**field** populated:
-
-```rust
-/// GET /articles — each article's `author` is eager-loaded (no N+1).
-async fn index() -> impl axum::response::IntoResponse {
-    match Article::with(&["author"]).get().await {
-        Ok(articles) => json(articles),  // each `articles[i].author` is populated
-        Err(e) => json(serde_json::json!({ "error": e })).status(StatusCode::INTERNAL_SERVER_ERROR),
-    }
-}
-```
-
-All four relation kinds (`belongsTo`, `hasOne`, `hasMany`, `belongsToMany`)
-hydrate as populated fields. You can request several at once:
-
-```rust
-let posts = Post::with(&["user", "comments"]).get().await?; // typed, N+1-free
-```
+The eager loader fetches related authors in a batch. It also supports
+`hasOne`, `hasMany` and `belongsToMany`. See [the cookbook](COOKBOOK.md)
+for more examples.
 
 ### Typed reads and pagination
 
-Beyond the trait `Post::all()` (which yields `Vec<serde_json::Value>`), each
-`Model!` also generates typed inherent reads:
+Beyond the trait `Post::all()` (which yields `Vec<serde_json::Value>`), models
+also support typed reads through the trait and generated methods:
 
 ```rust
+let one: Option<Post> = Post::find_typed(1).await?;
 let posts: Vec<Post> = Post::all_typed().await?;        // concrete typed rows
 
 // Generated typed page struct `<Name>Page { data, total, per_page, current_page, last_page }`
@@ -236,6 +235,8 @@ Add the `validated` marker to opt the generated Create/Update DTOs into a real
 body in one step:
 
 ```rust
+use rf::prelude::*;
+
 Model!(Article {
     validated,
     title: String @ min(1) max(20),
@@ -263,64 +264,88 @@ custom `message`.
 
 ---
 
-## Feature-maturity matrix
+## Testing
 
-Graded against the real state recorded in `VISION_GAP.md` (Re-audits 1–5;
-overall ~89% of the vision is genuinely real). **Done** = real engine, on a
-primary path, probe/CI-verified. **Partial** = real but with a documented gap.
-**Deferred** = intentionally not built yet, with a reason (never faked).
+Run the local application tests from the repository root.
 
-| Capability | Status | Note |
-|---|---|---|
-| Routing — `get`/`post`/`put`/`delete` + `build_router` | ✅ Done | Real axum serving via `global_router().build_router()`. (The old string `"Controller@index"` facade is legacy and deliberately superseded.) |
-| Request globals — `input`/`file`/`has` + `capture_request` | ✅ Done | Ambient task-local set by the `capture_request` middleware; multipart `file()` and path params are real. |
-| ORM CRUD — `Model!` + `create!`/`find!`/`update!`/`delete!` | ✅ Done | Real SQLite-backed rows through `rf-db-facade`; not mock data. |
-| Typed reads — `all_typed()` / `paginate()` / `with().get()` | ✅ Done | Typed `Vec<Self>`, a generated `<Name>Page`, and a fetch-time eager builder (runs 13–14). |
-| Relations (eager) — `belongsTo`/`hasOne`/`hasMany`/`belongsToMany` | ✅ Done | All four kinds hydrate as populated fields via N+1-free batch loaders; `with(names).get()` hydrates during the fetch. |
-| Validation — `validate!` + the `Model!` `@` DSL | ✅ Done | Typed DSL; `@` exposes email/url/uuid/ip/regex/alpha/alphanumeric/starts_with/ends_with + min/max + range + custom message. |
-| Facades — DB/Cache/Mail/Storage/Auth/Queue/Event/Broadcast/Notifications/AI | ✅ Done | All real over the deadlock-safe `AsyncBridge` (no raw `block_on`). |
-| Live backends — Redis / SMTP / S3 | 🟨 Partial | Bridges are real and proven; the live round-trip tests **graceful-skip** unless you bring services up (`docker compose -f docker-compose.test.yml up`). |
-| Blade-style views — `view(name, data)` / `blade!` | 🟨 Partial | Real render with `{{ var }}` interpolation and `@if`/`@foreach`; not the full Blade feature set. |
-| Auth / RBAC | 🟨 Partial | Per-request auth state (an earlier cross-request global was fixed), JWT/session guards, and gates/policies exist; not exhaustively audited end-to-end. |
-| Nested / constrained eager loads + query scopes | ✅ Done | One-level nested dot-paths (`with(&["comments.author"])`), constrained eager loads (`.with_where(relation, col, val)`), and Laravel-style local query scopes (a `scope name: …` line generates `Model::name() -> QueryBuilder`) all ship as generated code and pass tests. One documented edge: a nested `a.b` combined with `with_where` constrains only the first segment (`a`) — see Known limitations. |
-| Mass-assignment guard | 🟥 Deferred | `FILLABLE`/`HIDDEN` consts are declared but `create()` is not yet gated on them (behavior change, done carefully). |
-| `Result` / `Option` hiding | 🟥 Deferred | A documented **language ceiling**: `.await` is hidden via `#[auto_await]`, but `?` / `Result` / `Option` stay visible (hiding them needs one uniform error type). |
-| Peripheral stubs — `load_session` / `readiness_check` / `init_telemetry` | 🟥 Deferred | Each needs external infra or a design decision; left honestly stubbed rather than faked. |
+```sh
+cargo test --locked -p blog-slice -p reference-app
+cargo test --locked -p rf -p rf-routing -p rf-orm -p rf-macros -p rf-validation -p rf-request
+bash scripts/reference-app-smoke.sh
+python3 scripts/reference-app-load.py target/release/reference-app
+```
 
----
+### Guide examples
 
-## Known limitations
+Run `python3 scripts/check-doc-links.py` from the repository root to check
+local Markdown links and section headings in the handbook, package READMEs,
+examples, tests, GitHub templates and top-level guides.
 
-Read these before you build — they are the real ceilings, stated plainly:
+Run `python3 scripts/check-guide-examples.py --http` with Node.js 20+ to build
+a separate application with `rf` as its only direct dependency. The check
+starts temporary HTTP servers on loopback and runs the blog, page metadata,
+JavaScript validation and two independent browser sessions. Omit `--http`
+to compile the Rust examples without Node.js. Add
+`--postgres-bin "$(pg_config --bindir)"` to generate the
+[PostgreSQL starter](wiki/Installation.md#start-with-postgresql) and check
+persistence after a restart against a temporary database.
 
-- **`Result`/`Option` are not hidden.** RustForge hides `.await` (via a name-list
-  `#[auto_await]`), but error handling stays visible: you still write `?`, match
-  on `Result`, and handle `Option`. This is a deliberate language ceiling, not a
-  bug — hiding it would require a single uniform error type and lossy `anyhow`
-  coercion.
-- **Ambient globals are request-scoped.** `input()`/`file()`/`has()` read a
-  task-local set by the `capture_request` middleware. Calling them **outside** a
-  request context returns empty/None (a runtime condition, not a compile error),
-  so keep them inside handlers.
-- **Live-backend tests skip by default.** Redis/SMTP/S3 round-trips are wired and
-  real, but their tests skip gracefully unless you start the services from
-  `docker-compose.test.yml`. Offline `cargo test` is green because those paths
-  no-op, not because they are fake.
-- **Eager loading is deep-but-bounded.** Top-level relations (`with(&["author"])`),
-  one-level nested dot-paths (`with(&["comments.author"])`), constrained eager
-  loads (`.with_where("comments", "approved", true)`), and Laravel-style local
-  query scopes (`Post::active()`, returning the real `QueryBuilder` to keep
-  chaining) all ship and are N+1-free (one batched query per relation). The real
-  sharp edges: (1) combining a nested `a.b` with `.with_where(...)` applies the
-  constraint to the **first** segment (`a`) only — constraining the deeper
-  segment (`b`) is a documented follow-up; (2) `with_where` records one equality
-  constraint per relation (repeating it replaces the prior one; multiple
-  constraints and operators are a follow-up); and (3) nesting is one level deep
-  per arm, with deeper paths (`a.b.c`) handled by re-entering the child model's
-  own loaders.
-- **Not yet 1.0-stable across the board.** The engine phase is essentially done
-  (~89% of the vision), but several peripheral crates carry warnings or stubs and
-  most core crates still lack in-crate unit tests. The two examples above are the
-  blessed, CI-tested reference paths — start from them.
-</content>
-</invoke>
+### Isolated PostgreSQL and Redis
+
+On macOS or Linux, install PostgreSQL server tools, `redis-server`,
+`redis-cli` and Python 3.9 or later. Run as an ordinary user. From the root,
+the following command compiles the selected tests once and runs them against
+new temporary services each round.
+
+```sh
+python3 scripts/check-service-tests.py --postgres-bin "$(pg_config --bindir)" --rounds 3
+```
+
+The [service test runner](../scripts/check-service-tests.py) starts
+PostgreSQL on loopback and Redis on a private Unix socket. It sets the test
+URLs for migrations, grouped pagination, PostgreSQL search, notification
+timestamps, pooled transactions, transactional jobs, Redis queues, scheduling, cache,
+broadcasting and Pub/Sub. Add `--memcached-bin "$(command -v memcached)"`
+to run the Memcached tests through a second private Unix socket. The
+runner removes the test data on exit. Use `--rounds 1` for a single run. To exercise PostgreSQL with SQLite and S3
+disabled, use the following command. It needs no Redis server.
+
+```sh
+python3 scripts/check-service-tests.py --postgres-only --postgres-bin "$(pg_config --bindir)" --rounds 3
+```
+
+### Isolated S3
+
+Follow [the private bucket instructions](../examples/reference-app/README.md#private-uploads)
+to check owner-only downloads, storage failure and recovery. Use
+`--test-facade` to include the ignored S3 integration test.
+
+### Individual database tests
+
+The [migration test](../crates/rf/tests/migrations.rs) runs with SQLite by default.
+To test generation, constraints, ledger reads and rollback on PostgreSQL,
+use a separate empty database. The test checks for existing tables before
+creating any. Run `cargo test --locked -p rf --test migrations postgres_migration_round_trip -- --ignored`
+with `RF_PG_MIGRATION_TEST_URL` set to that database. Use the same variable
+for `cargo test --locked -p rf-orm --test migration_atomicity -- --ignored`.
+That test creates its own schema for concurrency and rollback checks.
+
+To exercise both PostgreSQL connection paths, set `RF_PG_TEST_URL` to a
+**disposable test database** where the test role can create and drop tables.
+The database must be separate from production and development data.
+
+```sh
+: "${RF_PG_TEST_URL:?set the URL of a disposable PostgreSQL database}"
+export RF_PG_TEST_URL
+cargo test --locked -p rf-orm --lib test_postgres_
+cargo test --locked -p rf-orm --test pooled_postgres -- --ignored
+cargo test --locked -p rf-orm --test facade_paging -- --ignored
+```
+
+The first command tests CRUD, commit and rollback. The second checks abandoned
+transactions, isolation and lock release through the global facade. It also
+repeats the same query before and after changing columns on one connection.
+The third checks grouped and distinct totals, page boundaries and lazy reads
+inside a transaction with a temporary table.
+It fails if the URL is missing. Use [the deployment guide](../examples/reference-app/README.md)
+to configure readiness checks, storage and secrets.

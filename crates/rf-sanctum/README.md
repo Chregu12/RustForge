@@ -289,7 +289,7 @@ let store = TransientTokenStore::new();
 // Create transient token
 let (plain, token) = TransientTokenBuilder::new("User", 1, "test-token")
     .with_abilities(vec!["read:posts".to_string()])
-    .with_expiration(Utc::now() + Duration::hours(1))
+    .with_expiration(time::OffsetDateTime::now_utc() + time::Duration::hours(1))
     .build();
 
 store.store(token)?;
@@ -304,7 +304,7 @@ Customize Sanctum behavior:
 
 ```rust
 use rf_sanctum::SanctumConfig;
-use chrono::Duration;
+use time::Duration;
 
 let config = SanctumConfig::new()
     .with_prefix("myapp_")

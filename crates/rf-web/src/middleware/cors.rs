@@ -111,7 +111,7 @@ pub fn cors_layer(config: CorsConfig) -> CorsLayer {
 mod tests {
     use super::*;
     use axum::body::Body;
-    use axum::http::{HeaderValue, Request, StatusCode};
+    use axum::http::{Request, StatusCode};
     use axum::routing::get;
     use axum::Router;
     use tower::ServiceExt;

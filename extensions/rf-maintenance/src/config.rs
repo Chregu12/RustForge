@@ -45,7 +45,7 @@ impl MaintenanceState {
     /// Create a new maintenance state
     pub fn new(message: Option<String>, secret: Option<String>) -> Self {
         Self {
-            enabled_at: chrono::Utc::now().to_rfc3339(),
+            enabled_at: jiff::Timestamp::now().to_string(),
             message,
             secret,
             retry_after: None,

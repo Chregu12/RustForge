@@ -13,6 +13,7 @@
 //! [`KubernetesBuilder::liveness_path`] / [`KubernetesBuilder::readiness_path`]
 //! to customise the paths if your app uses different endpoints.
 
+use noyalib::compat::serde_yaml as yaml;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -31,8 +32,10 @@ pub enum DeployError {
 
 pub type DeployResult<T> = Result<T, DeployError>;
 
-/// Dockerfile builder
+/// Multi-stage build for a locked, standalone Rust package with sources in
+/// `src/`. Copy additional workspace members or build inputs as needed.
 pub struct DockerfileBuilder {
+    binary: String,
     rust_version: String,
     features: Vec<String>,
     optimize_size: bool,
@@ -43,11 +46,18 @@ impl DockerfileBuilder {
     /// Create a new Dockerfile builder
     pub fn new() -> Self {
         Self {
-            rust_version: "1.75".to_string(),
+            binary: "app".to_string(),
+            rust_version: "1.96.0-bookworm".to_string(),
             features: Vec::new(),
             optimize_size: false,
             port: 8000,
         }
+    }
+
+    /// Cargo binary target to build and install as `/app/app`.
+    pub fn binary(mut self, name: impl Into<String>) -> Self {
+        self.binary = name.into();
+        self
     }
 
     /// Set Rust version
@@ -76,20 +86,32 @@ impl DockerfileBuilder {
 
     /// Build the Dockerfile
     pub fn build(&self) -> DeployResult<String> {
+        let valid = |s: &str| {
+            s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        };
+        if !valid(&self.binary)
+            || !valid(&self.rust_version)
+            || self.features.iter().any(|feature| !feature.split('/').all(valid))
+        {
+            return Err(DeployError::InvalidConfig(
+                "Expected a Cargo binary name, Rust image tag and individual Cargo feature names".into(),
+            ));
+        }
         let mut dockerfile = String::new();
 
         // Build stage
         dockerfile.push_str(&format!(
-            "# Build stage\nFROM rust:{} as builder\n\n",
+            "# Build stage\nFROM rust:{} AS builder\n\n",
             self.rust_version
         ));
         dockerfile.push_str("WORKDIR /app\n\n");
         dockerfile.push_str("# Copy manifests\n");
         dockerfile.push_str("COPY Cargo.toml Cargo.lock ./\n");
-        dockerfile.push_str("COPY crates ./crates\n\n");
+        dockerfile.push_str("COPY src ./src\n\n");
 
         dockerfile.push_str("# Build application\n");
-        let mut build_cmd = "RUN cargo build --release".to_string();
+        let mut build_cmd = format!("RUN cargo build --locked --release --bin {}", self.binary);
         if !self.features.is_empty() {
             build_cmd.push_str(&format!(" --features {}", self.features.join(",")));
         }
@@ -98,7 +120,7 @@ impl DockerfileBuilder {
 
         if self.optimize_size {
             dockerfile.push_str("# Strip binary\n");
-            dockerfile.push_str("RUN strip target/release/app\n\n");
+            dockerfile.push_str(&format!("RUN strip target/release/{}\n\n", self.binary));
         }
 
         // Runtime stage
@@ -112,7 +134,11 @@ impl DockerfileBuilder {
 
         dockerfile.push_str("WORKDIR /app\n\n");
         dockerfile.push_str("# Copy binary from builder\n");
-        dockerfile.push_str("COPY --from=builder /app/target/release/app /app/app\n\n");
+        dockerfile.push_str(&format!(
+            "COPY --from=builder /app/target/release/{} /app/app\n\n",
+            self.binary
+        ));
+        dockerfile.push_str("USER 65532:65532\n");
 
         dockerfile.push_str(&format!("EXPOSE {}\n\n", self.port));
         dockerfile.push_str("CMD [\"/app/app\"]\n");
@@ -149,6 +175,8 @@ pub struct ComposeService {
 /// Docker Compose configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerCompose {
+    /// Legacy Compose version, omitted for the current Compose specification.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
     pub services: std::collections::HashMap<String, ComposeService>,
 }
@@ -203,10 +231,10 @@ impl DockerComposeBuilder {
         let service = ComposeService {
             image: Some(format!("postgres:{}", version.into())),
             build: None,
-            ports: vec!["5432:5432".to_string()],
+            ports: Vec::new(),
             environment: vec![
                 "POSTGRES_USER=postgres".to_string(),
-                "POSTGRES_PASSWORD=postgres".to_string(),
+                "POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}".to_string(),
                 "POSTGRES_DB=app".to_string(),
             ],
             depends_on: Vec::new(),
@@ -220,7 +248,7 @@ impl DockerComposeBuilder {
         if let Some(app) = self.services.get_mut(&self.app_name) {
             app.depends_on.push("postgres".to_string());
             app.environment
-                .push("DATABASE_URL=postgres://postgres:postgres@postgres:5432/app".to_string());
+                .push("DATABASE_URL=postgres://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/app".to_string());
         }
 
         self
@@ -231,7 +259,7 @@ impl DockerComposeBuilder {
         let service = ComposeService {
             image: Some("redis:7-alpine".to_string()),
             build: None,
-            ports: vec!["6379:6379".to_string()],
+            ports: Vec::new(),
             environment: Vec::new(),
             depends_on: Vec::new(),
             volumes: Some(vec!["redis_data:/data".to_string()]),
@@ -253,11 +281,11 @@ impl DockerComposeBuilder {
     /// Build the Docker Compose configuration
     pub fn build(&self) -> DeployResult<String> {
         let compose = DockerCompose {
-            version: "3.8".to_string(),
+            version: String::new(),
             services: self.services.clone(),
         };
 
-        let mut yaml = serde_yaml::to_string(&compose)
+        let mut yaml = yaml::to_string(&compose)
             .map_err(|e| DeployError::SerializationError(e.to_string()))?;
 
         // Add volumes section if needed
@@ -479,7 +507,7 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(dockerfile.contains("FROM rust:1.75 as builder"));
+        assert!(dockerfile.contains("FROM rust:1.75 AS builder"));
         assert!(dockerfile.contains("--features postgres"));
         assert!(dockerfile.contains("strip target/release/app"));
         assert!(dockerfile.contains("EXPOSE 3000"));
@@ -495,12 +523,24 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(compose.contains("version:"));
+        assert!(!compose.contains("version:"));
         assert!(compose.contains("my-app:"));
         assert!(compose.contains("postgres:"));
         assert!(compose.contains("redis:"));
         assert!(compose.contains("postgres_data:"));
         assert!(compose.contains("redis_data:"));
+
+        let document: yaml::Value = yaml::from_str(&compose).unwrap();
+        assert!(document.get("version").is_none());
+        let app = &document["services"]["my-app"];
+        assert_eq!(app["ports"][0].as_str(), Some("3000:3000"));
+        assert!(document["services"]["postgres"].get("ports").is_none());
+        assert!(document["services"]["redis"].get("ports").is_none());
+        assert_eq!(compose.matches("${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}").count(), 2);
+        assert_eq!(app["depends_on"][0].as_str(), Some("postgres"));
+        assert_eq!(app["depends_on"][1].as_str(), Some("redis"));
+        assert!(document["volumes"].get("postgres_data").unwrap().is_null());
+        assert!(document["volumes"].get("redis_data").unwrap().is_null());
     }
 
     #[test]
@@ -554,6 +594,24 @@ mod tests {
     fn test_dockerfile_without_optimization() {
         let dockerfile = DockerfileBuilder::new().build().unwrap();
         assert!(!dockerfile.contains("strip"));
+        assert!(dockerfile.contains("FROM rust:1.96.0-bookworm"));
+        assert!(dockerfile.contains("COPY src ./src"));
+        assert!(dockerfile.contains("USER 65532:65532"));
+    }
+
+    #[test]
+    fn dockerfile_uses_the_selected_binary_for_every_stage() {
+        let dockerfile = DockerfileBuilder::new()
+            .binary("blog-server")
+            .optimize_for_size()
+            .build()
+            .unwrap();
+        assert!(dockerfile.contains("cargo build --locked --release --bin blog-server"));
+        assert!(dockerfile.contains("strip target/release/blog-server"));
+        assert!(dockerfile.contains("COPY --from=builder /app/target/release/blog-server /app/app"));
+        for name in ["", "..", "two words", "server\nRUN something", "--version"] {
+            assert!(DockerfileBuilder::new().binary(name).build().is_err());
+        }
     }
 
     #[test]

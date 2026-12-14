@@ -1,6 +1,6 @@
 //! Health check system
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -8,7 +8,8 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-type CheckHandler = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = CheckResult> + Send>> + Send + Sync>;
+type CheckHandler =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = CheckResult> + Send>> + Send + Sync>;
 
 static CHECK_REGISTRY: OnceLock<Arc<CheckRegistry>> = OnceLock::new();
 
@@ -29,7 +30,7 @@ pub struct CheckResult {
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
-    pub checked_at: DateTime<Utc>,
+    pub checked_at: Timestamp,
 }
 
 impl CheckResult {
@@ -40,7 +41,7 @@ impl CheckResult {
             message: Some(message.into()),
             duration_ms: None,
             details: None,
-            checked_at: Utc::now(),
+            checked_at: Timestamp::now(),
         }
     }
 
@@ -51,7 +52,7 @@ impl CheckResult {
             message: Some(message.into()),
             duration_ms: None,
             details: None,
-            checked_at: Utc::now(),
+            checked_at: Timestamp::now(),
         }
     }
 
@@ -62,7 +63,7 @@ impl CheckResult {
             message: Some(message.into()),
             duration_ms: None,
             details: None,
-            checked_at: Utc::now(),
+            checked_at: Timestamp::now(),
         }
     }
 

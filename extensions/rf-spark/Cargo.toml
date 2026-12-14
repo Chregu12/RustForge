@@ -2,6 +2,7 @@
 name = "rf-spark"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.89.0"
 license.workspace = true
 authors.workspace = true
 description = "SaaS billing and subscription management for RustForge - Laravel Spark/Cashier inspired"
@@ -13,21 +14,18 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 
-# Stripe API (most common payment provider)
-# Features: billing (subscriptions, invoices), checkout, connect, webhook-events
-stripe = { package = "async-stripe", version = "0.41", default-features = false, features = [
-    "runtime-tokio-hyper-rustls",
-    "billing",          # Subscriptions, Invoices, Plans, Prices
-    "checkout",         # Checkout Sessions
-    "connect",          # Connected accounts (needed for webhook-events)
-    "webhook-events",   # Webhook event parsing
-] }
+# Match the generated resource crates to the same Stripe API release.
+stripe = { package = "async-stripe", version = "=1.0.0-rc.10" }
+stripe-types = { package = "async-stripe-types", version = "=1.0.0-rc.10" }
+stripe-core = { package = "async-stripe-core", version = "=1.0.0-rc.10", features = ["customer", "payment_intent", "refund", "setup_intent", "customer_balance_transaction"] }
+stripe-billing = { package = "async-stripe-billing", version = "=1.0.0-rc.10", features = ["invoice", "billing_portal_session", "subscription"] }
+stripe-payment = { package = "async-stripe-payment", version = "=1.0.0-rc.10", features = ["payment_method"] }
 
 # Paddle API alternative
 # paddle = "0.1" # Would be added if Paddle support is needed
@@ -46,6 +44,7 @@ stripe = []
 paddle = []
 
 [dev-dependencies]
+axum.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 [package.metadata.rustforge]

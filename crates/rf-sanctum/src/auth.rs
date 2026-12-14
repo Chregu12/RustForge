@@ -38,9 +38,7 @@ pub trait LoadFromToken: Send + Sync + Sized {
     /// The default implementation returns [`SanctumError::DatabaseNotConfigured`], which
     /// causes the extractor to fall through to `Unauthenticated` — i.e., transient auth
     /// is an opt-in: implement this method to enable it for your user type.
-    async fn load_from_transient_token(
-        _token: &PersonalAccessToken,
-    ) -> Result<Self, SanctumError> {
+    async fn load_from_transient_token(_token: &PersonalAccessToken) -> Result<Self, SanctumError> {
         Err(SanctumError::DatabaseNotConfigured)
     }
 }
@@ -115,9 +113,7 @@ where
             if let Some(store) = parts.extensions.get::<TransientTokenStore>().cloned() {
                 let hashed = PersonalAccessToken::hash_token(&bearer_token);
 
-                let token_data = store
-                    .find(&hashed)?
-                    .ok_or(SanctumError::InvalidToken)?;
+                let token_data = store.find(&hashed)?.ok_or(SanctumError::InvalidToken)?;
 
                 if token_data.is_expired() {
                     return Err(SanctumError::TokenExpired);
@@ -221,9 +217,16 @@ mod tests {
         parts.extensions.insert(SanctumConfig::default());
 
         let result = SanctumAuth::<TestUser>::from_request_parts(&mut parts, &()).await;
-        assert!(result.is_ok(), "valid transient token must succeed: {:?}", result.err());
+        assert!(
+            result.is_ok(),
+            "valid transient token must succeed: {:?}",
+            result.err()
+        );
         let auth = result.unwrap();
-        assert_eq!(auth.0.id, 42, "loaded user id must match token's tokenable_id");
+        assert_eq!(
+            auth.0.id, 42,
+            "loaded user id must match token's tokenable_id"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -281,11 +284,11 @@ mod tests {
     // -----------------------------------------------------------------------
     #[tokio::test]
     async fn test_transient_auth_expired_token_no_db() {
-        use chrono::{Duration, Utc};
+        use time::{Duration, OffsetDateTime};
 
         let store = TransientTokenStore::new();
         let (plain_token, token_data) = TransientTokenBuilder::new("User", 1, "old-key")
-            .with_expiration(Utc::now() - Duration::hours(1))
+            .with_expiration(OffsetDateTime::now_utc() - Duration::hours(1))
             .build();
         store.store(token_data).unwrap();
 

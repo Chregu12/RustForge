@@ -2,10 +2,11 @@
 //!
 //! Executes real SQL against either a SQLite or a Postgres database.
 //!
-//! **Default backend (SQLite):** An in-memory SQLite database opened via the
+//! **Default backend (with the `sqlite` feature):** An in-memory SQLite database opened via the
 //! synchronous `rusqlite` driver. Fits the facade's blocking, `.await`-free
 //! API with no async runtime. Call [`DBManager::set_connection`] with a file
 //! path (or `"default"` / `":memory:"`) to stay on SQLite.
+//! Without `sqlite`, configure a PostgreSQL URL before issuing queries.
 //!
 //! **Postgres backend:** Selected automatically when you call
 //! `set_connection("postgres://…")` or `set_connection("postgresql://…")`.
@@ -18,6 +19,9 @@
 //! - **Placeholders:** the query builder emits `?` (SQLite style). For the PG
 //!   path these are rewritten left-to-right to `$1`, `$2`, … before the query
 //!   is sent to Postgres.
+//! - **Result columns:** Facade selects bind parameters without keeping a
+//!   prepared plan on the connection. A migration can change the shape of
+//!   a row while the pool is live, including inside a transaction.
 //! - **INSERT id:** SQLite uses `last_insert_rowid()`; Postgres has no
 //!   equivalent. `insert()` appends ` RETURNING id` to the SQL (if not already
 //!   present) and reads the returned `id` column. **Convention: PK must be
@@ -37,7 +41,9 @@
 //! method (`select`, `insert`, `update`, `delete`, `statement`) executes on
 //! **that same connection** — so `BEGIN`, the DML, and `COMMIT`/`ROLLBACK` all
 //! land on a single TCP session, giving true ACID atomicity.  After
-//! `commit()`/`rollback()` the connection is released back to the pool.
+//! a successful `commit()` or `rollback()`, the connection returns to the
+//! pool. Dropping an active transaction closes its session so Postgres rolls
+//! back its changes.
 //!
 //! Outside a transaction all statements go straight to the pool as before
 //! (arbitrary connection per call), which is correct for auto-commit mode.
@@ -62,25 +68,29 @@
 //!   a single connection; the global `RwLock` is still released before the query,
 //!   so other threads don't block on the lock.
 //! - **Transactions**: per-thread `thread_local!` state holds the dedicated
-//!   connection for the duration of a transaction.  One thread's transaction
-//!   never blocks other threads' non-transactional queries.
+//!   connection for the duration of a transaction. Other threads use separate
+//!   checkouts and may wait for a connection when the pool is exhausted.
 //!
 //! The [`DBManager`] struct (used in integration tests and for direct use)
 //! is **unchanged** — it retains its `Mutex`-free `&mut self` API backed by a
 //! single connection.
 
 use once_cell::sync::Lazy;
+#[cfg(feature = "sqlite")]
 use rusqlite::{params_from_iter, types::ValueRef, Connection};
 use serde_json::{Map, Value};
 use std::sync::RwLock;
 
 use rf_async_bridge::AsyncBridge;
-use sqlx::postgres::{PgArguments, PgRow};
-use sqlx::{Arguments, Column, Row, TypeInfo};
+use sqlx::postgres::{PgArguments, PgConnection, PgRow};
+use sqlx::{Arguments, AssertSqlSafe, Column, Row, TypeInfo};
+use std::ops::{Deref, DerefMut};
 
 // ── r2d2 SQLite pool imports ──────────────────────────────────────────────────
 
-use r2d2::Pool;
+#[cfg(feature = "sqlite")]
+use r2d2::{ManageConnection, Pool};
+#[cfg(feature = "sqlite")]
 use r2d2_sqlite::SqliteConnectionManager;
 use std::cell::RefCell;
 
@@ -89,6 +99,7 @@ use std::cell::RefCell;
 /// The active database backend for a [`DBManager`].
 enum Backend {
     /// Synchronous SQLite (default). Zero async overhead.
+    #[cfg(feature = "sqlite")]
     Sqlite(Connection),
     /// Async Postgres pool bridged to the sync facade via a dedicated worker
     /// thread.
@@ -101,13 +112,71 @@ enum Backend {
         /// pool then.  When `Some`, **every** DML method uses this single
         /// connection so that `BEGIN`, the DML, and `COMMIT`/`ROLLBACK` all
         /// execute on the same TCP session (ACID atomicity).
-        txn_conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+        txn_conn: Option<PgFacadeTransaction>,
     },
+}
+
+/// Holds a checked-out session across synchronous facade calls.
+struct PgFacadeTransaction(Option<sqlx::pool::PoolConnection<sqlx::Postgres>>);
+
+impl PgFacadeTransaction {
+    fn begin(pool: sqlx::PgPool, bridge: &AsyncBridge) -> Result<Self, String> {
+        bridge.block_on(async move {
+            let conn = pool.acquire().await.map_err(|e| e.to_string())?;
+            let mut txn = Self(Some(conn));
+            sqlx::query("BEGIN")
+                .execute(&mut *txn)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(txn)
+        })
+    }
+
+    fn finish(mut self, bridge: &AsyncBridge, statement: &'static str) -> Result<(), String> {
+        bridge.block_on(async move {
+            sqlx::query(statement)
+                .execute(&mut *self)
+                .await
+                .map_err(|e| e.to_string())?;
+            // SQLx returns the connection asynchronously using the bridge runtime.
+            drop(self.0.take());
+            Ok(())
+        })
+    }
+}
+
+impl Deref for PgFacadeTransaction {
+    type Target = PgConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_deref()
+            .expect("transaction connection already released")
+    }
+}
+
+impl DerefMut for PgFacadeTransaction {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_deref_mut()
+            .expect("transaction connection already released")
+    }
+}
+
+impl Drop for PgFacadeTransaction {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            // Thread-local teardown can run without Tokio. Detach avoids SQLx's
+            // async pool return and closing the session rolls back on the server.
+            drop(conn.detach());
+        }
+    }
 }
 
 // ── SQLite helpers ────────────────────────────────────────────────────────────
 
 /// Convert a JSON binding value into a SQLite value for parameter binding.
+#[cfg(feature = "sqlite")]
 fn json_to_sqlite(value: &Value) -> rusqlite::types::Value {
     use rusqlite::types::Value as Sql;
     match value {
@@ -129,6 +198,7 @@ fn json_to_sqlite(value: &Value) -> rusqlite::types::Value {
 }
 
 /// Convert a SQLite column value into a JSON value for result rows.
+#[cfg(feature = "sqlite")]
 fn sqlite_to_json(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
@@ -224,6 +294,17 @@ fn push_pg_arg(args: &mut PgArguments, value: &Value) -> Result<(), String> {
             .map_err(|e| e.to_string())?,
     }
     Ok(())
+}
+
+// Facade callers supply the SQL template; parameter values are bound through
+// PgArguments. Re-preparing dynamic projections avoids PostgreSQL's "cached plan must
+// not change result type" after ALTER TABLE. Retrying the query on error
+// would be too late inside an aborted transaction.
+fn pg_select_query(
+    query: &str,
+    args: PgArguments,
+) -> sqlx::query::Query<'_, sqlx::Postgres, PgArguments> {
+    sqlx::query_with(AssertSqlSafe(query), args).persistent(false)
 }
 
 /// Decode one column of a Postgres row into a `serde_json::Value`.
@@ -332,7 +413,7 @@ fn pg_rows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
 /// Used directly in integration tests and for per-request use.  The global
 /// `DB` facade uses [`ConcurrentDB`] / [`GLOBAL_DB`] instead.
 pub struct DBManager {
-    backend: Backend,
+    backend: Option<Backend>,
     /// Connection name / target (`"default"`, `":memory:"`, a file path, or a
     /// `postgres://…` URL).
     connection: String,
@@ -341,8 +422,10 @@ pub struct DBManager {
 impl std::fmt::Debug for DBManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let backend_name = match &self.backend {
-            Backend::Sqlite(_) => "SQLite",
-            Backend::Postgres { txn_conn, .. } => {
+            None => "unconfigured",
+            #[cfg(feature = "sqlite")]
+            Some(Backend::Sqlite(_)) => "SQLite",
+            Some(Backend::Postgres { txn_conn, .. }) => {
                 if txn_conn.is_some() {
                     "Postgres(in-transaction)"
                 } else {
@@ -352,21 +435,24 @@ impl std::fmt::Debug for DBManager {
         };
         f.debug_struct("DBManager")
             .field("backend", &backend_name)
-            .field("connection", &self.connection)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl DBManager {
-    /// Create a new database manager backed by a fresh in-memory SQLite
-    /// database.
+    /// Create a database manager with an in-memory SQLite database when the
+    /// SQLite feature is enabled. Otherwise configure a PostgreSQL target
+    /// with `try_set_connection` before issuing queries.
     pub fn new() -> Self {
         Self {
-            backend: Backend::Sqlite(
+            #[cfg(feature = "sqlite")]
+            backend: Some(Backend::Sqlite(
                 Connection::open_in_memory()
                     .expect("failed to open in-memory SQLite database"),
-            ),
-            connection: "default".to_string(),
+            )),
+            #[cfg(not(feature = "sqlite"))]
+            backend: None,
+            connection: default_connection_name().into(),
         }
     }
 
@@ -378,7 +464,8 @@ impl DBManager {
     /// Takes `&mut self` so that the Postgres path can route the query through
     /// the held transaction connection when a transaction is active.
     pub fn select(&mut self, query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
-        match &mut self.backend {
+        match self.backend.as_mut().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => sqlite_select(conn, query, bindings),
             Backend::Postgres { pool, bridge, txn_conn } => {
                 let pg_sql = translate_placeholders(query);
@@ -389,7 +476,7 @@ impl DBManager {
                     // this SELECT is part of the same atomic session.
                     let (rows_result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let rows = sqlx::query_with(&pg_sql, args)
+                        let rows = pg_select_query(&pg_sql, args)
                             .fetch_all(&mut *c)
                             .await
                             .map_err(|e| e.to_string());
@@ -401,7 +488,7 @@ impl DBManager {
                     // No active transaction — use the pool (auto-commit).
                     let pool = pool.clone();
                     let rows: Vec<PgRow> = bridge.block_on(async move {
-                        sqlx::query_with(&pg_sql, args)
+                        pg_select_query(&pg_sql, args)
                             .fetch_all(&pool)
                             .await
                             .map_err(|e| e.to_string())
@@ -420,7 +507,8 @@ impl DBManager {
     /// present, then reads the `id` column of the first returned row. The
     /// framework primary-key convention is a column named `id`.
     pub fn insert(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
-        match &mut self.backend {
+        match self.backend.as_mut().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 let params: Vec<rusqlite::types::Value> =
                     bindings.iter().map(json_to_sqlite).collect();
@@ -446,7 +534,7 @@ impl DBManager {
                     // Transaction active — use the held connection.
                     let (row_result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let r = sqlx::query_with(&pg_sql_returning, args)
+                        let r = sqlx::query_with(AssertSqlSafe(pg_sql_returning), args)
                             .fetch_one(&mut *c)
                             .await
                             .map_err(|e| e.to_string());
@@ -459,7 +547,7 @@ impl DBManager {
                 } else {
                     let pool = pool.clone();
                     let row: PgRow = bridge.block_on(async move {
-                        sqlx::query_with(&pg_sql_returning, args)
+                        sqlx::query_with(AssertSqlSafe(pg_sql_returning), args)
                             .fetch_one(&pool)
                             .await
                             .map_err(|e| e.to_string())
@@ -475,7 +563,8 @@ impl DBManager {
 
     /// Execute an `UPDATE` query and return the number of affected rows.
     pub fn update(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
-        match &mut self.backend {
+        match self.backend.as_mut().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 let params: Vec<rusqlite::types::Value> =
                     bindings.iter().map(json_to_sqlite).collect();
@@ -491,7 +580,7 @@ impl DBManager {
                 if let Some(c) = txn_conn.take() {
                     let (result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let r = sqlx::query_with(&pg_sql, args)
+                        let r = sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .execute(&mut *c)
                             .await
                             .map(|r| r.rows_affected())
@@ -503,7 +592,7 @@ impl DBManager {
                 } else {
                     let pool = pool.clone();
                     let rows_affected: u64 = bridge.block_on(async move {
-                        sqlx::query_with(&pg_sql, args)
+                        sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .execute(&pool)
                             .await
                             .map(|r| r.rows_affected())
@@ -519,7 +608,8 @@ impl DBManager {
 
     /// Execute a `DELETE` query and return the number of affected rows.
     pub fn delete(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
-        match &mut self.backend {
+        match self.backend.as_mut().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 let params: Vec<rusqlite::types::Value> =
                     bindings.iter().map(json_to_sqlite).collect();
@@ -535,7 +625,7 @@ impl DBManager {
                 if let Some(c) = txn_conn.take() {
                     let (result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let r = sqlx::query_with(&pg_sql, args)
+                        let r = sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .execute(&mut *c)
                             .await
                             .map(|r| r.rows_affected())
@@ -547,7 +637,7 @@ impl DBManager {
                 } else {
                     let pool = pool.clone();
                     let rows_affected: u64 = bridge.block_on(async move {
-                        sqlx::query_with(&pg_sql, args)
+                        sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .execute(&pool)
                             .await
                             .map(|r| r.rows_affected())
@@ -563,7 +653,8 @@ impl DBManager {
 
     /// Execute one or more statements (e.g. DDL) that return no rows.
     pub fn statement(&mut self, query: &str) -> Result<bool, String> {
-        match &mut self.backend {
+        match self.backend.as_mut().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 conn.execute_batch(query).map_err(|e| e.to_string())?;
                 Ok(true)
@@ -572,38 +663,17 @@ impl DBManager {
                 let sql = query.to_string();
 
                 if let Some(c) = txn_conn.take() {
-                    // Transaction active — `sqlx::raw_sql` has HRTB lifetime
-                    // constraints that prevent use with `&mut PgConnection`.
-                    // Split on `;` and run each statement with `sqlx::query`
-                    // instead — this covers all DDL patterns (single or
-                    // separated) used within transactions.
-                    let stmts: Vec<String> = sql
-                        .split(';')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-
                     let (result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let mut r: Result<bool, String> = Ok(true);
-                        for stmt in stmts {
-                            if let Err(e) = sqlx::query(&stmt)
-                                .execute(&mut *c)
-                                .await
-                                .map_err(|e| e.to_string())
-                            {
-                                r = Err(e);
-                                break;
-                            }
-                        }
-                        (r, c)
+                        let result = execute_pg_batch(&mut c, &sql).await;
+                        (result, c)
                     });
                     *txn_conn = Some(c_back);
                     result
                 } else {
                     let pool = pool.clone();
                     bridge.block_on(async move {
-                        sqlx::raw_sql(&sql)
+                        sqlx::raw_sql(AssertSqlSafe(sql))
                             .execute(&pool)
                             .await
                             .map(|_| true)
@@ -626,7 +696,8 @@ impl DBManager {
     /// **Postgres:** queries `pg_tables` for the `public` schema and issues
     /// `DROP TABLE … CASCADE` for each user table.
     pub fn refresh(&mut self) -> Result<(), String> {
-        match &self.backend {
+        match self.backend.as_ref().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 // Collect table names first so the borrow from `prepare`/`query`
                 // is released before we execute the DROPs.
@@ -674,7 +745,7 @@ impl DBManager {
                     .join("\n");
 
                 bridge.block_on(async move {
-                    sqlx::raw_sql(&drop_sql)
+                    sqlx::raw_sql(AssertSqlSafe(drop_sql))
                         .execute(&pool2)
                         .await
                         .map(|_| ())
@@ -692,7 +763,8 @@ impl DBManager {
     /// `BEGIN` on it, and stores it.  All subsequent DML calls route through
     /// that connection until `commit()` or `rollback()` is called.
     pub fn begin_transaction(&mut self) -> Result<(), String> {
-        match &mut self.backend {
+        match self.backend.as_mut().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 conn.execute_batch("BEGIN").map_err(|e| e.to_string())
             }
@@ -702,18 +774,7 @@ impl DBManager {
                         "Postgres: cannot begin a new transaction — one is already active".to_string(),
                     );
                 }
-                let pool = pool.clone();
-                // Acquire a dedicated connection and open the transaction on it.
-                let conn: Result<sqlx::pool::PoolConnection<sqlx::Postgres>, String> =
-                    bridge.block_on(async move {
-                        let mut c = pool.acquire().await.map_err(|e| e.to_string())?;
-                        sqlx::query("BEGIN")
-                            .execute(&mut *c)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(c)
-                    });
-                *txn_conn = Some(conn?);
+                *txn_conn = Some(PgFacadeTransaction::begin(pool.clone(), bridge)?);
                 Ok(())
             }
         }
@@ -721,7 +782,8 @@ impl DBManager {
 
     /// Commit the current transaction.
     pub fn commit(&mut self) -> Result<(), String> {
-        match &mut self.backend {
+        match self.backend.as_mut().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 conn.execute_batch("COMMIT").map_err(|e| e.to_string())
             }
@@ -729,22 +791,15 @@ impl DBManager {
                 let c = txn_conn
                     .take()
                     .ok_or_else(|| "Postgres: no active transaction to commit".to_string())?;
-                bridge.block_on(async move {
-                    let mut c = c;
-                    sqlx::query("COMMIT")
-                        .execute(&mut *c)
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                    // `c` is dropped here, returning the connection to the pool.
-                })
+                c.finish(bridge, "COMMIT")
             }
         }
     }
 
     /// Roll back the current transaction.
     pub fn rollback(&mut self) -> Result<(), String> {
-        match &mut self.backend {
+        match self.backend.as_mut().ok_or_else(unconfigured_database)? {
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => conn
                 .execute_batch("ROLLBACK")
                 .map_err(|e| e.to_string()),
@@ -752,15 +807,7 @@ impl DBManager {
                 let c = txn_conn
                     .take()
                     .ok_or_else(|| "Postgres: no active transaction to rollback".to_string())?;
-                bridge.block_on(async move {
-                    let mut c = c;
-                    sqlx::query("ROLLBACK")
-                        .execute(&mut *c)
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                    // `c` is dropped here, returning the connection to the pool.
-                })
+                c.finish(bridge, "ROLLBACK")
             }
         }
     }
@@ -772,66 +819,164 @@ impl DBManager {
         &self.connection
     }
 
-    /// Point the manager at a different database.
-    ///
-    /// - `"default"` or `":memory:"` → fresh in-memory **SQLite**.
-    /// - A `postgres://…` or `postgresql://…` URL → **Postgres** backend via
-    ///   `sqlx::PgPool`. Connection errors are returned and the previous
-    ///   backend is kept.
-    /// - Any other string → **SQLite** file path.
-    ///
-    /// If opening fails the previous connection is kept unchanged.
+    /// Best-effort compatibility API. Use [`Self::try_set_connection`] at startup.
     pub fn set_connection(&mut self, connection: String) {
-        if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
-            // Postgres path — create pool over the bridge.
-            let bridge = AsyncBridge::new();
-            let url = connection.clone();
-            let pool_result: Result<sqlx::PgPool, String> = bridge.block_on(async move {
-                sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(5)
-                    .connect(&url)
-                    .await
-                    .map_err(|e| e.to_string())
-            });
-            if let Ok(pool) = pool_result {
-                self.backend = Backend::Postgres { pool, bridge, txn_conn: None };
-                self.connection = connection;
+        let result = self.try_set_connection(connection);
+        #[cfg(not(feature = "sqlite"))]
+        if let Err(error) = &result {
+            tracing::warn!(%error, "Database connection target rejected");
+        }
+        let _ = result;
+    }
+
+    /// Open a new target. On error both the current database and its name stay unchanged.
+    pub fn try_set_connection(&mut self, connection: String) -> Result<(), String> {
+        let backend = if is_postgres(&connection) {
+            let (pool, bridge) = open_postgres(&connection)?;
+            Backend::Postgres {
+                pool,
+                bridge,
+                txn_conn: None,
             }
-            // On error: keep the previous backend unchanged (matches SQLite behaviour).
         } else {
-            // SQLite path (unchanged behaviour).
-            let opened = if connection == "default" || connection == ":memory:" {
-                Connection::open_in_memory()
-            } else {
-                Connection::open(&connection)
-            };
-            if let Ok(conn) = opened {
-                self.backend = Backend::Sqlite(conn);
+            #[cfg(feature = "sqlite")]
+            {
+                let conn = if is_memory(&connection) {
+                    Connection::open_in_memory()
+                } else {
+                    validate_sqlite_path(&connection)?;
+                    Connection::open(&connection)
+                };
+                Backend::Sqlite(conn.map_err(sqlite_open_error)?)
             }
-            self.connection = connection;
+            #[cfg(not(feature = "sqlite"))]
+            return Err(sqlite_disabled());
+        };
+        self.backend = Some(backend);
+        self.connection = connection;
+        Ok(())
+    }
+}
+
+fn default_connection_name() -> &'static str {
+    if cfg!(feature = "sqlite") {
+        "default"
+    } else {
+        ""
+    }
+}
+
+fn unconfigured_database() -> String {
+    "database is not configured; configure a PostgreSQL URL before issuing queries".into()
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn sqlite_disabled() -> String {
+    "expected a PostgreSQL URL; SQLite support is disabled".into()
+}
+
+fn is_postgres(target: &str) -> bool {
+    target.starts_with("postgres://") || target.starts_with("postgresql://")
+}
+
+#[cfg(feature = "sqlite")]
+fn is_memory(target: &str) -> bool {
+    matches!(target, "default" | ":memory:")
+}
+
+#[cfg(feature = "sqlite")]
+fn validate_sqlite_path(target: &str) -> Result<(), String> {
+    if target.trim().is_empty() {
+        return Err("empty database target".into());
+    }
+    if target.contains("://") && !target.starts_with("file:") {
+        return Err("unsupported database URL, expected a SQLite path or Postgres URL".into());
+    }
+    Ok(())
+}
+
+// Driver diagnostics may include a path, URL, or credentials. Report the
+// error class without including any part of the supplied target.
+#[cfg(feature = "sqlite")]
+fn sqlite_open_error(error: rusqlite::Error) -> String {
+    match error.sqlite_error_code() {
+        Some(code) => format!("could not open SQLite database ({code:?})"),
+        None => "could not open SQLite database".into(),
+    }
+}
+
+// First-time WAL setup can lose a lock upgrade race when more than one
+// process opens a new file. SQLite can return BUSY without invoking its
+// busy handler. Retry only this idempotent initialization, never user SQL.
+#[cfg(feature = "sqlite")]
+fn initialize_sqlite_file(conn: &mut Connection) -> rusqlite::Result<()> {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;") {
+            Err(error)
+                if matches!(error.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
+                    && start.elapsed() < Duration::from_secs(3) =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+            result => return result,
         }
     }
 }
 
+fn open_postgres(target: &str) -> Result<(sqlx::PgPool, AsyncBridge), String> {
+    let bridge = AsyncBridge::new();
+    let url = target.to_owned();
+    let pool = bridge
+        .block_on(async move {
+            sqlx::postgres::PgPoolOptions::new()
+            .max_connections(5)
+            // Detaching an abandoned session outside Tokio must not spawn a replacement task.
+            .min_connections(0)
+            .connect(&url)
+            .await
+        })
+        .map_err(|error| {
+            let reason = match error {
+                sqlx::Error::Configuration(_) => "invalid configuration",
+                sqlx::Error::Database(_) => "server rejected connection",
+                sqlx::Error::PoolTimedOut => "timeout",
+                sqlx::Error::Tls(_) => "TLS error",
+                _ => "connection failed",
+            };
+            format!("could not open Postgres database ({reason})")
+        })?;
+    Ok((pool, bridge))
+}
+
 // ── SQLite helpers (free functions to avoid borrow checker issues) ────────────
 
+#[cfg(feature = "sqlite")]
 fn sqlite_select(conn: &Connection, query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
     let mut stmt = conn.prepare(query).map_err(|e| e.to_string())?;
-    let column_names: Vec<String> = stmt
-        .column_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-
     let params: Vec<rusqlite::types::Value> = bindings.iter().map(json_to_sqlite).collect();
     let mut rows = stmt
         .query(params_from_iter(params.iter()))
         .map_err(|e| e.to_string())?;
 
     let mut out = Vec::new();
+    let mut column_names = None;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+        // Another connection may have migrated this table. SQLite can
+        // recompile SELECT * on the first step, changing its column list.
+        let names = column_names.get_or_insert_with(|| {
+            row.as_ref()
+                .column_names()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
         let mut obj = Map::new();
-        for (i, name) in column_names.iter().enumerate() {
+        for (i, name) in names.iter().enumerate() {
             let value = row.get_ref(i).map_err(|e| e.to_string())?;
             obj.insert(name.clone(), sqlite_to_json(value));
         }
@@ -840,6 +985,7 @@ fn sqlite_select(conn: &Connection, query: &str, bindings: &[Value]) -> Result<V
     Ok(out)
 }
 
+#[cfg(feature = "sqlite")]
 fn sqlite_list_tables(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare(
@@ -878,13 +1024,38 @@ impl Default for DBManager {
 //     for the active transaction; no global serialisation.
 //   • `set_connection`: takes a write lock briefly to swap the backend.
 
+/// Restore autocommit before returning SQLite connections to the pool.
+#[cfg(feature = "sqlite")]
+struct PooledSqliteManager(SqliteConnectionManager);
+
+#[cfg(feature = "sqlite")]
+impl ManageConnection for PooledSqliteManager {
+    type Connection = Connection;
+    type Error = rusqlite::Error;
+
+    fn connect(&self) -> Result<Connection, Self::Error> {
+        self.0.connect()
+    }
+
+    fn is_valid(&self, conn: &mut Connection) -> Result<(), Self::Error> {
+        self.0.is_valid(conn)
+    }
+
+    fn has_broken(&self, conn: &mut Connection) -> bool {
+        // This runs on check-in, before r2d2 makes the connection available
+        // to other callers. A failed rollback discards the connection.
+        !conn.is_autocommit() && conn.execute_batch("ROLLBACK").is_err()
+    }
+}
+
 // ── Pool-based backend (cheaply Clone-able via Arc) ───────────────────────────
 
 #[derive(Clone)]
 enum ConcurrentBackend {
     /// r2d2 SQLite pool — WAL mode for file DBs, single-connection for
     /// in-memory.  `r2d2::Pool<M>` is internally Arc-based; clone is O(1).
-    Sqlite(Pool<SqliteConnectionManager>),
+    #[cfg(feature = "sqlite")]
+    Sqlite(Pool<PooledSqliteManager>),
     /// sqlx::PgPool is internally Arc-based + concurrent; `AsyncBridge` is
     /// also Arc-based.  Both clone in O(1).
     Postgres {
@@ -905,10 +1076,11 @@ enum ConcurrentBackend {
 enum TxnState {
     None,
     /// Active SQLite transaction: checked-out pool connection with open BEGIN.
-    Sqlite(r2d2::PooledConnection<SqliteConnectionManager>),
+    #[cfg(feature = "sqlite")]
+    Sqlite(r2d2::PooledConnection<PooledSqliteManager>),
     /// Active Postgres transaction: dedicated pool connection with open BEGIN.
     Postgres {
-        conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        conn: PgFacadeTransaction,
         bridge: AsyncBridge,
     },
 }
@@ -925,65 +1097,70 @@ thread_local! {
 /// then release the lock and run the actual query on a pool connection —
 /// no global lock is held during SQL execution.
 pub struct ConcurrentDB {
-    backend: ConcurrentBackend,
+    backend: Option<ConcurrentBackend>,
     connection: String,
 }
 
 impl ConcurrentDB {
     fn new() -> Self {
-        let pool = Pool::builder()
-            .max_size(1)
-            .build(SqliteConnectionManager::memory())
-            .expect("failed to create in-memory SQLite pool");
-        Self {
-            backend: ConcurrentBackend::Sqlite(pool),
-            connection: "default".to_string(),
+        #[cfg(feature = "sqlite")]
+        {
+            Self::open(default_connection_name().into()).expect("failed to create in-memory SQLite pool")
         }
+        #[cfg(not(feature = "sqlite"))]
+        {
+            Self {
+                backend: None,
+                connection: default_connection_name().into(),
+            }
+        }
+    }
+
+    fn open(connection: String) -> Result<Self, String> {
+        let backend = if is_postgres(&connection) {
+            let (pool, bridge) = open_postgres(&connection)?;
+            ConcurrentBackend::Postgres { pool, bridge }
+        } else {
+            #[cfg(feature = "sqlite")]
+            {
+                let (manager, size) = if is_memory(&connection) {
+                    (SqliteConnectionManager::memory(), 1)
+                } else {
+                    validate_sqlite_path(&connection)?;
+                    let manager = SqliteConnectionManager::file(&connection)
+                        .with_init(initialize_sqlite_file);
+                    // r2d2 retries failed opens until its checkout timeout. Detect
+                    // invalid paths and initialization errors before starting it.
+                    r2d2::ManageConnection::connect(&manager).map_err(sqlite_open_error)?;
+                    (manager, 8)
+                };
+                let pool = Pool::builder()
+                    .max_size(size)
+                    .build(PooledSqliteManager(manager))
+                    .map_err(|_| "could not initialize SQLite connection pool".to_string())?;
+                ConcurrentBackend::Sqlite(pool)
+            }
+            #[cfg(not(feature = "sqlite"))]
+            return Err(sqlite_disabled());
+        };
+        Ok(Self {
+            backend: Some(backend),
+            connection,
+        })
     }
 
     pub fn connection_name(&self) -> &str {
         &self.connection
     }
 
+    /// Best-effort compatibility API. Prefer `DB::connection` for error reporting.
     pub fn set_connection(&mut self, connection: String) {
-        if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
-            let bridge = AsyncBridge::new();
-            let url = connection.clone();
-            let pool_result: Result<sqlx::PgPool, String> = bridge.block_on(async move {
-                sqlx::postgres::PgPoolOptions::new()
-                    .max_connections(5)
-                    .connect(&url)
-                    .await
-                    .map_err(|e| e.to_string())
-            });
-            if let Ok(pool) = pool_result {
-                self.backend = ConcurrentBackend::Postgres { pool, bridge };
-                self.connection = connection;
-            }
-            // On error: keep previous backend unchanged.
-        } else {
-            let is_memory = connection == "default" || connection == ":memory:";
-            let pool_result = if is_memory {
-                // Single connection for in-memory: all ops see the same DB.
-                Pool::builder()
-                    .max_size(1)
-                    .build(SqliteConnectionManager::memory())
-            } else {
-                // File DB: up to 8 concurrent connections with WAL journal mode
-                // (readers don't block each other).
-                Pool::builder().max_size(8).build(
-                    SqliteConnectionManager::file(&connection).with_init(|conn| {
-                        conn.execute_batch(
-                            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
-                        )?;
-                        Ok(())
-                    }),
-                )
-            };
-            if let Ok(pool) = pool_result {
-                self.backend = ConcurrentBackend::Sqlite(pool);
-            }
-            self.connection = connection;
+        match Self::open(connection) {
+            Ok(next) => *self = next,
+            #[cfg(not(feature = "sqlite"))]
+            Err(error) => tracing::warn!(%error, "Database connection target rejected"),
+            #[cfg(feature = "sqlite")]
+            Err(_) => {}
         }
     }
 }
@@ -1004,7 +1181,7 @@ pub static GLOBAL_DB: Lazy<RwLock<ConcurrentDB>> =
 /// Temporarily remove the active Postgres transaction connection from this
 /// thread's `THREAD_TXN` and return it.  The caller **must** call
 /// [`restore_pg_txn`] (or drop the values) to put it back / release.
-fn take_pg_txn() -> Option<(sqlx::pool::PoolConnection<sqlx::Postgres>, AsyncBridge)> {
+fn take_pg_txn() -> Option<(PgFacadeTransaction, AsyncBridge)> {
     let state = THREAD_TXN.with(|txn| {
         let mut borrow = txn.borrow_mut();
         if matches!(&*borrow, TxnState::Postgres { .. }) {
@@ -1024,7 +1201,7 @@ fn take_pg_txn() -> Option<(sqlx::pool::PoolConnection<sqlx::Postgres>, AsyncBri
 
 /// Restore a Postgres transaction connection into this thread's `THREAD_TXN`
 /// after it was taken out by [`take_pg_txn`].
-fn restore_pg_txn(conn: sqlx::pool::PoolConnection<sqlx::Postgres>, bridge: AsyncBridge) {
+fn restore_pg_txn(conn: PgFacadeTransaction, bridge: AsyncBridge) {
     THREAD_TXN.with(|txn| {
         *txn.borrow_mut() = TxnState::Postgres { conn, bridge };
     });
@@ -1032,8 +1209,13 @@ fn restore_pg_txn(conn: sqlx::pool::PoolConnection<sqlx::Postgres>, bridge: Asyn
 
 /// Clone the backend Arc handles from the global state (read lock held
 /// for this brief clone, then released).
-fn snapshot_backend() -> ConcurrentBackend {
-    GLOBAL_DB.read().unwrap().backend.clone()
+fn snapshot_backend() -> Result<ConcurrentBackend, String> {
+    GLOBAL_DB
+        .read()
+        .unwrap()
+        .backend
+        .clone()
+        .ok_or_else(unconfigured_database)
 }
 
 // ── Global public functions ───────────────────────────────────────────────────
@@ -1041,6 +1223,7 @@ fn snapshot_backend() -> ConcurrentBackend {
 /// SELECT — routes through any active per-thread transaction, else pool.
 pub fn global_select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
     // ── SQLite txn on this thread ─────────────────────────────────────────
+    #[cfg(feature = "sqlite")]
     {
         let maybe = THREAD_TXN.with(|txn| {
             if let TxnState::Sqlite(conn) = &*txn.borrow() {
@@ -1067,7 +1250,7 @@ pub fn global_select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, Stri
         let bridge_store = bridge.clone();
         let (rows_result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let rows = sqlx::query_with(&pg_sql, args)
+            let rows = pg_select_query(&pg_sql, args)
                 .fetch_all(&mut *c)
                 .await
                 .map_err(|e| e.to_string());
@@ -1078,7 +1261,8 @@ pub fn global_select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, Stri
     }
 
     // ── Pool path (no lock held during SQL) ───────────────────────────────
-    match snapshot_backend() {
+    match snapshot_backend()? {
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             sqlite_select(&conn, query, bindings)
@@ -1086,7 +1270,7 @@ pub fn global_select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, Stri
         ConcurrentBackend::Postgres { pool, bridge } => {
             let args = build_pg_args(bindings)?;
             let rows = bridge.block_on(async move {
-                sqlx::query_with(&pg_sql, args)
+                pg_select_query(&pg_sql, args)
                     .fetch_all(&pool)
                     .await
                     .map_err(|e| e.to_string())
@@ -1099,6 +1283,7 @@ pub fn global_select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, Stri
 /// INSERT — routes through any active per-thread transaction, else pool.
 pub fn global_insert(query: &str, bindings: &[Value]) -> Result<u64, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
+    #[cfg(feature = "sqlite")]
     {
         let maybe = THREAD_TXN.with(|txn| {
             if let TxnState::Sqlite(conn) = &*txn.borrow() {
@@ -1139,7 +1324,7 @@ pub fn global_insert(query: &str, bindings: &[Value]) -> Result<u64, String> {
         let pg_sql = pg_sql_returning.clone();
         let (row_result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let r = sqlx::query_with(&pg_sql, args)
+            let r = sqlx::query_with(AssertSqlSafe(pg_sql), args)
                 .fetch_one(&mut *c)
                 .await
                 .map_err(|e| e.to_string());
@@ -1152,7 +1337,8 @@ pub fn global_insert(query: &str, bindings: &[Value]) -> Result<u64, String> {
     }
 
     // ── Pool path ─────────────────────────────────────────────────────────
-    match snapshot_backend() {
+    match snapshot_backend()? {
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let params: Vec<rusqlite::types::Value> =
@@ -1164,7 +1350,7 @@ pub fn global_insert(query: &str, bindings: &[Value]) -> Result<u64, String> {
         ConcurrentBackend::Postgres { pool, bridge } => {
             let args = build_pg_args(bindings)?;
             let row: PgRow = bridge.block_on(async move {
-                sqlx::query_with(&pg_sql_returning, args)
+                sqlx::query_with(AssertSqlSafe(pg_sql_returning), args)
                     .fetch_one(&pool)
                     .await
                     .map_err(|e| e.to_string())
@@ -1178,6 +1364,7 @@ pub fn global_insert(query: &str, bindings: &[Value]) -> Result<u64, String> {
 /// UPDATE — routes through any active per-thread transaction, else pool.
 pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
+    #[cfg(feature = "sqlite")]
     {
         let maybe = THREAD_TXN.with(|txn| {
             if let TxnState::Sqlite(conn) = &*txn.borrow() {
@@ -1212,7 +1399,7 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
         let pg_sql_c = pg_sql.clone();
         let (result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let r = sqlx::query_with(&pg_sql_c, args)
+            let r = sqlx::query_with(AssertSqlSafe(pg_sql_c), args)
                 .execute(&mut *c)
                 .await
                 .map(|r| r.rows_affected())
@@ -1224,7 +1411,8 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
     }
 
     // ── Pool path ─────────────────────────────────────────────────────────
-    match snapshot_backend() {
+    match snapshot_backend()? {
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let params: Vec<rusqlite::types::Value> =
@@ -1236,7 +1424,7 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
         ConcurrentBackend::Postgres { pool, bridge } => {
             let args = build_pg_args(bindings)?;
             bridge.block_on(async move {
-                sqlx::query_with(&pg_sql, args)
+                sqlx::query_with(AssertSqlSafe(pg_sql), args)
                     .execute(&pool)
                     .await
                     .map(|r| r.rows_affected())
@@ -1249,6 +1437,7 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
 /// DELETE — routes through any active per-thread transaction, else pool.
 pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
+    #[cfg(feature = "sqlite")]
     {
         let maybe = THREAD_TXN.with(|txn| {
             if let TxnState::Sqlite(conn) = &*txn.borrow() {
@@ -1283,7 +1472,7 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
         let pg_sql_c = pg_sql.clone();
         let (result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let r = sqlx::query_with(&pg_sql_c, args)
+            let r = sqlx::query_with(AssertSqlSafe(pg_sql_c), args)
                 .execute(&mut *c)
                 .await
                 .map(|r| r.rows_affected())
@@ -1295,7 +1484,8 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
     }
 
     // ── Pool path ─────────────────────────────────────────────────────────
-    match snapshot_backend() {
+    match snapshot_backend()? {
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let params: Vec<rusqlite::types::Value> =
@@ -1307,7 +1497,7 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
         ConcurrentBackend::Postgres { pool, bridge } => {
             let args = build_pg_args(bindings)?;
             bridge.block_on(async move {
-                sqlx::query_with(&pg_sql, args)
+                sqlx::query_with(AssertSqlSafe(pg_sql), args)
                     .execute(&pool)
                     .await
                     .map(|r| r.rows_affected())
@@ -1317,10 +1507,21 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
     }
 }
 
+// Use the simple query protocol on the held connection. PostgreSQL must
+// parse statements itself, including quoted semicolons and function bodies.
+// The facade statement API takes trusted DDL, with no interpolated user values.
+async fn execute_pg_batch(conn: &mut PgConnection, sql: &str) -> Result<bool, String> {
+    sqlx::raw_sql(AssertSqlSafe(sql)).execute(conn)
+        .await
+        .map(|_| true)
+        .map_err(|e| e.to_string())
+}
+
 /// Raw DDL / multi-statement — routes through any per-thread transaction,
 /// else pool.
 pub fn global_statement(query: &str) -> Result<bool, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
+    #[cfg(feature = "sqlite")]
     {
         let maybe = THREAD_TXN.with(|txn| {
             if let TxnState::Sqlite(conn) = &*txn.borrow() {
@@ -1336,33 +1537,20 @@ pub fn global_statement(query: &str) -> Result<bool, String> {
 
     // ── PG txn ────────────────────────────────────────────────────────────
     if let Some((conn, bridge)) = take_pg_txn() {
-        let stmts: Vec<String> = query
-            .split(';')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let sql = query.to_owned();
         let bridge_store = bridge.clone();
         let (result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let mut r: Result<bool, String> = Ok(true);
-            for stmt in stmts {
-                if let Err(e) = sqlx::query(&stmt)
-                    .execute(&mut *c)
-                    .await
-                    .map_err(|e| e.to_string())
-                {
-                    r = Err(e);
-                    break;
-                }
-            }
-            (r, c)
+            let result = execute_pg_batch(&mut c, &sql).await;
+            (result, c)
         });
         restore_pg_txn(conn_back, bridge_store);
         return result;
     }
 
     // ── Pool path ─────────────────────────────────────────────────────────
-    match snapshot_backend() {
+    match snapshot_backend()? {
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             conn.execute_batch(query).map(|_| true).map_err(|e| e.to_string())
@@ -1370,7 +1558,7 @@ pub fn global_statement(query: &str) -> Result<bool, String> {
         ConcurrentBackend::Postgres { pool, bridge } => {
             let sql = query.to_string();
             bridge.block_on(async move {
-                sqlx::raw_sql(&sql)
+                sqlx::raw_sql(AssertSqlSafe(sql))
                     .execute(&pool)
                     .await
                     .map(|_| true)
@@ -1382,7 +1570,8 @@ pub fn global_statement(query: &str) -> Result<bool, String> {
 
 /// Drop all user tables (test isolation — DB::refresh equivalent).
 pub fn global_refresh() -> Result<(), String> {
-    match snapshot_backend() {
+    match snapshot_backend()? {
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let names = sqlite_list_tables(&conn)?;
@@ -1426,7 +1615,7 @@ pub fn global_refresh() -> Result<(), String> {
                 .join("\n");
 
             bridge.block_on(async move {
-                sqlx::raw_sql(&drop_sql)
+                sqlx::raw_sql(AssertSqlSafe(drop_sql))
                     .execute(&pool)
                     .await
                     .map(|_| ())
@@ -1442,32 +1631,30 @@ pub fn global_refresh() -> Result<(), String> {
 /// All subsequent `global_*` calls on this thread route through that
 /// connection until [`global_commit`] or [`global_rollback`] is called.
 pub fn global_begin_transaction() -> Result<(), String> {
+    begin_on_thread(false)
+}
+
+pub(super) fn begin_on_thread(reserve_writer: bool) -> Result<(), String> {
+    #[cfg(not(feature = "sqlite"))]
+    let _ = reserve_writer;
     let already_active = THREAD_TXN.with(|txn| !matches!(&*txn.borrow(), TxnState::None));
     if already_active {
         return Err("transaction already active on this thread".to_string());
     }
 
-    match snapshot_backend() {
+    match snapshot_backend()? {
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
-            conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+            let begin = if reserve_writer { "BEGIN IMMEDIATE" } else { "BEGIN" };
+            conn.execute_batch(begin).map_err(|e| e.to_string())?;
             THREAD_TXN.with(|txn| *txn.borrow_mut() = TxnState::Sqlite(conn));
             Ok(())
         }
         ConcurrentBackend::Postgres { pool, bridge } => {
-            let bridge_store = bridge.clone();
-            let conn_result: Result<sqlx::pool::PoolConnection<sqlx::Postgres>, String> =
-                bridge.block_on(async move {
-                    let mut c = pool.acquire().await.map_err(|e| e.to_string())?;
-                    sqlx::query("BEGIN")
-                        .execute(&mut *c)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(c)
-                });
-            let conn = conn_result?;
+            let conn = PgFacadeTransaction::begin(pool, &bridge)?;
             THREAD_TXN.with(|txn| {
-                *txn.borrow_mut() = TxnState::Postgres { conn, bridge: bridge_store };
+                *txn.borrow_mut() = TxnState::Postgres { conn, bridge };
             });
             Ok(())
         }
@@ -1481,19 +1668,12 @@ pub fn global_commit() -> Result<(), String> {
         THREAD_TXN.with(|txn| std::mem::replace(&mut *txn.borrow_mut(), TxnState::None));
     match state {
         TxnState::None => Err("no active transaction to commit".to_string()),
+        #[cfg(feature = "sqlite")]
         TxnState::Sqlite(conn) => {
             conn.execute_batch("COMMIT").map_err(|e| e.to_string())
             // `conn` dropped here → returned to the r2d2 pool.
         }
-        TxnState::Postgres { conn, bridge } => bridge.block_on(async move {
-            let mut c = conn;
-            sqlx::query("COMMIT")
-                .execute(&mut *c)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-            // `c` dropped → returned to the sqlx pool.
-        }),
+        TxnState::Postgres { conn, bridge } => conn.finish(&bridge, "COMMIT"),
     }
 }
 
@@ -1504,24 +1684,31 @@ pub fn global_rollback() -> Result<(), String> {
         THREAD_TXN.with(|txn| std::mem::replace(&mut *txn.borrow_mut(), TxnState::None));
     match state {
         TxnState::None => Err("no active transaction to rollback".to_string()),
-        TxnState::Sqlite(conn) => {
-            conn.execute_batch("ROLLBACK").map_err(|e| e.to_string())
-        }
-        TxnState::Postgres { conn, bridge } => bridge.block_on(async move {
-            let mut c = conn;
-            sqlx::query("ROLLBACK")
-                .execute(&mut *c)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }),
+        #[cfg(feature = "sqlite")]
+        TxnState::Sqlite(conn) => conn.execute_batch("ROLLBACK").map_err(|e| e.to_string()),
+        TxnState::Postgres { conn, bridge } => conn.finish(&bridge, "ROLLBACK"),
     }
 }
 
-/// Reconfigure the global DB to point at a different database.
-/// Acquires the write lock briefly.
+/// Best-effort compatibility API. Prefer `DB::connection` for error reporting.
 pub fn global_set_connection(connection: String) {
-    GLOBAL_DB.write().unwrap().set_connection(connection);
+    let result = try_global_set_connection(connection);
+    #[cfg(not(feature = "sqlite"))]
+    if let Err(error) = &result {
+        tracing::warn!(%error, "Database connection target rejected");
+    }
+    let _ = result;
+}
+
+pub(super) fn try_global_set_connection(connection: String) -> Result<(), String> {
+    // Do not block ongoing requests on connection setup or old pool teardown.
+    let next = ConcurrentDB::open(connection)?;
+    let previous = {
+        let mut current = GLOBAL_DB.write().unwrap();
+        std::mem::replace(&mut *current, next)
+    };
+    drop(previous);
+    Ok(())
 }
 
 /// Return the current global connection name / URL (brief read lock).
@@ -1794,13 +1981,9 @@ mod tests {
         // Use a fresh local DBManager (not GLOBAL_DB) so this test does not
         // interfere with the SQLite-backed tests running concurrently.
         let mut m = DBManager::new();
-        m.set_connection(url.clone());
-        assert!(
-            m.connection_name().starts_with("postgres"),
-            "set_connection({url}) did not switch to Postgres backend — \
-             is the server reachable?"
-        );
-        println!("Connected to Postgres: {url}");
+        m.try_set_connection(url)
+            .expect("Postgres connection failed");
+        assert!(m.connection_name().starts_with("postgres"));
 
         // ── DDL — CREATE TABLE (idempotent via DROP IF EXISTS) ─────────────────
         m.statement("DROP TABLE IF EXISTS rf_pg_integ_test CASCADE")
@@ -1910,12 +2093,9 @@ mod tests {
         };
 
         let mut m = DBManager::new();
-        m.set_connection(url.clone());
-        assert!(
-            m.connection_name().starts_with("postgres"),
-            "set_connection({url}) did not switch to Postgres — is the server reachable?"
-        );
-        println!("Connected to Postgres: {url}");
+        m.try_set_connection(url)
+            .expect("Postgres connection failed");
+        assert!(m.connection_name().starts_with("postgres"));
 
         // ── Setup — idempotent table ──────────────────────────────────────────
         m.statement("DROP TABLE IF EXISTS rf_pg_txn_atomicity_test CASCADE")
@@ -2043,12 +2223,9 @@ mod tests {
     #[test]
     fn test_pg_crud_full_roundtrip() {
         let mut m = DBManager::new();
-        m.set_connection(pg_url());
-        assert!(
-            m.connection_name().starts_with("postgres"),
-            "failed to connect to Postgres – is the container running? URL: {}",
-            pg_url()
-        );
+        m.try_set_connection(pg_url())
+            .expect("Postgres connection failed");
+        assert!(m.connection_name().starts_with("postgres"));
 
         // ── DDL ────────────────────────────────────────────────────────────────
         m.statement(

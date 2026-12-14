@@ -33,7 +33,7 @@ pub struct LimitResult {
     pub reset_after: u64,
 
     /// Timestamp when window resets
-    pub reset_at: chrono::DateTime<chrono::Utc>,
+    pub reset_at: jiff::Timestamp,
 
     /// Time to wait before retry (if not allowed)
     pub retry_after: Option<u64>,
@@ -44,5 +44,5 @@ pub struct LimitResult {
 pub struct LimitInfo {
     pub limit: u64,
     pub remaining: u64,
-    pub reset_at: chrono::DateTime<chrono::Utc>,
+    pub reset_at: jiff::Timestamp,
 }

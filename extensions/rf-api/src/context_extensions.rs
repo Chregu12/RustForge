@@ -70,17 +70,3 @@ impl CommandContextExt for CommandContext {
             .collect()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rf_plugins::{CommandContext, ExecutionOptions, ResponseFormat};
-    use std::sync::Arc;
-
-    // Mock implementations for testing would go here
-    #[test]
-    fn test_context_extensions() {
-        // These tests would require creating a mock CommandContext
-        // For now, we document the expected behavior
-    }
-}

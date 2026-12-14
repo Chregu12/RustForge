@@ -1,9 +1,9 @@
 //! DB facade providing Laravel-style static database API
 
 use crate::facade::db_manager::{
-    global_begin_transaction, global_commit, global_connection_name, global_delete,
-    global_insert, global_refresh, global_rollback, global_select, global_set_connection,
-    global_statement, global_update,
+    begin_on_thread, global_begin_transaction, global_commit, global_connection_name, global_delete, global_insert,
+    global_refresh, global_rollback, global_select, global_statement, global_update,
+    try_global_set_connection,
 };
 use crate::facade::query_builder::QueryBuilder;
 use serde_json::Value;
@@ -177,7 +177,66 @@ impl DB {
         global_refresh()
     }
 
-    /// Begin a database transaction
+    /// Commit a synchronous group of facade calls together. An error rolls back
+    /// the changes. A panic rolls back during unwinding and continues to propagate.
+    /// Transactions cannot be nested. Leave commit and rollback to this method.
+    ///
+    /// ```no_run
+    /// use rf_orm::DB;
+    /// # fn example() -> Result<(), String> {
+    /// let id = DB::transaction(|| {
+    ///     let id = DB::insert("INSERT INTO posts (title) VALUES (?)", &["Hello".into()])?;
+    ///     DB::insert("INSERT INTO audit (post_id) VALUES (?)", &[id.into()])?;
+    ///     Ok(id)
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn transaction<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        Self::run_transaction(false, work)
+    }
+
+    /// Reserve SQLite's writer before reading data or schema in this transaction.
+    ///
+    /// Use for startup migrations and read-modify-write operations. Waiting for a
+    /// concurrent writer at BEGIN avoids upgrading a stale SQLite read snapshot.
+    /// PostgreSQL uses a normal transaction and still needs application-specific
+    /// locking for read-modify-write operations. The closure runs once.
+    pub fn write_transaction<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        Self::run_transaction(true, work)
+    }
+
+    fn run_transaction<T>(
+        reserve_writer: bool,
+        work: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        struct RollbackOnUnwind;
+        impl Drop for RollbackOnUnwind {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let _ = global_rollback();
+                }
+            }
+        }
+
+        begin_on_thread(reserve_writer)?;
+        let _guard = RollbackOnUnwind;
+        match work() {
+            Ok(value) => {
+                global_commit()?;
+                Ok(value)
+            }
+            Err(error) => {
+                global_rollback()
+                    .map_err(|rollback| format!("{error} (rollback failed: {rollback})"))?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Begin a transaction scoped to the current OS thread.
+    /// Keep all calls on that thread through commit or rollback. Do not hold
+    /// this transaction across an `.await` or yield to another task.
     ///
     /// # Examples
     ///
@@ -205,13 +264,15 @@ impl DB {
         global_rollback()
     }
 
-    /// Set the database connection to use
+    /// Switch the process-wide database at startup. Pass a SQLite file path,
+    /// `"default"` / `":memory:"` for fresh in-memory SQLite, or a Postgres URL.
+    /// Returns an error if setup fails and keeps the previous target and pool.
+    /// Propagate this error before accepting traffic to avoid using the wrong DB.
     pub fn connection(name: &str) -> Result<(), String> {
-        global_set_connection(name.to_string());
-        Ok(())
+        try_global_set_connection(name.to_string())
     }
 
-    /// Get the current connection name
+    /// Get the current connection name. It can contain credentials. Do not log it.
     pub fn connection_name() -> String {
         global_connection_name()
     }
@@ -268,7 +329,7 @@ mod tests {
     #[test]
     fn test_db_table_builder_is_pure() {
         let builder = DB::table("users")
-            .where_clause("active", "=", json!(true))
+            .r#where("active", json!(true))
             .limit(10);
 
         assert_eq!(builder.table_name(), "users");

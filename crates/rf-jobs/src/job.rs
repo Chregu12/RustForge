@@ -84,10 +84,10 @@ pub struct JobPayload {
     pub max_attempts: u32,
 
     /// When job was dispatched
-    pub dispatched_at: chrono::DateTime<chrono::Utc>,
+    pub dispatched_at: jiff::Timestamp,
 
     /// When job becomes available (for delayed jobs)
-    pub available_at: chrono::DateTime<chrono::Utc>,
+    pub available_at: jiff::Timestamp,
 
     /// Backoff duration (in seconds)
     pub backoff_seconds: u64,
@@ -103,8 +103,8 @@ impl JobPayload {
             data: serde_json::to_value(&job)?,
             attempt: 0,
             max_attempts: job.max_attempts(),
-            dispatched_at: chrono::Utc::now(),
-            available_at: chrono::Utc::now(),
+            dispatched_at: jiff::Timestamp::now(),
+            available_at: jiff::Timestamp::now(),
             backoff_seconds: job.backoff().as_secs(),
         })
     }
@@ -120,9 +120,9 @@ impl JobPayload {
     }
 
     /// Calculate next available time after failure
-    pub fn next_available_at(&self) -> chrono::DateTime<chrono::Utc> {
-        let backoff = chrono::Duration::seconds(self.backoff_seconds as i64);
-        chrono::Utc::now() + backoff
+    pub fn next_available_at(&self) -> jiff::Timestamp {
+        let backoff = jiff::SignedDuration::from_secs(self.backoff_seconds as i64);
+        jiff::Timestamp::now() + backoff
     }
 
     /// Check if job has more attempts
@@ -141,7 +141,7 @@ pub struct FailedJob {
     pub error: String,
 
     /// When job failed
-    pub failed_at: chrono::DateTime<chrono::Utc>,
+    pub failed_at: jiff::Timestamp,
 }
 
 impl FailedJob {
@@ -150,7 +150,7 @@ impl FailedJob {
         Self {
             payload,
             error,
-            failed_at: chrono::Utc::now(),
+            failed_at: jiff::Timestamp::now(),
         }
     }
 }

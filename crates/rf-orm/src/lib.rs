@@ -175,7 +175,7 @@ pub mod sharding;
 pub mod pool_optimizer;
 pub mod query_cache;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub mod testing;
 
 // Re-exports
@@ -189,6 +189,7 @@ pub use facade::{
     db_manager::{DBManager, GLOBAL_DB},
     model::Model as ModelFacade,
     query_builder::{escape_like, LazyCollection, PaginatedResult, QueryBuilder as QueryBuilderFacade},
+    LookupError,
 };
 pub use events::{EventObserver, ModelEvent, ModelEvents};
 pub use manager::DatabaseManager;

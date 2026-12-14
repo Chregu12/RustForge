@@ -9,9 +9,9 @@ pub use pkce::{
 };
 
 use crate::errors::{PassportError, PassportResult};
-use chrono::{DateTime, Utc};
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde_json::json;
+use time::OffsetDateTime;
 
 /// Repository for OAuth Authorization Code operations
 pub struct AuthCodeRepository<'a> {
@@ -30,7 +30,7 @@ impl<'a> AuthCodeRepository<'a> {
         client_id: i64,
         scopes: Vec<String>,
         redirect_uri: String,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         code_challenge: Option<String>,
         code_challenge_method: Option<CodeChallengeMethod>,
     ) -> PassportResult<Model> {
@@ -61,10 +61,9 @@ impl<'a> AuthCodeRepository<'a> {
 
     /// Find and validate authorization code
     pub async fn find_valid(&self, code: &str) -> PassportResult<Model> {
-        let auth_code = self
-            .find(code)
-            .await?
-            .ok_or(PassportError::InvalidGrant("Invalid authorization code".to_string()))?;
+        let auth_code = self.find(code).await?.ok_or(PassportError::InvalidGrant(
+            "Invalid authorization code".to_string(),
+        ))?;
 
         if auth_code.revoked {
             return Err(PassportError::InvalidGrant(
@@ -83,14 +82,13 @@ impl<'a> AuthCodeRepository<'a> {
 
     /// Revoke an authorization code
     pub async fn revoke(&self, code: &str) -> PassportResult<()> {
-        let auth_code = self
-            .find(code)
-            .await?
-            .ok_or(PassportError::InvalidGrant("Invalid authorization code".to_string()))?;
+        let auth_code = self.find(code).await?.ok_or(PassportError::InvalidGrant(
+            "Invalid authorization code".to_string(),
+        ))?;
 
         let mut active: ActiveModel = auth_code.into();
         active.revoked = Set(true);
-        active.updated_at = Set(Utc::now());
+        active.updated_at = Set(OffsetDateTime::now_utc());
         active.update(self.db).await?;
 
         Ok(())
@@ -105,7 +103,7 @@ impl<'a> AuthCodeRepository<'a> {
     /// Clean up expired authorization codes
     pub async fn cleanup_expired(&self) -> PassportResult<u64> {
         let result = Entity::delete_many()
-            .filter(Column::ExpiresAt.lt(Utc::now()))
+            .filter(Column::ExpiresAt.lt(OffsetDateTime::now_utc()))
             .exec(self.db)
             .await?;
 

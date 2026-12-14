@@ -185,23 +185,9 @@ impl Default for QueueConfigBuilder {
 
 #[cfg(test)]
 mod tests {
-
-    #[cfg(test)]
-    #[cfg(feature = "redis-backend")]
-    async fn redis_available() -> bool {
-        use redis::AsyncCommands;
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        match redis::Client::open(redis_url.as_str()) {
-            Ok(client) => match client.get_multiplexed_async_connection().await {
-                Ok(mut conn) => conn.ping::<_, String>().await.is_ok(),
-                Err(_) => false,
-            },
-            Err(_) => false,
-        }
-    }
-
     use super::*;
+    #[cfg(feature = "redis-backend")]
+    use crate::redis::redis_test_settings;
 
     #[tokio::test]
     async fn test_memory_config() {
@@ -221,34 +207,25 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "redis-backend")]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_redis_config() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_config: Redis not available");
-            return;
-        }
-        let queue = QueueConfig::redis("redis://localhost:6379", "test")
-            .build()
-            .await
-            .unwrap();
-        queue.clear("default").await.unwrap();
+        let (url, prefix) = redis_test_settings();
+        let queue = QueueConfig::redis(url, prefix).build().await.unwrap();
         assert_eq!(queue.size("default").await.unwrap(), 0);
     }
 
     #[tokio::test]
     #[cfg(feature = "redis-backend")]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
     async fn test_builder_redis() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_builder_redis: Redis not available");
-            return;
-        }
+        let (url, prefix) = redis_test_settings();
         let queue = QueueConfigBuilder::new()
             .backend("redis")
-            .redis_url("redis://localhost:6379")
-            .prefix("test")
+            .redis_url(url)
+            .prefix(prefix)
             .build()
             .await
             .unwrap();
-        queue.clear("default").await.unwrap();
         assert_eq!(queue.size("default").await.unwrap(), 0);
     }
 }

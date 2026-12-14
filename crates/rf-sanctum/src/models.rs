@@ -1,9 +1,9 @@
 //! Database models for Sanctum
 
-use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 use sea_orm::ActiveValue::Set;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// Personal Access Token Entity
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
@@ -16,12 +16,16 @@ pub struct Model {
     pub name: String,
     pub token: String,   // SHA256 hash
     pub abilities: Json, // JSON array of abilities
-    pub last_used_at: Option<DateTime<Utc>>,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub user_agent: Option<String>,      // Device/browser user agent
-    pub last_used_ip: Option<String>,    // Last IP address used
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+    pub user_agent: Option<String>,   // Device/browser user agent
+    pub last_used_ip: Option<String>, // Last IP address used
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -30,8 +34,8 @@ pub enum Relation {}
 impl ActiveModelBehavior for ActiveModel {
     fn new() -> Self {
         Self {
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
+            created_at: Set(OffsetDateTime::now_utc()),
+            updated_at: Set(OffsetDateTime::now_utc()),
             ..ActiveModelTrait::default()
         }
     }
@@ -68,7 +72,7 @@ impl Model {
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
-            expires_at < Utc::now()
+            expires_at < OffsetDateTime::now_utc()
         } else {
             false
         }
@@ -77,15 +81,19 @@ impl Model {
     /// Update last_used_at timestamp
     pub async fn touch<C: ConnectionTrait>(&self, db: &C) -> Result<(), DbErr> {
         let mut active: ActiveModel = self.clone().into();
-        active.last_used_at = Set(Some(Utc::now()));
+        active.last_used_at = Set(Some(OffsetDateTime::now_utc()));
         active.update(db).await?;
         Ok(())
     }
 
     /// Update last_used_at and last_used_ip
-    pub async fn touch_with_ip<C: ConnectionTrait>(&self, db: &C, ip: Option<String>) -> Result<(), DbErr> {
+    pub async fn touch_with_ip<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        ip: Option<String>,
+    ) -> Result<(), DbErr> {
         let mut active: ActiveModel = self.clone().into();
-        active.last_used_at = Set(Some(Utc::now()));
+        active.last_used_at = Set(Some(OffsetDateTime::now_utc()));
         active.last_used_ip = Set(ip);
         active.update(db).await?;
         Ok(())
@@ -108,8 +116,8 @@ mod tests {
             abilities: json!(["read:posts", "write:posts"]),
             last_used_at: None,
             expires_at: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
             user_agent: None,
             last_used_ip: None,
         };
@@ -130,8 +138,8 @@ mod tests {
             abilities: json!(["*"]),
             last_used_at: None,
             expires_at: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
             user_agent: None,
             last_used_ip: None,
         };
