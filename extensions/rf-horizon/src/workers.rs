@@ -1,6 +1,6 @@
 //! Worker process monitoring and registry
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub enum WorkerProcessStatus {
 pub struct CurrentJob {
     pub id: String,
     pub name: String,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub progress: Option<u8>, // 0-100
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<String>,
@@ -34,7 +34,7 @@ impl CurrentJob {
         Self {
             id: id.into(),
             name: name.into(),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             progress: None,
             queue: None,
         }
@@ -53,7 +53,7 @@ impl CurrentJob {
 
     /// Get elapsed time in seconds
     pub fn elapsed_seconds(&self) -> i64 {
-        (Utc::now() - self.started_at).num_seconds()
+        Timestamp::now().duration_since(self.started_at).as_secs()
     }
 }
 
@@ -66,7 +66,7 @@ pub struct WorkerProcess {
     pub queue: String,
     pub status: WorkerProcessStatus,
     pub current_job: Option<CurrentJob>,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     pub jobs_processed: u64,
     pub jobs_failed: u64,
     pub memory_usage: u64, // MB
@@ -89,7 +89,7 @@ impl WorkerProcess {
             queue: queue.into(),
             status: WorkerProcessStatus::Idle,
             current_job: None,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             jobs_processed: 0,
             jobs_failed: 0,
             memory_usage: 0,
@@ -173,7 +173,7 @@ impl WorkerProcess {
 
     /// Get uptime in seconds
     pub fn uptime_seconds(&self) -> i64 {
-        (Utc::now() - self.started_at).num_seconds()
+        Timestamp::now().duration_since(self.started_at).as_secs()
     }
 }
 

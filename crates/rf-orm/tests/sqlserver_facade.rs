@@ -34,6 +34,22 @@ async fn sql_server_facade_supports_crud_pagination_savepoints_and_scoped_wipe()
             .to_owned();
         assert!(!["master", "tempdb", "model", "msdb"].iter()
             .any(|name| name.eq_ignore_ascii_case(&database)));
+        let calendar = DB::select(
+            "SELECT CAST('1899-12-31' AS date) AS day,
+                    CAST('07:01:02.003' AS time(7)) AS clock,
+                    CAST('1899-12-31T07:01:02.1234567' AS datetime2(7)) AS wall,
+                    CAST('2026-12-27T00:00:01.1234-03:30' AS datetimeoffset(7)) AS instant",
+            &[],
+        )?;
+        assert_eq!(
+            calendar,
+            [json!({
+                "day": "1899-12-31",
+                "clock": "07:01:02.003",
+                "wall": "1899-12-31T07:01:02.123456700",
+                "instant": "2026-12-27T00:00:01.123400-03:30",
+            })]
+        );
         DB::statement(&format!("CREATE SCHEMA [{schema}]"))?;
         schema_owned.store(true, Ordering::Relaxed);
 

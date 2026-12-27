@@ -49,10 +49,10 @@ impl MemoryRateLimiter {
 
     fn inspect(&self, key: &str, consume: bool) -> Result<LimitResult, RateLimitError> {
         let window = self.config.window;
-        let wall_clock = chrono::Utc::now();
+        let wall_clock = jiff::Timestamp::now();
         let invalid_window = || RateLimitError::InvalidConfig("invalid rate limit window".into());
-        let duration = chrono::Duration::from_std(window).map_err(|_| invalid_window())?;
-        if window.is_zero() || wall_clock.checked_add_signed(duration).is_none() {
+        let duration = jiff::SignedDuration::try_from(window).map_err(|_| invalid_window())?;
+        if window.is_zero() || wall_clock.checked_add(duration).is_err() {
             return Err(invalid_window());
         }
 
@@ -103,8 +103,8 @@ impl MemoryRateLimiter {
         });
         let reset_after = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
         let reset_at = wall_clock
-            .checked_add_signed(chrono::Duration::from_std(wait).map_err(|_| invalid_window())?)
-            .ok_or_else(invalid_window)?;
+            .checked_add(jiff::SignedDuration::try_from(wait).map_err(|_| invalid_window())?)
+            .map_err(|_| invalid_window())?;
         Ok(LimitResult {
             allowed,
             limit: self.config.max_requests,

@@ -28,7 +28,7 @@ pub enum Severity {
 /// Newline-delimited JSON file records and custom channel input.
 #[derive(Serialize, Debug, Clone)]
 pub struct LogRecord {
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
     pub severity: Severity,
     pub message: String,
     pub context: BTreeMap<String, Value>,
@@ -219,7 +219,7 @@ impl Logger {
             context.extend(fields);
         }
         let record = LogRecord {
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             trace_id: current_trace_id(),
             severity,
             message: message.into(),

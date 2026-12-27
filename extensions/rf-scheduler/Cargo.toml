@@ -6,15 +6,14 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
+jiff-cron.workspace = true
 rf-core = { path = "../../crates/rf-core", optional = true }
 rf-tls = { path = "../../crates/rf-tls", optional = true }
 async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["sync", "time", "macros"] }
-chrono.workspace = true
-jiff = { version = "0.2.46", default-features = false, features = ["std", "tzdb-bundle-always"] }
-cron = "0.13"
 rf-metrics = { path = "../../crates/rf-metrics", optional = true }
 redis = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }

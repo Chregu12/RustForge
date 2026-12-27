@@ -3,10 +3,10 @@
 use crate::error::{QueueError, SchedulerError};
 use crate::job::Job;
 use crate::queue::{PreparedDispatch, QueueManager};
-use chrono::{DateTime, Utc};
-use cron::{Schedule, TimeUnitSpec};
 use deadpool_redis::redis::{self, Script};
 pub use jiff::tz::TimeZone;
+use jiff::Timestamp;
+use jiff_cron::{Schedule, TimeUnitSpec};
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -55,18 +55,16 @@ struct ScheduledJob {
 }
 
 impl ScheduledJob {
-    fn due(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let seconds = now.timestamp();
+    fn due(&self, now: Timestamp) -> Option<Timestamp> {
+        let seconds = now.as_second();
         let beginning = if self.minute_resolution {
             seconds.div_euclid(60) * 60
         } else {
             seconds
         };
-        let slot = DateTime::from_timestamp(beginning, 0)?;
-        let timestamp = jiff::Timestamp::from_second(beginning).ok()?;
-        let offset = chrono::FixedOffset::east_opt(self.timezone.to_offset(timestamp).seconds())?;
+        let slot = Timestamp::from_second(beginning).ok()?;
         self.schedule
-            .includes(slot.with_timezone(&offset))
+            .includes(slot.to_zoned(self.timezone.clone()))
             .then_some(slot)
     }
 
@@ -74,7 +72,7 @@ impl ScheduledJob {
         &self,
         manager: &QueueManager,
         namespace: &str,
-        slot: DateTime<Utc>,
+        slot: Timestamp,
     ) -> Result<bool, SchedulerError> {
         let (manager, payload) = (self.prepare)(manager)?.into_parts();
         let outcome = timeout(REDIS_TIMEOUT, async {
@@ -86,7 +84,7 @@ impl ScheduledJob {
             ENQUEUE_ONCE
                 .key(key)
                 .key(queue)
-                .arg(slot.timestamp())
+                .arg(slot.as_second())
                 .arg(OCCURRENCE_TTL_SECS)
                 .arg(data)
                 .arg(destination)
@@ -116,12 +114,12 @@ impl ScheduledJob {
     }
 }
 
-fn occurrence_key(namespace: &str, name: &str, slot: DateTime<Utc>) -> String {
+fn occurrence_key(namespace: &str, name: &str, slot: Timestamp) -> String {
     format!(
         "rf-jobs:schedule:v1:{}:{namespace}:{}:{name}:{}",
         namespace.len(),
         name.len(),
-        slot.timestamp(),
+        slot.as_second(),
     )
 }
 
@@ -279,7 +277,7 @@ impl Scheduler {
                     report_dispatch_runner(result);
                 }
                 _ = ticks.tick() => {
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     for (job, last_slot) in schedules.iter().zip(&mut last_slot) {
                         let Some(slot) = job.due(now) else { continue };
                         if last_slot.is_some_and(|last| slot <= last) {
@@ -380,14 +378,14 @@ mod tests {
             .is_err());
         assert_eq!(starts.load(Ordering::SeqCst), 0);
 
-        let midnight = DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+        let midnight = Timestamp::new(1_704_067_200, 0).unwrap();
         let job = &scheduler.schedules[0];
         assert_eq!(
-            job.due(midnight + chrono::TimeDelta::seconds(37)),
+            job.due(midnight + jiff::SignedDuration::from_secs(37)),
             Some(midnight)
         );
-        assert_eq!(job.due(midnight + chrono::TimeDelta::minutes(1)), None);
-        assert_eq!(job.due(midnight - chrono::TimeDelta::seconds(1)), None);
+        assert_eq!(job.due(midnight + jiff::SignedDuration::from_mins(1)), None);
+        assert_eq!(job.due(midnight - jiff::SignedDuration::from_secs(1)), None);
     }
 
     #[tokio::test]
@@ -413,7 +411,7 @@ mod tests {
             })
             .unwrap();
         let job = &scheduler.schedules[0];
-        let slot = Utc::now();
+        let slot = Timestamp::now();
         let marker = occurrence_key(&namespace, &job.name, slot);
 
         redis::cmd("SET")
@@ -443,7 +441,7 @@ mod tests {
 
         assert!(job.enqueue(&manager, &namespace, slot).await.unwrap());
         assert!(!job.enqueue(&manager, &namespace, slot).await.unwrap());
-        let future = slot + chrono::TimeDelta::minutes(5);
+        let future = slot + jiff::SignedDuration::from_mins(5);
         assert!(job.enqueue(&manager, &namespace, future).await.is_err());
         let another_queue = format!("{queue}-other");
         let other = another_queue.clone();

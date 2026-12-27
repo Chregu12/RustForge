@@ -85,6 +85,8 @@ impl TestCommand {
             cmd.arg("--verbose");
         }
 
+        // Keep the filter in the test harness arguments.
+        cmd.arg("--");
         if let Some(pattern) = filter {
             if pattern.starts_with('-') {
                 return Err(CommandError::Message(
@@ -93,9 +95,6 @@ impl TestCommand {
             }
             cmd.arg(pattern);
         }
-
-        // Capture output
-        cmd.arg("--");
         if verbose {
             cmd.arg("--nocapture");
         }

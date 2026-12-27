@@ -2,12 +2,12 @@ use super::*;
 use crate::test_fixtures::{client, stripe_subscription};
 use crate::{CashierConfig, CheckoutBuilder, SubscriptionStatus};
 use axum::{routing::post, Router};
-use chrono::Utc;
 use hmac::{Hmac, Mac};
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::sync::Arc;
+use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use wiremock::{
@@ -18,7 +18,7 @@ use wiremock::{
 const SECRET: &str = "whsec_fixture";
 
 fn signed(body: &[u8]) -> String {
-    let timestamp = Utc::now().timestamp();
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
     let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
     mac.update(format!("{timestamp}.").as_bytes());
     mac.update(body);
@@ -307,7 +307,7 @@ async fn exercise(database: DatabaseConnection) {
         .unwrap();
     let mut scheduled = stripe_subscription("active", 2);
     scheduled["cancel_at_period_end"] = json!(true);
-    scheduled["cancel_at"] = json!(Utc::now().timestamp() + 3600);
+    scheduled["cancel_at"] = json!(OffsetDateTime::now_utc().unix_timestamp() + 3600);
     Mock::given(method("POST"))
         .and(path("/v1/subscriptions/sub_fixture"))
         .and(body_string_contains("cancel_at_period_end=true"))

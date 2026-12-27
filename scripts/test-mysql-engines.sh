@@ -21,7 +21,9 @@ cleanup() {
             if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
             sleep .25
         done
-        kill -KILL "$server_pid" 2>/dev/null || true
+        if kill -0 "$server_pid" 2>/dev/null; then
+            kill -KILL "$server_pid" 2>/dev/null || true
+        fi
         wait "$server_pid" || true
     fi
     rm -rf -- "$scratch"
@@ -66,7 +68,7 @@ export RF_ORM_TEST_MARIADB_URL="$RF_ORM_TEST_MYSQL_URL"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-1}"
 
 run_test() {
-    cargo test --locked --offline -p rf-orm --test "$1" "$2" -- --ignored --exact
+    cargo test --locked --offline -p rf-orm --features mysql --test "$1" "$2" -- --ignored --exact
 }
 
 run_test facade_sql mysql_facade_roundtrip

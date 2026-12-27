@@ -270,9 +270,13 @@ async fn scheduler_and_optimization_commands_use_registered_runtime() {
         .message
         .unwrap()
         .contains(&format!("* * * * *  UTC  {next}  fixture-task")));
-    let parsed = chrono::DateTime::parse_from_rfc3339(next).unwrap();
+    let parsed =
+        time::OffsetDateTime::parse(next, &time::format_description::well_known::Rfc3339).unwrap();
     assert_eq!(
-        (parsed.offset().local_minus_utc(), parsed.timestamp() % 60),
+        (
+            parsed.offset().whole_seconds(),
+            parsed.unix_timestamp() % 60
+        ),
         (0, 0)
     );
     dispatch(&app, "schedule:run", &[], true).await;

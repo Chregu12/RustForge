@@ -172,6 +172,14 @@ pub enum DatabaseType {
     MySQL,
 }
 
+impl TryFrom<DbBackend> for DatabaseType {
+    type Error = DbError;
+
+    fn try_from(backend: DbBackend) -> Result<Self, Self::Error> {
+        Self::from_backend(backend)
+    }
+}
+
 impl DatabaseType {
     fn from_backend(backend: DbBackend) -> DbResult<Self> {
         match backend {
@@ -434,6 +442,21 @@ impl Schema {
     ) -> DbResult<()> {
         let condition = if if_exists { "IF EXISTS " } else { "" };
         Self::execute_on(conn, format!("DROP TABLE {condition}{table_name}")).await
+    }
+
+    pub(crate) async fn drop_column_on(
+        conn: &impl ConnectionTrait,
+        table: &str,
+        column: &str,
+    ) -> DbResult<()> {
+        if [table, column].iter().any(|name| {
+            name.is_empty() || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        }) {
+            return Err(DbError::InvalidConfig(
+                "Expected a single identifier".into(),
+            ));
+        }
+        Self::execute_on(conn, format!("ALTER TABLE {table} DROP COLUMN {column}")).await
     }
 
     async fn execute_on(conn: &impl ConnectionTrait, sql: String) -> DbResult<()> {

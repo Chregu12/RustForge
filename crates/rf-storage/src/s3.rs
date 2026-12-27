@@ -10,7 +10,8 @@ use aws_sdk_s3::{
     primitives::ByteStream,
     Client,
 };
-use chrono::Utc;
+use aws_smithy_types::timeout::TimeoutConfig;
+use jiff::Timestamp;
 use std::time::Duration;
 
 /// S3 storage configuration
@@ -79,6 +80,25 @@ impl S3Storage {
     }
 
     fn build(config: S3Config, roots: rf_tls::rustls::RootCertStore) -> StorageResult<Self> {
+        if [
+            &config.bucket,
+            &config.region,
+            &config.access_key,
+            &config.secret_key,
+        ]
+        .iter()
+        .any(|field| field.trim().is_empty())
+        {
+            return Err(StorageError::Other("Incomplete S3 configuration".into()));
+        }
+        if let Some(endpoint) = config.endpoint.as_deref() {
+            let uri = endpoint
+                .parse::<axum::http::Uri>()
+                .map_err(|_| StorageError::Other("Invalid S3 endpoint".into()))?;
+            if endpoint.contains(['@', '?', '#']) || uri.port_u16() == Some(0) {
+                return Err(StorageError::Other("Invalid S3 endpoint".into()));
+            }
+        }
         let transport = rf_tls::aws::http_client_for_endpoint(config.endpoint.as_deref(), roots)
             .map_err(|_| StorageError::Other("Could not configure pure ML-KEM for S3".into()))?;
         let base_url = if let Some(endpoint) = &config.endpoint {
@@ -100,8 +120,15 @@ impl S3Storage {
 
         let region = Region::new(config.region.clone());
 
+        let timeouts = TimeoutConfig::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .read_timeout(Duration::from_secs(10))
+            .operation_attempt_timeout(Duration::from_secs(20))
+            .operation_timeout(Duration::from_secs(45))
+            .build();
         let mut sdk_config_builder = aws_sdk_s3::Config::builder()
             .http_client(transport)
+            .timeout_config(timeouts)
             .credentials_provider(credentials)
             .region(region)
             .force_path_style(config.path_style)
@@ -120,7 +147,18 @@ impl S3Storage {
         })
     }
 
-    /// Generate signed URL for temporary access
+    /// Check the configured S3 bucket using the same verified client as object operations.
+    pub async fn check_bucket(&self) -> StorageResult<()> {
+        self.client
+            .head_bucket()
+            .bucket(&self.config.bucket)
+            .send()
+            .await
+            .map_err(|_| StorageError::Other("S3 bucket check failed".into()))?;
+        Ok(())
+    }
+
+    /// Generate a signed URL for temporary access.
     pub async fn signed_url(&self, path: &str, expires_in: Duration) -> StorageResult<String> {
         let presigning_config = aws_sdk_s3::presigning::PresigningConfig::expires_in(expires_in)
             .map_err(|e| StorageError::Other(e.to_string()))?;
@@ -374,10 +412,7 @@ impl Storage for S3Storage {
         url
     }
 
-    async fn last_modified(
-        &self,
-        path: &str,
-    ) -> Result<Option<chrono::DateTime<Utc>>, StorageError> {
+    async fn last_modified(&self, path: &str) -> Result<Option<Timestamp>, StorageError> {
         let resp = self
             .client
             .head_object()
@@ -393,15 +428,9 @@ impl Storage for S3Storage {
                 }
             })?;
 
-        if let Some(last_modified) = resp.last_modified() {
-            let dt = chrono::DateTime::from_timestamp(
-                last_modified.secs(),
-                last_modified.subsec_nanos(),
-            );
-            Ok(dt)
-        } else {
-            Ok(None)
-        }
+        Ok(resp.last_modified().and_then(|modified| {
+            Timestamp::new(modified.secs(), modified.subsec_nanos() as i32).ok()
+        }))
     }
 
     async fn temporary_url(

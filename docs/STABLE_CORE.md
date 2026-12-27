@@ -37,10 +37,14 @@ all items flow from the individual stable crates described in the Capabilities s
 | `put(path, handler)` | `rf_routing::put` | Register PUT handler |
 | `patch(path, handler)` | `rf_routing::patch` | Register PATCH handler |
 | `delete(path, handler)` | `rf_routing::delete` | Register DELETE handler |
-| `resource(path, controller)` | `rf_routing::resource` | RESTful resource routing sugar |
-| `Route` (alias `RouteFacade`) | `rf_routing::RouteFacade` | Fluent route registration facade |
-| `global_router()` | `rf_routing::global_router` | Returns the global `GlobalRouter` |
+| `resource!(path, Controller { … })` | `rf_routing::resource` | Register RESTful handlers |
+| `Route` (alias `RouteFacade`) | `rf_routing::RouteFacade` | HTTP verbs, `any` and `match_methods` accept functions with optional `.name(...)` and `.middleware(guard)`. String labels only create descriptors. |
+| `routes!` | `rf_macros::routes` | [Nested groups](wiki/Laravel-Syntax.md#protecting-routes) with callable handlers, prefixes and ordered middleware |
+| `rf::global_router()` | `rf_routing::global_router` | Returns the global `GlobalRouter` |
 | `GlobalRouter` | `rf_routing::GlobalRouter` | Holds registered routes, builds `axum::Router` |
+| `rf::app()` | `rf::app` | Build the registered routes as an axum router with request capture |
+| `rf::run(address)` | `rf::run` | Own a Tokio runtime and serve the registered routes |
+| `rf::serve(listener, router).await` | `rf::serve` | Serve a router on the existing Tokio runtime and drain active requests on shutdown |
 
 `Application::from_routes(rf::global_router())` builds the registered Axum
 routes and wires the request facade. It includes request IDs, traced route
@@ -62,11 +66,17 @@ Grep-verified in `crates/rf-request/src/context.rs`:
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `input(key)` | `fn input<T: DeserializeOwned>(key: &str) -> Option<T>` | Read a body / query field |
+| `input(key)` | `fn input<T: DeserializeOwned>(key: &str) -> Option<T>` | Read a matched path parameter, body field or query parameter, in that order |
 | `has(key)` | `fn has(key: &str) -> bool` | Check field presence |
 | `file(name)` | `fn file(name: &str) -> Option<UploadedFile>` | Access an uploaded file |
 | `all()` | `fn all() -> HashMap<String, Value>` | All input fields as a map |
-| `capture_request` | `async fn capture_request(req, next) -> Response` | axum middleware that buffers the body and populates the task-local; must be on the router layer for `input`/`has`/`file`/`all` to work |
+| `capture_request` | `async fn capture_request(req, next) -> Response` | Populate the request task-local. Installed by `rf::app()` and `rf::run()`. |
+
+JSON and URL-encoded forms are replayed for downstream extractors. Multipart is
+consumed into fields and uploads. Other body streams pass through to the handler.
+Parsed bodies use a 10 MiB limit. Exceeding it returns HTTP 413, and malformed
+or unreadable parsed bodies return HTTP 400. Request globals require a request
+scope and panic when called outside it.
 
 #### Response helpers
 
@@ -76,6 +86,7 @@ Grep-verified in `crates/rf-response/src/`:
 |------|-------------|
 | `json(data)` | Build an `application/json` response from any `Serialize` value |
 | `view(name, data)` | Render `resources/views/<name>.blade.html`, return `text/html` |
+| `Head::title("News")` | Set [request metadata](HEAD.md) for `@head` in a built-in view or `Head::render()` in a custom layout |
 | `back()` | Redirect to the Referer / `/` |
 | `download(path)` | Serve file bytes with `Content-Disposition` |
 | `download_async(path)` | Open and stream an authorized regular file asynchronously |
@@ -98,12 +109,20 @@ and strict test doubles with `Http::with_fake`.
 | Item | Crate | Description |
 |------|-------|-------------|
 | `validate! { field: rule.modifier, … }` | `rf_macros::validate` | Typed validation DSL; returns `Result<ValidatedData, ValidationErrors>` |
-| `#[derive(Validate)]` | `rf_validation_derive::Validate` | Derive macro for struct-level validation |
+| `#[derive(Validate)]` | `rf_validation_derive::Validate` | [Struct rules](GETTING_STARTED.md#validate-a-typed-request), including conditional presence, dates, numbers, nested objects and lists |
+| `Precognition::json(rules)` | `rf::Precognition` | [JSON preview and submit middleware](PRECOGNITION.md). The rules factory returns `ValidationRules`. |
+| `ValidatedData` | `rf_validation::ValidatedData` | Handler argument for checked fields. Missing middleware returns 500. |
 | `ValidatedJson<T>` | `rf_validation::ValidatedJson` | axum extractor that validates JSON body against `T: Validate` |
 | `precognitive_json` | `rf_validation::precognitive_json` | Axum middleware to validate an opted-in JSON request before the write handler |
 | `ValidationErrors` | `rf_validation::ValidationErrors` | Structured per-field error map |
 | `FieldError` | `rf_validation::FieldError` | Per-field error detail |
-| `Validator` | `rf_validation::Validator` | Programmatic validator builder |
+| `Validator::make(data, rules)` | `rf_validation::Validator` | [Manual validation](wiki/Laravel-Syntax.md#manual-validation) with optional await inside supported macros |
+
+`ValidatedData` contains submitted fields that have validation rules. It omits
+missing optional fields. `bool` and `boolean` accept JSON booleans, integers
+`0` and `1`, and the strings `"0"` and `"1"`. The value keeps its original
+representation. Returning validation errors through `AppResult` produces HTTP
+422 with per-field errors.
 
 **Built-in rule types (48+):** `string`, `integer`, `float`, `boolean`, `email`,
 `url`, `uuid`, `date`, `min`, `max`, `between`, `required`, `nullable`, `unique`,
@@ -121,8 +140,10 @@ and strict test doubles with `Http::with_fake`.
 | Item | Location | Description |
 |------|----------|-------------|
 | `Model!(T: fields)` / `Model!(T { … })` | `rf_macros::Model` | Declare a model + table mapping + DTO types |
-| `create!(Model, field = val, …)` | `rf_macros::create` | INSERT; returns new row as `serde_json::Value` |
-| `find!(Model, id)` | `rf_macros::find` | SELECT by primary key; returns `Option` |
+| `create!(Model, field = val, …)` | `rf_macros::create` | Insert and return `Result<serde_json::Value, String>` |
+| `find!(Model, id)` | `rf_macros::find` | Select by primary key and return `Result<Option<serde_json::Value>, String>` |
+| `Post::findOrFail(id)` | `rf_orm::facade::Model` | Required row. `LookupError` maps absence to 404 and failed queries to 500 in `AppResult` |
+| `migration!` | `rf_macros::migration` | Return a reversible create-table migration for `Migrator::add_migration` |
 | `update!(Model, id, field = val, …)` | `rf_macros::update` | UPDATE by primary key |
 | `delete!(Model, id)` | `rf_macros::delete` | DELETE by primary key |
 | `DB` | `rf_orm::DB` | Facade: `DB::table("users").where_eq("id", 1).first().await` |
@@ -154,7 +175,7 @@ values and rollbacks on real databases.
 |------|----------|-------------|
 | `Auth` | `rf_auth::Auth` | Facade: `Auth::user()`, `Auth::check()`, `Auth::login(user)`, `Auth::logout()` |
 | `require_auth` | `rf_auth::require_auth` | axum middleware; validates the `Authorization: Bearer <jwt>` token via `JwtManager`, sets the per-request `Auth` scope, rejects with JSON 401 on missing/invalid/expired token |
-| `require_auth_with` | `rf_auth::require_auth_with` | Same, taking an explicit `JwtManager` (for state-owned managers) instead of reading one from extensions |
+| `require_auth_with` | `rf_auth::require_auth_with` | Accepts an `Arc<JwtManager>` for `.middleware(require_auth_with(jwt))` |
 | `JwtManager` | `rf_auth::JwtManager` | Issue and verify JWT tokens |
 | `Claims` | `rf_auth::Claims` | JWT claims struct |
 | `PasswordHasher` | `rf_auth::PasswordHasher` | bcrypt/argon2 password hashing (wraps `rf-global-helpers::Hash`) |
@@ -194,7 +215,7 @@ re-exported in the prelude and covered by the 1.0 stable surface)
 | `Cache` (alias `CacheFacade`) | `rf_cache::CacheFacade` | Facade: `Cache::get(key)`, `Cache::put(key, val, ttl)`, `Cache::forget(key)`, `Cache::remember(key, ttl, \|\| val)` |
 | `Cache` (trait) | `rf_cache::Cache` | The driver trait; implement for custom backends |
 | `MemoryCache` | `rf_cache::MemoryCache` | In-process memory driver (default, zero-config) |
-| `RedisCache` | `rf_cache::RedisCache` | Redis driver (requires `redis` feature) |
+| `RedisCache` | `rf_cache::RedisCache` | Shared client from `Cache::redis(url, prefix).await?`. Enable `redis-cache` on `rf` or `redis-backend` on `rf-cache` |
 | `CacheManager` | `rf_cache::CacheManager` | Manages multiple named cache stores |
 
 **Example:** `examples/facades-demo/`
@@ -254,12 +275,14 @@ output, deadlines and task-local fakes.
 
 | Item | Location | Description |
 |------|----------|-------------|
-| `Mail` (alias `MailFacade`) | `rf_mail::MailFacade` | Facade: `Mail::to(addr).subject(s).body(b).send()` |
+| `Mail` | `rf::Mail` | `Mail::to(addr).subject(s).text(b).send()?` |
+| `Mail::send_with_key` | `rf::Mail` | Repeated attempts share one local file while it is retained. SMTP can deliver again. |
+| `Mail::smtp` and `Mail::smtp_with_root_certificate` | `rf::Mail` | [Configure implicit TLS](PRODUCTION_BACKENDS.md#mail-delivery) with an optional private root. |
 | `Mailable` | `rf_mail::Mailable` | Trait for typed mailable objects |
 | `MailableAsync` | `rf_mail::MailableAsync` | Async variant of `Mailable` |
 | `MessageBuilder` | `rf_mail::MessageBuilder` | Fluent message construction |
 | `MailBuilder` | `rf_mail::MailBuilder` | Alternative builder API |
-| `SmtpMailer` / `FileMailer` | `rf_mail::backends` | SMTP (lettre) and file-log transports |
+| `SmtpMailer` / `FileMailer` | `rf::services::mail` | SMTP and local mailbox transports |
 
 ---
 
@@ -269,11 +292,12 @@ output, deadlines and task-local fakes.
 
 | Item | Location | Description |
 |------|----------|-------------|
-| `Storage` (alias `StorageFacade`) | `rf_storage::StorageFacade` | Facade: `Storage::put(path, bytes)`, `Storage::get(path)`, `Storage::delete(path)`, `Storage::url(path)` |
+| `Storage` (alias `StorageFacade`) | `rf_storage::StorageFacade` | Synchronous default local disk with `Storage::put(path, bytes)`, `Storage::get(path)`, `Storage::delete(path)` and `Storage::exists(path)`. |
+| `Storage::disk(name)` | `rf_storage::StorageDisk` | Register with `Storage::configure_local_disk` or `Storage::configure_s3_disk`. [Named disk methods](wiki/Laravel-Syntax.md#storage-facade) accept optional await inside supported macros. Operations on unknown names return an error. |
 | `Storage` (trait) | `rf_storage::Storage` | Driver trait for custom backends |
 | `LocalStorage` | `rf_storage::LocalStorage` | Local-filesystem driver; path-traversal-safe |
-| `MemoryStorage` | `rf_storage::MemoryStorage` | In-process driver (tests / defaults) |
-| `S3Storage` / `S3Config` | `rf_storage::S3Storage` | AWS S3 driver (requires `s3` feature) |
+| `MemoryStorage` | `rf_storage::MemoryStorage` | In-process driver for tests |
+| `S3Storage` / `S3Config` | `rf_storage::S3Storage` | Requires the `s3` feature. Built-in [S3 driver](PRODUCTION_BACKENDS.md#storage) with bounded reads and signed downloads. |
 
 ---
 
@@ -297,7 +321,7 @@ output, deadlines and task-local fakes.
 
 `use rf::facades::*` brings all facades into scope at once:
 `Route`, `Auth`, `DB`, `Cache`, `Event`, `Storage`, `Log`, `Mail`, `Session`,
-`Config`, `View`.
+`Config`, `View` (with `views`), `Head`, `Precognition`, `Validator`.
 
 Alternatively each facade is available through `use rf::prelude::*` (preferred).
 
@@ -348,9 +372,10 @@ retention. Explicitly pass state into child tasks that need it.
 
 | Item | Location | Description |
 |------|----------|-------------|
+| `now()`, `today()`, `Date` | `rf::Date` | [UTC time, local conversion and scoped clocks](wiki/Laravel-Syntax.md#dates-and-time-zones) |
 | `Hash::make(pw)` | `rf_global_helpers::Hash` | BCrypt/Argon2 password hashing |
 | `Hash::check(pw, hash)` | `rf_global_helpers::Hash` | Verify a password against a hash |
-| `redirect(path)` | `rf_global_helpers::redirect` | Build a `RedirectResponse` with flash-message chaining |
+| `redirect(path)` | `rf_global_helpers::redirect` | Carry messages, old input and field errors to the next request with [session middleware](SESSIONS.md) |
 | `back()` | `rf_global_helpers::back` | Redirect to previous page |
 | `csrf_token()` | `rf_global_helpers::csrf_token` | Generate a CSRF token string |
 | `csrf_field()` | `rf_global_helpers::csrf_field` | HTML hidden-input for CSRF |
@@ -370,17 +395,19 @@ optional feature groups. Both are included in `rf/full`.
 
 ---
 
-## What the prelude does NOT include
+## Explicit imports and extensions
 
-The following items are intentionally absent from `rf::prelude` (or not in the v1
-stable contract) as of 1.0.0-rc.1:
+The prelude covers common handler APIs. Use explicit imports or the extension
+umbrella for the following surfaces.
 
 | Item | Reason |
 |------|--------|
-| `Pest` / `Cashier` / `Mcp` / `Nightwatch` | Beta-tier crates retained in prelude for backward compatibility only; will be moved behind an opt-in feature flag in a future minor release |
+| `Pest` / `Cashier` / `Mcp` / `Nightwatch` | Optional extensions available through `rf-full` or their own crates |
 | `rf-nova` / `rf-swagger` / `rf-telescope` | Experimental tier — no 1.x API guarantee |
 | `rf-breeze` / `rf-vite` / `rf-livereload` | Experimental tier — dev/scaffold tooling |
-| `rf-socialite` / `rf-ai` / `rf-vector` | Alpha — subject to removal or rename |
+| `rf-socialite` / `rf-ai` / `rf-vector` | Beta extensions |
+| `ValidationErrors` | Import from `rf::data::validation`. The prelude exports `ValidatedJson`, `ValidatedData` and `ValidationRules`. |
+| `global_router`, `app`, `run`, `serve` | Available at the `rf` crate root |
 | `rf_errors::Result` (bare name) | Deliberately renamed to `RfResult` in prelude to prevent shadowing `std::result::Result` |
 
 ---
@@ -389,25 +416,26 @@ stable contract) as of 1.0.0-rc.1:
 
 The following stable-tier items are re-exported through `use rf::prelude::*`:
 
-- **Routing:** `get`, `post`, `put`, `patch`, `delete`, `resource`, `Route`, `global_router`
-- **Request:** `input`, `has`, `file`, `capture_request` (via `rf::web::capture_request`)
+- **Routing:** `get`, `post`, `put`, `patch`, `delete`, `resource!`, `Route`
+- **Request:** `input`, `has`, `file`, `all`
 - **Response:** `json`, `view`, `back`, `download`, `Response`
-- **Validation:** `validate!`, `#[derive(Validate)]`, `ValidatedJson`, `ValidationErrors`
+- **Validation:** `validate!`, `#[derive(Validate)]`
+- **Handlers:** `#[controller]`, `#[auto_await]`, `#[await_calls]`, `controller_block!`, `IntoResponse`, `StatusCode`
 - **ORM:** `Model!`, `create!`, `find!`, `update!`, `delete!`, `DB`, `QueryBuilder`
 - **Auth:** `Auth`, `require_auth`
 - **Cache:** `Cache` (facade)
-- **Queue:** `Queue`, `Job` (as `QueueJob`), `MemoryQueue`, `Worker`
+- **Queue.** `Jobs`, `Queue`, `QueueJob`, `JobHandler`, `QueueError`, `MemoryQueue`, `TransactionalQueue`, `Worker`
 - **Mail:** `Mail`
-- **Storage:** `Storage`
+- **Storage:** `Storage`, `StorageDisk` and `S3Config` (with `s3`)
 - **Events:** `Event`
 - **Config:** `Config`
 - **Helpers:** `Hash`, `redirect`, `csrf_token`, `csrf_field`, `Collection`, `collect`
 - **Errors:** `AppError`, `AppResult`, `OrNotFound`, `RfResult`, `RustForgeError`
-- **Session / View:** `Session`, `View`
+- **Session / View:** `Session`, `View` (with `views`)
 
-All items above resolve from a single `use rf::prelude::*` statement with no
-additional direct crate dependencies beyond `rf` itself (plus `serde` for
-`#[derive(Serialize)]` and `tokio` for `#[tokio::main]`).
+Import these items with `use rf::prelude::*`. The prelude supplies Serde for
+the derives generated by `Model!`. For the synchronous server entry point, `rf::run` owns the
+Tokio runtime.
 
 ---
 

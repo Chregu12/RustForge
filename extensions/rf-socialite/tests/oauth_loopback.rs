@@ -1028,7 +1028,7 @@ mod postgres_tests {
         let (first_pool, first_store) = fixture
             .install("first", &fixture.key, &[], "test", ttl)
             .await;
-        let original_postmaster: chrono::DateTime<chrono::Utc> =
+        let original_postmaster: time::OffsetDateTime =
             sqlx::query_scalar("SELECT pg_postmaster_start_time()")
                 .fetch_one(&first_pool)
                 .await
@@ -1061,7 +1061,7 @@ mod postgres_tests {
             .install("replica", &fixture.key, &[&rotated_key], "test", ttl)
             .await;
         if restarted_database {
-            let new_postmaster: chrono::DateTime<chrono::Utc> =
+            let new_postmaster: time::OffsetDateTime =
                 sqlx::query_scalar("SELECT pg_postmaster_start_time()")
                     .fetch_one(&second_pool)
                     .await
@@ -1137,10 +1137,13 @@ mod postgres_tests {
         assert!(linked.expires_at.is_some());
 
         // Concurrent storage inserts must return the same persisted row and preserve its credentials.
+        let expiry = "1969-12-31T23:59:59.999999Z".parse().unwrap();
         let left = SocialAccount::new(42, "first", "contested-subject", "left-access")
-            .with_refresh_token("left-refresh");
+            .with_refresh_token("left-refresh")
+            .with_expires_at(expiry);
         let right = SocialAccount::new(77, "first", "contested-subject", "right-access")
-            .with_refresh_token("right-refresh");
+            .with_refresh_token("right-refresh")
+            .with_expires_at(expiry);
         let (left, right) = tokio::join!(
             second_store.insert_if_absent(left),
             replacement_store.insert_if_absent(right),
@@ -1148,6 +1151,8 @@ mod postgres_tests {
         let (left, right) = (left.unwrap(), right.unwrap());
         assert_eq!(left.id, right.id);
         assert_eq!(left.user_id, right.user_id);
+        assert_eq!(left.expires_at, Some(expiry));
+        assert_eq!(right.expires_at, Some(expiry));
         let (access, refresh) = if left.user_id == 42 {
             ("left-access", "left-refresh")
         } else {

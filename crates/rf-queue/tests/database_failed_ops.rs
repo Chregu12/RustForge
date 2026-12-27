@@ -1,7 +1,6 @@
 #![cfg(feature = "database")]
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
 use rf_queue::{
     drivers::database::{failed_job_entry, get_migration_sql, DatabaseQueue},
     Job, JobMetadata, Queue, QueueError,
@@ -13,6 +12,7 @@ use sea_orm::{
     SqlxSqliteConnector,
 };
 use serde::{Deserialize, Serialize};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,7 +34,7 @@ async fn fail_job(queue: &DatabaseQueue, name: &str) -> (i64, Uuid) {
     let mut job = JobMetadata::new(&OperatorJob).unwrap();
     job.queue = name.to_owned();
     job.trace_id = Some(trace);
-    job.execute_at = Some(Utc::now() - Duration::seconds(10));
+    job.execute_at = Some(OffsetDateTime::now_utc() - Duration::seconds(10));
     let id = queue.push(job).await.unwrap();
     assert_eq!(queue.reserve(name).await.unwrap().unwrap().id, id);
     queue.fail(&id, "test failure").await.unwrap();
@@ -82,7 +82,7 @@ async fn prove_scoped_concurrent_operations(first: DatabaseConnection, second: D
 
     failed_job_entry::Entity::update_many()
         .set(failed_job_entry::ActiveModel {
-            failed_at: Set(Utc::now() - Duration::hours(48)),
+            failed_at: Set(OffsetDateTime::now_utc() - Duration::hours(48)),
             ..Default::default()
         })
         .filter(failed_job_entry::Column::Id.is_in([old_id, foreign_id]))

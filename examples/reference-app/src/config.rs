@@ -19,11 +19,14 @@ impl Config {
             Some(_) => bail!("APP_ENV must be development or production"),
         };
         let database_url = secret("DATABASE_URL")?.unwrap_or_else(|| ":memory:".into());
-        if production
+        if (production || !cfg!(feature = "sqlite"))
             && !(database_url.starts_with("postgres://")
                 || database_url.starts_with("postgresql://"))
         {
-            bail!("APP_ENV=production requires a PostgreSQL DATABASE_URL");
+            if production {
+                bail!("APP_ENV=production requires a PostgreSQL DATABASE_URL");
+            }
+            bail!("This build requires a PostgreSQL DATABASE_URL");
         }
 
         let jwt_secret = secret("JWT_SECRET")?.unwrap_or_else(|| DEVELOPMENT_SECRET.into());

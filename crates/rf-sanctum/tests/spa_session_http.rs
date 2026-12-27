@@ -9,7 +9,6 @@ use axum::{
     routing::{get, post},
     Extension, Json, Router,
 };
-use chrono::{Duration as ChronoDuration, Utc};
 use rf_sanctum::{
     middleware::require_abilities,
     spa::{session_csrf_cookie, SpaSession},
@@ -21,6 +20,7 @@ use sea_orm::{
 };
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use tower::ServiceExt;
 
 const ORIGIN: &str = "https://api.example.test";
@@ -128,7 +128,7 @@ async fn app(db: Arc<DatabaseConnection>) -> Router {
         .merge(spa.protect(protected, sessions))
         .layer(Extension(db))
         .layer(Extension(
-            SanctumConfig::new().with_transient_tokens(false).with_expiration(ChronoDuration::hours(1)),
+            SanctumConfig::new().with_transient_tokens(false).with_expiration(TimeDuration::hours(1)),
         ))
         // An unrelated bare i64 must never become an authenticated account.
         .layer(Extension(1_i64))
@@ -253,7 +253,7 @@ async fn postgres_sanctum_session_and_bearer_http() {
             2,
             "expired client",
             vec!["read".to_owned()],
-            Some(Utc::now() - ChronoDuration::minutes(1)),
+            Some(OffsetDateTime::now_utc() - TimeDuration::minutes(1)),
         )
         .await
         .unwrap();
@@ -526,9 +526,9 @@ async fn postgres_sanctum_session_and_bearer_http() {
     ))
     .await
     .unwrap();
-    let cutoff = SanctumConfig::new().with_expiration(ChronoDuration::hours(1));
+    let cutoff = SanctumConfig::new().with_expiration(TimeDuration::hours(1));
     assert_eq!(
-        repo.prune_expired_with_config(&cutoff, ChronoDuration::hours(1))
+        repo.prune_expired_with_config(&cutoff, TimeDuration::hours(1))
             .await
             .unwrap(),
         2

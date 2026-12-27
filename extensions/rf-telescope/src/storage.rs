@@ -1,6 +1,6 @@
 //! Storage for Telescope entries
 
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
@@ -91,7 +91,7 @@ pub struct Entry {
     pub id: String,
     pub entry_type: EntryType,
     pub content: serde_json::Value,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub tags: Vec<String>,
 }
 
@@ -102,7 +102,7 @@ impl Entry {
             id: Uuid::new_v4().to_string(),
             entry_type,
             content,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             tags: Vec::new(),
         }
     }
@@ -136,12 +136,12 @@ pub(crate) struct Stats {
 /// Storage for telescope entries
 #[derive(Default)]
 struct History {
-    by_time: BTreeMap<(DateTime<Utc>, String), Entry>,
-    timestamps: HashMap<String, DateTime<Utc>>,
+    by_time: BTreeMap<(Timestamp, String), Entry>,
+    timestamps: HashMap<String, Timestamp>,
 }
 
 impl History {
-    fn discard_before(&mut self, cutoff: DateTime<Utc>, capacity: usize) {
+    fn discard_before(&mut self, cutoff: Timestamp, capacity: usize) {
         while self
             .by_time
             .first_key_value()
@@ -154,10 +154,13 @@ impl History {
     }
 }
 
-fn cutoff(hours: i64) -> DateTime<Utc> {
-    Duration::try_hours(hours.max(0))
-        .and_then(|period| Utc::now().checked_sub_signed(period))
-        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+fn cutoff(hours: i64) -> Timestamp {
+    hours
+        .max(0)
+        .checked_mul(3600)
+        .map(SignedDuration::from_secs)
+        .and_then(|period| Timestamp::now().checked_sub(period).ok())
+        .unwrap_or(Timestamp::MIN)
 }
 
 /// Clones share a single bounded history. The time and ID indexes are
@@ -214,9 +217,9 @@ impl Storage {
         self.retention_hours = Some(hours);
     }
 
-    fn visible_since(&self) -> DateTime<Utc> {
+    fn visible_since(&self) -> Timestamp {
         self.retention_hours
-            .map_or(DateTime::<Utc>::MIN_UTC, |hours| cutoff(i64::from(hours)))
+            .map_or(Timestamp::MIN, |hours| cutoff(i64::from(hours)))
     }
 
     pub async fn store(&self, entry: Entry) {
@@ -573,7 +576,7 @@ mod tests {
             id: Uuid::new_v4().to_string(),
             entry_type: EntryType::Request,
             content: json!({}),
-            created_at: Utc::now() - Duration::hours(48),
+            created_at: Timestamp::now() - SignedDuration::from_hours(48),
             tags: vec![],
         };
 
@@ -670,7 +673,7 @@ mod tests {
     async fn replacements_expiry_and_eviction_keep_indexes_consistent() {
         let mut storage = Storage::with_capacity(2);
         let mut item = Entry::new(EntryType::Request, json!({}));
-        item.created_at -= Duration::hours(3);
+        item.created_at -= SignedDuration::from_hours(3);
         storage.store(item.clone()).await;
         item.entry_type = EntryType::Query;
         storage.store(item.clone()).await;

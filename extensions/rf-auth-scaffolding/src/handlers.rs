@@ -464,7 +464,7 @@ async fn confirm_current_password(
          ON CONFLICT (digest) DO UPDATE SET confirmed_at=excluded.confirmed_at",
     )
     .bind(digest(token))
-    .bind(chrono::Utc::now().timestamp())
+    .bind(time::OffsetDateTime::now_utc().unix_timestamp())
     .execute(&mut *transaction)
     .await
     .map_err(storage_error)?;

@@ -43,22 +43,7 @@ impl<D: SearchDriver + 'static> SearchDriver for MetricsWrapper<D> {
     ) -> Result<SearchResult<T::Model>> {
         #[cfg(feature = "metrics")]
         {
-            rf_metrics::SEARCH_QUERIES.inc();
-            let timer = rf_metrics::SEARCH_DURATION.start_timer();
-
-            let result = self.inner.search::<T>(query, options).await;
-
-            match &result {
-                Ok(_) => {
-                    // Success - timer will automatically record duration on drop
-                }
-                Err(_) => {
-                    rf_metrics::SEARCH_ERRORS.inc();
-                }
-            }
-
-            drop(timer);
-            result
+            measure_search(self.inner.search::<T>(query, options)).await
         }
 
         #[cfg(not(feature = "metrics"))]
@@ -88,8 +73,18 @@ impl<D: SearchDriver + 'static> SearchDriver for MetricsWrapper<D> {
     }
 }
 
-#[cfg(test)]
 #[cfg(feature = "metrics")]
+async fn measure_search<T>(search: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    rf_metrics::SEARCH_QUERIES.inc();
+    let _timer = rf_metrics::SEARCH_DURATION.start_timer();
+    let result = search.await;
+    if result.is_err() {
+        rf_metrics::SEARCH_ERRORS.inc();
+    }
+    result
+}
+
+#[cfg(all(test, feature = "metrics"))]
 mod tests {
     use super::*;
     use crate::drivers::InMemoryDriver;

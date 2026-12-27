@@ -157,8 +157,8 @@ pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
 {{ properties }}
-    pub created_at: DateTime,
-    pub updated_at: DateTime,
+    pub created_at: TimeDateTime,
+    pub updated_at: TimeDateTime,
 }
 ```
 

@@ -1,7 +1,7 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -16,14 +16,14 @@ pub struct User {
     pub name: String,
     pub password_hash: PasswordHash,
     pub is_active: bool,
-    pub email_verified_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub email_verified_at: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 impl User {
     pub fn new(email: String, name: String, password_hash: PasswordHash) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             id: 0,
             email,

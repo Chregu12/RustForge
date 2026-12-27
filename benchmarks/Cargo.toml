@@ -19,10 +19,10 @@ bytes = "1"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-sea-orm = { workspace = true }
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 axum = { workspace = true }
 tower = { workspace = true }
-sqlx = { workspace = true }
+sqlx = { workspace = true, features = ["sqlite"] }
 
 # Benchmarking
 criterion = { workspace = true }

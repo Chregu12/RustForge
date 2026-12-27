@@ -1,6 +1,5 @@
 use std::sync::OnceLock;
 
-use chrono::{DateTime, Utc};
 use sea_orm::sea_query::{Alias, Expr, ForeignKey, Index, OnConflict, Table};
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityName, EntityTrait,
@@ -8,6 +7,7 @@ use sea_orm::{
     TryInsertResult,
 };
 use stripe_billing::Subscription as StripeSubscription;
+use time::OffsetDateTime;
 
 use crate::checkout::{CheckoutState, RecordedCheckout};
 use crate::errors::{validate_stripe_id, CashierError, CashierResult};
@@ -164,8 +164,8 @@ impl<'a> SubscriptionStore<'a> {
         name: &str,
         stripe: StripeSubscription,
     ) -> CashierResult<Subscription> {
-        let now = Utc::now();
-        let created = DateTime::from_timestamp(stripe.created, 0).ok_or_else(|| {
+        let now = OffsetDateTime::now_utc();
+        let created = OffsetDateTime::from_unix_timestamp(stripe.created).map_err(|_| {
             CashierError::StripeError("Stripe subscription creation timestamp is invalid".into())
         })?;
         let snapshot = Snapshot::new(&stripe)?;
@@ -313,7 +313,7 @@ impl<'a> SubscriptionStore<'a> {
         let mut insert = receipt::Entity::insert(receipt::ActiveModel {
             event_id: Set(event.event_id.into()),
             stripe_id: Set(event.id.into()),
-            processed_at: Set(Utc::now()),
+            processed_at: Set(OffsetDateTime::now_utc()),
         })
         .on_conflict_do_nothing_on([receipt::Column::EventId]);
         insert.query().into_table(self.receipt_table());
@@ -457,14 +457,14 @@ impl<'a> SubscriptionStore<'a> {
         &self,
         subscription: &Subscription,
         stripe: StripeSubscription,
-        delivery: Option<(&str, DateTime<Utc>)>,
+        delivery: Option<(&str, OffsetDateTime)>,
     ) -> CashierResult<Subscription> {
         if stripe.id.as_str() != subscription.stripe_id {
             return Err(CashierError::StripeError(
                 "Subscription identity mismatch".into(),
             ));
         }
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let snapshot = Snapshot::new(&stripe)?;
         let transaction = self.database.begin().await?;
         if let Some((event_id, _)) = delivery {
@@ -531,7 +531,7 @@ impl<'a> SubscriptionStore<'a> {
         transaction: &impl ConnectionTrait,
         subscription_id: i64,
         stripe: &StripeSubscription,
-        now: DateTime<Utc>,
+        now: OffsetDateTime,
     ) -> CashierResult<()> {
         let mut ids = Vec::with_capacity(stripe.items.data.len());
         let mut models = Vec::with_capacity(stripe.items.data.len());
@@ -543,7 +543,9 @@ impl<'a> SubscriptionStore<'a> {
                 stripe_product: Set(Some(stripe_item.price.product.id().to_string())),
                 stripe_price: Set(stripe_item.price.id.to_string()),
                 quantity: Set(quantity(stripe_item.quantity)?),
-                created_at: Set(DateTime::from_timestamp(stripe_item.created, 0).unwrap_or(now)),
+                created_at: Set(
+                    OffsetDateTime::from_unix_timestamp(stripe_item.created).unwrap_or(now)
+                ),
                 updated_at: Set(now),
                 ..Default::default()
             });
@@ -600,8 +602,8 @@ impl<'a> SubscriptionStore<'a> {
 struct Snapshot {
     price: Option<String>,
     quantity: i32,
-    trial_ends_at: Option<DateTime<Utc>>,
-    ends_at: Option<DateTime<Utc>>,
+    trial_ends_at: Option<OffsetDateTime>,
+    ends_at: Option<OffsetDateTime>,
 }
 
 impl Snapshot {
@@ -625,8 +627,8 @@ impl Snapshot {
             quantity: quantity(first.and_then(|item| item.quantity))?,
             trial_ends_at: stripe
                 .trial_end
-                .and_then(|ts| DateTime::from_timestamp(ts, 0)),
-            ends_at: ends_at.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+                .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok()),
+            ends_at: ends_at.and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok()),
         })
     }
 }

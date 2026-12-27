@@ -1,10 +1,21 @@
-# Git
-.git/
-.gitignore
-.gitattributes
+# The workspace includes packages under tests/ that Cargo needs to resolve.
+**
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!vendor/
+!vendor/**
+!crates/
+!crates/**
+!extensions/
+!extensions/**
+!examples/
+!examples/**
+!tests/
+!tests/**
+!benchmarks/
+!benchmarks/**
 
-# Target and build artifacts
-target/
 **/target/
 **/*.rs.bk
 *.pdb

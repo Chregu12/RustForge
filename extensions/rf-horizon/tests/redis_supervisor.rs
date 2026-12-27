@@ -89,7 +89,7 @@ async fn ready_queue_alerts_share_cooldown_across_supervisors() {
         .unwrap()
         .is_none());
     let mut job = JobMetadata::new(&JobFixture { number: 8 }).unwrap();
-    job.created_at -= chrono::Duration::seconds(10);
+    job.created_at -= Duration::from_secs(10);
     producer.push(job).await.unwrap();
     assert!(first
         .poll_wait_alert("default", None, cooldown)
@@ -383,7 +383,7 @@ async fn redis_queue_metrics_sample_fixed_priority_workers_and_persist_across_re
 
     let mut low_job = JobMetadata::new(&JobFixture { number: 1 }).unwrap();
     low_job.queue = "low".into();
-    low_job.created_at -= chrono::TimeDelta::seconds(2);
+    low_job.created_at -= Duration::from_secs(2);
     producer.push(low_job).await.unwrap();
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());

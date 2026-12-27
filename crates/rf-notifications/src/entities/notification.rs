@@ -12,8 +12,10 @@ pub struct Model {
     pub notifiable_id: i64,
     pub notifiable_type: String,
     pub data: Json,
-    pub read_at: Option<DateTimeUtc>,
-    pub created_at: DateTimeUtc,
+    #[serde(default, with = "utc_rfc3339::option")]
+    pub read_at: Option<TimeDateTimeWithTimeZone>,
+    #[serde(with = "utc_rfc3339")]
+    pub created_at: TimeDateTimeWithTimeZone,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -73,6 +75,47 @@ ALTER TABLE notifications
     ALTER COLUMN created_at TYPE TIMESTAMPTZ USING created_at AT TIME ZONE 'UTC';
 "#;
 
+// Persist interoperable RFC3339 instants and keep the historical UTC wire form.
+mod utc_rfc3339 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::{OffsetDateTime, UtcOffset};
+
+    #[derive(Deserialize)]
+    struct Wire(#[serde(with = "time::serde::rfc3339")] OffsetDateTime);
+
+    pub fn serialize<S: Serializer>(
+        value: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        time::serde::rfc3339::serialize(&value.to_offset(UtcOffset::UTC), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        Wire::deserialize(deserializer).map(|value| value.0.to_offset(UtcOffset::UTC))
+    }
+
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<OffsetDateTime>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let utc = value.map(|value| value.to_offset(UtcOffset::UTC));
+            time::serde::rfc3339::option::serialize(&utc, serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<OffsetDateTime>, D::Error> {
+            Option::<Wire>::deserialize(deserializer)
+                .map(|value| value.map(|value| value.0.to_offset(UtcOffset::UTC)))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,20 +129,65 @@ mod tests {
             notifiable_type: "User".to_string(),
             data: serde_json::json!({"key": "value"}),
             read_at: None,
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
         };
 
         assert_eq!(notification.notifiable_id, 1);
         assert_eq!(notification.notifiable_type, "User");
     }
 
-    /// Verify MIGRATION_SQL works on SQLite and stores the JSON payload with
-    /// correct TEXT affinity (JSONB is Postgres-only and maps to NUMERIC affinity
-    /// on SQLite, which is wrong for JSON string storage).
-    ///
-    /// This test FAILS before the fix (col type = "JSONB") and PASSES after
-    /// ("TEXT").  It also exercises a full JSON round-trip via raw SQL so that
-    /// data-integrity is proven end-to-end on the framework's default DB backend.
+    fn legacy_notification() -> Model {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "type": "Receipt", "notifiable_id": 8,
+            "notifiable_type": "User", "data": {"total": 42},
+            "created_at": "2026-10-25T02:30:00.123456+02:00",
+            "read_at": "2026-10-25T02:30:00.123456+01:00"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn notification_json_uses_rfc3339() {
+        let model = legacy_notification();
+        assert_eq!((model.read_at.unwrap() - model.created_at).whole_hours(), 1);
+        let mut payload = serde_json::to_value(&model).unwrap();
+        assert_eq!(payload["created_at"], "2026-10-25T00:30:00.123456Z");
+        assert_eq!(payload["read_at"], "2026-10-25T01:30:00.123456Z");
+        payload.as_object_mut().unwrap().remove("read_at");
+        let unread: Model = serde_json::from_value(payload).unwrap();
+        assert!(unread.read_at.is_none());
+        assert!(serde_json::to_value(unread).unwrap()["read_at"].is_null());
+    }
+
+    async fn check_entity(db: &impl sea_orm::ConnectionTrait) {
+        let model = legacy_notification();
+        Entity::insert(ActiveModel::from(model.clone()))
+            .exec(db)
+            .await
+            .unwrap();
+        let stored = Entity::find_by_id(model.id).one(db).await.unwrap();
+        assert_eq!(stored, Some(model));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires temporary PostgreSQL via scripts/check-service-tests.py"]
+    async fn postgres_notification_round_trip() {
+        use sea_orm::{ConnectionTrait, Database, TransactionTrait};
+        let url = std::env::var("RF_NOTIFICATIONS_TEST_POSTGRES_URL").unwrap();
+        let db = Database::connect(url).await.unwrap();
+        let tx = db.begin().await.unwrap();
+        let schema = format!("rf_notifications_{}", Uuid::new_v4().simple());
+        tx.execute_unprepared(&format!(
+            "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}"
+        ))
+        .await
+        .unwrap();
+        tx.execute_unprepared(MIGRATION_SQL_POSTGRES).await.unwrap();
+        check_entity(&tx).await;
+        tx.rollback().await.unwrap();
+    }
+
+    /// Verify the entity round trip as well as the raw SQLite TEXT affinity.
     #[tokio::test]
     async fn test_migration_sql_sqlite_text_affinity_and_roundtrip() {
         use sea_orm::{ConnectionTrait, Database, DbBackend, Statement, Value};
@@ -118,6 +206,8 @@ mod tests {
                 .await
                 .expect("every MIGRATION_SQL statement must succeed on SQLite");
         }
+
+        check_entity(&db).await;
 
         // 1. Assert the `data` column's declared type via PRAGMA.
         //    Before fix: "JSONB" (NUMERIC affinity — wrong for JSON).

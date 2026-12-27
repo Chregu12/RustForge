@@ -190,11 +190,11 @@ mod tests {
     // -----------------------------------------------------------------------
     #[tokio::test]
     async fn test_transient_auth_expired_token_no_db() {
-        use chrono::{Duration, Utc};
+        use time::{Duration, OffsetDateTime};
 
         let store = TransientTokenStore::new();
         let (plain_token, token_data) = TransientTokenBuilder::new("User", 1, "old-key")
-            .with_expiration(Utc::now() - Duration::hours(1))
+            .with_expiration(OffsetDateTime::now_utc() - Duration::hours(1))
             .build();
         store.store(token_data).unwrap();
 

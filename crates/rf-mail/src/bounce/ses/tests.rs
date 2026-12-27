@@ -124,7 +124,7 @@ fn sign(directory: &Path, payload: &mut Value) {
     if payload["Type"] != "Notification" {
         canonical.push_str(&format!("SubscribeURL\n{}\n", field("SubscribeURL")));
     }
-    canonical.push_str(&format!("Timestamp\n{}\n", field("Timestamp")));
+    canonical.push_str(&format!("jiff::Timestamp\n{}\n", field("Timestamp")));
     if payload["Type"] != "Notification" {
         canonical.push_str(&format!("Token\n{}\n", field("Token")));
     }
@@ -286,7 +286,7 @@ async fn sns_ses_signed_batches_fetch_with_pure_ml_kem_and_persist() {
         .no_proxy()
         .build()
         .unwrap();
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    let timestamp = jiff::Timestamp::now().to_string();
     let payload = |event: Value| {
         json!({
             "Type": "Notification", "Message": serde_json::to_string_pretty(&event).unwrap(),

@@ -333,7 +333,7 @@ async fn pulse_handler(
     else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let since = chrono::Utc::now() - chrono::Duration::hours(hours);
+    let since = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(hours);
     let mut groups = std::collections::BTreeMap::<&str, PulseGroup>::new();
     for entry in entries
         .into_iter()

@@ -10,7 +10,7 @@ tokio = { version = "1", features = ["rt", "sync"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 async-trait = "0.1"
-chrono = { version = "0.4", features = ["serde"] }
+time.workspace = true
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "1"
 argon2 = "0.5"
@@ -26,7 +26,7 @@ lettre = { version = "0.11", optional = true, default-features = false, features
 urlencoding = "2.1"
 
 # Database
-sqlx = { version = "0.9.1", default-features = false, features = ["any", "runtime-tokio", "tls-rustls", "postgres", "sqlite", "uuid", "chrono"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["any", "runtime-tokio", "tls-rustls", "postgres", "uuid", "time"] }
 
 # Security
 rf-encryption = { path = "../rf-encryption", optional = true }
@@ -38,11 +38,13 @@ totp-rs = { version = "5.5", optional = true, features = ["otpauth"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
 
 [features]
-default = ["email", "two-factor"]
+default = ["email", "two-factor", "sqlite"]
+sqlite = ["sqlx/sqlite"]
 email = ["lettre", "dep:rf-tls"]
 two-factor = ["totp-rs", "qrcode", "dep:rf-encryption"]
 
 [dev-dependencies]
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 tower = { version = "0.5", features = ["util"] }
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }

@@ -8,12 +8,12 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{post, MethodRouter},
 };
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
 use std::sync::Arc;
+use time::{OffsetDateTime, UtcOffset};
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const SIGNATURE_TOLERANCE_SECONDS: u64 = 5;
@@ -61,7 +61,7 @@ async fn handle(
     if signatures.next().is_some() {
         return Err(CashierError::InvalidWebhookSignature);
     }
-    let now = u64::try_from(Utc::now().timestamp())
+    let now = u64::try_from(OffsetDateTime::now_utc().unix_timestamp())
         .map_err(|_| CashierError::ConfigError("Paddle signing clock is unavailable".into()))?;
     verify(body, signature, secret, now)?;
     if let Some(event) = Event::parse(body)? {
@@ -117,7 +117,8 @@ fn verify(body: &[u8], header: &str, secret: &str, now: u64) -> CashierResult<()
 struct Envelope {
     event_id: String,
     event_type: String,
-    occurred_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    occurred_at: OffsetDateTime,
     data: Value,
 }
 
@@ -155,8 +156,42 @@ pub(super) struct SubscriptionChange {
     pub(super) id: String,
     pub(super) customer_id: String,
     pub(super) status: PaddleStatus,
-    pub(super) current_period_ends_at: Option<DateTime<Utc>>,
-    pub(super) scheduled_cancellation_at: Option<DateTime<Utc>>,
+    #[serde(serialize_with = "serialize_receipt_time")]
+    pub(super) current_period_ends_at: Option<OffsetDateTime>,
+    #[serde(serialize_with = "serialize_receipt_time")]
+    pub(super) scheduled_cancellation_at: Option<OffsetDateTime>,
+}
+
+/// Keep the normalized timestamp bytes used to digest previously stored receipts.
+fn serialize_receipt_time<S: serde::Serializer>(
+    value: &Option<OffsetDateTime>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let Some(value) = value else {
+        return serializer.serialize_none();
+    };
+    let date = value
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]"
+        ))
+        .map_err(serde::ser::Error::custom)?;
+    let nanos = value.nanosecond();
+    let encoded = if nanos == 0 {
+        format!("{date}Z")
+    } else if nanos % 1_000_000 == 0 {
+        format!("{date}.{:03}Z", nanos / 1_000_000)
+    } else if nanos % 1_000 == 0 {
+        format!("{date}.{:06}Z", nanos / 1_000)
+    } else {
+        format!("{date}.{nanos:09}Z")
+    };
+    serializer.serialize_some(&encoded)
+}
+
+fn receipt_utc(value: OffsetDateTime) -> CashierResult<OffsetDateTime> {
+    value
+        .checked_to_offset(UtcOffset::UTC)
+        .ok_or_else(|| invalid("Invalid Paddle subscription time"))
 }
 
 #[derive(Serialize)]
@@ -179,13 +214,15 @@ struct SubscriptionPayload {
 
 #[derive(Deserialize)]
 struct BillingPeriod {
-    ends_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    ends_at: OffsetDateTime,
 }
 
 #[derive(Deserialize)]
 struct ScheduledChange {
     action: String,
-    effective_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    effective_at: OffsetDateTime,
 }
 
 #[derive(Deserialize)]
@@ -245,10 +282,8 @@ impl Event {
             }
         }
         validate_id(change.customer_id(), "ctm_")?;
-        let occurred_at_ns = envelope
-            .occurred_at
-            .timestamp_nanos_opt()
-            .ok_or_else(|| invalid("Invalid Paddle event occurrence time"))?;
+        let occurred_at_ns = i64::try_from(envelope.occurred_at.unix_timestamp_nanos())
+            .map_err(|_| invalid("Invalid Paddle event occurrence time"))?;
 
         Ok(Some(Self {
             id: envelope.event_id,
@@ -267,11 +302,15 @@ impl SubscriptionChange {
             id: payload.id,
             customer_id: payload.customer_id,
             status: PaddleStatus::parse(&payload.status)?,
-            current_period_ends_at: payload.current_billing_period.map(|period| period.ends_at),
+            current_period_ends_at: payload
+                .current_billing_period
+                .map(|period| receipt_utc(period.ends_at))
+                .transpose()?,
             scheduled_cancellation_at: payload
                 .scheduled_change
                 .filter(|change| change.action == "cancel")
-                .map(|change| change.effective_at),
+                .map(|change| receipt_utc(change.effective_at))
+                .transpose()?,
         })
     }
 }

@@ -372,8 +372,8 @@ impl Worker {
             let delay_seconds = payload
                 .backoff_seconds
                 .saturating_mul(2_u64.saturating_pow(payload.attempt));
-            payload.available_at = available_after(Duration::from_secs(delay_seconds))
-                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+            payload.available_at =
+                available_after(Duration::from_secs(delay_seconds)).unwrap_or(jiff::Timestamp::MAX);
             let job_id = payload.id;
             let job_type = payload.job_type.clone();
 

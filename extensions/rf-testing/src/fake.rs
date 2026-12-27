@@ -3,7 +3,7 @@
 //! This module provides a comprehensive fake data generation API similar to Laravel's Faker,
 //! built on top of the `fake` crate with additional convenience methods.
 
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use jiff::{civil::Date, tz::TimeZone, SignedDuration, Timestamp};
 use rand::Rng;
 
 /// Comprehensive fake data generator
@@ -344,51 +344,68 @@ impl Fake {
     // ====== Dates ======
 
     /// Generate a random date
-    pub fn date() -> NaiveDate {
+    pub fn date() -> Date {
         Self::date_between(
-            NaiveDate::from_ymd_opt(2000, 1, 1).unwrap(),
-            NaiveDate::from_ymd_opt(2024, 12, 31).unwrap(),
+            Date::new(2000, 1, 1).unwrap(),
+            Date::new(2024, 12, 31).unwrap(),
         )
     }
 
     /// Generate a random datetime
-    pub fn datetime() -> DateTime<Utc> {
+    pub fn datetime() -> Timestamp {
         let date = Self::date();
-        let hour = Self::number(0, 23) as u32;
-        let minute = Self::number(0, 59) as u32;
-        let second = Self::number(0, 59) as u32;
+        let hour = Self::number(0, 23) as i8;
+        let minute = Self::number(0, 59) as i8;
+        let second = Self::number(0, 59) as i8;
 
-        date.and_hms_opt(hour, minute, second)
-            .unwrap()
-            .and_local_timezone(Utc)
-            .unwrap()
+        date.at(hour, minute, second, 0)
+            .to_zoned(TimeZone::UTC)
+            .expect("generated dates are representable in UTC")
+            .timestamp()
     }
 
     /// Generate a date between two dates
-    pub fn date_between(start: NaiveDate, end: NaiveDate) -> NaiveDate {
-        let days = (end - start).num_days();
-        let random_days = Self::number_i64(0, days);
-        start + Duration::days(random_days)
+    pub fn date_between(start: Date, end: Date) -> Date {
+        let days = start
+            .until(end)
+            .expect("date difference is representable")
+            .get_days();
+        let random_days = Self::number_i64(0, i64::from(days));
+        start + SignedDuration::from_hours(random_days * 24)
     }
 
     /// Generate a date in the past (within specified days)
-    pub fn past_date(days: i64) -> NaiveDate {
-        Utc::now().date_naive() - Duration::days(Self::number_i64(1, days))
+    pub fn past_date(days: i64) -> Date {
+        Timestamp::now()
+            .to_zoned(TimeZone::UTC)
+            .date()
+            .saturating_sub(Self::random_day_duration(days))
     }
 
     /// Generate a date in the future (within specified days)
-    pub fn future_date(days: i64) -> NaiveDate {
-        Utc::now().date_naive() + Duration::days(Self::number_i64(1, days))
+    pub fn future_date(days: i64) -> Date {
+        Timestamp::now()
+            .to_zoned(TimeZone::UTC)
+            .date()
+            .saturating_add(Self::random_day_duration(days))
     }
 
     /// Generate a datetime in the past
-    pub fn past_datetime(days: i64) -> DateTime<Utc> {
-        Utc::now() - Duration::days(Self::number_i64(1, days))
+    pub fn past_datetime(days: i64) -> Timestamp {
+        Timestamp::now()
+            .saturating_sub(Self::random_day_duration(days))
+            .expect("absolute durations can be subtracted from timestamps")
     }
 
     /// Generate a datetime in the future
-    pub fn future_datetime(days: i64) -> DateTime<Utc> {
-        Utc::now() + Duration::days(Self::number_i64(1, days))
+    pub fn future_datetime(days: i64) -> Timestamp {
+        Timestamp::now()
+            .saturating_add(Self::random_day_duration(days))
+            .expect("absolute durations can be added to timestamps")
+    }
+
+    fn random_day_duration(days: i64) -> SignedDuration {
+        SignedDuration::from_secs(Self::number_i64(1, days)).saturating_mul(86_400)
     }
 
     // ====== Misc ======
@@ -627,24 +644,26 @@ mod tests {
 
     #[test]
     fn test_date_generation() {
-        use chrono::Datelike;
-
         let date = Fake::date();
         assert!(date.year() >= 2000);
 
         let datetime = Fake::datetime();
-        assert!(datetime.year() >= 2000);
+        assert!(datetime.to_zoned(TimeZone::UTC).date().year() >= 2000);
 
-        let start = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
-        let end = NaiveDate::from_ymd_opt(2020, 12, 31).unwrap();
+        let start = Date::new(2020, 1, 1).unwrap();
+        let end = Date::new(2020, 12, 31).unwrap();
         let between = Fake::date_between(start, end);
         assert!(between >= start && between <= end);
+        let leap_day = Date::new(2024, 2, 29).unwrap();
+        assert_eq!(Fake::date_between(leap_day, leap_day), leap_day);
 
+        let first_date = Timestamp::now().to_zoned(TimeZone::UTC).date();
         let past = Fake::past_date(30);
-        assert!(past < Utc::now().date_naive());
-
         let future = Fake::future_date(30);
-        assert!(future > Utc::now().date_naive());
+        let last_date = Timestamp::now().to_zoned(TimeZone::UTC).date();
+
+        assert!(past < last_date);
+        assert!(future > first_date);
     }
 
     #[test]

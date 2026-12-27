@@ -155,7 +155,7 @@ impl Default for EventDispatcher {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EventRecord {
     pub event_name: String,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
     pub listener_count: usize,
 }
 
@@ -163,7 +163,7 @@ impl EventRecord {
     pub fn new(event_name: String, listener_count: usize) -> Self {
         Self {
             event_name,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             listener_count,
         }
     }

@@ -1,7 +1,7 @@
 //! Redis coordination for scheduler occurrences and overlap leases.
 
 use crate::{SchedulerError, SchedulerResult};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use redis::{aio::ConnectionManager, Client, Script};
 use std::{future::Future, sync::LazyLock, time::Duration};
 use tokio::time::{interval_at, timeout, Instant, MissedTickBehavior};
@@ -111,7 +111,7 @@ impl RedisLocks {
     pub(crate) async fn claim(
         &self,
         name: &str,
-        slot: DateTime<Utc>,
+        slot: Timestamp,
         (without_overlap, one_server): (bool, bool),
     ) -> SchedulerResult<Option<Lease>> {
         if !without_overlap && !one_server {
@@ -124,7 +124,7 @@ impl RedisLocks {
             name.len(),
             name
         );
-        let occurrence = format!("{task_key}:occurrence:{}", slot.timestamp());
+        let occurrence = format!("{task_key}:occurrence:{}", slot.as_second());
         let overlap = format!("{task_key}:overlap");
         let token = Uuid::new_v4().to_string();
         let mut conn = self.connection.clone();
@@ -138,7 +138,7 @@ impl RedisLocks {
                 .arg(&token)
                 .arg(CLAIM_RETENTION_MS)
                 .arg(self.lease_ttl.as_millis() as u64)
-                .arg(slot.timestamp())
+                .arg(slot.as_second())
                 .invoke_async(&mut conn),
         )
         .await

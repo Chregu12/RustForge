@@ -629,8 +629,8 @@ fn schedule_retry(metadata: &mut JobMetadata) -> QueueResult<i32> {
         .map_or(RETRY_DELAY, whole_delay_seconds);
     let delay = message_delay(seconds)?;
     metadata.execute_at = Some(
-        chrono::Utc::now()
-            .checked_add_signed(chrono::Duration::seconds(i64::from(delay)))
+        time::OffsetDateTime::now_utc()
+            .checked_add(time::Duration::seconds(i64::from(delay)))
             .ok_or_else(|| {
                 QueueError::ConfigError(
                     "SQS retry deadline is outside the supported date range".into(),
@@ -649,10 +649,11 @@ impl Queue for SqsQueue {
         // Round up to keep delayed dispatch from becoming visible early.
         let delay = metadata
             .execute_at
-            .map(|at| at - chrono::Utc::now())
-            .filter(|delay| *delay > chrono::Duration::zero())
+            .map(|at| at - time::OffsetDateTime::now_utc())
+            .filter(|delay| *delay > time::Duration::ZERO)
             .map(|delay| {
-                let seconds = delay.num_seconds() as u64 + u64::from(delay.subsec_nanos() > 0);
+                let seconds =
+                    delay.whole_seconds() as u64 + u64::from(delay.subsec_nanoseconds() > 0);
                 message_delay(seconds)
             })
             .transpose()?;
@@ -1661,3 +1662,7 @@ mod tests {
         delete_queue(&queue).await;
     }
 }
+
+#[cfg(test)]
+#[path = "sqs/tests.rs"]
+mod protocol_tests;

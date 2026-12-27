@@ -132,7 +132,7 @@ pub fn in_session_scope() -> bool {
         .unwrap_or_default()
 }
 
-pub(crate) fn session_csrf_token(lifetime: chrono::Duration) -> Option<CsrfToken> {
+pub(crate) fn session_csrf_token(lifetime: jiff::SignedDuration) -> Option<CsrfToken> {
     current_session(|session| {
         if let Some(token) = &session.data.csrf_token {
             if !token.is_expired_with_duration(lifetime) {
@@ -148,7 +148,7 @@ pub(crate) fn session_csrf_token(lifetime: chrono::Duration) -> Option<CsrfToken
     })
 }
 
-pub(crate) fn validate_session_csrf_token(input: &str, lifetime: chrono::Duration) -> bool {
+pub(crate) fn validate_session_csrf_token(input: &str, lifetime: jiff::SignedDuration) -> bool {
     current_session(|session| {
         session
             .data
@@ -400,6 +400,75 @@ impl SessionFacade {
             session.data.values.insert(key.clone(), value);
             session.data.flash_new.insert(key);
             session.dirty = true;
+        });
+    }
+
+    /// Flash redirect fields together without replacing durable session data.
+    pub fn flash_many(fields: std::collections::HashMap<String, Value>) {
+        with_session(|session| {
+            let data = &mut session.data;
+            for (key, value) in fields {
+                if data.values.contains_key(&key)
+                    && !data.flash_old.contains(&key)
+                    && !data.flash_new.contains(&key)
+                {
+                    continue;
+                }
+                data.values.insert(key.clone(), value);
+                data.flash_new.insert(key);
+                session.dirty = true;
+            }
+        });
+    }
+
+    /// Get an input string from a redirect in the active session.
+    pub fn old(key: &str) -> Option<String> {
+        Self::get("_old_input")?
+            .get(key)?
+            .as_str()
+            .map(str::to_owned)
+    }
+
+    /// Keep one incoming flash value for one more request.
+    pub fn keep(key: &str) {
+        with_session(|session| {
+            if session.data.flash_old.remove(key) {
+                session.data.flash_new.insert(key.to_owned());
+                session.dirty = true;
+            }
+        });
+    }
+
+    /// Keep every incoming flash value for one more request.
+    pub fn reflash() {
+        with_session(|session| {
+            let data = &mut session.data;
+            if !data.flash_old.is_empty() {
+                data.flash_new.extend(data.flash_old.drain());
+                session.dirty = true;
+            }
+        });
+    }
+
+    /// Return only the flash data visible to this request.
+    pub fn flashed() -> std::collections::HashMap<String, Value> {
+        with_session(|session| {
+            let data = &session.data;
+            data.flash_new
+                .union(&data.flash_old)
+                .filter_map(|key| data.values.get(key).map(|v| (key.clone(), v.clone())))
+                .collect()
+        })
+    }
+
+    /// Clear incoming and outgoing flash values without touching durable data.
+    pub fn clear_flash() {
+        with_session(|session| {
+            let data = &mut session.data;
+            for key in data.flash_new.drain().chain(data.flash_old.drain()) {
+                data.values.remove(&key);
+                session.dirty = true;
+            }
         });
     }
 

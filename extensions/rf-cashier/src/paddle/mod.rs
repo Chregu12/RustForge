@@ -14,9 +14,9 @@ pub use api::{
 };
 
 use crate::{Billable, CashierError, CashierResult};
-use chrono::{DateTime, Utc};
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 /// A merchant-scoped Paddle billing store. Choose a separate namespace for
 /// each Paddle account and environment sharing a database.
@@ -99,9 +99,12 @@ pub struct PaddleSubscription {
     pub id: String,
     pub customer_id: String,
     pub status: Option<PaddleStatus>,
-    pub current_period_ends_at: Option<DateTime<Utc>>,
-    pub scheduled_cancellation_at: Option<DateTime<Utc>>,
-    pub occurred_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub current_period_ends_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub scheduled_cancellation_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub occurred_at: Option<OffsetDateTime>,
 }
 
 impl PaddleSubscription {
@@ -112,7 +115,7 @@ impl PaddleSubscription {
             Some(PaddleStatus::Active | PaddleStatus::Trialing | PaddleStatus::PastDue)
         ) && self
             .scheduled_cancellation_at
-            .is_some_and(|end| end > Utc::now())
+            .is_some_and(|end| end > OffsetDateTime::now_utc())
     }
 }
 
@@ -125,7 +128,8 @@ pub struct PaddleTransaction {
     pub currency: String,
     /// Paddle's transaction grand total, after credits and before payments, in minor units.
     pub grand_total_minor: i64,
-    pub occurred_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub occurred_at: OffsetDateTime,
 }
 
 fn invalid(message: &'static str) -> CashierError {

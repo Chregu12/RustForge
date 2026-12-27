@@ -6,6 +6,7 @@ use crate::facade::db_manager::{
     dialect, global_delete, global_update, in_async_scope, insert_checked, is_mysql, is_sqlserver,
     savepoint, select_on, Dialect, InsertError,
 };
+use crate::facade::LookupError;
 use crate::query_builder::{KeysetCursor, KeysetOrder, KeysetPage};
 use serde::Serialize;
 use serde_json::Value;
@@ -96,6 +97,15 @@ impl BatchInsert {
 /// Escape character used for `LIKE ... ESCAPE` clauses built by
 /// [`escape_like`] and [`QueryBuilder::where_like_escaped`].
 const LIKE_ESCAPE_CHAR: char = '\\';
+
+fn page_offset(size: usize, page_index: usize) -> Result<usize, String> {
+    if size == 0 || i64::try_from(size).is_err() {
+        return Err("Page or chunk size must be between 1 and i64::MAX".into());
+    }
+    size.checked_mul(page_index)
+        .filter(|&offset| i64::try_from(offset).is_ok())
+        .ok_or_else(|| "Page offset exceeds the supported range".into())
+}
 
 /// Escape LIKE wildcard metacharacters in `input` so it can be matched
 /// literally inside a `LIKE ... ESCAPE '\'` pattern.
@@ -885,6 +895,7 @@ impl QueryBuilder {
         let expression = match dialect() {
             Dialect::Sqlite => format!("CAST(strftime('{spec}', {column}) AS INTEGER)"),
             Dialect::Postgres => format!("CAST(EXTRACT({unit} FROM {column}) AS BIGINT)"),
+            #[cfg(feature = "mysql")]
             Dialect::MySql => format!("{unit}({column})"),
             #[cfg(feature = "sqlserver")]
             Dialect::SqlServer => format!("{unit}({column})"),
@@ -1089,6 +1100,7 @@ impl QueryBuilder {
             } else if self.offset_value.is_some() {
                 match driver {
                     Dialect::Sqlite => sql.push_str(" LIMIT -1"),
+                    #[cfg(feature = "mysql")]
                     Dialect::MySql => sql.push_str(" LIMIT 18446744073709551615"),
                     _ => {}
                 }
@@ -1125,19 +1137,21 @@ impl QueryBuilder {
         Ok(results.into_iter().next())
     }
 
-    /// Laravel-style firstOrFail - get first or return error
+    /// Get the first row. In an `AppResult` handler, `?` maps a missing row
+    /// to HTTP 404 and query failures to HTTP 500.
     ///
     /// # Examples
     ///
     /// ```rust,ignore
-    /// let user = User::where("id", 1).firstOrFail().await?;
+    /// let user = DB::table("users").filter("id", 1).firstOrFail().await?;
     /// ```
     #[allow(non_snake_case)]
-    pub async fn firstOrFail(self) -> Result<Value, String> {
+    pub async fn firstOrFail(self) -> Result<Value, LookupError> {
         let table = self.table.clone();
         self.first()
-            .await?
-            .ok_or_else(|| format!("No record found in {}", table))
+            .await
+            .map_err(LookupError::Query)?
+            .ok_or(LookupError::NotFound { table })
     }
 
     /// Laravel-style pluck - get array of single column values
@@ -1187,7 +1201,7 @@ impl QueryBuilder {
         self.r#where("id", id).first().await
     }
 
-    /// Laravel-style findOrFail - find by ID or error
+    /// Find a row by ID, with the same error behavior as [`Self::firstOrFail`].
     ///
     /// # Examples
     ///
@@ -1199,12 +1213,8 @@ impl QueryBuilder {
     /// }
     /// ```
     #[allow(non_snake_case)]
-    pub async fn findOrFail<V: Into<Value>>(self, id: V) -> Result<Value, String> {
-        let table = self.table.clone();
-        self.r#where("id", id)
-            .first()
-            .await?
-            .ok_or_else(|| format!("Record not found in {}", table))
+    pub async fn findOrFail<V: Into<Value>>(self, id: V) -> Result<Value, LookupError> {
+        self.r#where("id", id).firstOrFail().await
     }
 
     /// Laravel-style inRandomOrder - randomize results
@@ -1217,6 +1227,7 @@ impl QueryBuilder {
     #[allow(non_snake_case)]
     pub fn inRandomOrder(self) -> Self {
         let random = match dialect() {
+            #[cfg(feature = "mysql")]
             Dialect::MySql => "RAND()",
             #[cfg(feature = "sqlserver")]
             Dialect::SqlServer => "NEWID()",
@@ -1357,12 +1368,13 @@ impl QueryBuilder {
         self.whereNotLike(column, pattern)
     }
 
-    /// Laravel-style whereRaw - add raw SQL where clause
+    /// Add an application-defined SQL condition. Use `?` placeholders for input
+    /// values and pass them as bindings. Only pass trusted SQL as the fragment.
     ///
     /// # Examples
     ///
     /// ```rust,ignore
-    /// let users = User::whereRaw("age > ? AND status = ?", vec![18, "active"]).get().await?;
+    /// let users = User::whereRaw("age > ? AND status = ?", vec![18.into(), "active".into()]).get().await?;
     /// ```
     #[allow(non_snake_case)]
     pub fn whereRaw(mut self, sql: impl Into<String>, bindings: Vec<Value>) -> Self {
@@ -1496,6 +1508,8 @@ impl QueryBuilder {
 
     /// Laravel-style chunk - process records in chunks
     ///
+    /// The chunk size must be positive. Use a stable order when paginating.
+    ///
     /// # Examples
     ///
     /// ```rust,ignore
@@ -1510,25 +1524,23 @@ impl QueryBuilder {
     where
         F: FnMut(Vec<Value>) -> bool,
     {
-        let mut page = 1;
+        let mut page_index = 0;
         loop {
-            let results = self
-                .clone()
-                .limit(size)
-                .offset((page - 1) * size)
-                .get()
-                .await?;
+            let offset = page_offset(size, page_index)?;
+            let results = self.clone().limit(size).offset(offset).get().await?;
 
             if results.is_empty() {
                 break;
             }
 
-            let should_continue = callback(results);
-            if !should_continue {
+            let last_chunk = results.len() < size;
+            if !callback(results) || last_chunk {
                 break;
             }
 
-            page += 1;
+            page_index = page_index
+                .checked_add(1)
+                .ok_or_else(|| "Page offset exceeds the supported range".to_string())?;
         }
         Ok(())
     }
@@ -1559,12 +1571,15 @@ impl QueryBuilder {
     }
 
     /// Laravel-style lazy - returns an iterator for memory-efficient processing
-    /// Note: In async Rust, this returns a stream-like paginated iterator
+    ///
+    /// The chunk size must be positive. Use a stable order when paginating.
     pub async fn lazy(self, chunk_size: usize) -> Result<LazyCollection, String> {
+        page_offset(chunk_size, 0)?;
         Ok(LazyCollection {
             builder: self,
             chunk_size,
-            current_page: 0,
+            page_index: 0,
+            finished: false,
             current_items: vec![],
         })
     }
@@ -1982,7 +1997,7 @@ impl QueryBuilder {
     /// ```
     pub async fn touch(self) -> Result<u64, String> {
         self.update(serde_json::json!({
-            "updated_at": chrono::Utc::now().to_rfc3339()
+            "updated_at": jiff::Timestamp::now().to_string()
         }))
         .await
     }
@@ -2334,7 +2349,9 @@ impl QueryBuilder {
         Ok(self.first().await?.is_some())
     }
 
-    /// Paginate results
+    /// Paginate results. Page zero is treated as page one and a page size of
+    /// zero as one item per page. Totals count the grouped or distinct rows
+    /// before paging.
     ///
     /// # Examples
     ///
@@ -2350,9 +2367,7 @@ impl QueryBuilder {
     pub async fn paginate(self, per_page: usize, page: usize) -> Result<PaginatedResult, String> {
         let per_page = per_page.max(1);
         let page = page.max(1);
-        let offset = (page - 1)
-            .checked_mul(per_page)
-            .ok_or("pagination offset overflow")?;
+        let offset = page_offset(per_page, page - 1)?;
         let data = self.clone().limit(per_page).offset(offset).get().await?;
         let total = self.count().await?;
 
@@ -2512,37 +2527,55 @@ pub struct PaginatedResult {
 pub struct LazyCollection {
     builder: QueryBuilder,
     chunk_size: usize,
-    current_page: usize,
+    page_index: usize,
+    finished: bool,
     current_items: Vec<Value>,
 }
 
 impl LazyCollection {
-    /// Get the next item from the lazy collection
-    pub async fn next(&mut self) -> Option<Value> {
-        if self.current_items.is_empty() {
-            // Fetch next chunk
-            self.current_page += 1;
-            let results = self
+    /// Get the next item, returning query or offset errors.
+    pub async fn try_next(&mut self) -> Result<Option<Value>, String> {
+        if self.current_items.is_empty() && !self.finished {
+            let offset = page_offset(self.chunk_size, self.page_index)?;
+            let mut results = self
                 .builder
                 .clone()
                 .limit(self.chunk_size)
-                .offset((self.current_page - 1) * self.chunk_size)
+                .offset(offset)
                 .get()
-                .await
-                .ok()?;
+                .await?;
 
-            if results.is_empty() {
-                return None;
+            self.finished = results.len() < self.chunk_size;
+            if !self.finished {
+                self.page_index = self
+                    .page_index
+                    .checked_add(1)
+                    .ok_or_else(|| "Page offset exceeds the supported range".to_string())?;
             }
-
+            results.reverse(); // For efficient pop()
             self.current_items = results;
-            self.current_items.reverse(); // For efficient pop()
         }
 
-        self.current_items.pop()
+        Ok(self.current_items.pop())
     }
 
-    /// Collect all items into a vector
+    /// Get the next item, treating query errors as the end of iteration.
+    /// Use [Self::try_next] if the caller needs the error.
+    pub async fn next(&mut self) -> Option<Value> {
+        self.try_next().await.unwrap_or(None)
+    }
+
+    /// Collect all items, returning any query error.
+    pub async fn try_collect(mut self) -> Result<Vec<Value>, String> {
+        let mut all = Vec::new();
+        while let Some(item) = self.try_next().await? {
+            all.push(item);
+        }
+        Ok(all)
+    }
+
+    /// Collect items up to exhaustion or the first query error.
+    /// Use [Self::try_collect] if the caller needs the error.
     pub async fn collect(mut self) -> Vec<Value> {
         let mut all = Vec::new();
         while let Some(item) = self.next().await {
@@ -2556,7 +2589,7 @@ impl LazyCollection {
     where
         F: FnMut(Value) -> bool,
     {
-        while let Some(item) = self.next().await {
+        while let Some(item) = self.try_next().await? {
             if !callback(item) {
                 break;
             }
@@ -2584,8 +2617,13 @@ mod tests {
             ),
         );
         assert_eq!(
-            query.clone().limit(3).offset(2).order_by_asc("id")
-                .build_select_sql_for(Dialect::SqlServer).0,
+            query
+                .clone()
+                .limit(3)
+                .offset(2)
+                .order_by_asc("id")
+                .build_select_sql_for(Dialect::SqlServer)
+                .0,
             "SELECT * FROM notes WHERE label = ? ORDER BY id ASC OFFSET 2 ROWS FETCH NEXT 3 ROWS ONLY",
         );
         assert_eq!(
@@ -2630,7 +2668,10 @@ mod tests {
                 vec![Value::from("CHF")],
             );
         let (sql, values) = query.build_sql();
-        assert_eq!(sql, "SELECT id, total * ? AS taxed FROM invoices WHERE tenant = ? ORDER BY ABS(total - ?) ASC, id ASC, CASE WHEN currency = ? THEN 1 END");
+        assert_eq!(
+            sql,
+            "SELECT id, total * ? AS taxed FROM invoices WHERE tenant = ? ORDER BY ABS(total - ?) ASC, id ASC, CASE WHEN currency = ? THEN 1 END"
+        );
         assert_eq!(
             values,
             vec![

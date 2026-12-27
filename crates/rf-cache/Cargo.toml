@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+time = { workspace = true, optional = true }
 rf-tls = { path = "../rf-tls", optional = true }
 rf-async-bridge = { path = "../rf-async-bridge" }
 async-trait = { workspace = true }
@@ -23,8 +24,7 @@ crc16 = { version = "0.4", optional = true }
 memcache = { version = "0.17", default-features = false, optional = true }
 
 # Database support
-sea-orm = { workspace = true, optional = true }
-chrono = { workspace = true, optional = true }
+sea-orm = { workspace = true, optional = true, features = ["sqlx-sqlite"] }
 
 # File cache support
 md5 = { version = "0.7", optional = true }
@@ -39,7 +39,7 @@ default = []
 redis-backend = ["redis", "deadpool-redis", "futures", "rand", "rf-tls/redis"]
 redis-tls = ["redis-backend"]
 memcached = ["dep:memcache", "dep:rf-tls"]
-database = ["sea-orm", "chrono", "rand"]
+database = ["sea-orm", "time", "rand"]
 file = ["md5", "dep:tempfile"]
 all-backends = ["redis-backend", "memcached", "database", "file"]
 

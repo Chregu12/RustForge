@@ -60,7 +60,7 @@ impl FoundryCommand for ScheduleListCommand {
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let next = task.next_run.map(|run| run.to_rfc3339());
+                let next = task.next_run.map(|run| run.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string());
                 let _ = write!(
                     message,
                     "\n{}  {}  {}  {}",

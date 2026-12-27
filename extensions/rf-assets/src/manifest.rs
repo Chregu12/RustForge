@@ -33,7 +33,7 @@ impl AssetManifest {
     pub fn new() -> Self {
         Self {
             assets: HashMap::new(),
-            generated_at: chrono::Utc::now().to_rfc3339(),
+            generated_at: jiff::Timestamp::now().to_string(),
         }
     }
 

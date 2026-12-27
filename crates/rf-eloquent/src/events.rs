@@ -28,14 +28,14 @@
 //!     id: i64,
 //!     name: String,
 //!     email: String,
-//!     created_at: chrono::DateTime<chrono::Utc>,
+//!     created_at: jiff::Timestamp,
 //! }
 //!
 //! #[async_trait]
 //! impl ModelEvents for User {
 //!     async fn creating(&mut self) -> EventResult {
 //!         // Set created_at timestamp
-//!         self.created_at = chrono::Utc::now();
+//!         self.created_at = jiff::Timestamp::now();
 //!         Ok(())
 //!     }
 //!
@@ -56,7 +56,7 @@
 //! ```
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -192,7 +192,7 @@ pub type EventListener = Arc<dyn Fn(&EventContext) -> EventResult + Send + Sync>
 pub struct EventContext {
     pub event: ModelEvent,
     pub model_type: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub metadata: HashMap<String, String>,
 }
 
@@ -202,7 +202,7 @@ impl EventContext {
         Self {
             event,
             model_type: model_type.into(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             metadata: HashMap::new(),
         }
     }

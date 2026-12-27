@@ -1,6 +1,6 @@
 //! Content revision management and versioning
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,7 +30,7 @@ pub struct Revision {
     pub comment: Option<String>,
 
     /// Creation timestamp
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 
     /// Size in bytes
     pub size: usize,
@@ -105,7 +105,7 @@ impl RevisionManager {
             data: data.clone(),
             author: author.to_string(),
             comment,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             size: serde_json::to_string(&data).map(|s| s.len()).unwrap_or(0),
         };
 

@@ -18,9 +18,8 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 
 # Template engine
 tera = { version = "1.20.1", default-features = false, features = ["urlencode"] }
-chrono.workspace = true
 humansize = "2.1"
-jiff = { version = "0.2.46", default-features = false, features = ["std", "tzdb-bundle-always"] }
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 rand = "0.8"
 slug = "0.1"
 

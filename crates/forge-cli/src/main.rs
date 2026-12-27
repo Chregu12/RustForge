@@ -4,7 +4,7 @@ use forge_cli::{
     aliases, commands, commands::migrate::MigrateCommands, completion, config, errors, help,
     interactive,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(name = "forge")]
@@ -25,10 +25,10 @@ enum Commands {
     Octane(commands::octane::OctaneCommands),
     /// Create a new RustForge project
     New {
-        /// Name of the new project
+        /// Project name, or a destination path for --minimal
         name: String,
         /// Use a local RustForge checkout
-        #[arg(long)]
+        #[arg(long, visible_alias = "framework")]
         framework_path: Option<PathBuf>,
         /// Generate an old rc.2 project without the ML-KEM policy for compatibility testing only
         #[arg(long, conflicts_with = "framework_path")]
@@ -36,6 +36,12 @@ enum Commands {
         /// Starter template
         #[arg(long, value_enum, default_value = "web")]
         template: commands::new::Template,
+        /// Generate a small blog API using the facade
+        #[arg(long, conflicts_with_all = ["legacy", "template"])]
+        minimal: bool,
+        /// Use PostgreSQL in the minimal application
+        #[arg(long, requires = "minimal")]
+        postgres: bool,
     },
 
     /// Install or check pure ML-KEM database overrides at the Cargo workspace root
@@ -100,6 +106,9 @@ enum Commands {
 
     /// Show RustForge version and info
     About,
+
+    /// Print the RustForge CLI version
+    Version,
 
     /// Generate shell completion scripts
     Completion {
@@ -331,7 +340,20 @@ async fn main() -> Result<std::process::ExitCode> {
             framework_path,
             template,
             legacy,
-        } => commands::new::run_with_template(&name, framework_path.as_deref(), template, legacy)?,
+            minimal,
+            postgres,
+        } => {
+            if minimal {
+                commands::new::minimal(Path::new(&name), framework_path.as_deref(), postgres)?;
+            } else {
+                commands::new::run_with_template(
+                    &name,
+                    framework_path.as_deref(),
+                    template,
+                    legacy,
+                )?;
+            }
+        }
         Commands::Tls(commands::tls::TlsCommands::Install(options)) => commands::tls::run(options)?,
         Commands::Octane(command) => commands::octane::run(command).await?,
         Commands::Package(command) => commands::package::run(command)?,
@@ -449,6 +471,7 @@ async fn main() -> Result<std::process::ExitCode> {
         Commands::About => {
             commands::about::run();
         }
+        Commands::Version => println!("forge {}", env!("CARGO_PKG_VERSION")),
         Commands::Completion { shell } => {
             if let Some(shell) = completion::parse_shell(&shell) {
                 let mut cmd = Cli::command();

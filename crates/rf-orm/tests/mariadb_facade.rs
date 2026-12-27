@@ -1,3 +1,5 @@
+#![cfg(feature = "mysql")]
+
 use rf_orm::DB;
 use serde_json::json;
 use std::time::{SystemTime, UNIX_EPOCH};

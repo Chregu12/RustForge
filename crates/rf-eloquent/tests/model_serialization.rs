@@ -40,7 +40,7 @@ struct Owner {
     id: i32,
     name: String,
     raw_tags: String,
-    joined: chrono::DateTime<chrono::Utc>,
+    joined: jiff::Timestamp,
     #[serde(skip)]
     relationships: HashMap<String, Box<dyn Any + Send + Sync>>,
 }
@@ -93,17 +93,28 @@ async fn eager_loaded_models_serialize_scoped_relations_and_support_composite_ke
         .only(["label", "private_notes"])
         .make_hidden(["private_notes"]);
     let projection = ModelSerialization::<Owner>::new()
-        .only(["id", "name", "tags", "joined", "pets", "expensive"])
+        .only([
+            "id",
+            "name",
+            "tags",
+            "joined",
+            "joined_at",
+            "pets",
+            "expensive",
+        ])
         .make_hidden(["expensive"])
         .append("expensive", move |_| appends.fetch_add(1, Ordering::SeqCst))
         .cast("tags", |owner| Some(&owner.raw_tags))
         .date("joined", "%Y-%m-%d", |owner| Some(owner.joined))
+        .unwrap()
+        .date("joined_at", "%%+ %+", |owner| Some(owner.joined))
         .unwrap()
         .eager_many("pets", nested);
     let unloaded = projection.to_value(&owners[0]).unwrap();
     assert!(unloaded.get("pets").is_none());
     assert_eq!(unloaded["tags"], json!(["member", "staff"]));
     assert_eq!(unloaded["joined"], "2026-01-01");
+    assert_eq!(unloaded["joined_at"], "%+ 2026-01-01T11:12:13+00:00");
     assert!(unloaded.get("raw_tags").is_none());
     assert_eq!(count.load(Ordering::SeqCst), 0);
 

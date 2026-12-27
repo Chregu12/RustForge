@@ -103,6 +103,7 @@ async fn patched_sql_drivers_reject_remote_plaintext_before_network_access() {
             .err(),
             "PostgreSQL",
         ),
+        #[cfg(feature = "mysql")]
         (
             sqlx::MySqlConnection::connect("mysql://user@192.0.2.1/db?ssl-mode=disabled")
                 .await

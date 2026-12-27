@@ -53,7 +53,7 @@ pub struct SearchResult<T> {
     /// Time taken to process the search in milliseconds
     pub processing_time_ms: u64,
 
-    /// Current page (if paginated)
+    /// Zero-based page index (if paginated)
     pub page: Option<usize>,
 
     /// Items per page (if paginated)

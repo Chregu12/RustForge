@@ -72,7 +72,7 @@ fn jwt_expired_token_is_rejected() {
     let mut claims = Claims::new(1, "test@example.com".to_string(), vec![], 1);
 
     // Back-date the expiry to the past.
-    claims.exp = chrono::Utc::now().timestamp() - 3600; // expired 1 hour ago
+    claims.exp = jiff::Timestamp::now().as_second() - 3600; // expired 1 hour ago
 
     let token = jwt.generate_token(&claims).unwrap();
     let result = jwt.validate_token(&token);

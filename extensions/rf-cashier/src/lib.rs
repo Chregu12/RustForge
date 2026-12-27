@@ -1,8 +1,7 @@
-//! # rf-cashier - Laravel Cashier-style Stripe Integration
+//! Stripe customer, payment, checkout and invoice helpers for RustForge.
 //!
-//! Subscription billing and payment processing with Stripe, inspired by Laravel Cashier.
-//!
-//! ## Features
+//! Set `STRIPE_SECRET` for the shared client or install [`CashierConfig`] with
+//! [`config::set_config`] before using it. Keep secret keys on the server.
 //!
 //! - **Subscriptions**: Create, update, cancel, and resume subscriptions
 //! - **One-time Charges**: Process single payments
@@ -23,7 +22,7 @@
 //! `stripe_payment::PaymentMethod`, and `stripe_billing::{Invoice, SubscriptionStatus}`.
 //! Direct SDK calls use the request builders in each resource module and
 //! `.send(&client).await`. The SDK sends Stripe API version `2026-09-30.endive` through Hyper 1 and
-//! the native TLS backend (OpenSSL on Linux).
+//! a rustls provider limited to TLS 1.3 with pure ML-KEM.
 //! Exhaustive matches on Cashier's `SubscriptionStatus` must handle `Unknown`.
 //!
 //! ## Persistent subscriptions
@@ -103,15 +102,18 @@ pub use invoice::{Invoice, InvoiceBuilder};
 pub use payment::{PaymentMethod, PaymentMethodBuilder};
 pub use portal::PortalSession;
 pub use subscription::{StripeProration, Subscription, SubscriptionBuilder, SubscriptionStatus};
-pub use webhook::{webhook_handler, WebhookEvent, WebhookPayload};
+pub use webhook::{
+    webhook_endpoint_handler, webhook_handler, WebhookEndpoint, WebhookEvent, WebhookPayload,
+};
 
 /// Prelude module for convenient imports
 pub mod prelude {
     pub use crate::{
-        webhook_handler, Billable, BillableExt, CashierConfig, CashierError, CashierResult,
-        CheckoutBuilder, CheckoutSession, CheckoutState, CustomerBuilder, Invoice, InvoiceBuilder,
-        PaymentMethod, PaymentMethodBuilder, PortalSession, RecordedCheckout, Subscription,
-        SubscriptionBuilder, SubscriptionStatus, WebhookEvent, WebhookPayload,
+        webhook_endpoint_handler, webhook_handler, Billable, BillableExt, CashierConfig,
+        CashierError, CashierResult, CheckoutBuilder, CheckoutSession, CheckoutState,
+        CustomerBuilder, Invoice, InvoiceBuilder, PaymentMethod, PaymentMethodBuilder,
+        PortalSession, RecordedCheckout, Subscription, SubscriptionBuilder, SubscriptionStatus,
+        WebhookEndpoint, WebhookEvent, WebhookPayload,
     };
 }
 
@@ -228,9 +230,10 @@ impl Cashier {
         &Cashier::config().stripe_secret
     }
 
-    /// Get webhook handler for Axum
+    /// POST route for an Axum [`WebhookEndpoint`] extension.
+    /// Without an extension, the route uses the configured subscription webhook.
     pub fn webhook() -> axum::routing::MethodRouter {
-        axum::routing::post(webhook_handler)
+        axum::routing::post(webhook::route_webhook)
     }
 }
 

@@ -5,6 +5,10 @@
 //! `Storage` re-exports the same [`rf_storage::StorageFacade`] as `rf::Storage`.
 //! Both names share the local filesystem manager and honor the same fake scope.
 //!
+//! The default `s3` feature forwards to `rf-storage/s3`. For a local-only
+//! build, disable default features here and on other dependencies enabling S3.
+//! Selecting an unregistered disk always yields an error on use.
+//!
 //! # Recommended Usage
 //!
 //! Prefer the consolidated `rf` crate (`use rf::Storage;`). When depending on

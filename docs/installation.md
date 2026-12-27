@@ -1,6 +1,6 @@
-# Installation Guide
+# Installation
 
-This guide will help you install RustForge and create your first application.
+Follow the [installation guide](wiki/Installation.md) to set up the pinned toolchain, run the workspace example, or add RustForge to a sibling Cargo project.
 
 ## Prerequisites
 
@@ -99,9 +99,9 @@ cargo build --release
 ## Next Steps
 
 - [Quick Start Tutorial](quickstart.md)
-- [Routing Guide](routing.md)
-- [Database & ORM](models.md)
-- [Authentication](authentication.md)
+- [Routing Guide](STABLE_CORE.md#1-routing)
+- [Database & ORM](STABLE_CORE.md#4-orm)
+- [Authentication](STABLE_CORE.md#5-authentication)
 
 ## Troubleshooting
 

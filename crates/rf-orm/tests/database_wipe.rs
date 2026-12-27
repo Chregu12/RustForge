@@ -2,9 +2,10 @@ use async_trait::async_trait;
 use rf_orm::migrations::{
     Migration, MigrationError, MigrationResult, Migrator, SchemaContext, WipeTarget,
 };
+#[cfg(feature = "sqlite")]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, SqlxSqliteConnector,
-    Statement,
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -124,6 +125,7 @@ async fn exercise(migrator: &Migrator, wrong: WipeTarget<'_>, target: WipeTarget
     assert_eq!(count(db, "migrations").await.unwrap(), 1);
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_file_wipe_is_scoped_and_atomic() {
     use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -165,6 +167,7 @@ async fn sqlite_file_wipe_is_scoped_and_atomic() {
         .is_err());
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_can_wipe_tables_with_cyclic_foreign_keys() {
     let db = Database::connect("sqlite::memory:").await.unwrap();
@@ -245,6 +248,7 @@ async fn postgres_wipe_scopes_ddl_and_blocks_cross_schema_dependencies() {
     statement(&admin, &format!("DROP SCHEMA {primary}, {other} CASCADE")).await;
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test]
 #[ignore = "requires a disposable MySQL server in RF_ORM_TEST_MYSQL_URL and schema creation permissions"]
 async fn mysql_wipe_confirms_database_and_removes_foreign_key_tables() {
@@ -295,6 +299,7 @@ async fn mysql_wipe_confirms_database_and_removes_foreign_key_tables() {
     statement(&admin, &format!("DROP DATABASE {name}")).await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_wipe_views_only_affects_confirmed_database() {
     use rf_orm::WipeOptions;
@@ -381,6 +386,7 @@ async fn postgres_wipe_removes_dependent_views_and_materialized_views_atomically
     statement(&admin, &format!("DROP SCHEMA {target}, {neighbor} CASCADE")).await;
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test]
 #[ignore = "requires a disposable MySQL or MariaDB server with schema creation permissions"]
 async fn mysql_wipe_views_rejects_external_views_before_any_ddl() {

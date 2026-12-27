@@ -631,7 +631,8 @@ mod tests {
         let _logger: Arc<RequestLogger> = scoped.resolve().unwrap();
         assert_eq!(scoped.cached_count(), 1);
 
-        let _db: Arc<TenantDatabase> = scoped.resolve().unwrap();
+        let db: Arc<TenantDatabase> = scoped.resolve().unwrap();
+        assert_eq!(db.tenant_id, "test");
         assert_eq!(scoped.cached_count(), 2);
     }
 

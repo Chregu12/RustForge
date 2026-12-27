@@ -7,10 +7,9 @@
 //! process-global [`AsyncBridge`](rf_async_bridge::AsyncBridge) shared with the
 //! [`Jobs`](crate::Jobs) facade (see [`crate::facade`]). Unlike a raw
 //! `Runtime::block_on`, the bridge runs the future on a dedicated worker thread
-//! with its own runtime, so these calls are safe **from inside** an ambient Tokio
-//! runtime (an Axum handler, a spawned task, `#[tokio::main]`) as well as from
-//! plain sync code — they never panic with "cannot start a runtime from within a
-//! runtime".
+//! with its own runtime. These calls block the caller. When using a backend that
+//! depends on the caller's runtime, use the async [`Queue`] methods or
+//! [`Jobs::dispatch_async`](crate::Jobs::dispatch_async) inside async code.
 
 use crate::error::QueueResult;
 use crate::facade::shared_bridge;

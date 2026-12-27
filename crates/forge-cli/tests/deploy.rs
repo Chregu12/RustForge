@@ -90,6 +90,11 @@ fn deploy_uses_the_real_binary_and_an_independent_service_name() {
     assert!(!image.contains("Framework Zürich"));
     assert!(image.contains("/opt/rustforge/extensions/rf-scheduler"));
     let manifest: toml::Value = toml::from_str(std::str::from_utf8(&manifest).unwrap()).unwrap();
+    assert!(manifest["dependencies"]["rf"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|feature| feature.as_str() == Some("sqlite")));
     let scheduler = manifest["dependencies"]["rf-scheduler"]["path"]
         .as_str()
         .unwrap();

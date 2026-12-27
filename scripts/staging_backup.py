@@ -141,26 +141,41 @@ def signature(keys, metadata):
 
 def inventory(stage):
     """Hash row contents within PostgreSQL. No raw rows enter a report."""
+    def query(text):
+        return stage.execute("postgres", "psql", "-X", "-qAt", "--no-password", "-v",
+                             "ON_ERROR_STOP=1", "-U", "rf_app", "-d", "rustforge",
+                             "-c", text).decode("ascii").splitlines()
+
     tables = ("users", "posts", "files", "revoked_tokens", "jobs", "failed_jobs")
+    # The cache generation exists from the authenticated replicas release.
+    # Keep verifying earlier six-table backups against their original schema.
+    if query("SELECT to_regclass('public.rf_posts_cache_state') IS NOT NULL") == ["t"]:
+        tables += ("rf_posts_cache_state",)
     sql = " UNION ALL ".join(
         f"""SELECT '{table}', count(*), encode(sha256(convert_to(coalesce(
             string_agg(h, '' ORDER BY h COLLATE "C"), ''), 'UTF8')), 'hex')
             FROM (SELECT encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') h
                   FROM public.{table} t) row_hashes""" for table in tables)
 
-    def query(text):
-        return stage.execute("postgres", "psql", "-X", "-qAt", "--no-password", "-v",
-                             "ON_ERROR_STOP=1", "-U", "rf_app", "-d", "rustforge",
-                             "-c", text).decode("ascii").splitlines()
-
     catalog = {}
     for line in query(sql):
         name, count, digest = line.split("|")
         catalog[name] = {"rows": int(count), "sha256": digest}
     check(set(catalog) == set(tables), "Incomplete database inventory")
-    paths = query('SELECT path FROM public.files ORDER BY path COLLATE "C"')
-    check(all(UPLOAD.fullmatch(path) for path in paths) and len(set(paths)) == len(paths)
-          and len(paths) == catalog["files"]["rows"], "Invalid upload catalog")
+    # Older schemas have no disk/ready fields. Those bytes remain mandatory.
+    # Only a recorded local write that has not yet been published can be absent.
+    rows = query("""SELECT f.path, CASE WHEN to_jsonb(f)->>'ready' = '0'
+                    AND to_jsonb(f)->>'disk' = 'local'
+                    AND to_jsonb(f)->>'user_id' = split_part(f.path, '/', 2)
+                    THEN 'pending' ELSE 'required' END
+                    FROM public.files f ORDER BY f.path COLLATE "C" """)
+    paths = {}
+    for line in rows:
+        path, _, state = line.partition("|")
+        check(UPLOAD.fullmatch(path) and path not in paths and state in ("pending", "required"),
+              "Invalid upload catalog")
+        paths[path] = state
+    check(len(paths) == catalog["files"]["rows"], "Incomplete upload catalog")
     return catalog, paths
 
 
@@ -171,14 +186,18 @@ def upload_inventory(tar_path, paths):
         for entry in data:
             name = entry.name.removeprefix("./")
             if entry.isdir():
-                check(name in ("", ".", "uploads") or re.fullmatch(r"uploads/[1-9][0-9]*", name),
+                check(name in ("", ".", "uploads", "uploads/.rf-health") or re.fullmatch(r"uploads/[1-9][0-9]*", name),
                       "Unexpected directory in the upload archive")
                 continue
             check(entry.isreg() and not entry.issparse() and UPLOAD.fullmatch(name)
                   and name not in found, "Invalid upload archive member")
             with data.extractfile(entry) as raw:
                 found[name] = sha256(raw)
-    check(sorted(found) == paths, "Upload bytes and database references differ")
+    required = ({path for path, state in paths.items() if state == "required"}
+                if isinstance(paths, dict) else set(paths))
+    # If pending bytes exist, authenticate them too and require the same set
+    # and content after restore. Never accept a file with no database entry.
+    check(required <= set(found) <= set(paths), "Upload bytes and database references differ")
     return hashlib.sha256(json.dumps(found, sort_keys=True).encode("ascii")).hexdigest()
 
 

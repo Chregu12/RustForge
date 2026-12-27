@@ -10,12 +10,12 @@ pub use pkce::{
 
 use crate::credential::{credential_id, digest, management_id};
 use crate::errors::{PassportError, PassportResult};
-use chrono::{DateTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
     Set,
 };
 use serde_json::json;
+use time::OffsetDateTime;
 
 /// Repository for OAuth Authorization Code operations
 pub struct AuthCodeRepository<'a, C = DatabaseConnection> {
@@ -41,7 +41,7 @@ impl<'a, C: ConnectionTrait> AuthCodeRepository<'a, C> {
         client_id: i64,
         scopes: Vec<String>,
         redirect_uri: String,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         code_challenge: Option<String>,
         code_challenge_method: Option<CodeChallengeMethod>,
     ) -> PassportResult<Model> {
@@ -86,7 +86,7 @@ impl<'a, C: ConnectionTrait> AuthCodeRepository<'a, C> {
         let count = Entity::update_many()
             .set(ActiveModel {
                 revoked: Set(true),
-                updated_at: Set(Utc::now()),
+                updated_at: Set(OffsetDateTime::now_utc()),
                 ..Default::default()
             })
             .filter(Column::Id.eq(management_id(code)))
@@ -102,7 +102,7 @@ impl<'a, C: ConnectionTrait> AuthCodeRepository<'a, C> {
     }
 
     pub(crate) async fn consume(&self, stored_id: &str) -> PassportResult<bool> {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let result = Entity::update_many()
             .set(ActiveModel {
                 revoked: Set(true),
@@ -128,7 +128,7 @@ impl<'a, C: ConnectionTrait> AuthCodeRepository<'a, C> {
     /// Clean up expired authorization codes
     pub async fn cleanup_expired(&self) -> PassportResult<u64> {
         let result = Entity::delete_many()
-            .filter(Column::ExpiresAt.lt(Utc::now()))
+            .filter(Column::ExpiresAt.lt(OffsetDateTime::now_utc()))
             .exec(self.db)
             .await?;
 

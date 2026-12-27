@@ -16,7 +16,7 @@ pub struct EventRecord {
     pub payload: serde_json::Value,
 
     /// When the event was dispatched
-    pub dispatched_at: chrono::DateTime<chrono::Utc>,
+    pub dispatched_at: jiff::Timestamp,
 }
 
 /// Event fake for testing
@@ -252,7 +252,7 @@ impl EventFake {
         self.record_dispatch(EventRecord {
             event_type: event_type.to_string(),
             payload,
-            dispatched_at: chrono::Utc::now(),
+            dispatched_at: jiff::Timestamp::now(),
         });
     }
 }
@@ -283,7 +283,7 @@ mod tests {
         let record = EventRecord {
             event_type: "TestEvent".to_string(),
             payload: serde_json::json!({"test": "data"}),
-            dispatched_at: chrono::Utc::now(),
+            dispatched_at: jiff::Timestamp::now(),
         };
 
         fake.record_dispatch(record);

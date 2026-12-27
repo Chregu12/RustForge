@@ -5,13 +5,13 @@
 #![allow(non_snake_case)]
 
 use crate::manager::GLOBAL_SANCTUM;
-use chrono::{DateTime, Utc};
 use rf_sanctum::{
     LoadFromToken, NewToken, PersonalAccessToken, SanctumError, TokenRepository, TokenStats,
     Tokenable,
 };
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 /// The Sanctum facade providing a static-like API for token authentication.
 ///
@@ -209,7 +209,7 @@ impl Sanctum {
         user: &T,
         name: &str,
         abilities: Vec<&str>,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<OffsetDateTime>,
     ) -> Result<NewToken, SanctumError>
     where
         T: Tokenable + Send + Sync,
@@ -254,7 +254,7 @@ impl Sanctum {
         user: &T,
         name: &str,
         abilities: Vec<&str>,
-        expires_at: Option<DateTime<Utc>>,
+        expires_at: Option<OffsetDateTime>,
         user_agent: Option<String>,
         ip_address: Option<String>,
     ) -> Result<NewToken, SanctumError>

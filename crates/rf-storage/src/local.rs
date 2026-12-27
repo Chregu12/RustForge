@@ -227,10 +227,7 @@ impl Storage for LocalStorage {
         Ok(metadata.len())
     }
 
-    async fn last_modified(
-        &self,
-        path: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, StorageError> {
+    async fn last_modified(&self, path: &str) -> Result<Option<jiff::Timestamp>, StorageError> {
         let full_path = self.resolve_path(path).await?;
         let metadata = fs::metadata(full_path).await.map_err(|error| {
             if error.kind() == std::io::ErrorKind::NotFound {
@@ -239,7 +236,7 @@ impl Storage for LocalStorage {
                 error.into()
             }
         })?;
-        Ok(Some(metadata.modified()?.into()))
+        Ok(jiff::Timestamp::try_from(metadata.modified()?).ok())
     }
 
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {

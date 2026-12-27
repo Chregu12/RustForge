@@ -207,7 +207,7 @@ impl<J: JobWithRegistry + 'static> JobHandler for JobHandlerImpl<J> {
 ///     "default".to_string(),
 ///     0,
 ///     3,
-///     chrono::Utc::now(),
+///     jiff::Timestamp::now(),
 /// );
 /// registry.execute("send_email", payload, ctx).await?;
 /// # Ok(())
@@ -392,7 +392,7 @@ mod tests {
             "default".to_string(),
             0,
             3,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
 
         let result = registry.execute("test_job", &payload, ctx).await;
@@ -407,7 +407,7 @@ mod tests {
             "default".to_string(),
             0,
             3,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
 
         let result = registry.execute("unknown", "{}", ctx).await;
@@ -425,7 +425,7 @@ mod tests {
             "default".to_string(),
             0,
             3,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
 
         let result = registry.execute("test_job", "invalid json", ctx).await;
@@ -495,7 +495,7 @@ mod tests {
             "default".to_string(),
             0,
             3,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         );
 
         let result = registry.execute("failing_job", &payload, ctx).await;

@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
 http = "1"
@@ -33,6 +33,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 tempfile = "3.10"
 
 [dev-dependencies]
+axum.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 [package.metadata.rustforge]

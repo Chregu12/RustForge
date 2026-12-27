@@ -1,6 +1,7 @@
-//! **EXPERIMENTAL — not part of the RustForge 1.0 supported surface; API may change without a SemVer bump.**
+//! Experimental OpenAPI documentation for Axum 0.8 applications.
 //!
-//! OpenAPI/Swagger documentation for RustForge
+//! Supply an OpenAPI document built with utoipa 6. Annotate handlers to
+//! describe their operations and register their routes on the same router.
 //!
 //! rf-swagger integrates [utoipa](https://docs.rs/utoipa) 6.x with Axum 0.8.
 //! It does **not** auto-generate specs by introspecting routes; the caller is responsible
@@ -17,11 +18,10 @@
 //! #[utoipa::path(get, path = "/health", responses((status = 200, description = "ok")))]
 //! async fn health() -> &'static str { "ok" }
 //!
-//! #[derive(utoipa::OpenApi)]
+//! #[derive(OpenApi)]
 //! #[openapi(paths(health))]
 //! struct ApiDoc;
 //!
-//! // 2. Build the spec and pass it to swagger_ui / redoc:
 //! let spec = ApiDoc::openapi();
 //! let swagger = swagger_ui(spec);
 //!

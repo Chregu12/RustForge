@@ -3,9 +3,7 @@
 use crate::config;
 use rf::{
     data::sea_orm::{
-        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-        ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
-        SqlxSqliteConnector, Statement,
+        ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection, Statement,
     },
     Mail, DB,
 };
@@ -125,7 +123,7 @@ impl Welcome {
     }
 
     pub fn enqueue(self, user_id: i64) -> Result<(), String> {
-        let job = WelcomeMail { user_id };
+        let job = WelcomeMail::new(user_id);
         match self {
             Self::Disabled => Ok(()),
             Self::Memory => Jobs::dispatch_after_commit(job)
@@ -169,16 +167,25 @@ async fn job_connection(database: &str, postgres: bool) -> anyhow::Result<Databa
             .map_sqlx_postgres_opts(|options| options.options([("statement_timeout", "5s")]));
         return Ok(Database::connect(options).await?);
     }
-    // Use the native path directly, including spaces and literal '%' characters.
-    let options = SqliteConnectOptions::new()
-        .filename(database)
-        .busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(Duration::from_secs(5))
-        .connect_with(options)
-        .await?;
-    Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
+    #[cfg(not(feature = "sqlite"))]
+    anyhow::bail!("This build requires a PostgreSQL DATABASE_URL");
+    #[cfg(feature = "sqlite")]
+    {
+        use rf::data::sea_orm::{
+            sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+            SqlxSqliteConnector,
+        };
+        // Use the native path directly, including spaces and literal '%' characters.
+        let options = SqliteConnectOptions::new()
+            .filename(database)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options)
+            .await?;
+        Ok(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool))
+    }
 }
 
 pub struct MailWorker {
@@ -228,14 +235,24 @@ impl MailWorker {
     }
 }
 
-// Store the ID only. Never persist passwords, tokens or the recipient address
+// Persist the account ID and an opaque delivery ID. Never persist credentials or the recipient address
 // in the job payload or in failed-job diagnostics.
 #[derive(Serialize, Deserialize)]
 struct WelcomeMail {
     user_id: i64,
+    // Already queued pre-upgrade jobs have no delivery key.
+    #[serde(default)]
+    delivery_key: Option<uuid::Uuid>,
 }
 
 impl WelcomeMail {
+    fn new(user_id: i64) -> Self {
+        Self {
+            user_id,
+            delivery_key: Some(uuid::Uuid::new_v4()),
+        }
+    }
+
     async fn recipient(
         &self,
         connection: Option<&DatabaseConnection>,
@@ -289,9 +306,12 @@ impl WelcomeMail {
             // A deleted account no longer needs a welcome message.
             return Ok(());
         };
-        Mail::send_async(Message { to, from })
-            .await
-            .map_err(|_| QueueError::JobFailed("Welcome delivery failed".into()))
+        let message = Message { to, from };
+        match self.delivery_key {
+            Some(key) => Mail::send_async_with_key(message, &format!("welcome-{key}")).await,
+            None => Mail::send_async(message).await,
+        }
+        .map_err(|_| QueueError::JobFailed("Welcome delivery failed".into()))
     }
 }
 
@@ -333,10 +353,25 @@ impl rf_mail::Mailable for Message {
 mod tests {
     use super::*;
     use rf::data::sea_orm::TransactionTrait;
+    #[cfg(feature = "sqlite")]
     use std::path::PathBuf;
 
+    #[test]
+    fn job_replay_retains_delivery_key_and_accepts_old_payloads() {
+        let job = WelcomeMail::new(5);
+        let saved = serde_json::to_vec(&job).unwrap();
+        let restored: WelcomeMail = serde_json::from_slice(&saved).unwrap();
+        assert!(restored.delivery_key.is_some());
+        assert_eq!(job.delivery_key, restored.delivery_key);
+        assert_ne!(job.delivery_key, WelcomeMail::new(5).delivery_key);
+        let previous: WelcomeMail = serde_json::from_str(r#"{"user_id":5}"#).unwrap();
+        assert!(previous.delivery_key.is_none());
+    }
+
+    #[cfg(feature = "sqlite")]
     struct Scratch(PathBuf);
 
+    #[cfg(feature = "sqlite")]
     impl Scratch {
         fn new() -> Self {
             let path =
@@ -346,12 +381,14 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn sqlite_worker_reads_committed_recipient_from_its_own_pool() {
         let work = Scratch::new();
@@ -373,16 +410,13 @@ mod tests {
         .join()
         .unwrap();
         let worker = job_connection(path, false).await.unwrap();
-        let job = WelcomeMail { user_id: 1 };
+        let job = WelcomeMail::new(1);
         assert_eq!(
             job.recipient(Some(&worker)).await.unwrap().as_deref(),
             Some("welcome@example.test")
         );
         assert_eq!(
-            WelcomeMail { user_id: 2 }
-                .recipient(Some(&worker))
-                .await
-                .unwrap(),
+            WelcomeMail::new(2).recipient(Some(&worker)).await.unwrap(),
             None
         );
         worker.close().await.unwrap();
@@ -429,7 +463,7 @@ mod tests {
             .unwrap();
 
         let worker = job_connection(&app_options, true).await.unwrap();
-        let mail = WelcomeMail { user_id: 1 };
+        let mail = WelcomeMail::new(1);
         assert_eq!(
             mail.recipient(Some(&worker)).await.unwrap().as_deref(),
             Some("pg-welcome@example.test")

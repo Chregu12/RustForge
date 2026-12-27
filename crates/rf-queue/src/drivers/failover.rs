@@ -244,7 +244,7 @@ impl Queue for FailoverQueue {
     async fn creation_time_of_oldest_pending_job(
         &self,
         queue: &str,
-    ) -> QueueResult<Option<chrono::DateTime<chrono::Utc>>> {
+    ) -> QueueResult<Option<time::OffsetDateTime>> {
         let (primary, fallback) = tokio::join!(
             self.primary.creation_time_of_oldest_pending_job(queue),
             self.fallback.creation_time_of_oldest_pending_job(queue)

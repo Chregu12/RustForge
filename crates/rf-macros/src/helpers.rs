@@ -425,12 +425,12 @@ pub fn url_impl(input: TokenStream) -> TokenStream {
 /// ```rust,ignore
 /// let current = now!();                    // Current datetime
 /// let formatted = now!("%Y-%m-%d");        // Formatted string
-/// let with_tz = now!("America/New_York");  // With timezone
+/// let with_tz = now!("America/New_York")?; // Named time zone
 /// ```
 pub fn now_impl(input: TokenStream) -> TokenStream {
     let expanded = if input.is_empty() {
         quote! {
-            chrono::Utc::now()
+            jiff::Timestamp::now()
         }
     } else {
         let format = parse_macro_input!(input as LitStr);
@@ -439,12 +439,12 @@ pub fn now_impl(input: TokenStream) -> TokenStream {
         // Check if it's a timezone or format string
         if format_str.contains('%') {
             quote! {
-                chrono::Utc::now().format(#format).to_string()
+                jiff::Timestamp::now().strftime(#format).to_string()
             }
         } else {
-            // Assume it's a timezone - for now just use UTC
+            // A named zone is fallible. Never fall back to UTC on a typo.
             quote! {
-                chrono::Utc::now()
+                jiff::Timestamp::now().in_tz(#format)
             }
         }
     };

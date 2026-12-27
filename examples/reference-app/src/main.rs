@@ -1,12 +1,14 @@
 //! RustForge's reference API. See README.md for the development and deployment profiles.
 
 mod config;
+mod posts_cache;
+mod uploads;
 mod welcome;
 
 use std::{future::Future, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, State},
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response as HttpResponse},
@@ -37,6 +39,7 @@ Model!(Post {
 });
 
 struct AppState {
+    uploads: uploads::Uploads,
     jwt: Arc<JwtManager>,
     hasher: PasswordHasher,
     dummy_hash: String,
@@ -98,8 +101,9 @@ fn run_migrations(postgres: bool, welcome: Welcome) -> Result<(), String> {
     } else {
         ("INTEGER PRIMARY KEY AUTOINCREMENT", "INTEGER")
     };
-    DB::begin_transaction()?;
-    let result = (|| {
+    // Reserve the SQLite writer before reading the catalog. A deferred
+    // transaction cannot reliably upgrade its read lock during concurrent boots.
+    DB::write_transaction(|| {
         if postgres {
             DB::statement("SET LOCAL statement_timeout = '5s'")?;
             DB::statement("SELECT pg_advisory_xact_lock(726314635)")?;
@@ -110,6 +114,7 @@ fn run_migrations(postgres: bool, welcome: Welcome) -> Result<(), String> {
         DB::statement(&format!(
             "CREATE TABLE IF NOT EXISTS posts (id {id}, title TEXT NOT NULL, body TEXT NOT NULL, user_id {user_id} NOT NULL)"
         ))?;
+        let upgrade_local = uploads::previous_local_schema(postgres)?;
         DB::statement(&format!(
             "CREATE TABLE IF NOT EXISTS files (id {id}, path TEXT NOT NULL, filename TEXT NOT NULL)"
         ))?;
@@ -119,21 +124,10 @@ fn run_migrations(postgres: bool, welcome: Welcome) -> Result<(), String> {
         DB::statement(
             "CREATE INDEX IF NOT EXISTS revoked_tokens_expiry ON revoked_tokens(expires_at)",
         )?;
+        uploads::migrate(postgres, upgrade_local)?;
+        posts_cache::migrate(postgres)?;
         welcome.migrate(postgres)
-    })();
-
-    match result {
-        Ok(()) => DB::commit(),
-        Err(error) => {
-            if let Err(rollback) = DB::rollback() {
-                error!(
-                    category = std::any::type_name_of_val(&rollback),
-                    "Reference schema rollback failed"
-                );
-            }
-            Err(error)
-        }
-    }
+    })
 }
 
 struct DatabaseReady;
@@ -338,6 +332,15 @@ struct PostsQuery {
 }
 
 async fn list_posts_handler(Query(page): Query<PostsQuery>) -> Result<impl IntoResponse, ApiError> {
+    let generation = if page.after == 0 {
+        let (generation, cached) = posts_cache::lookup().await.map_err(ApiError::unavailable)?;
+        if let Some(posts) = cached {
+            return Ok(json(posts));
+        }
+        Some(generation)
+    } else {
+        None
+    };
     let posts = blocking(async move {
         DB::select(
             "SELECT id, title, body, user_id FROM posts WHERE id > ? ORDER BY id LIMIT 100",
@@ -346,6 +349,9 @@ async fn list_posts_handler(Query(page): Query<PostsQuery>) -> Result<impl IntoR
         .map_err(ApiError::unavailable)
     })
     .await?;
+    if let Some(generation) = generation {
+        posts_cache::store(&generation, &posts).await;
+    }
     Ok(json(posts))
 }
 
@@ -422,78 +428,6 @@ async fn delete_post_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn upload_handler(
-    Extension(claims): Extension<Claims>,
-    mut multipart: Multipart,
-) -> Result<impl IntoResponse, ApiError> {
-    fn invalid_multipart(error: axum::extract::multipart::MultipartError) -> ApiError {
-        ApiError(error.status(), "Invalid multipart upload")
-    }
-
-    while let Some(field) = multipart.next_field().await.map_err(invalid_multipart)? {
-        if field.name() != Some("file") {
-            continue;
-        }
-        let filename = field.file_name().unwrap_or("upload.bin").to_owned();
-        if filename.len() > 255 || filename.chars().any(char::is_control) {
-            return Err(ApiError(StatusCode::BAD_REQUEST, "Invalid filename"));
-        }
-
-        let data = field.bytes().await.map_err(invalid_multipart)?;
-        let path = format!("uploads/{}/{}", claims.user_id, rf_logging::Uuid::new_v4());
-        let upload = blocking(async move {
-            Storage::put(&path, data.to_vec()).map_err(ApiError::internal)?;
-            if let Err(error) = DB::insert(
-                "INSERT INTO files (path, filename) VALUES (?, ?)",
-                &[path.clone().into(), filename.clone().into()],
-            ) {
-                if let Err(cleanup) = Storage::delete(&path) {
-                    error!(
-                        category = std::any::type_name_of_val(&cleanup),
-                        "Could not clean up an unrecorded upload"
-                    );
-                }
-                return Err(ApiError::internal(error));
-            }
-            Ok(value!({ "path": path, "filename": filename }))
-        })
-        .await?;
-        return Ok(json(upload).status(StatusCode::CREATED));
-    }
-
-    Err(ApiError(
-        StatusCode::BAD_REQUEST,
-        "Missing multipart file field",
-    ))
-}
-
-async fn private_file_handler(
-    Extension(claims): Extension<Claims>,
-    Path(file): Path<String>,
-) -> Result<impl IntoResponse, ApiError> {
-    let missing = || ApiError(StatusCode::NOT_FOUND, "File not found");
-    let id = rf_logging::Uuid::parse_str(&file).map_err(|_| missing())?;
-    let key = format!("uploads/{}/{id}", claims.user_id);
-    let bytes = blocking(async move {
-        if DB::select("SELECT id FROM files WHERE path = ?", &[key.clone().into()])
-            .map_err(ApiError::internal)?
-            .is_empty()
-        {
-            return Err(missing());
-        }
-        Storage::get(&key).map_err(ApiError::internal)
-    })
-    .await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CONTENT_DISPOSITION, "attachment"),
-            (header::CACHE_CONTROL, "private, no-store"),
-        ],
-        bytes,
-    ))
-}
-
 fn routes(state: SharedState) -> Router {
     let auth_limit = RateLimitLayer::new(Arc::new(MemoryRateLimiter::new(
         RateLimitConfig::per_minute(120),
@@ -515,11 +449,12 @@ fn routes(state: SharedState) -> Router {
     let protected = Router::new()
         .route("/me", get(me_handler))
         .route("/auth/logout", post(logout_handler))
-        .route("/files/{file}", get(private_file_handler))
+        .route("/files/{file}", get(uploads::private_file))
+        .route("/storage/{id}", get(uploads::download))
         .route("/posts/{id}", axum::routing::delete(delete_post_handler))
         .route(
             "/upload",
-            post(upload_handler).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+            post(uploads::upload).layer(DefaultBodyLimit::max(uploads::MAX_BYTES + 16 * 1024)),
         )
         .merge(writes)
         .route_layer(middleware::from_fn(active_session))
@@ -536,7 +471,16 @@ fn routes(state: SharedState) -> Router {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let driver = uploads::driver()?;
     let config = config::Config::load()?;
+    let worker = match config::optional_env("RF_QUEUE_WORKER")?.as_deref() {
+        None | Some("true") => true,
+        Some("false") if matches!(config.database_url.as_str(), "default" | ":memory:") => {
+            anyhow::bail!("RF_QUEUE_WORKER=false requires a persistent database")
+        }
+        Some("false") => false,
+        _ => anyhow::bail!("RF_QUEUE_WORKER must be true or false"),
+    };
     let tls = rf::tls::Https::from_env()?;
     if !config.address.ip().is_loopback() && tls.is_none() {
         anyhow::bail!("Binding outside loopback requires RF_TLS_CERT_FILE and RF_TLS_KEY_FILE");
@@ -553,23 +497,23 @@ async fn main() -> anyhow::Result<()> {
     let jwt = JwtManager::new(&config.jwt_secret)?;
     let postgres = config.database_url.starts_with("postgres://")
         || config.database_url.starts_with("postgresql://");
+    let welcome = Welcome::configure(&config)?;
     DB::connection(&config.database_url)
         .map_err(|_| anyhow::anyhow!("Could not connect to DATABASE_URL"))?;
-    let welcome = Welcome::configure(&config)?;
     run_migrations(postgres, welcome)
         .map_err(|error| anyhow::anyhow!("Could not apply reference schema: {error}"))?;
 
     if let Some(path) = config.storage_root {
         Storage::set_root(path);
     }
-    let probe = format!(".write-probe-{}", rf_logging::Uuid::new_v4());
-    Storage::put(&probe, Vec::new())
-        .and_then(|_| Storage::delete(&probe))
-        .map_err(|error| anyhow::anyhow!("Storage is not writable: {error}"))?;
+    let uploads = uploads::configure(driver).await?;
+    let storage_probe = uploads.probe();
+    posts_cache::configure().await?;
 
     let hasher = PasswordHasher::bcrypt(12)?;
     let dummy_hash = hasher.hash("unused credential for timing-safe login")?;
     let state = Arc::new(AppState {
+        uploads,
         jwt: Arc::new(jwt),
         hasher,
         dummy_hash,
@@ -578,10 +522,18 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let listener = tokio::net::TcpListener::bind(config.address).await?;
-    let mail_worker = welcome.start(&config.database_url, postgres).await?;
+    let mail_worker = if worker {
+        welcome.start(&config.database_url, postgres).await?
+    } else {
+        None
+    };
     info!(address = %listener.local_addr()?, postgres, https = tls.is_some(), "RustForge reference API listening");
     let served = Application::from_router(routes(state))
-        .merge(health_router(HealthChecker::new().add_check(DatabaseReady)))
+        .merge(health_router(
+            HealthChecker::new()
+                .add_check(DatabaseReady)
+                .add_check(storage_probe),
+        ))
         .merge(metrics_router())
         .serve_configured(listener, tls)
         .await;

@@ -165,7 +165,7 @@ impl ReceiptKey {
 
     async fn claim_mail(&self, db: &DatabaseConnection, token: Uuid) -> Result<bool, QueueError> {
         loop {
-            let now = chrono::Utc::now().timestamp_millis();
+            let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
             let claimed = Entity::update_many()
                 .set(ActiveModel {
                     claim_token: Set(Some(token)),

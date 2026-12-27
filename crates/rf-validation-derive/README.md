@@ -54,7 +54,7 @@ assert_eq!(errors.field_errors()["contact"][0].code, "required_if");
   strings. An invalid regex rejects the value.
 - `date`, `before`, `after` and `between_dates` use calendar dates in
   `YYYY-MM-DD` form. `before` and `after` are strict. `between_dates` includes
-  both endpoints. For a custom format use Chrono syntax such as
+  both endpoints. For a custom format use strftime syntax such as
   `date_format = "%d.%m.%Y"`.
 - `#[validate]` and `#[validate(nested)]` validate nested objects and vectors.
   `ValidatedJson` reports HTTP 422 errors using paths such as `items.1.units`.

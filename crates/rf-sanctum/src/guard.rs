@@ -182,11 +182,11 @@ pub(crate) async fn authenticate_bearer<T: LoadFromToken>(
     let cutoff = config
         .default_expiration
         .map(|age| {
-            if age <= chrono::Duration::zero() {
+            if age <= time::Duration::ZERO {
                 return Err(SanctumError::TokenExpired);
             }
-            chrono::Utc::now()
-                .checked_sub_signed(age)
+            time::OffsetDateTime::now_utc()
+                .checked_sub(age)
                 .ok_or(SanctumError::TokenExpired)
         })
         .transpose()?;
@@ -232,7 +232,7 @@ pub(crate) async fn authenticate_bearer<T: LoadFromToken>(
 
 fn validate_scope<T: LoadFromToken>(
     token: &PersonalAccessToken,
-    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    cutoff: Option<time::OffsetDateTime>,
 ) -> Result<(), SanctumError> {
     if token.tokenable_type != T::expected_tokenable_type() {
         return Err(SanctumError::InvalidToken);

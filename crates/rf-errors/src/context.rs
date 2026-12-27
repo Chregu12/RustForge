@@ -73,7 +73,7 @@ pub struct ErrorContext {
     pub location: Option<ErrorLocation>,
 
     /// Timestamp when error occurred
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
 
     /// Request ID if this error occurred during a request
     pub request_id: Option<String>,
@@ -103,7 +103,7 @@ impl ErrorContext {
         Self {
             error_id: Uuid::new_v4().to_string(),
             location: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             request_id: None,
             user_id: None,
             path: None,

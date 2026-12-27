@@ -13,7 +13,8 @@ OpenAPI, Swagger UI and ReDoc integration for RustForge on Axum 0.8.
 
 ## Quick start
 
-Add to `Cargo.toml`:
+Adjust the path to your checkout. Existing callers using utoipa 4 need
+to update their annotations and spec types to utoipa 6.
 
 ```toml
 [dependencies]
@@ -22,23 +23,15 @@ utoipa = { version = "6", features = ["axum_extras"] }
 axum = "0.8"
 ```
 
-Annotate your handlers, derive the spec, then pass it to rf-swagger:
-
 ```rust
 use rf_swagger::{redoc, swagger_ui};
 use utoipa::OpenApi as UtoipaOpenApi;
 
-// 1. Annotate handlers
-#[utoipa::path(
-    get,
-    path = "/users",
-    responses((status = 200, description = "list of users"))
-)]
-async fn list_users() -> &'static str { "[]" }
+#[utoipa::path(get, path = "/health", responses((status = 200, description = "OK")))]
+async fn health() -> &'static str { "ok" }
 
-// 2. Collect into an OpenApi struct
-#[derive(utoipa::OpenApi)]
-#[openapi(paths(list_users))]
+#[derive(OpenApi)]
+#[openapi(paths(health))]
 struct ApiDoc;
 
 // 3. Mount the documented API and its documentation
@@ -49,19 +42,22 @@ let app = axum::Router::<()>::new()
     .merge(redoc(spec));
 ```
 
-## Using OpenApiBuilder
+| URL | Response |
+| --- | --- |
+| `/api-docs/openapi.json` | The supplied OpenAPI document |
+| `/swagger-ui/` | Interactive view with bundled Swagger UI assets |
+| `/redoc` | ReDoc HTML for the same specification |
 
-`OpenApiBuilder` covers the `info` block only. To add paths, use utoipa derive and merge:
+Swagger UI assets come from a Cargo dependency, so the build needs no
+additional JavaScript download. Check external script requirements for
+ReDoc when serving documentation on an isolated network. Add access
+controls to the documentation routes if the specification is private.
 
-```rust
-use rf_swagger::OpenApiBuilder;
+## Metadata
 
-let info_spec = OpenApiBuilder::new("My API", "1.0.0")
-    .description("My great API")
-    .contact("Alice", "alice@example.com")
-    .license("MIT", "https://opensource.org/licenses/MIT")
-    .build();
-```
+Use `OpenApiBuilder::new("Posts", "1.0").description("Post API").build()`
+for a metadata-only document. For endpoint descriptions, use the derived
+document in the example above.
 
 ## License
 

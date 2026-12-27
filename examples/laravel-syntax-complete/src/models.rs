@@ -19,8 +19,8 @@ pub struct User {
     #[serde(skip_serializing)]
     pub password: String,
     pub is_admin: bool,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 impl User {
@@ -48,8 +48,8 @@ pub struct Post {
     pub published: bool,
     pub user_id: i32,
     pub views: i32,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 impl Post {
@@ -81,8 +81,8 @@ pub struct Comment {
     pub content: String,
     pub user_id: i32,
     pub post_id: i32,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
+    pub updated_at: jiff::Timestamp,
 }
 
 impl Comment {
@@ -108,8 +108,8 @@ impl User {
             email: "test@example.com".to_string(),
             password: "hashed".to_string(),
             is_admin: false,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         }
     }
 
@@ -139,8 +139,8 @@ impl Post {
             published: true,
             user_id: 1,
             views: 0,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         }
     }
 
@@ -161,7 +161,7 @@ impl Post {
     }
 
     pub fn update<T>(&mut self, _data: T) {
-        self.updated_at = chrono::Utc::now();
+        self.updated_at = jiff::Timestamp::now();
     }
 
     pub fn delete(&self) {
@@ -180,8 +180,8 @@ impl Comment {
             content: "Test Comment".to_string(),
             user_id: 1,
             post_id: 1,
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         }
     }
 }

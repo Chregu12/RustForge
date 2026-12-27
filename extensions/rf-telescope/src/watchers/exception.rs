@@ -1,7 +1,7 @@
 //! Exception watcher for error and exception tracking
 
 use crate::{Entry, EntryType, Storage};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -17,7 +17,7 @@ pub struct ExceptionInfo {
     pub context: HashMap<String, String>,
     pub request_path: Option<String>,
     pub user_id: Option<String>,
-    pub occurred_at: DateTime<Utc>,
+    pub occurred_at: Timestamp,
 }
 
 impl ExceptionInfo {
@@ -32,7 +32,7 @@ impl ExceptionInfo {
             context: HashMap::new(),
             request_path: None,
             user_id: None,
-            occurred_at: Utc::now(),
+            occurred_at: Timestamp::now(),
         }
     }
 

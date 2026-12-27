@@ -199,7 +199,7 @@ async fn prove_concurrent_recovery(first_db: DatabaseConnection, second_db: Data
     let inspection = format!("inspection-{}", Uuid::new_v4());
     let mut scheduled = job();
     scheduled.queue.clone_from(&inspection);
-    scheduled.execute_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
+    scheduled.execute_at = Some(time::OffsetDateTime::now_utc() + time::Duration::hours(1));
     first.push(scheduled).await.unwrap();
     assert_eq!(second.pending_size(&inspection).await.unwrap(), 0);
     assert_eq!(second.delayed_size(&inspection).await.unwrap(), 1);
@@ -212,14 +212,16 @@ async fn prove_concurrent_recovery(first_db: DatabaseConnection, second_db: Data
     );
     let mut ready = job();
     ready.queue.clone_from(&inspection);
-    let start = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let start = time::OffsetDateTime::now_utc() - time::Duration::seconds(1);
     let id = first.push(ready).await.unwrap();
     let created = second
         .creation_time_of_oldest_pending_job(&inspection)
         .await
         .unwrap()
         .unwrap();
-    assert!((start..=chrono::Utc::now() + chrono::Duration::seconds(1)).contains(&created));
+    assert!(
+        (start..=time::OffsetDateTime::now_utc() + time::Duration::seconds(1)).contains(&created)
+    );
     assert_eq!(second.pending_size(&inspection).await.unwrap(), 1);
     let reserved = first.reserve_job(&inspection).await.unwrap().unwrap();
     assert_eq!(reserved.metadata().id, id);

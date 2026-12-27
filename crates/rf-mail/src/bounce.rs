@@ -152,7 +152,7 @@ impl MailgunBounceHandler {
         let body: Webhook =
             serde_json::from_slice(body).map_err(|_| BounceError::InvalidPayload)?;
         let signature = body.signature;
-        self.verify(&signature, chrono::Utc::now().timestamp())?;
+        self.verify(&signature, jiff::Timestamp::now().as_second())?;
         let token = hex::encode(Sha256::digest(signature.token.as_bytes()));
         let event_data =
             serde_json::to_vec(&body.event).map_err(|_| BounceError::InvalidPayload)?;

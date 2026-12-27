@@ -82,7 +82,7 @@ impl PostmarkBounceHandler {
         if provider.server_id != self.server_id || provider.stream != self.stream {
             return Err(BounceError::Authentication);
         }
-        let event = self.normalize(provider, chrono::Utc::now().timestamp())?;
+        let event = self.normalize(provider, jiff::Timestamp::now().as_second())?;
         let receipt = hex::encode(Sha256::digest(event.id.as_bytes()));
         let digest = hex::encode(Sha256::digest(
             serde_json::to_vec(&event).map_err(|_| BounceError::InvalidPayload)?,
@@ -91,9 +91,9 @@ impl PostmarkBounceHandler {
     }
 
     fn normalize(&self, event: PostmarkEvent, now: i64) -> Result<BounceEvent, BounceError> {
-        let date = chrono::DateTime::parse_from_rfc3339(&event.bounced_at)
+        let date = str::parse::<jiff::Timestamp>(&event.bounced_at)
             .map_err(|_| BounceError::InvalidPayload)?;
-        let timestamp = date.timestamp();
+        let timestamp = date.as_second();
         let age = now.saturating_sub(timestamp);
         if age < -FUTURE_SKEW_SECS || age > self.max_age.as_secs() as i64 {
             return Err(BounceError::Timestamp);
@@ -112,7 +112,7 @@ impl PostmarkBounceHandler {
         };
         Ok(BounceEvent {
             id: format!("postmark:{}:{}:{}", self.server_id, self.stream, event.id),
-            timestamp: timestamp as f64 + f64::from(date.timestamp_subsec_nanos()) / 1e9,
+            timestamp: timestamp as f64 + f64::from(date.subsec_nanosecond()) / 1e9,
             recipient,
             kind,
             message_id: Some(event.message_id),

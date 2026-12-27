@@ -68,7 +68,7 @@ impl Queue for NullQueue {
     async fn creation_time_of_oldest_pending_job(
         &self,
         _: &str,
-    ) -> QueueResult<Option<chrono::DateTime<chrono::Utc>>> {
+    ) -> QueueResult<Option<time::OffsetDateTime>> {
         Ok(None)
     }
 

@@ -13,6 +13,153 @@ pub enum Template {
     Api,
 }
 
+const SQLITE_SETUP: &str = r#"    DB::connection(":memory:")?;
+    DB::statement(
+        "CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
+    )?;"#;
+
+const POSTGRES_SETUP: &str = r#"    let url = std::env::var("DATABASE_URL").map_err(|_| "Set DATABASE_URL to a PostgreSQL URL")?;
+    if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+        return Err("DATABASE_URL must be a PostgreSQL URL".into());
+    }
+    DB::connection(&url).map_err(|_| "Cannot connect to PostgreSQL using DATABASE_URL")?;
+    DB::statement(
+        "CREATE TABLE IF NOT EXISTS posts (id BIGSERIAL PRIMARY KEY, title TEXT, body TEXT)",
+    )
+    .map_err(|_| "Cannot create the posts table in PostgreSQL")?;"#;
+
+/// Generate the facade blog API with a portable local framework dependency.
+pub fn minimal(destination: &Path, framework: Option<&Path>, postgres: bool) -> Result<()> {
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Expected a new directory with a valid Cargo package name")?;
+    anyhow::ensure!(
+        valid_project_name(name)
+            && !matches!(name, "test" | "build" | "deps" | "examples" | "incremental"),
+        "Use a portable Cargo package name starting with a lowercase letter. Digits, hyphens and underscores are allowed."
+    );
+
+    let default_checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let environment = std::env::var_os("RF_FRAMEWORK_PATH").map(PathBuf::from);
+    let package = resolve_framework(
+        framework
+            .or(environment.as_deref())
+            .unwrap_or(&default_checkout),
+    )?;
+    let checkout = package
+        .parent()
+        .and_then(Path::parent)
+        .context("Expected /crates/rf under the workspace")?;
+    let source = fs::read_to_string(checkout.join("examples/blog-slice/src/main.rs"))
+        .context("Missing blog-slice application in the RustForge checkout")?
+        .replace("\r\n", "\n");
+    let (_, source) = source
+        .split_once("use rf::prelude::*;")
+        .context("Missing RF prelude in the blog-slice example")?;
+    let (shared, _) = source
+        .split_once("\n#[tokio::main]")
+        .or_else(|| source.split_once("\nfn main()"))
+        .context("Missing blog-slice entry point")?;
+    let shared = shared
+        .replace("axum::response::IntoResponse", "IntoResponse")
+        .replace(
+            "/// Wire the routes and return the served router (registers on the global router).",
+            "/// Register the blog routes.",
+        )
+        .replace("fn build_app() -> Application {", "fn routes() {")
+        .replace("    Application::from_routes(rf::global_router())\n", "");
+    anyhow::ensure!(
+        shared.contains("fn routes() {"),
+        "Missing route registration in the blog-slice example"
+    );
+
+    let (database_setup, features) = if postgres {
+        (POSTGRES_SETUP, "")
+    } else {
+        (SQLITE_SETUP, ", features = [\"sqlite\"]")
+    };
+    let application = format!(
+        r#"use rf::prelude::*;{}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {{
+{database_setup}
+    let port = std::env::var("PORT").map_or(Ok(3000), |port| port.parse::<u16>())?;
+    routes();
+    rf::run(("127.0.0.1", port))?;
+    Ok(())
+}}
+"#,
+        shared.trim_end()
+    );
+    let toolchain = fs::read(checkout.join("rust-toolchain.toml"))?;
+    // Cargo prunes the workspace lock and adds the generated application on its first build.
+    let lockfile = fs::read(checkout.join("Cargo.lock"))?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .context("Parent directory must exist")?;
+    let project = parent.join(name);
+    let dependency_path = relative_dependency(&package, &project)?;
+    let patches = transport_patches_from(&package, Some(&project))?;
+    let manifest = format!(
+        r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rf = {{ path = {dependency_path}, default-features = false{features} }}
+
+# Keep the build-time SQLx macros loadable when stripping the application.
+[profile.dev.package.sqlx-macros]
+strip = "none"
+
+[profile.release.package.sqlx-macros]
+strip = "none"
+
+[workspace]
+{patches}"#
+    );
+
+    fs::create_dir(&project)
+        .with_context(|| format!("Cannot create new directory {}", destination.display()))?;
+    fs::create_dir(project.join("src"))?;
+    fs::write(project.join("src/main.rs"), application)?;
+    fs::write(project.join("Cargo.toml"), manifest)?;
+    fs::write(project.join("Cargo.lock"), lockfile)?;
+    fs::write(project.join("rust-toolchain.toml"), toolchain)?;
+    fs::write(project.join(".gitignore"), "/target/\n.env\n")?;
+    if postgres {
+        println!("Created {} with PostgreSQL.", destination.display());
+        println!(
+            "Set DATABASE_URL to a dedicated PostgreSQL database. Startup creates the posts table."
+        );
+    } else {
+        println!("Created {} with in-memory SQLite.", destination.display());
+    }
+    println!("Run cargo run from that directory, then open http://127.0.0.1:3000/posts");
+    Ok(())
+}
+
+fn relative_dependency(path: &Path, project: &Path) -> Result<toml::Value> {
+    use std::path::Component;
+    let first = path.components().next();
+    anyhow::ensure!(
+        !matches!(first, Some(Component::Prefix(_))) || first == project.components().next(),
+        "Create the application on the same volume as RustForge"
+    );
+    let path = pathdiff::diff_paths(path, project)
+        .filter(|path| path.is_relative())
+        .context("Cannot make the RustForge dependency path relative")?;
+    Ok(toml::Value::String(
+        path.to_str().context("Expected a UTF-8 path")?.to_owned(),
+    ))
+}
+
 pub fn run_with_template(
     name: &str,
     framework: Option<&Path>,
@@ -84,6 +231,10 @@ pub(super) fn resolve_framework(checkout: &Path) -> Result<PathBuf> {
 /// Cargo ignores `[patch]` in dependency manifests. Repeat the exact pins in
 /// the new application, even when the only selected database is SQLite.
 pub fn transport_patches(package: &Path) -> Result<String> {
+    transport_patches_from(package, None)
+}
+
+fn transport_patches_from(package: &Path, project: Option<&Path>) -> Result<String> {
     use std::fmt::Write;
     let vendor = package
         .parent()
@@ -101,11 +252,11 @@ pub fn transport_patches(package: &Path) -> Result<String> {
         let path = vendor.join(name);
         anyhow::ensure!(path.join("Cargo.toml").is_file(),
             "Missing ML-KEM transport in {}. Point --framework-path at a complete RustForge checkout.", path.display());
-        writeln!(
-            section,
-            "{name} = {{ path = {} }}",
-            serde_json::to_string(&path)?
-        )?;
+        let path = match project {
+            Some(project) => relative_dependency(&path, project)?.to_string(),
+            None => serde_json::to_string(&path)?,
+        };
+        writeln!(section, "{name} = {{ path = {path} }}")?;
     }
     Ok(section)
 }
@@ -222,6 +373,14 @@ fn scaffold(
             .replace("@CACHE_DEPENDENCY@", &dependency("rf-cache")?)
             .replace("@SCHEDULER_DEPENDENCIES@", &scheduler_dependencies)
             .replace(
+                "@LEGACY_TIME_DEPENDENCY@",
+                if framework.is_none() {
+                    "sea-orm = { version = \"1.1\", default-features = false, features = [\"with-time\"] }\n"
+                } else {
+                    ""
+                },
+            )
+            .replace(
                 "@SCHEDULER_FEATURES@",
                 if framework.is_some() {
                     "[features]\nschedule-redis = [\"rf-scheduler/redis-locks\"]\nqueue-redis = [\"rf/queue-redis\"]\n\n"
@@ -232,7 +391,7 @@ fn scaffold(
             .replace(
                 "@LOCAL_FEATURES@",
                 if framework.is_some() {
-                    r#", features = ["queue-database", "octane"], default-features = false"#
+                    r#", features = ["queue-database", "octane", "sqlite"], default-features = false"#
                 } else {
                     ""
                 },

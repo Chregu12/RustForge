@@ -205,7 +205,13 @@ mod tests {
     #[test]
     fn test_policy_registration() {
         PolicyService::register::<TestPost, TestPostPolicy, TestUser>(TestPostPolicy);
-        // If we get here without panicking, registration worked
+        let post = TestPost { user_id: 1 };
+
+        assert!(PolicyService::check::<TestUser, _>("view", None, &post).unwrap());
+        assert!(matches!(
+            PolicyService::check::<TestUser, _>("update", None, &post),
+            Err(AuthorizationError::Unauthorized(_))
+        ));
     }
 
     #[test]

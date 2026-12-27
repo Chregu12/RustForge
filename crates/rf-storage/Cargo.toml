@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+jiff.workspace = true
 rf-tls = { path = "../rf-tls", optional = true }
 openssh-sftp-client = { version = "0.15.12", optional = true, default-features = false }
 tokio-rustls = { version = "0.26.4", optional = true, default-features = false }
@@ -17,7 +18,6 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 uuid.workspace = true
-chrono.workspace = true
 bytes = "1.5"
 futures = "0.3"
 hmac = "0.12"

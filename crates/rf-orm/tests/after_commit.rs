@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 //! Listener lifetimes across transaction completion, errors and cancellation.
 use futures::FutureExt;
 use rf_orm::DB;

@@ -22,10 +22,10 @@ rf-tls = { path = "../rf-tls", optional = true }
 rf-metrics = { path = "../rf-metrics", optional = true }
 
 # SeaORM
-sea-orm = { workspace = true, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "macros"] }
+sea-orm.workspace = true
 mongodb = { version = "3.11", default-features = false, features = ["compat-3-3-0", "rustls-tls", "dns-resolver", "bson-3"], optional = true }
 redis = { workspace = true, optional = true }
-tiberius = { version = "=0.13.0", default-features = false, features = ["rustls", "tds73", "chrono", "bigdecimal"], optional = true }
+tiberius = { version = "=0.13.0", default-features = false, features = ["rustls", "tds73", "time", "bigdecimal"], optional = true }
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
 deadpool = { version = "0.12", default-features = false, features = ["managed", "rt_tokio_1"], optional = true }
 
@@ -41,14 +41,14 @@ once_cell.workspace = true
 
 # Synchronous SQLite driver backing the sync `DB` facade (no async runtime needed).
 # SQLx 0.9 and rusqlite 0.43 share libsqlite3-sys 0.40 (bundled SQLite 3.54.1).
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.43", optional = true, features = ["bundled"] }
 
 # r2d2 connection pool for the SQLite backend of the concurrent global DB.
-r2d2 = "0.8"
-r2d2_sqlite = "0.38"
+r2d2 = { version = "0.8", optional = true }
+r2d2_sqlite = { version = "0.38", optional = true }
 
 # SQLx drivers for the servers behind the synchronous DB facade.
-sqlx = { workspace = true, features = ["mysql", "json", "chrono", "uuid", "bigdecimal"] }
+sqlx = { workspace = true, features = ["json", "time", "uuid", "bigdecimal"] }
 
 # Error handling
 thiserror.workspace = true
@@ -59,7 +59,8 @@ tracing.workspace = true
 log = "0.4"
 
 # Time
-chrono.workspace = true
+jiff.workspace = true
+time.workspace = true
 
 # Performance optimization
 parking_lot = "0.12"
@@ -74,20 +75,19 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 # path = "examples/basic_usage.rs"
 # 
 [features]
-default = []
-# Migration support (separate feature to avoid build time increase)
-migrate = ["sea-orm-migration"]
+default = ["sqlite"]
+sqlite = ["dep:rusqlite", "dep:r2d2", "dep:r2d2_sqlite", "sea-orm/sqlx-sqlite", "sqlx/sqlite"]
+# Native facade and SeaORM drivers for MySQL and MariaDB.
+mysql = ["sea-orm/sqlx-mysql", "sqlx/mysql"]
+# The migration manager is native to RF. This flag exposes the legacy error variant.
+# The native migration manager needs no SQL drivers beyond the selected features.
+migrate = []
 metrics = ["rf-metrics"]
 # Enable integration tests that require a live database connection
 integration-tests = []
 mongodb = ["dep:mongodb"]
 redis = ["dep:redis", "rf-tls/redis"]
 sqlserver = ["dep:tiberius", "dep:tokio-util", "dep:deadpool", "dep:rf-tls"]
-
-[dependencies.sea-orm-migration]
-version = "2.0.4"
-default-features = false
-optional = true
 
 [package.metadata.rustforge]
 tier = "stable"

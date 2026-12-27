@@ -2,6 +2,10 @@
 //!
 //! This module provides Laravel-style redirect functions with support for
 //! flash messages, input flashing, and error messages.
+//!
+//! Install `rf_web::session_scope` on both endpoints for one-request flash
+//! data. Without it, an Axum middleware can read `FlashData` from the response
+//! extensions. A redirect by itself does not create a session or set cookies.
 
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -229,10 +233,20 @@ impl IntoResponse for RedirectResponse {
             || !self.flash_data.errors.is_empty()
         {
             if in_session_scope() {
-                let Ok(value) = serde_json::to_value(&self.flash_data) else {
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                };
-                SessionFacade::flash(FLASH_KEY, value);
+                let flash = self.flash_data;
+                let mut fields: HashMap<_, _> = flash
+                    .messages
+                    .into_iter()
+                    .filter(|(key, _)| !matches!(key.as_str(), "errors" | "_old_input" | FLASH_KEY))
+                    .map(|(key, value)| (key, serde_json::Value::String(value)))
+                    .collect();
+                if !flash.old_input.is_empty() {
+                    fields.insert("_old_input".into(), serde_json::json!(flash.old_input));
+                }
+                if !flash.errors.is_empty() {
+                    fields.insert("errors".into(), serde_json::json!(flash.errors));
+                }
+                SessionFacade::flash_many(fields);
             } else {
                 // A custom session middleware may consume the typed extension.
                 response.extensions_mut().insert(self.flash_data);
@@ -268,7 +282,7 @@ pub fn back() -> RedirectResponse {
     RedirectResponse::back()
 }
 
-/// Get flash data for a session (helper for testing).
+/// Inspect flash data for the active session only.
 pub fn get_flash_data(session_id: &str) -> Option<FlashData> {
     if SessionFacade::id().as_deref() != Some(session_id) {
         return None;
@@ -281,7 +295,33 @@ pub fn flash() -> Option<FlashData> {
     if !in_session_scope() {
         return None;
     }
-    serde_json::from_value(SessionFacade::get(FLASH_KEY)?).ok()
+    let mut fields = SessionFacade::flashed();
+    // Accept redirect records issued before the per-field flash migration.
+    if let Some(value) = fields.remove(FLASH_KEY) {
+        return serde_json::from_value(value).ok();
+    }
+    let old_input = fields
+        .remove("_old_input")
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    let errors = fields
+        .remove("errors")
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default();
+    let messages = fields
+        .into_iter()
+        .filter_map(|(key, value)| value.as_str().map(|value| (key, value.to_owned())))
+        .collect();
+    let data = FlashData {
+        old_input,
+        errors,
+        messages,
+    };
+    if data.messages.is_empty() && data.old_input.is_empty() && data.errors.is_empty() {
+        None
+    } else {
+        Some(data)
+    }
 }
 
 /// Read an input value from the previous redirect.
@@ -292,13 +332,39 @@ pub fn old(key: &str) -> Option<String> {
 /// Never allow a caller-supplied ID to select a different account's data.
 pub fn clear_flash_data(session_id: &str) {
     if SessionFacade::id().as_deref() == Some(session_id) {
-        SessionFacade::forget(FLASH_KEY);
+        if let Some(data) = flash() {
+            let fields = SessionFacade::flashed();
+            for name in
+                data.messages
+                    .keys()
+                    .map(String::as_str)
+                    .chain(["_old_input", "errors", FLASH_KEY])
+            {
+                if fields.contains_key(name) {
+                    SessionFacade::forget(name);
+                }
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unscoped_redirects_only_carry_data_on_the_response() {
+        let response = redirect("/form").with_success("saved").into_response();
+        assert!(response.headers().get("set-cookie").is_none());
+        assert_eq!(
+            response.extensions().get::<FlashData>().unwrap().messages["success"],
+            "saved"
+        );
+        assert!(get_flash_data("unrelated").is_none());
+        let plain = redirect("/form").into_response();
+        assert!(plain.extensions().get::<FlashData>().is_none());
+        assert!(plain.headers().get("set-cookie").is_none());
+    }
 
     #[test]
     fn test_redirect_to() {

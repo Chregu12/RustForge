@@ -12,10 +12,10 @@ use axum::{
     routing::{delete, get, post},
     Json, Router,
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::{Any, Transaction};
 use std::sync::Arc;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub(super) fn routes() -> Router<Arc<AuthState>> {
@@ -99,7 +99,7 @@ pub(super) async fn lock_account(
     .bind(&id)
     .bind(digest(session))
     .bind(&account.generation)
-    .bind(Utc::now().timestamp())
+    .bind(OffsetDateTime::now_utc().unix_timestamp())
     .execute(&mut *tx)
     .await
     .map_err(storage_error)?
@@ -236,7 +236,7 @@ async fn sessions(
          JOIN rf_browser_sessions current ON current.user_id=u.id AND current.generation=u.generation
          WHERE current.digest=$1 AND u.id=$2 AND current.expires_at>$3 AND target.expires_at>$3
          ORDER BY target.expires_at DESC, target.digest",
-    ).bind(&current).bind(user.id.to_string()).bind(Utc::now().timestamp())
+    ).bind(&current).bind(user.id.to_string()).bind(OffsetDateTime::now_utc().unix_timestamp())
       .fetch_all(&state.service.browser()?.pool).await.map_err(storage_error)?;
     Ok(Json(
         rows.into_iter()

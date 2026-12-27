@@ -8,10 +8,10 @@ docker image inspect "$image" >/dev/null || {
     echo "Please make the $image Docker image available locally." >&2
     exit 1
 }
-cargo test --locked -p rf-orm --test facade_sql --test joined_delete --test migrations_mysql --no-run
-cargo test --locked -p rf-eloquent --test eager_pivot --no-run
+cargo test --locked -p rf-orm --features mysql --test facade_sql --test joined_delete --test migrations_mysql --no-run
+cargo test --locked -p rf-eloquent --features mysql --test eager_pivot --no-run
 
-cargo test --locked -p rf --no-default-features --features queue-database --test mysql_transactional_jobs --no-run
+cargo test --locked -p rf --no-default-features --features mysql,queue-database --test mysql_transactional_jobs --no-run
 
 umask 077
 scratch="$(mktemp -d)"
@@ -60,8 +60,8 @@ for attempt in {1..180}; do
 done
 
 export RF_ORM_TEST_MYSQL_URL="mysql://rf_test:${password}@${mapping}/rustforge_test?ssl-mode=disabled"
-bash scripts/run-required-test.sh -p rf-orm --test facade_sql -- --ignored --exact mysql_facade_roundtrip
-bash scripts/run-required-test.sh -p rf-orm --test joined_delete -- --ignored --exact mysql_scoped_joined_delete_required
-bash scripts/run-required-test.sh -p rf-eloquent --test eager_pivot -- --ignored --exact mysql_eager_pivot_required
-bash scripts/run-required-test.sh -p rf-orm --test migrations_mysql -- --ignored --exact mysql_migration_history_and_ddl_required
-bash scripts/run-required-test.sh -p rf --no-default-features --features queue-database --test mysql_transactional_jobs -- --ignored --exact mysql_transactional_jobs_required
+bash scripts/run-required-test.sh -p rf-orm --features mysql --test facade_sql -- --ignored --exact mysql_facade_roundtrip
+bash scripts/run-required-test.sh -p rf-orm --features mysql --test joined_delete -- --ignored --exact mysql_scoped_joined_delete_required
+bash scripts/run-required-test.sh -p rf-eloquent --features mysql --test eager_pivot -- --ignored --exact mysql_eager_pivot_required
+bash scripts/run-required-test.sh -p rf-orm --features mysql --test migrations_mysql -- --ignored --exact mysql_migration_history_and_ddl_required
+bash scripts/run-required-test.sh -p rf --no-default-features --features mysql,queue-database --test mysql_transactional_jobs -- --ignored --exact mysql_transactional_jobs_required

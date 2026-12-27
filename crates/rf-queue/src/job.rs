@@ -86,7 +86,7 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
     }
 
     /// Absolute retry deadline. Takes precedence over a relative deadline.
-    fn retry_until(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    fn retry_until(&self) -> Option<time::OffsetDateTime> {
         None
     }
 
@@ -194,11 +194,9 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
     /// [`Jobs::set_queue`](crate::Jobs::set_queue) (until then it is an in-memory
     /// queue).
     ///
-    /// Unlike [`Job::dispatch`], this is **synchronous** and drives the async
-    /// enqueue on the deadlock-safe [`AsyncBridge`](rf_async_bridge::AsyncBridge),
-    /// so it is safe to call from plain sync code *and* from inside an existing
-    /// Tokio runtime (an Axum handler, a spawned task, `#[tokio::main]`) without
-    /// a "runtime within a runtime" panic.
+    /// This blocks the caller while a bridge runtime enqueues the job. In an
+    /// async runtime, use [`crate::Jobs::dispatch_async`] to keep the backend's
+    /// pool maintenance and other tasks running.
     fn dispatch_now(&self) -> Result<String, QueueError>
     where
         Self: Sized,
@@ -348,8 +346,12 @@ pub struct JobMetadata {
     pub delete_when_missing_models: bool,
 
     /// Absolute retry deadline, shared by all deliveries of this job.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_until: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "utc_rfc3339::option"
+    )]
+    pub retry_until: Option<time::OffsetDateTime>,
 
     /// One-delivery override used by `Queue::release_job`.
     #[doc(hidden)]
@@ -357,10 +359,12 @@ pub struct JobMetadata {
     pub release_after: Option<Duration>,
 
     /// When the job was created
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "utc_rfc3339")]
+    pub created_at: time::OffsetDateTime,
 
     /// When the job should be executed (for delayed jobs)
-    pub execute_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, with = "utc_rfc3339::option")]
+    pub execute_at: Option<time::OffsetDateTime>,
 
     /// Last error message
     pub last_error: Option<String>,
@@ -371,7 +375,7 @@ impl JobMetadata {
     pub fn new<J: Job>(job: &J) -> Result<Self, QueueError> {
         let data = job.serialize_payload()?;
 
-        let created_at = chrono::Utc::now();
+        let created_at = time::OffsetDateTime::now_utc();
         let retry_until = match job.retry_until() {
             Some(deadline) => Some(deadline),
             None => job
@@ -458,7 +462,7 @@ impl JobMetadata {
         if self.execute_at.is_none() {
             if let Some(EnqueuePolicy::Debounce { seconds, .. }) = &self.enqueue_policy {
                 self.execute_at = Some(checked_deadline(
-                    chrono::Utc::now(),
+                    time::OffsetDateTime::now_utc(),
                     Duration::from_secs(*seconds),
                 )?);
             }
@@ -507,9 +511,7 @@ impl JobMetadata {
         self.max_retry_deadline().map(drop)
     }
 
-    pub(crate) fn max_retry_deadline(
-        &self,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, QueueError> {
+    pub(crate) fn max_retry_deadline(&self) -> Result<Option<time::OffsetDateTime>, QueueError> {
         self.backoff_secs
             .iter()
             .copied()
@@ -521,7 +523,7 @@ impl JobMetadata {
     pub(crate) fn configured_retry_at(
         &self,
         attempt: u32,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, QueueError> {
+    ) -> Result<Option<time::OffsetDateTime>, QueueError> {
         self.retry_backoff(attempt).map(retry_deadline).transpose()
     }
 
@@ -537,7 +539,7 @@ impl JobMetadata {
     /// Check if job should be executed now
     pub fn should_execute(&self) -> bool {
         if let Some(execute_at) = self.execute_at {
-            chrono::Utc::now() >= execute_at
+            time::OffsetDateTime::now_utc() >= execute_at
         } else {
             true
         }
@@ -581,34 +583,75 @@ pub fn serialize_job_payload<T: Serialize + ?Sized>(job: &T) -> QueueResult<Vec<
 }
 
 fn checked_deadline(
-    start: chrono::DateTime<chrono::Utc>,
+    start: time::OffsetDateTime,
     interval: Duration,
-) -> QueueResult<chrono::DateTime<chrono::Utc>> {
-    let interval = chrono::Duration::from_std(interval)
+) -> QueueResult<time::OffsetDateTime> {
+    let interval = time::Duration::try_from(interval)
         .map_err(|_| QueueError::ConfigError("Job duration is out of range".into()))?;
     start
-        .checked_add_signed(interval)
+        .checked_add(interval)
         .ok_or_else(|| QueueError::ConfigError("Job deadline is out of range".into()))
 }
 
-fn retry_deadline(delay: Duration) -> Result<chrono::DateTime<chrono::Utc>, QueueError> {
+fn retry_deadline(delay: Duration) -> Result<time::OffsetDateTime, QueueError> {
     let invalid =
         || QueueError::ConfigError("Job retry backoff is outside the supported date range".into());
-    let now = chrono::Utc::now();
+    let now = time::OffsetDateTime::now_utc();
     if delay.is_zero() {
         return Ok(now);
     }
-    let delay = chrono::Duration::from_std(delay).map_err(|_| invalid())?;
-    let deadline = now.checked_add_signed(delay).ok_or_else(invalid)?;
+    let delay = time::Duration::try_from(delay).map_err(|_| invalid())?;
+    let deadline = now.checked_add(delay).ok_or_else(invalid)?;
     // PostgreSQL stores microseconds. Round up to avoid losing the fractional
     // part when the configured deadline is written to the database.
-    let nanos = deadline.timestamp_subsec_nanos() % 1_000;
+    let nanos = deadline.nanosecond() % 1_000;
     if nanos == 0 {
         return Ok(deadline);
     }
     deadline
-        .checked_add_signed(chrono::Duration::nanoseconds(i64::from(1_000 - nanos)))
+        .checked_add(time::Duration::nanoseconds(i64::from(1_000 - nanos)))
         .ok_or_else(invalid)
+}
+
+// Persist interoperable RFC3339 instants and keep the historical UTC wire form.
+mod utc_rfc3339 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::{OffsetDateTime, UtcOffset};
+
+    #[derive(Deserialize)]
+    struct Wire(#[serde(with = "time::serde::rfc3339")] OffsetDateTime);
+
+    pub fn serialize<S: Serializer>(
+        value: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        time::serde::rfc3339::serialize(&value.to_offset(UtcOffset::UTC), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        Wire::deserialize(deserializer).map(|value| value.0.to_offset(UtcOffset::UTC))
+    }
+
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<OffsetDateTime>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let utc = value.map(|value| value.to_offset(UtcOffset::UTC));
+            time::serde::rfc3339::option::serialize(&utc, serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<OffsetDateTime>, D::Error> {
+            Option::<Wire>::deserialize(deserializer)
+                .map(|value| value.map(|value| value.0.to_offset(UtcOffset::UTC)))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -657,6 +700,32 @@ mod tests {
 
         assert_eq!(metadata.id, decoded.id);
         assert_eq!(metadata.job_type, decoded.job_type);
+    }
+
+    #[test]
+    fn persisted_metadata_preserves_legacy_timestamps_and_missing_delay() {
+        let job = TestJob {
+            message: "old job".to_string(),
+        };
+        let mut row = serde_json::to_value(JobMetadata::new(&job).unwrap()).unwrap();
+        row["created_at"] = "2026-03-29T01:59:59.123456789+01:00".into();
+        row["execute_at"] = "2026-03-29T01:00:00Z".into();
+        let restored = JobMetadata::from_bytes(&serde_json::to_vec(&row).unwrap()).unwrap();
+        assert_eq!(restored.created_at.nanosecond(), 123_456_789);
+        assert_eq!(
+            (restored.execute_at.unwrap() - restored.created_at).whole_nanoseconds(),
+            876_543_211
+        );
+        let encoded: serde_json::Value =
+            serde_json::from_slice(&restored.to_bytes().unwrap()).unwrap();
+        assert!(encoded["created_at"].is_string());
+        assert!(encoded["execute_at"].is_string());
+        row.as_object_mut().unwrap().remove("execute_at");
+        assert!(serde_json::from_value::<JobMetadata>(row)
+            .unwrap()
+            .execute_at
+            .is_none());
+        assert!(JobMetadata::new_delayed(&job, Duration::MAX).is_err());
     }
 
     #[test]

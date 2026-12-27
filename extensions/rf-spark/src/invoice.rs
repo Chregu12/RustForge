@@ -1,7 +1,7 @@
 //! Invoice management
 
-use crate::{validate_stripe_id, SparkError, SparkResult};
-use chrono::{DateTime, Utc};
+use crate::{stripe_timestamp, validate_stripe_id, SparkError, SparkResult};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use stripe::{ApiErrorsCode, StripeError};
@@ -26,10 +26,10 @@ pub struct Invoice {
     pub tax: Option<Decimal>,
     pub currency: String,
     pub customer_email: Option<String>,
-    pub period_start: DateTime<Utc>,
-    pub period_end: DateTime<Utc>,
-    pub due_date: Option<DateTime<Utc>>,
-    pub paid_at: Option<DateTime<Utc>>,
+    pub period_start: Timestamp,
+    pub period_end: Timestamp,
+    pub due_date: Option<Timestamp>,
+    pub paid_at: Option<Timestamp>,
     pub hosted_invoice_url: Option<String>,
     pub pdf_url: Option<String>,
     pub lines: Vec<InvoiceLine>,
@@ -66,8 +66,8 @@ pub struct InvoiceLine {
     pub description: Option<String>,
     pub amount: Decimal,
     pub quantity: i64,
-    pub period_start: DateTime<Utc>,
-    pub period_end: DateTime<Utc>,
+    pub period_start: Timestamp,
+    pub period_end: Timestamp,
 }
 
 /// Invoice builder for creating custom invoices
@@ -217,7 +217,7 @@ impl<'a> InvoiceBuilder<'a> {
 
         let draft = request.send(self.client).await?;
         if items.is_empty() {
-            return Ok(convert_invoice(draft));
+            return convert_invoice(draft);
         }
         let invoice_id = draft.id.ok_or_else(|| {
             SparkError::StripeError("Stripe returned a draft invoice without an ID".into())
@@ -232,7 +232,7 @@ impl<'a> InvoiceBuilder<'a> {
             .send(self.client)
             .await?;
 
-        Ok(convert_invoice(invoice))
+        convert_invoice(invoice)
     }
 }
 
@@ -247,7 +247,7 @@ pub async fn list_invoices(
         .send(client)
         .await?;
 
-    Ok(invoices
+    invoices
         .data
         .into_iter()
         .filter(|invoice| {
@@ -257,7 +257,7 @@ pub async fn list_invoices(
                 .is_some_and(|owner| owner.id().as_str() == customer_id)
         })
         .map(convert_invoice)
-        .collect())
+        .collect()
 }
 
 /// Get upcoming invoice
@@ -270,7 +270,7 @@ pub async fn get_upcoming(
         .send(client)
         .await;
     match preview {
-        Ok(invoice) => Ok(Some(convert_invoice(invoice))),
+        Ok(invoice) => convert_invoice(invoice).map(Some),
         Err(StripeError::Stripe(ref error, _))
             if matches!(
                 error.code,
@@ -322,7 +322,7 @@ pub async fn pay_invoice(client: &stripe::Client, invoice_id: &str) -> SparkResu
         .send(client)
         .await?;
 
-    Ok(convert_invoice(invoice))
+    convert_invoice(invoice)
 }
 
 /// Void an invoice
@@ -331,7 +331,7 @@ pub async fn void_invoice(client: &stripe::Client, invoice_id: &str) -> SparkRes
         .send(client)
         .await?;
 
-    Ok(convert_invoice(invoice))
+    convert_invoice(invoice)
 }
 
 /// Finalize a draft invoice
@@ -340,24 +340,26 @@ pub async fn finalize_invoice(client: &stripe::Client, invoice_id: &str) -> Spar
         .send(client)
         .await?;
 
-    Ok(convert_invoice(invoice))
+    convert_invoice(invoice)
 }
 
 /// Convert Stripe invoice to our type
-fn convert_invoice(inv: StripeInvoice) -> Invoice {
+fn convert_invoice(inv: StripeInvoice) -> SparkResult<Invoice> {
     let lines = inv
         .lines
         .data
         .into_iter()
-        .map(|line| InvoiceLine {
-            id: line.id.to_string(),
-            description: line.description,
-            amount: Decimal::new(line.amount, 2),
-            quantity: line.quantity.unwrap_or(1) as i64,
-            period_start: DateTime::from_timestamp(line.period.start, 0).unwrap_or_else(Utc::now),
-            period_end: DateTime::from_timestamp(line.period.end, 0).unwrap_or_else(Utc::now),
+        .map(|line| {
+            Ok(InvoiceLine {
+                id: line.id.to_string(),
+                description: line.description,
+                amount: Decimal::new(line.amount, 2),
+                quantity: line.quantity.unwrap_or(1) as i64,
+                period_start: stripe_timestamp("invoice line period start", line.period.start)?,
+                period_end: stripe_timestamp("invoice line period end", line.period.end)?,
+            })
         })
-        .collect();
+        .collect::<SparkResult<Vec<_>>>()?;
     let tax = inv.total_taxes.map(|taxes| {
         taxes
             .into_iter()
@@ -365,7 +367,7 @@ fn convert_invoice(inv: StripeInvoice) -> Invoice {
             .sum()
     });
 
-    Invoice {
+    Ok(Invoice {
         id: inv.id.map(|id| id.to_string()).unwrap_or_default(),
         number: inv.number,
         status: inv.status.map(Into::into).unwrap_or(InvoiceStatus::Draft),
@@ -374,17 +376,21 @@ fn convert_invoice(inv: StripeInvoice) -> Invoice {
         tax,
         currency: inv.currency.to_string(),
         customer_email: inv.customer_email,
-        period_start: DateTime::from_timestamp(inv.period_start, 0).unwrap_or_else(Utc::now),
-        period_end: DateTime::from_timestamp(inv.period_end, 0).unwrap_or_else(Utc::now),
-        due_date: inv.due_date.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+        period_start: stripe_timestamp("invoice period start", inv.period_start)?,
+        period_end: stripe_timestamp("invoice period end", inv.period_end)?,
+        due_date: inv
+            .due_date
+            .map(|ts| stripe_timestamp("invoice due date", ts))
+            .transpose()?,
         paid_at: inv
             .status_transitions
             .paid_at
-            .and_then(|ts| DateTime::from_timestamp(ts, 0)),
+            .map(|ts| stripe_timestamp("invoice paid date", ts))
+            .transpose()?,
         hosted_invoice_url: inv.hosted_invoice_url,
         pdf_url: inv.invoice_pdf,
         lines,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -403,8 +409,8 @@ mod tests {
             description: Some("Monthly subscription".to_string()),
             amount: Decimal::from(1000) / Decimal::from(100),
             quantity: 1,
-            period_start: Utc::now(),
-            period_end: Utc::now(),
+            period_start: Timestamp::now(),
+            period_end: Timestamp::now(),
         };
 
         assert_eq!(line.quantity, 1);

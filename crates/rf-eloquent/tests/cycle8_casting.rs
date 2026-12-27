@@ -234,8 +234,8 @@ fn test_cast_datetime_rfc3339() {
     let raw = "2024-06-15T12:30:00Z";
     let v = cast_value(raw, CastType::DateTime).unwrap();
     if let CastedValue::DateTime(dt) = v {
-        assert_eq!(dt.format("%Y-%m-%d").to_string(), "2024-06-15");
-        assert_eq!(dt.format("%H:%M").to_string(), "12:30");
+        assert_eq!(dt.strftime("%Y-%m-%d").to_string(), "2024-06-15");
+        assert_eq!(dt.strftime("%H:%M").to_string(), "12:30");
     } else {
         panic!("expected DateTime variant");
     }
@@ -247,7 +247,7 @@ fn test_cast_datetime_naive_sql_format() {
     let raw = "2024-01-01 08:00:00";
     let v = cast_value(raw, CastType::DateTime).unwrap();
     if let CastedValue::DateTime(dt) = v {
-        assert_eq!(dt.format("%Y-%m-%d").to_string(), "2024-01-01");
+        assert_eq!(dt.strftime("%Y-%m-%d").to_string(), "2024-01-01");
     } else {
         panic!("expected DateTime variant");
     }
@@ -272,7 +272,10 @@ fn test_cast_datetime_round_trip() {
     if let (CastedValue::DateTime(_), CastedValue::DateTime(dt2)) =
         (cast_value(raw, CastType::DateTime).unwrap(), v2)
     {
-        assert_eq!(dt2.format("%Y-%m-%dT%H:%M").to_string(), "2025-03-20T09:15");
+        assert_eq!(
+            dt2.strftime("%Y-%m-%dT%H:%M").to_string(),
+            "2025-03-20T09:15"
+        );
     }
 }
 
@@ -282,8 +285,8 @@ fn test_cast_datetime_round_trip() {
 fn test_cast_date_produces_midnight_datetime() {
     let v = cast_value("2024-12-25", CastType::Date).unwrap();
     if let CastedValue::DateTime(dt) = v {
-        assert_eq!(dt.format("%Y-%m-%d").to_string(), "2024-12-25");
-        assert_eq!(dt.format("%H:%M:%S").to_string(), "00:00:00");
+        assert_eq!(dt.strftime("%Y-%m-%d").to_string(), "2024-12-25");
+        assert_eq!(dt.strftime("%H:%M:%S").to_string(), "00:00:00");
     } else {
         panic!("expected DateTime variant for Date cast");
     }

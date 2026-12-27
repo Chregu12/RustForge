@@ -1,7 +1,7 @@
 //! Supervisor management for controlling worker processes
 
 use anyhow::Result;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,8 +25,8 @@ pub struct Supervisor {
     pub tries: u32,             // Max retry attempts
     pub nice: i32,              // Process priority (-20 to 19)
     pub status: SupervisorStatus,
-    pub started_at: Option<DateTime<Utc>>,
-    pub last_balanced_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
+    pub last_balanced_at: Option<Timestamp>,
 }
 
 /// Supervisor status
@@ -110,7 +110,7 @@ impl Supervisor {
     /// Start the supervisor
     pub fn start(&mut self) {
         self.status = SupervisorStatus::Running;
-        self.started_at = Some(Utc::now());
+        self.started_at = Some(Timestamp::now());
     }
 
     /// Pause the supervisor
@@ -146,13 +146,13 @@ impl Supervisor {
     /// Get uptime in seconds
     pub fn uptime_seconds(&self) -> Option<i64> {
         self.started_at
-            .map(|start| (Utc::now() - start).num_seconds())
+            .map(|start| Timestamp::now().duration_since(start).as_secs())
     }
 
     /// Check if cooldown period has elapsed
     pub fn can_balance(&self) -> bool {
         if let Some(last_balanced) = self.last_balanced_at {
-            let elapsed = (Utc::now() - last_balanced).num_seconds();
+            let elapsed = Timestamp::now().duration_since(last_balanced).as_secs();
             elapsed >= self.balance_cooldown as i64
         } else {
             true
@@ -161,7 +161,7 @@ impl Supervisor {
 
     /// Mark that balancing occurred
     pub fn mark_balanced(&mut self) {
-        self.last_balanced_at = Some(Utc::now());
+        self.last_balanced_at = Some(Timestamp::now());
     }
 }
 

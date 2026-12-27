@@ -10,7 +10,7 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-rf-storage = { path = "../rf-storage" }
+rf-storage = { path = "../RustForge/crates/rf-storage" }
 ```
 
 The default `s3` feature enables S3 and S3-compatible backends through the
@@ -91,15 +91,23 @@ behavior.
 
 ## Documentation
 
-For detailed documentation, run:
+## Choosing an API
 
-```bash
-cargo doc --package rf-storage --open
-```
+- Static `Storage::get` and `Storage::put` operate synchronously on the default
+  local directory, `RF_STORAGE_ROOT` or `./storage/app`.
+- Use relative keys and control write access to local directories. For private
+  downloads check ownership and limit the size before returning any bytes.
+  The [reference app](../../examples/reference-app/src/uploads.rs) uses
+  `get_bounded_async` for this purpose.
+- `rf_storage::Storage` is the async driver trait. `LocalStorage`, `S3Storage`
+  and `MemoryStorage` implement it. The memory driver is useful for tests.
 
-## License
+## Verification
 
-This project is licensed under the MIT OR Apache-2.0 license.
+From the workspace root run `cargo test --locked -p rf-storage` and
+`cargo test --locked -p rf --test storage_disks --test storage_await`.
+Use the [private bucket test](../../examples/reference-app/README.md#private-uploads)
+to exercise both storage APIs against a temporary S3-compatible service.
 
 ## Contributing
 

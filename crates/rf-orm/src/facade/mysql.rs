@@ -1,7 +1,6 @@
 //! SQLx implementation behind the synchronous MySQL facade.
 //! Transactions own their pooled connection, including across bridge calls.
 use super::db_manager::{InsertError, SelectFailure};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use rf_async_bridge::AsyncBridge;
 use serde_json::{Map, Value};
 use sqlx::mysql::{types::MySqlTime, MySqlArguments, MySqlPoolOptions, MySqlQueryResult, MySqlRow};
@@ -10,6 +9,7 @@ use sqlx::{
     TypeInfo, ValueRef,
 };
 use std::{future::Future, pin::Pin, time::Duration};
+use time::{Date, OffsetDateTime, PrimitiveDateTime};
 
 type Operation<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
@@ -115,6 +115,15 @@ async fn select_on_connection(
         .await
         .map_err(db_error)?;
     rows.iter().map(row_to_json).collect()
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.active() {
+            // Finish before the session's bridge can stop driving SQLx.
+            let _ = self.finish(false);
+        }
+    }
 }
 
 impl Session {
@@ -319,28 +328,24 @@ fn row_to_json(row: &MySqlRow) -> Result<Value, String> {
                 }
                 "FLOAT" => Value::from(row.try_get::<f32, _>(i).map_err(decode_error)?),
                 "DOUBLE" => Value::from(row.try_get::<f64, _>(i).map_err(decode_error)?),
-                "DATE" => Value::String(
-                    row.try_get::<NaiveDate, _>(i)
-                        .map_err(decode_error)?
-                        .to_string(),
-                ),
+                "DATE" => {
+                    Value::String(row.try_get::<Date, _>(i).map_err(decode_error)?.to_string())
+                }
                 "TIME" => Value::String(
                     row.try_get::<MySqlTime, _>(i)
                         .map_err(decode_error)?
                         .to_string(),
                 ),
-                "DATETIME" => Value::String(
-                    row.try_get::<NaiveDateTime, _>(i)
-                        .map_err(decode_error)?
-                        .to_string(),
-                ),
+                "DATETIME" => Value::String(super::temporal::wall(
+                    row.try_get::<PrimitiveDateTime, _>(i)
+                        .map_err(decode_error)?,
+                    ' ',
+                )),
                 // SQLx configures MySQL connections to UTC. TIMESTAMP is an
                 // instant while DATETIME is a timezone-independent wall time.
-                "TIMESTAMP" => Value::String(
-                    row.try_get::<DateTime<Utc>, _>(i)
-                        .map_err(decode_error)?
-                        .to_rfc3339(),
-                ),
+                "TIMESTAMP" => Value::String(super::temporal::instant(
+                    row.try_get::<OffsetDateTime, _>(i).map_err(decode_error)?,
+                )),
                 "JSON" => row.try_get::<Value, _>(i).map_err(decode_error)?,
                 // Preserve exact fixed-point digits without a float round trip.
                 "DECIMAL" | "ENUM" | "SET" => Value::String(

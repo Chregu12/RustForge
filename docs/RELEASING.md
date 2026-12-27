@@ -41,74 +41,21 @@ crates, experimental crates, and example crates carry no compatibility promise.
 
 ## Stable supported surface
 
-The following crates form the **Stable** 1.0 API. Breaking changes to any
-public item exported by these crates will require a MAJOR version bump.
-
-| Crate | Description |
-|---|---|
-| `rf-core` | Core error types, `AppResult`, request/response primitives |
-| `rf-web` | Axum integration, middleware, CSRF, security headers, session |
-| `rf-validation` | Typed validation DSL, `Validate` trait, 48+ built-in rules |
-| `rf-validation-derive` | `#[derive(Validate)]` proc-macro |
-| `rf-auth` | JWT extractor, `AuthManager`, session-backed auth |
-| `rf-config` | TOML/env configuration loader |
-| `rf-routing` | Route builder, `Router` wrapper, `routes!` macro |
-| `rf-request` | `ValidatedJson<T>`, `FromRequest` impls, implicit-request globals |
-| `rf-response` | `JsonResponse`, `Redirect`, response builders |
-| `rf-orm` | SeaORM wrapper, `DatabaseManager`, migration runner |
-| `rf-mail` | `Mailer` trait, SMTP/SendGrid/Mailgun backends |
-| `rf-cache` | `Cache` trait, Memory/Redis/File backends |
-| `rf-jobs` | `Job` trait, `Dispatcher`, retry/DLQ/scheduler |
-| `rf-events` | `Event` trait, `EventDispatcher` |
-| `rf-facades` | Consolidated re-exports of all facades |
-| `rf` | Umbrella prelude crate — `use rf::prelude::*` |
-| `rustforge` | Alternative umbrella crate — `use rustforge::*` |
-
-**Stability caveat for 1.0.0-rc.1:** Several Stable crates have real engines
-that are not yet fully wired to their facade/sugar layer (see VISION_GAP.md).
-The compile surface is stable; the runtime behavior of some facades is still
-converging toward production quality. Specific known gaps are documented in
-`VISION_GAP.md` and the Tier 4 section therein.
-
----
+The [package roster](TIERS.md) lists the 34 stable crates. The
+[core API](STABLE_CORE.md) covers callable handlers, implicit and explicit
+awaits, validation, models and service facades. After 1.0, incompatible
+changes to that surface require a major release. Before each release, check
+the [verification report](PRODUCTION_READINESS.md) for runtime coverage and
+known limitations of each deployment profile.
 
 ## Experimental surface
 
-The following crates are **Experimental** and carry no compatibility
-guarantee in 1.x. They may change API, be renamed, merged, or removed
-without a MAJOR bump.
-
-Experimental crates are tracked in the `members` list of the workspace
-`Cargo.toml` but are **excluded from `default-members`** so a plain
-`cargo build` does not pull them in.
-
-| Crate | Status |
-|---|---|
-| `rf-nova` / `rf-nova-macros` | Nova-style admin panel, early prototype |
-| `rf-swagger` | OpenAPI / utoipa integration, incomplete |
-| `rf-telescope` | Debug dashboard, skeletal |
-| `rf-cms` | Content management system, not production-ready |
-| `rf-breeze` | Auth scaffolding code generator |
-| `rf-vite` | Vite asset pipeline integration |
-| `rf-livereload` | Live-reload / HMR, dev-only tool |
-| `rf-socialite` | OAuth provider integration, alpha |
-| `rf-cashier` | Stripe billing integration, alpha |
-| `rf-mcp` | AI MCP integration, alpha |
-| `rf-nightwatch` | Observability dashboard, skeletal |
-| `rf-ai` | Anthropic AI provider, alpha |
-| `rf-vector` | Vector search, alpha |
-| `rf-graphql` | GraphQL via async-graphql, alpha |
-| `rf-dusk` | Browser testing, skeletal |
-| `rf-sail` | Docker workflow, skeletal |
-| `rf-spark` | SaaS billing, skeletal |
-
-**Internal crates** (no public API guarantee, subject to removal):
-`rf-application`, `rf-domain`, `rf-infra`, `rf-plugins`, `rf-api`,
-`rf-command-executor`, `rf-command-events`, `rf-command-pipeline`,
-`rf-signal-handler`, `rf-observability`, `rf-advanced-input`,
-`rf-stub-system`, `rf-verbosity`, `rf-tinker-enhanced`, `rf-maintenance`,
-`rf-env` (internal env utils, separate from user-facing config),
-`foundry-cli` (legacy CLI kept for migration), and all `tests/*` crates.
+Beta, experimental and stub packages fall outside that contract. Read
+the maturity tag in each manifest and the corresponding entry in
+[TIERS.md](TIERS.md) before adding a dependency. A workspace build also
+compiles tools and examples that an application may never link. Use
+`cargo tree --locked -p reference-app --edges normal,build` with the intended
+feature flags to review a specific binary's dependencies.
 
 ---
 
@@ -161,76 +108,83 @@ an exact git revision and test upgrades themselves.
 Because RustForge is **not published to crates.io**, downstreams consume it
 via git or path dependencies.
 
-### Git dependency (recommended for published apps)
+### Path dependency for this checkout
 
-Add to your project's `Cargo.toml`:
-
-```toml
-[dependencies]
-rf = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2" }
-# — or the umbrella crate —
-rustforge = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2" }
-```
-
-To track `main` (unstable, not recommended for production):
-
-```toml
-[dependencies]
-rf = { git = "https://github.com/Chregu12/RustForge", branch = "main" }
-```
-
-### Path dependency (for contributors / monorepo embeddings)
-
-If you have cloned the repository or embedded it as a git submodule:
+The new server and controller examples use local changes. Point Cargo at
+the checkout containing those changes. For a sibling directory named
+`RustForge`, use the following entry.
 
 ```toml
 [dependencies]
 rf = { path = "../RustForge/crates/rf" }
-rf-core = { path = "../RustForge/crates/rf-core" }
 ```
 
-### Individual crates
+The [minimal generator](../crates/forge-cli/src/commands/new.rs) computes
+the path for you. A build that uses this path needs the framework source
+at build time. Commit the consuming application's lockfile.
 
-You can depend on individual crates directly rather than the umbrella:
+### Git dependencies
+
+For a published revision, select a tested tag or full commit and use the same
+revision for each RF dependency. The following example targets the older
+release candidate. It predates the APIs in the current README.
 
 ```toml
 [dependencies]
-rf-validation = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2" }
-rf-auth       = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2" }
-rf-cache      = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2" }
+rf = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2" }
 ```
 
 ### Version scheme
 
-All Stable crates share a single version number (currently `1.0.0-rc.1`)
-defined in `[workspace.package].version` in the root `Cargo.toml`. Internal
-and experimental crates also inherit this version for consistency, even though
-they carry no semver guarantee. The rationale: all crates are released
-together as a single git tag, so a shared version is simpler for consumers.
+The [workspace](../Cargo.toml) targets `1.0.0-rc.3`. Packages that declare
+`version.workspace = true` inherit this number. Check independent package
+versions in their manifests, including the [alternate umbrella](../crates/rustforge/Cargo.toml)
+and [Forge CLI](../crates/forge-cli/Cargo.toml). A Git tag identifies the
+whole checkout.
 
 ---
 
 ## Release procedure
 
-Because we do NOT publish to crates.io, the release procedure is:
+Before tagging a candidate, repeat the [dependency review](PRODUCTION_READINESS.md#dependency-review)
+on the exact lockfile. Run the following commands independently with
+`cargo-audit`, `cargo-deny`, Node.js 20+, PostgreSQL server tools and a Docker engine with BuildKit.
+
+```sh
+cargo audit
+cargo deny --locked check
+python3 scripts/check-reference-dependencies.py --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+python3 scripts/check-guide-examples.py --http --postgres-bin "$(pg_config --bindir)"
+bash scripts/reference-container-smoke.sh
+bash scripts/reference-container-smoke.sh --postgres
+```
+
+The profile check examines the four [driver combinations](../examples/reference-app/README.md#build-profiles)
+without project exclusions. It fails on unexpected driver selection and on
+vulnerability, unsoundness, maintenance or yanked-version findings in any profile.
+Review all warnings and the workspace checks separately. Repeat the
+[service tests](GETTING_STARTED.md#isolated-postgresql-and-redis) and the
+[deployment checks](PRODUCTION_READINESS.md#before-approving-a-deployment)
+for the selected build.
+
+Release RustForge as a Git tag using the following steps.
 
 1. **Update CHANGELOG.md** — Add a `## [X.Y.Z] - YYYY-MM-DD` section at the
    top of the file. Follow the Keep-a-Changelog format.
 
 2. **Update workspace version** — Edit `version = "..."` in
-   `[workspace.package]` (root `Cargo.toml`). Also update the version in the
-   handful of crates that override the workspace version individually
-   (`rustforge`, `rf-macros`, `rf-routing`).
+   `[workspace.package]` (root `Cargo.toml`). Review separately versioned packages and
+   update those included in the release.
 
 3. **Run the workspace gate** — The tree must be 0-warning clean:
    ```sh
-   RUSTFLAGS="-Dwarnings" cargo check --workspace
-   cargo check --workspace --all-features
+   RUSTFLAGS="-Dwarnings" cargo check --locked --workspace
+   RUSTFLAGS="-Dwarnings" cargo check --locked --workspace --all-features --lib --tests
    ```
 
 4. **Run the full test suite** locally:
    ```sh
-   cargo test --workspace
+   cargo test --locked --workspace
    ```
 
 5. **Commit** with message `release: vX.Y.Z` followed by the standard trailer.

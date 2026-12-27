@@ -1,5 +1,7 @@
 # MIGRATION GUIDE: Phase 1 Critical Fixes
 
+This document records the 0.1.0 to 0.2.0 migration. For the current release candidate, see the [production readiness review](../PRODUCTION_READINESS.md).
+
 ## Overview
 
 This guide documents all breaking changes and migration steps for Phase 1: Critical Fixes in the RustForge Framework. These changes improve robustness, error handling, and observability throughout the codebase.

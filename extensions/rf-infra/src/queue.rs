@@ -58,11 +58,12 @@ impl QueuePort for RedisQueue {
     async fn dispatch(&self, job: QueueJob) -> Result<(), CommandError> {
         info!(name = %job.name, "Queue job dispatched to Redis");
 
-        let available_at = if let Some(delay_seconds) = job.delay_seconds {
-            chrono::Utc::now() + chrono::Duration::seconds(delay_seconds as i64)
-        } else {
-            chrono::Utc::now()
-        };
+        let dispatched_at = jiff::Timestamp::now();
+        let seconds = i64::try_from(job.delay_seconds.unwrap_or_default())
+            .map_err(|_| CommandError::Message("Queue delay out of range".into()))?;
+        let available_at = dispatched_at
+            .checked_add(jiff::SignedDuration::from_secs(seconds))
+            .map_err(|_| CommandError::Message("Queue delay out of range".into()))?;
 
         let payload = JobPayload {
             id: uuid::Uuid::new_v4(),
@@ -71,7 +72,7 @@ impl QueuePort for RedisQueue {
             data: job.payload,
             attempt: 0,
             max_attempts: 3,
-            dispatched_at: chrono::Utc::now(),
+            dispatched_at,
             available_at,
             backoff_seconds: 60,
         };

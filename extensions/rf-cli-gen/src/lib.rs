@@ -95,7 +95,7 @@ impl TemplateData {
             snake_name,
             pascal_name,
             plural_name,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: jiff::Timestamp::now().to_string(),
             custom: config.data.clone(),
         }
     }

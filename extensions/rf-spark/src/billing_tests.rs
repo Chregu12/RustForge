@@ -7,14 +7,21 @@ use wiremock::{
 
 pub(super) fn spark(provider: &MockServer) -> Spark {
     rf_tls::install_default_provider().unwrap();
-    Spark {
-        config: SparkConfig::default(),
-        stripe: stripe::ClientBuilder::new("sk_test_fixture")
-            .url(provider.uri())
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap(),
-    }
+    let secret = "sk_test_fixture";
+    let base = provider.uri();
+    let sdk = stripe::ClientBuilder::new(secret)
+        .url(&base)
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .unwrap();
+    Spark::with_sdk(
+        SparkConfig {
+            stripe_key: secret.into(),
+            ..SparkConfig::default()
+        },
+        sdk,
+        &base,
+    )
 }
 
 pub(super) fn subscription(customer: &str, cancel_at: Option<i64>) -> Value {
@@ -45,7 +52,7 @@ async fn subscription_fixture(provider: &MockServer, subscription: Value) {
 #[tokio::test]
 async fn scheduled_cancellation_and_resume_use_the_customer_subscription() {
     let provider = MockServer::start().await;
-    let deadline = chrono::Utc::now().timestamp() + 3600;
+    let deadline = jiff::Timestamp::now().as_second() + 3600;
     subscription_fixture(&provider, subscription("cus_fixture", None)).await;
     Mock::given(method("POST"))
         .and(path("/v1/subscriptions/sub_fixture"))

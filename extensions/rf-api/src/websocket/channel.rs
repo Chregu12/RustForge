@@ -30,7 +30,7 @@ impl Channel {
             name: name.into(),
             description: None,
             is_private: false,
-            created_at: chrono::Utc::now().timestamp(),
+            created_at: jiff::Timestamp::now().as_second(),
         }
     }
 

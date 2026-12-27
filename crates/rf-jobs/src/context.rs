@@ -1,6 +1,6 @@
 //! Job execution context
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use uuid::Uuid;
 
 /// Context provided to jobs during execution
@@ -19,10 +19,10 @@ pub struct JobContext {
     max_attempts: u32,
 
     /// When job was dispatched
-    dispatched_at: DateTime<Utc>,
+    dispatched_at: Timestamp,
 
     /// When job started executing
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
 }
 
 impl JobContext {
@@ -32,7 +32,7 @@ impl JobContext {
         queue: String,
         attempt: u32,
         max_attempts: u32,
-        dispatched_at: DateTime<Utc>,
+        dispatched_at: Timestamp,
     ) -> Self {
         Self {
             job_id,
@@ -40,7 +40,7 @@ impl JobContext {
             attempt,
             max_attempts,
             dispatched_at,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
         }
     }
 
@@ -70,12 +70,12 @@ impl JobContext {
     }
 
     /// Get when job was dispatched
-    pub fn dispatched_at(&self) -> DateTime<Utc> {
+    pub fn dispatched_at(&self) -> Timestamp {
         self.dispatched_at
     }
 
     /// Get when job started executing
-    pub fn started_at(&self) -> DateTime<Utc> {
+    pub fn started_at(&self) -> Timestamp {
         self.started_at
     }
 
@@ -121,7 +121,7 @@ mod tests {
     #[test]
     fn test_job_context_creation() {
         let job_id = Uuid::new_v4();
-        let ctx = JobContext::new(job_id, "default".to_string(), 1, 3, Utc::now());
+        let ctx = JobContext::new(job_id, "default".to_string(), 1, 3, Timestamp::now());
 
         assert_eq!(ctx.job_id(), job_id);
         assert_eq!(ctx.queue(), "default");
@@ -132,7 +132,13 @@ mod tests {
 
     #[test]
     fn test_final_attempt() {
-        let ctx = JobContext::new(Uuid::new_v4(), "default".to_string(), 3, 3, Utc::now());
+        let ctx = JobContext::new(
+            Uuid::new_v4(),
+            "default".to_string(),
+            3,
+            3,
+            Timestamp::now(),
+        );
 
         assert!(ctx.is_final_attempt());
     }

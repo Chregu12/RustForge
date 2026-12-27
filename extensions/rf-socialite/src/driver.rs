@@ -158,7 +158,7 @@ impl Driver {
         self.exchange_code(code).await.map(|(token, _)| token)
     }
 
-    fn code_params<'a>(&'a self, code: &'a str) -> Result<Vec<(&'static str, &'a str)>> {
+    pub(crate) fn code_params<'a>(&'a self, code: &'a str) -> Result<Vec<(&'static str, &'a str)>> {
         if code.trim().is_empty() {
             return Err(SocialiteError::OAuthError(
                 "Missing authorization code".into(),

@@ -6,7 +6,7 @@ use proc_macro_crate::{crate_name, FoundCrate};
 use quote::{format_ident, quote};
 
 /// Resolve Cargo aliases and avoid requiring direct dependencies on validator,
-/// regex, serde_json or chrono in the consumer.
+/// regex, serde_json or jiff in the consumer.
 fn runtime_path() -> TokenStream {
     let resolve = |package: &str| match crate_name(package).ok()? {
         FoundCrate::Name(alias) => Some(format_ident!("{alias}")),

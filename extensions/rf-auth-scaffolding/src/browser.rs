@@ -5,11 +5,11 @@ mod notices;
 use crate::auth::{AuthError, AuthResult, AuthService};
 use crate::AuthConfig;
 use async_trait::async_trait;
-use chrono::Utc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::{any::AnyPoolOptions, AnyPool, Row};
 use std::sync::Arc;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,8 +83,8 @@ pub(crate) fn deadline(lifetime: i64) -> AuthResult<i64> {
     if lifetime < 1 {
         return Err(AuthError::InvalidConfiguration);
     }
-    Utc::now()
-        .timestamp()
+    OffsetDateTime::now_utc()
+        .unix_timestamp()
         .checked_add(lifetime)
         .ok_or(AuthError::InvalidConfiguration)
 }
@@ -268,7 +268,7 @@ impl AuthService {
     /// Delete expired credentials. Live lookups also enforce expiry.
     pub async fn prune_expired(&self) -> AuthResult<u64> {
         let mut tx = self.browser()?.pool.begin().await.map_err(storage_error)?;
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let mut count = 0;
         for statement in [
             "DELETE FROM rf_browser_sessions WHERE expires_at <= $1",
@@ -365,7 +365,7 @@ impl BrowserStore {
     /// Reserve an attempt before running expensive handlers. The write is
     /// atomic on both backends and does not extend a blocked window.
     pub async fn charge(&self, scope: &str, identity: &str) -> AuthResult<()> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let result = sqlx::query(
             "INSERT INTO rf_browser_limits (bucket, attempts, expires_at) VALUES ($1, 1, $2)
              ON CONFLICT(bucket) DO UPDATE SET
@@ -460,7 +460,7 @@ impl BrowserStore {
              WHERE c.digest=$1 AND c.expires_at>$2",
             )
             .bind(digest(token))
-            .bind(Utc::now().timestamp())
+            .bind(OffsetDateTime::now_utc().unix_timestamp())
             .fetch_optional(&self.pool)
             .await
             .map_err(storage_error)?
@@ -516,7 +516,7 @@ impl BrowserStore {
             .bind(digest(challenge))
             .bind(account.user.id.to_string())
             .bind(&account.generation)
-            .bind(Utc::now().timestamp())
+            .bind(OffsetDateTime::now_utc().unix_timestamp())
             .execute(&mut *tx)
             .await
             .map_err(storage_error)?;
@@ -555,7 +555,7 @@ impl BrowserStore {
         user: &AuthenticatedUser,
         lifetime: i64,
     ) -> AuthResult<bool> {
-        let now = Utc::now().timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         let cutoff = now.saturating_sub(lifetime);
         let recent: Option<i64> = sqlx::query_scalar(
             "SELECT c.confirmed_at FROM rf_browser_password_confirmations c
@@ -581,7 +581,7 @@ impl BrowserStore {
              WHERE s.digest=$1 AND s.expires_at > $2",
         )
         .bind(digest(token))
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .fetch_optional(&self.pool)
         .await
         .map_err(storage_error)?;
@@ -603,7 +603,7 @@ impl BrowserStore {
         let id=sqlx::query_scalar::<_,String>("UPDATE rf_browser_users SET verified=1
             WHERE verified=0 AND id=(SELECT user_id FROM rf_browser_tokens WHERE purpose='verify' AND digest=$1 AND expires_at>$2)
             RETURNING id")
-            .bind(&key).bind(Utc::now().timestamp()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
+            .bind(&key).bind(OffsetDateTime::now_utc().unix_timestamp()).fetch_optional(&mut *tx).await.map_err(storage_error)?;
         if let Some(id) = id {
             let count = sqlx::query(
                 "DELETE FROM rf_browser_tokens WHERE user_id=$1 AND purpose='verify'
@@ -611,7 +611,7 @@ impl BrowserStore {
             )
             .bind(id)
             .bind(&key)
-            .bind(Utc::now().timestamp())
+            .bind(OffsetDateTime::now_utc().unix_timestamp())
             .execute(&mut *tx)
             .await
             .map_err(storage_error)?
@@ -626,14 +626,14 @@ impl BrowserStore {
                 WHERE id=(SELECT user_id FROM rf_browser_email_changes
                     WHERE digest=$1 AND expires_at>$3 AND generation=rf_browser_users.generation)
                 RETURNING id")
-                .bind(&key).bind(Uuid::new_v4().to_string()).bind(Utc::now().timestamp())
+                .bind(&key).bind(Uuid::new_v4().to_string()).bind(OffsetDateTime::now_utc().unix_timestamp())
                 .fetch_optional(&mut *tx).await.map_err(|error|{
                     if error.as_database_error().is_some_and(|err|err.is_unique_violation()) {
                         AuthError::EmailAlreadyExists
                     }else{storage_error(error)}
                 })?.ok_or(AuthError::InvalidToken)?;
             let count=sqlx::query("DELETE FROM rf_browser_email_changes WHERE user_id=$1 AND digest=$2 AND expires_at>$3")
-                .bind(&id).bind(key).bind(Utc::now().timestamp()).execute(&mut *tx).await.map_err(storage_error)?.rows_affected();
+                .bind(&id).bind(key).bind(OffsetDateTime::now_utc().unix_timestamp()).execute(&mut *tx).await.map_err(storage_error)?.rows_affected();
             if count != 1 {
                 return Err(AuthError::InvalidToken);
             }
@@ -656,7 +656,7 @@ impl BrowserStore {
         .bind(Uuid::new_v4().to_string())
         .bind(email)
         .bind(&key)
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .fetch_optional(&mut *tx)
         .await
         .map_err(storage_error)?
@@ -667,7 +667,7 @@ impl BrowserStore {
         )
         .bind(&id)
         .bind(&key)
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?

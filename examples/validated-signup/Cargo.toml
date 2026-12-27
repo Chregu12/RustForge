@@ -16,7 +16,7 @@ rf-db-facade = { path = "../../crates/rf-db-facade" }
 rf-validation = { path = "../../crates/rf-validation" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-chrono = { version = "0.4", features = ["serde", "clock"] }
+jiff.workspace = true
 # `ValidatedJson` is a `FromRequest` built against axum 0.8. The framework's own
 # HTTP stack (rf-routing's `post`/`build_router`) is now aligned on axum 0.8 too,
 # so this extractor plugs directly into rf::post — no raw-axum workaround needed.

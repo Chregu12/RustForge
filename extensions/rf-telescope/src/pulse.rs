@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use chrono::Utc;
+use jiff::Timestamp;
 #[cfg(feature = "redis-pulse")]
 use serde::Deserialize;
 use serde::Serialize;
@@ -932,5 +932,5 @@ fn valid_label(label: &str, limit: usize) -> bool {
 }
 
 fn bucket() -> i64 {
-    Utc::now().timestamp().div_euclid(60) * 60
+    Timestamp::now().as_second().div_euclid(60) * 60
 }

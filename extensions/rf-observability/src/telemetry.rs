@@ -1,10 +1,13 @@
 //! OpenTelemetry trace export over OTLP/gRPC.
 
-use std::time::Duration;
+use std::{
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 use crate::config::OtelConfig;
 use anyhow::{ensure, Context, Result};
-use once_cell::sync::OnceCell;
+use hyper_util::rt::TokioIo;
 use opentelemetry::{global, trace::TracerProvider};
 use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithTonicConfig};
 use opentelemetry_sdk::{
@@ -12,38 +15,118 @@ use opentelemetry_sdk::{
     trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider},
     Resource,
 };
-use tonic::transport::ClientTlsConfig;
+use rf_tls::rustls::{pki_types::ServerName, RootCertStore};
+use tokio_rustls::TlsConnector;
+use tonic::transport::{Channel, Endpoint};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Registry};
 
-static PROVIDER: OnceCell<SdkTracerProvider> = OnceCell::new();
+static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
+static INSTALL: Mutex<()> = Mutex::new(());
 
 /// Install a process-wide OTLP exporter and tracing subscriber once.
 ///
 /// Call from a Tokio runtime before accepting traffic. A failed installation
 /// can be retried. Shutdown is terminal for this process.
 pub fn init_telemetry(config: &OtelConfig) -> Result<()> {
+    init_with_roots(config, rf_tls::webpki_roots())
+}
+
+/// Use an explicit PEM trust bundle for a private OTLP collector.
+pub fn init_telemetry_with_private_roots(config: &OtelConfig, pem: &[u8]) -> Result<()> {
     if !config.enabled {
         return Ok(());
     }
-    PROVIDER.get_or_try_init(|| install_provider(config))?;
+    let roots = rf_tls::roots_from_pem(pem).context("Invalid OTLP private trust roots")?;
+    init_with_roots(config, roots)
+}
+
+fn init_with_roots(config: &OtelConfig, roots: RootCertStore) -> Result<()> {
+    if !config.enabled {
+        return Ok(());
+    }
+    let _guard = INSTALL
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Telemetry installation lock poisoned"))?;
+    if PROVIDER.get().is_none() {
+        let provider = install_provider(config, roots)?;
+        let _ = PROVIDER.set(provider);
+    }
     Ok(())
 }
 
-fn install_provider(config: &OtelConfig) -> Result<SdkTracerProvider> {
-    let endpoint: http::Uri = config.endpoint.parse().context("Invalid OTLP endpoint")?;
-    let https = endpoint.scheme_str() == Some("https");
+fn collector_channel(config: &OtelConfig, roots: RootCertStore) -> Result<Channel> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let origin: http::Uri = config.endpoint.parse().context("Invalid OTLP endpoint")?;
+    let https = origin.scheme_str() == Some("https");
+    let authority = origin
+        .authority()
+        .context("OTLP endpoint requires an authority")?;
     ensure!(
-        (https || endpoint.scheme_str() == Some("http"))
-            && endpoint.host().is_some()
-            && !endpoint
-                .authority()
-                .is_some_and(|a| a.as_str().contains('@')),
-        "Expected an HTTP or HTTPS OTLP endpoint without user information"
+        matches!(origin.scheme_str(), Some("http" | "https"))
+            && !authority.as_str().contains('@')
+            && origin.query().is_none()
+            && matches!(origin.path(), "/" | ""),
+        "Expected an HTTP(S) origin without credentials, query, or path"
     );
     ensure!(
         !config.use_tls || https,
         "OTLP TLS requires an HTTPS endpoint"
     );
+    ensure!(
+        authority.as_str() == authority.host() || authority.port_u16().is_some(),
+        "Invalid OTLP endpoint port"
+    );
+    let host = authority.host().trim_matches(['[', ']']).to_owned();
+    let port = authority.port_u16().unwrap_or(if https { 443 } else { 80 });
+    ensure!(port > 0, "OTLP endpoint port must be positive");
+    let timeout = Duration::from_secs(config.timeout_seconds);
+    if !https {
+        let ip = if host.eq_ignore_ascii_case("localhost") {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            host.parse()
+                .context("Plain OTLP requires a loopback host")?
+        };
+        ensure!(ip.is_loopback(), "Plain OTLP requires a loopback host");
+        let socket = SocketAddr::new(ip, port);
+        return Ok(Endpoint::from_shared(format!("http://{socket}"))?
+            .origin(origin)
+            .timeout(timeout)
+            .connect_timeout(timeout)
+            .connect_lazy());
+    }
+
+    let name = ServerName::try_from(host.clone()).context("Invalid OTLP TLS server name")?;
+    let mut tls = rf_tls::client_config(Default::default(), roots)?;
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let connector = TlsConnector::from(Arc::new(tls));
+    // The custom connector owns TLS. Use a plain internal Tonic URI to avoid
+    // a second TLS wrapper, and retain the real HTTPS origin for gRPC.
+    let endpoint = Endpoint::from_shared(format!("http://{authority}"))?
+        .origin(origin)
+        .timeout(timeout)
+        .connect_timeout(timeout);
+    Ok(
+        endpoint.connect_with_connector_lazy(tower::service_fn(move |_| {
+            let connector = connector.clone();
+            let name = name.clone();
+            let host = host.clone();
+            async move {
+                let tcp = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+                let tls = connector.connect(name, tcp).await?;
+                if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                    return Err(std::io::Error::other(
+                        "OTLP collector did not negotiate HTTP/2",
+                    ));
+                }
+                Ok(TokioIo::new(tls))
+            }
+        })),
+    )
+}
+
+fn install_provider(config: &OtelConfig, roots: RootCertStore) -> Result<SdkTracerProvider> {
     ensure!(config.sample_rate.is_finite(), "Invalid OTLP sample rate");
     ensure!(config.timeout_seconds > 0, "OTLP timeout must be positive");
     let batch = &config.batch_config;
@@ -55,13 +138,11 @@ fn install_provider(config: &OtelConfig) -> Result<SdkTracerProvider> {
     );
     tokio::runtime::Handle::try_current().context("OTLP export requires a Tokio runtime")?;
 
-    let mut exporter = SpanExporter::builder()
+    let channel = collector_channel(config, roots)?;
+    let exporter = SpanExporter::builder()
         .with_tonic()
-        .with_endpoint(config.endpoint.clone())
+        .with_channel(channel)
         .with_timeout(Duration::from_secs(config.timeout_seconds));
-    if https {
-        exporter = exporter.with_tls_config(ClientTlsConfig::new().with_webpki_roots());
-    }
     let processor =
         BatchSpanProcessor::builder(exporter.build().context("Cannot build OTLP exporter")?)
             .with_batch_config(
@@ -143,3 +224,7 @@ mod tests {
         assert_eq!(config.sample_rate, 1.0);
     }
 }
+
+#[cfg(test)]
+#[path = "telemetry_transport_tests.rs"]
+mod transport_tests;

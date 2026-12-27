@@ -73,7 +73,7 @@ pub use scoped::ScopedStorage;
 #[cfg(feature = "sftp")]
 pub use sftp::{SftpConfig, SftpStorage};
 pub use storage::{Storage, TemporaryUpload};
-pub use storage_manager::{StorageManagerFacade, GLOBAL_STORAGE};
+pub use storage_manager::{StorageDisk, StorageManagerFacade, GLOBAL_STORAGE};
 pub use stream::{detect_content_type, extract_file_name, FileStream};
 
 /// Prelude module for convenient imports

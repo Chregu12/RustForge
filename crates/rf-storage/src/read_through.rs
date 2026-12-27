@@ -1,6 +1,6 @@
 use crate::{Storage, StorageError, StorageResult, TemporaryUpload};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::{io::ErrorKind, sync::Arc, time::Duration};
 
 /// Read from a fallback disk and conditionally copy small objects to the primary.
@@ -151,7 +151,7 @@ impl Storage for ReadThroughStorage {
         self.primary.url(path)
     }
 
-    async fn last_modified(&self, path: &str) -> StorageResult<Option<DateTime<Utc>>> {
+    async fn last_modified(&self, path: &str) -> StorageResult<Option<Timestamp>> {
         match self.primary.last_modified(path).await {
             Err(error) if self.should_read_secondary(&error) => {
                 self.fallback.last_modified(path).await

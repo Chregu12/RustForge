@@ -12,7 +12,6 @@
 use axum::http::StatusCode;
 use rf::prelude::*;
 
-// A model backed by the real (SQLite) DB.
 Model!(Post: title, body);
 
 /// POST /posts — validate the request, persist a real row, return it as JSON.
@@ -90,14 +89,46 @@ mod tests {
     async fn call(app: &axum::Router, expected: StatusCode, req: Request<Body>) -> String {
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), expected);
-        assert!(resp.headers()["content-type"]
+        let media_type = resp.headers()["content-type"]
             .to_str()
             .unwrap()
-            .starts_with("application/json"));
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        assert!(
+            media_type == "application/json"
+                || (expected.is_client_error() && media_type == "application/problem+json"),
+            "unexpected response content type {media_type} for {expected}"
+        );
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[auto_await]
+    async fn explicit_show() -> AppResult<impl IntoResponse> {
+        let id = input::<i64>("id").or_404()?;
+        Ok(json(Post::findOrFail(id).await?))
+    }
+
+    #[auto_await]
+    async fn typed_show() -> AppResult<impl IntoResponse> {
+        let id = input::<i64>("id").or_404()?;
+        Ok(json(Post::find_typed(id).or_404()?))
+    }
+
+    #[auto_await]
+    async fn mixed_queries() -> AppResult<()> {
+        let implicit = DB::table("posts").filter("id", 1).first()?.or_404()?;
+        let explicit = Post::find(1).await?.or_404()?;
+        assert_eq!(implicit, explicit);
+        let typed = Post::find_typed(1).or_404()?;
+        assert_eq!(typed.title, "Hello");
+        let missing = Post::find_typed(404)?;
+        assert!(missing.is_none());
+        Ok(())
     }
 
     fn post_json(uri: &str, body: &str) -> Request<Body> {
@@ -109,12 +140,23 @@ mod tests {
             .unwrap()
     }
 
+    #[test]
+    fn readme_points_to_the_runnable_application() {
+        let readme = include_str!("../../../README.md");
+        assert!(readme.contains("(examples/blog-slice/src/main.rs)"));
+        assert!(readme.contains("cargo run --locked -p blog-slice"));
+        assert!(readme.contains("http://127.0.0.1:3000/posts"));
+        assert!(readme.contains(r#"{"title":"Hello","body":"From RustForge"}"#));
+    }
+
     #[tokio::test]
     async fn request_validate_model_response_slice_is_real() {
         DB::statement(
             "CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
         )
         .unwrap();
+        get("/explicit/{id}", explicit_show);
+        get("/typed/{id}", typed_show);
         let app = build_app().into_router();
 
         // Valid create -> persisted with a real id.
@@ -128,6 +170,29 @@ mod tests {
         assert_eq!(v["title"], "Hello");
         let created_id = v["id"].as_i64().unwrap();
         assert!(created_id >= 1);
+        mixed_queries().await.unwrap();
+        for prefix in ["explicit", "typed"] {
+            let out = call(
+                &app,
+                StatusCode::OK,
+                Request::builder()
+                    .uri(format!("/{prefix}/{created_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            let shown: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(shown["title"], "Hello");
+            call(
+                &app,
+                StatusCode::NOT_FOUND,
+                Request::builder()
+                    .uri(format!("/{prefix}/404"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        }
 
         // GET /posts/{id} -> the `:id` path param reaches the argument-less handler
         // via the implicit-request globals (`input::<i64>("id")`), and it returns

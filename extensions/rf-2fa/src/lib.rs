@@ -363,8 +363,8 @@ impl BackupCodes {
 pub struct TrustedDevice {
     pub id: String,
     pub name: String,
-    pub trusted_at: chrono::DateTime<chrono::Utc>,
-    pub last_used: Option<chrono::DateTime<chrono::Utc>>,
+    pub trusted_at: jiff::Timestamp,
+    pub last_used: Option<jiff::Timestamp>,
 }
 
 impl TrustedDevice {
@@ -373,21 +373,21 @@ impl TrustedDevice {
         Self {
             id: id.into(),
             name: name.into(),
-            trusted_at: chrono::Utc::now(),
+            trusted_at: jiff::Timestamp::now(),
             last_used: None,
         }
     }
 
     /// Mark device as used
     pub fn mark_used(&mut self) {
-        self.last_used = Some(chrono::Utc::now());
+        self.last_used = Some(jiff::Timestamp::now());
     }
 
     /// Check if device is still trusted (within 30 days)
     pub fn is_still_trusted(&self) -> bool {
-        let now = chrono::Utc::now();
-        let diff = now.signed_duration_since(self.trusted_at);
-        diff.num_days() < 30
+        let now = jiff::Timestamp::now();
+        let diff = now.duration_since(self.trusted_at);
+        diff < jiff::SignedDuration::from_hours(30 * 24)
     }
 }
 

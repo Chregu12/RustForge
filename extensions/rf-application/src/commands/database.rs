@@ -782,7 +782,7 @@ async fn generate_schema_dump(
     dump.push_str("-- Database Schema Dump\n");
     dump.push_str(&format!(
         "-- Generated at: {}\n",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
+        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S")
     ));
     dump.push_str(&format!("-- Database: {}\n\n", db_connection));
 
@@ -940,7 +940,7 @@ async fn generate_dump(
     dump.push_str("-- Database Dump\n");
     dump.push_str(&format!(
         "-- Generated at: {}\n",
-        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S")
+        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S")
     ));
     dump.push_str(&format!("-- Database: {}\n\n", db_connection));
 

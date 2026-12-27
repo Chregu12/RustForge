@@ -18,8 +18,8 @@ pub(super) mod customer {
 }
 
 pub(super) mod subscription {
-    use chrono::{DateTime, Utc};
     use sea_orm::entity::prelude::*;
+    use time::OffsetDateTime;
 
     #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
     #[sea_orm(table_name = "cashier_paddle_subscriptions")]
@@ -30,8 +30,8 @@ pub(super) mod subscription {
         pub subscription_id: String,
         pub customer_id: String,
         pub status: Option<String>,
-        pub current_period_ends_at: Option<DateTime<Utc>>,
-        pub scheduled_cancellation_at: Option<DateTime<Utc>>,
+        pub current_period_ends_at: Option<OffsetDateTime>,
+        pub scheduled_cancellation_at: Option<OffsetDateTime>,
         pub occurred_at_ns: Option<i64>,
     }
 

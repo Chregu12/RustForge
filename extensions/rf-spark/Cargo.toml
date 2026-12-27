@@ -2,13 +2,14 @@
 name = "rf-spark"
 version.workspace = true
 edition.workspace = true
+rust-version = "1.89.0"
 license.workspace = true
 authors.workspace = true
 description = "SaaS billing and subscription management for RustForge - Laravel Spark/Cashier inspired"
 keywords = ["billing", "subscriptions", "stripe", "saas", "payments"]
 
 [dependencies]
-rf-tls = { path = "../../crates/rf-tls" }
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
 axum = { workspace = true, optional = true }
 rf-cashier = { path = "../rf-cashier", optional = true }
 rf-web = { path = "../../crates/rf-web", default-features = false, optional = true }
@@ -18,7 +19,8 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-chrono.workspace = true
+jiff.workspace = true
+time = { workspace = true, optional = true }
 tracing.workspace = true
 uuid.workspace = true
 futures.workspace = true
@@ -39,9 +41,10 @@ rust_decimal = { version = "1.33", features = ["serde"] }
 default = ["stripe"]
 stripe = []
 paddle = ["dep:rf-cashier"]
-portal = ["dep:axum", "dep:rf-web", "paddle"]
+portal = ["dep:axum", "dep:rf-web", "dep:time", "paddle"]
 
 [dev-dependencies]
+axum.workspace = true
 sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
 wiremock = "0.6"
 tokio = { workspace = true, features = ["test-util", "macros"] }

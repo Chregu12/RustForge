@@ -165,8 +165,8 @@ pub fn model_dsl_impl(input: TokenStream) -> TokenStream {
     // Add timestamp fields if enabled
     let timestamp_fields = if model.timestamps {
         quote! {
-            pub created_at: Option<chrono::DateTime<chrono::Utc>>,
-            pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+            pub created_at: Option<jiff::Timestamp>,
+            pub updated_at: Option<jiff::Timestamp>,
         }
     } else {
         quote! {}

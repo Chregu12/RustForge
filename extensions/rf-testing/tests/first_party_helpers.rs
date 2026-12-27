@@ -170,8 +170,8 @@ async fn console_assertions_and_fakes_are_task_local() {
 async fn async_clock_scopes_do_not_leak_between_requests() {
     use rf_testing::fakes::time::{current_time, with_test_clock, FakeClock};
 
-    let first = chrono::DateTime::from_timestamp(1, 0).unwrap();
-    let second = chrono::DateTime::from_timestamp(2, 0).unwrap();
+    let first = jiff::Timestamp::from_second(1).unwrap();
+    let second = jiff::Timestamp::from_second(2).unwrap();
     let run = |time| {
         with_test_clock(FakeClock::frozen_at(time), async move {
             tokio::task::yield_now().await;
@@ -435,12 +435,12 @@ async fn time_travel_expires_only_the_selected_authenticated_test_request() {
     use rf_testing::fakes::time::{current_time, with_test_clock, FakeClock};
     #[derive(Clone)]
     struct Identity {
-        valid_until: chrono::DateTime<chrono::Utc>,
+        valid_until: jiff::Timestamp,
     }
 
-    let start = chrono::DateTime::from_timestamp(100, 0).unwrap();
+    let start = jiff::Timestamp::from_second(100).unwrap();
     let identity = Identity {
-        valid_until: start + chrono::Duration::seconds(5),
+        valid_until: start + jiff::SignedDuration::from_secs(5),
     };
     let app = Router::new().route(
         "/",

@@ -365,6 +365,11 @@ mod tests {
             .unwrap();
         assert_eq!(result, 8);
 
+        let result = MemcachedOps::decrement(&driver, "counter", 2)
+            .await
+            .unwrap();
+        assert_eq!(result, 6);
+
         // Clean up
         driver.delete("counter").await.unwrap();
     }

@@ -144,10 +144,8 @@ impl ProjectGenerator {
                 Err(e) => {
                     println!(" ⚠️");
                     println!("  ⚠️  Could not create database: {}", e);
-                    println!("  💡 You may need to create it manually:");
                     println!(
-                        "     psql -U {} -c 'CREATE DATABASE {};'",
-                        db_config.username, db_config.name
+                        "  💡 Check your connection settings and database creation privileges."
                     );
                 }
             }

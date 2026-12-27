@@ -337,7 +337,7 @@ User::query()
 pub struct Post {
     pub id: i32,
     pub title: String,
-    pub deleted_at: Option<DateTime<Utc>>,
+    pub deleted_at: Option<time::OffsetDateTime>,
 }
 
 // Soft delete (sets deleted_at timestamp)
@@ -448,7 +448,7 @@ impl User {
     // Scope for recent users
     pub fn recent() -> impl Fn(Select<User>) -> Select<User> {
         |query| {
-            let week_ago = Utc::now() - Duration::days(7);
+            let week_ago = time::OffsetDateTime::now_utc() - time::Duration::days(7);
             query.filter(user::Column::CreatedAt.gte(week_ago))
         }
     }

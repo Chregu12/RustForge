@@ -1,7 +1,7 @@
 //! Soft delete trait for entities
 
-use chrono::{DateTime, Utc};
 use sea_orm::{ActiveValue, Set};
+use time::OffsetDateTime;
 
 /// Trait for entities that support soft deletion
 ///
@@ -13,7 +13,7 @@ use sea_orm::{ActiveValue, Set};
 /// ```rust
 /// use rf_orm::SoftDelete;
 /// use sea_orm::{entity::prelude::*, ActiveValue, Set};
-/// use chrono::{DateTime, Utc};
+/// use time::OffsetDateTime;
 ///
 /// #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 /// #[sea_orm(table_name = "users")]
@@ -21,7 +21,7 @@ use sea_orm::{ActiveValue, Set};
 ///     #[sea_orm(primary_key)]
 ///     pub id: i32,
 ///     pub name: String,
-///     pub deleted_at: Option<DateTime<Utc>>,
+///     pub deleted_at: Option<OffsetDateTime>,
 /// }
 ///
 /// #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -32,7 +32,7 @@ use sea_orm::{ActiveValue, Set};
 /// // Implement SoftDelete
 /// impl SoftDelete for ActiveModel {
 ///     fn soft_delete(&mut self) {
-///         self.deleted_at = Set(Some(Utc::now()));
+///         self.deleted_at = Set(Some(OffsetDateTime::now_utc()));
 ///     }
 ///
 ///     fn restore(&mut self) {
@@ -93,8 +93,8 @@ pub trait SoftDelete {
 /// let deleted_at = set_deleted_at();
 /// assert!(matches!(deleted_at, Set(Some(_))));
 /// ```
-pub fn set_deleted_at() -> ActiveValue<Option<DateTime<Utc>>> {
-    Set(Some(Utc::now()))
+pub fn set_deleted_at() -> ActiveValue<Option<OffsetDateTime>> {
+    Set(Some(OffsetDateTime::now_utc()))
 }
 
 /// Helper to clear deleted_at timestamp
@@ -108,15 +108,15 @@ pub fn set_deleted_at() -> ActiveValue<Option<DateTime<Utc>>> {
 /// let deleted_at = clear_deleted_at();
 /// assert!(matches!(deleted_at, Set(None)));
 /// ```
-pub fn clear_deleted_at() -> ActiveValue<Option<DateTime<Utc>>> {
+pub fn clear_deleted_at() -> ActiveValue<Option<OffsetDateTime>> {
     Set(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{DateTime, Utc};
     use sea_orm::{entity::prelude::*, ActiveValue};
+    use time::OffsetDateTime;
 
     // Test entity
     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
@@ -125,7 +125,7 @@ mod tests {
         #[sea_orm(primary_key)]
         pub id: i32,
         pub name: String,
-        pub deleted_at: Option<DateTime<Utc>>,
+        pub deleted_at: Option<OffsetDateTime>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -135,7 +135,7 @@ mod tests {
 
     impl SoftDelete for ActiveModel {
         fn soft_delete(&mut self) {
-            self.deleted_at = Set(Some(Utc::now()));
+            self.deleted_at = Set(Some(OffsetDateTime::now_utc()));
         }
 
         fn restore(&mut self) {
@@ -174,7 +174,7 @@ mod tests {
         let mut user = ActiveModel {
             id: ActiveValue::Set(1),
             name: ActiveValue::Set("Test User".to_string()),
-            deleted_at: ActiveValue::Set(Some(Utc::now())),
+            deleted_at: ActiveValue::Set(Some(OffsetDateTime::now_utc())),
         };
 
         assert!(user.is_deleted());
@@ -211,7 +211,7 @@ mod tests {
         let user = ActiveModel {
             id: ActiveValue::Set(1),
             name: ActiveValue::Set("Test".to_string()),
-            deleted_at: ActiveValue::Unchanged(Some(Utc::now())),
+            deleted_at: ActiveValue::Unchanged(Some(OffsetDateTime::now_utc())),
         };
 
         assert!(user.is_deleted());

@@ -1,7 +1,7 @@
 //! Fluent API for building task schedules
 
 use crate::{Scheduler, SchedulerError, SchedulerResult, Task, TaskOptions};
-use chrono::{DateTime, Timelike, Utc};
+use jiff::Timestamp;
 use std::future::Future;
 
 /// Fluent task builder for chainable schedule configuration
@@ -131,13 +131,13 @@ impl TaskBuilder {
         let mut numbers = Vec::with_capacity(days.len());
         for day in days {
             let weekday = match day.to_ascii_lowercase().as_str() {
-                "sunday" | "sun" => "0",
-                "monday" | "mon" => "1",
-                "tuesday" | "tue" => "2",
-                "wednesday" | "wed" => "3",
-                "thursday" | "thu" => "4",
-                "friday" | "fri" => "5",
-                "saturday" | "sat" => "6",
+                "sunday" | "sun" => "SUN",
+                "monday" | "mon" => "MON",
+                "tuesday" | "tue" => "TUE",
+                "wednesday" | "wed" => "WED",
+                "thursday" | "thu" => "THU",
+                "friday" | "fri" => "FRI",
+                "saturday" | "sat" => "SAT",
                 _ => return self.invalid("Unknown weekday"),
             };
             numbers.push(weekday);
@@ -184,7 +184,8 @@ impl TaskBuilder {
             return self.invalid("Invalid time window");
         };
         self.options.conditions.push(Box::new(move |slot| {
-            let minute = slot.hour() * 60 + slot.minute();
+            let minute = u32::from(slot.hour().cast_unsigned()) * 60
+                + u32::from(slot.minute().cast_unsigned());
             if start <= end {
                 (start..=end).contains(&minute)
             } else {
@@ -208,7 +209,7 @@ impl TaskBuilder {
     /// Run an async callback before the task starts, passing its UTC slot.
     pub fn before<F, Fut>(mut self, callback: F) -> Self
     where
-        F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
+        F: Fn(Timestamp) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SchedulerResult<()>> + Send + 'static,
     {
         self.options
@@ -222,7 +223,7 @@ impl TaskBuilder {
     /// or failure callbacks. Cancellation skips callbacks that have not started.
     pub fn after<F, Fut>(mut self, callback: F) -> Self
     where
-        F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
+        F: Fn(Timestamp) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SchedulerResult<()>> + Send + 'static,
     {
         self.options
@@ -235,7 +236,7 @@ impl TaskBuilder {
     /// Run an async callback after a successful task and its after hooks.
     pub fn on_success<F, Fut>(mut self, callback: F) -> Self
     where
-        F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
+        F: Fn(Timestamp) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SchedulerResult<()>> + Send + 'static,
     {
         self.options
@@ -248,7 +249,7 @@ impl TaskBuilder {
     /// Run an async callback when the task, a before hook, or an after hook fails.
     pub fn on_failure<F, Fut>(mut self, callback: F) -> Self
     where
-        F: Fn(DateTime<Utc>) -> Fut + Send + Sync + 'static,
+        F: Fn(Timestamp) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = SchedulerResult<()>> + Send + 'static,
     {
         self.options
@@ -386,11 +387,15 @@ mod tests {
         for seconds in [1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30, 60] {
             let builder = TaskBuilder::new().every_seconds(seconds);
             let schedule = crate::parse_cron(builder.cron().unwrap()).unwrap();
-            let start = chrono::DateTime::from_timestamp(1_704_067_199, 0).unwrap();
-            let slots: Vec<_> = schedule.after(&start).take(65).collect();
-            assert!(slots
-                .windows(2)
-                .all(|pair| { pair[1].timestamp() - pair[0].timestamp() == i64::from(seconds) }));
+            let start = jiff::Timestamp::new(1_704_067_199, 0).unwrap();
+            let slots: Vec<_> = schedule
+                .after(start.to_zoned(crate::TimeZone::UTC))
+                .take(65)
+                .collect();
+            assert!(slots.windows(2).all(|pair| {
+                pair[1].timestamp().as_second() - pair[0].timestamp().as_second()
+                    == i64::from(seconds)
+            }));
         }
     }
 
@@ -427,7 +432,7 @@ mod tests {
     #[test]
     fn test_on_specific_day() {
         let builder = TaskBuilder::new().at("09:00").on("monday");
-        assert_eq!(builder.cron(), Some("00 09 * * 1"));
+        assert_eq!(builder.cron(), Some("00 09 * * MON"));
     }
 
     #[test]
@@ -435,19 +440,19 @@ mod tests {
         let builder = TaskBuilder::new()
             .at("09:00")
             .on_days(&["monday", "wednesday", "friday"]);
-        assert_eq!(builder.cron(), Some("00 09 * * 1,3,5"));
+        assert_eq!(builder.cron(), Some("00 09 * * MON,WED,FRI"));
     }
 
     #[test]
     fn test_weekdays() {
         let builder = TaskBuilder::new().at("09:00").weekdays();
-        assert_eq!(builder.cron(), Some("00 09 * * 1,2,3,4,5"));
+        assert_eq!(builder.cron(), Some("00 09 * * MON,TUE,WED,THU,FRI"));
     }
 
     #[test]
     fn test_weekends() {
         let builder = TaskBuilder::new().at("10:00").weekends();
-        assert_eq!(builder.cron(), Some("00 10 * * 6,0"));
+        assert_eq!(builder.cron(), Some("00 10 * * SAT,SUN"));
     }
 
     #[test]
@@ -455,13 +460,19 @@ mod tests {
         let builder = TaskBuilder::new().hourly().between("9", "17");
         assert_eq!(builder.cron(), Some("0 * * * *"));
         let condition = &builder.options.conditions[0];
-        let midnight = chrono::DateTime::from_timestamp(1_704_067_200, 0)
-            .unwrap()
-            .fixed_offset();
-        assert!(!condition(midnight + chrono::TimeDelta::hours(8)));
-        assert!(condition(midnight + chrono::TimeDelta::hours(9)));
-        assert!(condition(midnight + chrono::TimeDelta::hours(17)));
-        assert!(!condition(midnight + chrono::TimeDelta::hours(18)));
+        let midnight = jiff::Timestamp::new(1_704_067_200, 0).unwrap();
+        assert!(!condition(
+            &(midnight + jiff::SignedDuration::from_hours(8)).to_zoned(crate::TimeZone::UTC)
+        ));
+        assert!(condition(
+            &(midnight + jiff::SignedDuration::from_hours(9)).to_zoned(crate::TimeZone::UTC)
+        ));
+        assert!(condition(
+            &(midnight + jiff::SignedDuration::from_hours(17)).to_zoned(crate::TimeZone::UTC)
+        ));
+        assert!(!condition(
+            &(midnight + jiff::SignedDuration::from_hours(18)).to_zoned(crate::TimeZone::UTC)
+        ));
     }
 
     #[test]
@@ -473,6 +484,6 @@ mod tests {
             .weekdays();
 
         assert_eq!(builder.name, Some("backup".to_string()));
-        assert_eq!(builder.cron(), Some("00 02 * * 1,2,3,4,5"));
+        assert_eq!(builder.cron(), Some("00 02 * * MON,TUE,WED,THU,FRI"));
     }
 }

@@ -1,4 +1,26 @@
 use super::*;
+
+#[test]
+fn normalized_receipt_time_matches_existing_fractional_timestamp_bytes() {
+    let value = OffsetDateTime::parse(
+        "2026-12-27T18:30:00.1234+01:00",
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    let change = SubscriptionChange {
+        id: "subscription".into(),
+        customer_id: "customer".into(),
+        status: PaddleStatus::Active,
+        current_period_ends_at: Some(receipt_utc(value).unwrap()),
+        scheduled_cancellation_at: None,
+    };
+    let json = serde_json::to_value(change).unwrap();
+    assert_eq!(
+        json["current_period_ends_at"],
+        "2026-12-27T17:30:00.123400Z"
+    );
+    assert!(json["scheduled_cancellation_at"].is_null());
+}
 use crate::paddle::models::{receipt, transaction};
 use axum::Router;
 use sea_orm::{
@@ -93,7 +115,11 @@ impl Fixture {
         self.post(
             path,
             &bytes,
-            &[signed(&bytes, secret, Utc::now().timestamp())],
+            &[signed(
+                &bytes,
+                secret,
+                OffsetDateTime::now_utc().unix_timestamp(),
+            )],
         )
         .await
     }
@@ -361,7 +387,7 @@ async fn sqlite_paddle_rejects_missing_duplicate_stale_and_tampered_signatures()
         .unwrap();
     let event = transaction_event(51, 1, 1, None);
     let bytes = serde_json::to_vec(&event).unwrap();
-    let now = Utc::now().timestamp();
+    let now = OffsetDateTime::now_utc().unix_timestamp();
     let valid = signed(&bytes, SECRET, now);
 
     let mut tampered = bytes.clone();
@@ -385,7 +411,11 @@ async fn sqlite_paddle_rejects_missing_duplicate_stale_and_tampered_signatures()
             .post(
                 "/paddle",
                 bad_signed_payload,
-                &[signed(bad_signed_payload, SECRET, Utc::now().timestamp())]
+                &[signed(
+                    bad_signed_payload,
+                    SECRET,
+                    OffsetDateTime::now_utc().unix_timestamp()
+                )]
             )
             .await,
         400
@@ -397,7 +427,7 @@ async fn sqlite_paddle_rejects_missing_duplicate_stale_and_tampered_signatures()
     assert_eq!(fixture.send(&unknown).await, 200);
     assert_eq!(fixture.receipts("test-merchant").await, 0);
 
-    let refreshed = signed(&bytes, SECRET, Utc::now().timestamp());
+    let refreshed = signed(&bytes, SECRET, OffsetDateTime::now_utc().unix_timestamp());
     let rotated_header = format!("{refreshed};h1={}", "00".repeat(32));
     assert_eq!(
         fixture.post("/paddle", &bytes, &[rotated_header]).await,
@@ -543,7 +573,13 @@ mod postgres {
         assert_eq!(stored.status, Some(PaddleStatus::Paused));
         assert_eq!(
             stored.occurred_at,
-            Some("2026-04-12T12:00:00.000002Z".parse().unwrap())
+            Some(
+                OffsetDateTime::parse(
+                    "2026-04-12T12:00:00.000002Z",
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap()
+            )
         );
         assert!(fixture
             .billing
@@ -590,7 +626,7 @@ impl crate::Billable for Workspace {
     fn pm_last_four(&self) -> Option<&str> {
         None
     }
-    fn trial_ends_at(&self) -> Option<chrono::DateTime<Utc>> {
+    fn trial_ends_at(&self) -> Option<OffsetDateTime> {
         None
     }
 }
@@ -875,7 +911,7 @@ async fn exercise_paddle_checkout(fixture: Fixture, merchant: &str) {
         .await
         .is_err());
     let mut scheduled = subscription_event(23, 1, "2026-04-12T11:02:00Z", "active");
-    scheduled["data"]["scheduled_change"] = json!({"action": "cancel", "effective_at": (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339()});
+    scheduled["data"]["scheduled_change"] = json!({"action": "cancel", "effective_at": (time::OffsetDateTime::now_utc() + time::Duration::days(1)).format(&time::format_description::well_known::Rfc3339).unwrap()});
     assert_eq!(fixture.send(&scheduled).await, 200);
     let snapshot = || async {
         fixture

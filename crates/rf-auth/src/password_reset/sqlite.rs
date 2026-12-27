@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use sqlx::{SqliteConnection, SqlitePool};
 use std::time::Duration;
 
@@ -57,7 +57,7 @@ impl<A: SqlitePasswordResetAccounts> SqlitePasswordResetStore<A> {
     /// Delete expired rows. The application can call this from scheduled maintenance.
     pub async fn prune_expired(&self) -> sqlx::Result<u64> {
         let result = sqlx::query("DELETE FROM rf_password_reset_tokens WHERE expires_at <= ?")
-            .bind(Utc::now().timestamp())
+            .bind(Timestamp::now().as_second())
             .execute(&self.pool)
             .await?;
         Ok(result.rows_affected())
@@ -89,7 +89,7 @@ impl<A: SqlitePasswordResetAccounts> PasswordResetStore for SqlitePasswordResetS
             return Ok(None);
         };
 
-        let now = Utc::now().timestamp();
+        let now = Timestamp::now().as_second();
         let expires_at = now
             .checked_add(lifetime)
             .ok_or_else(|| anyhow::anyhow!("reset expiry exceeds timestamp range"))?;
@@ -123,7 +123,7 @@ impl<A: SqlitePasswordResetAccounts> PasswordResetStore for SqlitePasswordResetS
             "SELECT EXISTS(SELECT 1 FROM rf_password_reset_tokens WHERE digest = ? AND expires_at > ?)",
         )
         .bind(digest.as_bytes().as_slice())
-        .bind(Utc::now().timestamp())
+        .bind(Timestamp::now().as_second())
         .fetch_one(&self.pool)
         .await?;
         Ok(active)
@@ -135,7 +135,7 @@ impl<A: SqlitePasswordResetAccounts> PasswordResetStore for SqlitePasswordResetS
             "SELECT account_id, credential_version FROM rf_password_reset_tokens WHERE digest = ? AND expires_at > ?",
         )
         .bind(digest.as_bytes().as_slice())
-        .bind(Utc::now().timestamp())
+        .bind(Timestamp::now().as_second())
         .fetch_optional(&mut *transaction)
         .await?;
         let Some((account_id, credential_version)) = account else {
@@ -160,7 +160,7 @@ impl<A: SqlitePasswordResetAccounts> PasswordResetStore for SqlitePasswordResetS
             "UPDATE rf_password_reset_tokens SET digest = NULL WHERE digest = ? AND expires_at > ?",
         )
         .bind(digest.as_bytes().as_slice())
-        .bind(Utc::now().timestamp())
+        .bind(Timestamp::now().as_second())
         .execute(&mut *transaction)
         .await?;
         if consumed.rows_affected() != 1 {

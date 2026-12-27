@@ -1,9 +1,9 @@
-//! SaaS Billing and Subscription Management for RustForge
+//! Stripe billing for RustForge applications.
 //!
-//! This crate provides Laravel Spark/Cashier-like functionality for managing
-//! subscriptions, payments, and billing in SaaS applications.
+//! # Using a Stripe customer
 //!
-//! # Features
+//! ```no_run
+//! use rf_spark::{Spark, SparkConfig};
 //!
 //! - **Stripe Integration**: Full Stripe API support
 //! - **Subscriptions**: Create, update, cancel, resume subscriptions
@@ -27,8 +27,9 @@
 //! ## Customer coupons
 //!
 //! `customer::apply_coupon` sends the legacy customer-level `coupon` parameter
-//! through the new Stripe client. Stripe controls availability for your API
-//! version. Subscription coupons use the current `discounts` field.
+//! through the caller’s SDK client. `BillableContext::apply_coupon` uses
+//! Stripe API version `2024-06-20` and requires confirmation from Stripe.
+//! Subscription coupons use the current `discounts` field.
 //!
 //! ## Metered billing
 //!
@@ -51,7 +52,6 @@
 //! async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let spark = Spark::try_new(SparkConfig {
 //!         stripe_key: std::env::var("STRIPE_SECRET_KEY")?,
-//!         webhook_secret: std::env::var("STRIPE_WEBHOOK_SECRET")?,
 //!         ..Default::default()
 //!     })?;
 //!
@@ -69,12 +69,14 @@
 //! the application's authenticated session and account-resolution middleware.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod customer;
+mod stripe_client;
+pub use stripe_client::StripeClient;
 pub mod invoice;
 mod metering;
 pub mod payment;
@@ -205,7 +207,7 @@ pub trait Billable: Send + Sync {
 /// Main Spark instance
 pub struct Spark {
     config: SparkConfig,
-    stripe: stripe::Client,
+    stripe: StripeClient,
 }
 
 impl Spark {
@@ -221,7 +223,12 @@ impl Spark {
             .timeout(std::time::Duration::from_secs(10))
             .build()
             .map_err(|_| SparkError::ConfigError("Cannot initialize Stripe".into()))?;
-        Ok(Self { config, stripe })
+        Ok(Self::with_sdk(config, stripe, stripe_client::STRIPE_BASE))
+    }
+
+    fn with_sdk(config: SparkConfig, sdk: stripe::Client, base: &str) -> Self {
+        let stripe = StripeClient::from_sdk(sdk, config.stripe_key.clone(), base);
+        Self { config, stripe }
     }
 
     /// Get a billable user context
@@ -254,7 +261,7 @@ impl Spark {
 
     /// Get Stripe client
     pub fn stripe(&self) -> &stripe::Client {
-        &self.stripe
+        self.stripe.sdk()
     }
 
     /// Get configuration
@@ -278,7 +285,7 @@ impl<'a> BillableContext<'a> {
         name: Option<&str>,
     ) -> SparkResult<Customer> {
         customer::create_or_get(
-            &self.spark.stripe,
+            self.spark.stripe(),
             self.stripe_customer_id.as_deref(),
             email,
             name,
@@ -300,7 +307,7 @@ impl<'a> BillableContext<'a> {
     /// Check if user is subscribed to a plan
     pub async fn subscribed(&self, name: &str) -> SparkResult<bool> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            subscription::is_subscribed(&self.spark.stripe, stripe_id, name).await
+            subscription::is_subscribed(self.spark.stripe(), stripe_id, name).await
         } else {
             Ok(false)
         }
@@ -309,7 +316,7 @@ impl<'a> BillableContext<'a> {
     /// Check if user is on trial
     pub async fn on_trial(&self, name: &str) -> SparkResult<bool> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            subscription::is_on_trial(&self.spark.stripe, stripe_id, name).await
+            subscription::is_on_trial(self.spark.stripe(), stripe_id, name).await
         } else {
             Ok(false)
         }
@@ -318,7 +325,7 @@ impl<'a> BillableContext<'a> {
     /// Check if subscription has ended
     pub async fn ended(&self, name: &str) -> SparkResult<bool> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            subscription::has_ended(&self.spark.stripe, stripe_id, name).await
+            subscription::has_ended(self.spark.stripe(), stripe_id, name).await
         } else {
             Ok(true)
         }
@@ -327,7 +334,7 @@ impl<'a> BillableContext<'a> {
     /// Get the current subscription
     pub async fn subscription(&self, name: &str) -> SparkResult<Option<Subscription>> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            subscription::get_subscription(&self.spark.stripe, stripe_id, name).await
+            subscription::get_subscription(self.spark.stripe(), stripe_id, name).await
         } else {
             Ok(None)
         }
@@ -336,7 +343,7 @@ impl<'a> BillableContext<'a> {
     /// Get all subscriptions
     pub async fn subscriptions(&self) -> SparkResult<Vec<Subscription>> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            subscription::list_subscriptions(&self.spark.stripe, stripe_id).await
+            subscription::list_subscriptions(self.spark.stripe(), stripe_id).await
         } else {
             Ok(vec![])
         }
@@ -345,7 +352,7 @@ impl<'a> BillableContext<'a> {
     /// Cancel a subscription
     pub async fn cancel_subscription(&self, name: &str) -> SparkResult<()> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            subscription::cancel(&self.spark.stripe, stripe_id, name).await
+            subscription::cancel(self.spark.stripe(), stripe_id, name).await
         } else {
             Err(SparkError::CustomerNotFound(self.user_id.clone()))
         }
@@ -357,13 +364,13 @@ impl<'a> BillableContext<'a> {
             .stripe_customer_id
             .as_deref()
             .ok_or_else(|| SparkError::CustomerNotFound(self.user_id.clone()))?;
-        subscription::cancel_now(&self.spark.stripe, customer, name).await
+        subscription::cancel_now(self.spark.stripe(), customer, name).await
     }
 
     /// Remove an active subscription's scheduled cancellation.
     pub async fn resume_subscription(&self, name: &str) -> SparkResult<()> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            subscription::resume(&self.spark.stripe, stripe_id, name).await
+            subscription::resume(self.spark.stripe(), stripe_id, name).await
         } else {
             Err(SparkError::CustomerNotFound(self.user_id.clone()))
         }
@@ -377,7 +384,7 @@ impl<'a> BillableContext<'a> {
     ) -> SparkResult<Subscription> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
             subscription::swap(
-                &self.spark.stripe,
+                self.spark.stripe(),
                 stripe_id,
                 name,
                 new_price_id,
@@ -392,7 +399,7 @@ impl<'a> BillableContext<'a> {
     /// Add a payment method
     pub async fn add_payment_method(&self, payment_method_id: &str) -> SparkResult<PaymentMethod> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            payment::add_payment_method(&self.spark.stripe, stripe_id, payment_method_id).await
+            payment::add_payment_method(self.spark.stripe(), stripe_id, payment_method_id).await
         } else {
             Err(SparkError::CustomerNotFound(self.user_id.clone()))
         }
@@ -401,7 +408,7 @@ impl<'a> BillableContext<'a> {
     /// Get default payment method
     pub async fn default_payment_method(&self) -> SparkResult<Option<PaymentMethod>> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            payment::get_default_payment_method(&self.spark.stripe, stripe_id).await
+            payment::get_default_payment_method(self.spark.stripe(), stripe_id).await
         } else {
             Ok(None)
         }
@@ -410,7 +417,7 @@ impl<'a> BillableContext<'a> {
     /// Update default payment method
     pub async fn update_default_payment_method(&self, payment_method_id: &str) -> SparkResult<()> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            payment::set_default_payment_method(&self.spark.stripe, stripe_id, payment_method_id)
+            payment::set_default_payment_method(self.spark.stripe(), stripe_id, payment_method_id)
                 .await
         } else {
             Err(SparkError::CustomerNotFound(self.user_id.clone()))
@@ -420,7 +427,7 @@ impl<'a> BillableContext<'a> {
     /// Get all payment methods
     pub async fn payment_methods(&self) -> SparkResult<Vec<PaymentMethod>> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            payment::list_payment_methods(&self.spark.stripe, stripe_id).await
+            payment::list_payment_methods(self.spark.stripe(), stripe_id).await
         } else {
             Ok(vec![])
         }
@@ -432,15 +439,15 @@ impl<'a> BillableContext<'a> {
             .stripe_customer_id
             .as_deref()
             .ok_or_else(|| SparkError::CustomerNotFound(self.user_id.clone()))?;
-        payment::ensure_payment_method_owner(&self.spark.stripe, customer, payment_method_id)
+        payment::ensure_payment_method_owner(self.spark.stripe(), customer, payment_method_id)
             .await?;
-        payment::delete_payment_method(&self.spark.stripe, payment_method_id).await
+        payment::delete_payment_method(self.spark.stripe(), payment_method_id).await
     }
 
     /// Get invoices
     pub async fn invoices(&self) -> SparkResult<Vec<Invoice>> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            invoice::list_invoices(&self.spark.stripe, stripe_id).await
+            invoice::list_invoices(self.spark.stripe(), stripe_id).await
         } else {
             Ok(vec![])
         }
@@ -449,7 +456,7 @@ impl<'a> BillableContext<'a> {
     /// Get upcoming invoice
     pub async fn upcoming_invoice(&self) -> SparkResult<Option<Invoice>> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            invoice::get_upcoming(&self.spark.stripe, stripe_id).await
+            invoice::get_upcoming(self.spark.stripe(), stripe_id).await
         } else {
             Ok(None)
         }
@@ -461,14 +468,14 @@ impl<'a> BillableContext<'a> {
             .stripe_customer_id
             .as_deref()
             .ok_or_else(|| SparkError::CustomerNotFound(self.user_id.clone()))?;
-        invoice::get_pdf_url_for(&self.spark.stripe, customer, invoice_id).await
+        invoice::get_pdf_url_for(self.spark.stripe(), customer, invoice_id).await
     }
 
     /// Charge a one-time amount
     pub async fn charge(&self, amount: Decimal, description: &str) -> SparkResult<PaymentIntent> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
             payment::create_charge(
-                &self.spark.stripe,
+                self.spark.stripe(),
                 stripe_id,
                 amount,
                 &self.spark.config.currency,
@@ -490,8 +497,8 @@ impl<'a> BillableContext<'a> {
             .stripe_customer_id
             .as_deref()
             .ok_or_else(|| SparkError::CustomerNotFound(self.user_id.clone()))?;
-        payment::ensure_charge_owner(&self.spark.stripe, customer, payment_intent_id).await?;
-        payment::create_refund(&self.spark.stripe, payment_intent_id, amount).await
+        payment::ensure_charge_owner(self.spark.stripe(), customer, payment_intent_id).await?;
+        payment::create_refund(self.spark.stripe(), payment_intent_id, amount).await
     }
 
     /// Report metered usage
@@ -499,7 +506,7 @@ impl<'a> BillableContext<'a> {
         &self,
         subscription_item_id: &str,
         quantity: i64,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
     ) -> SparkResult<()> {
         self.meter_usage(subscription_item_id)
             .await?
@@ -512,7 +519,7 @@ impl<'a> BillableContext<'a> {
         &self,
         subscription_item_id: &str,
         quantity: i64,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
         identifier: &str,
     ) -> SparkResult<()> {
         self.meter_usage(subscription_item_id)
@@ -537,13 +544,13 @@ impl<'a> BillableContext<'a> {
             .stripe_customer_id
             .as_deref()
             .ok_or_else(|| SparkError::CustomerNotFound(self.user_id.clone()))?;
-        metering::MeterUsage::load(&self.spark.stripe, subscription_item_id, Some(customer)).await
+        metering::MeterUsage::load(self.spark.stripe(), subscription_item_id, Some(customer)).await
     }
 
     /// Apply a coupon
     pub async fn apply_coupon(&self, coupon_code: &str) -> SparkResult<()> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            customer::apply_coupon(&self.spark.stripe, stripe_id, coupon_code).await
+            self.spark.stripe.apply_coupon(stripe_id, coupon_code).await
         } else {
             Err(SparkError::CustomerNotFound(self.user_id.clone()))
         }
@@ -552,7 +559,8 @@ impl<'a> BillableContext<'a> {
     /// Get billing portal URL
     pub async fn billing_portal_url(&self, return_url: &str) -> SparkResult<String> {
         if let Some(ref stripe_id) = self.stripe_customer_id {
-            customer::create_billing_portal_session(&self.spark.stripe, stripe_id, return_url).await
+            customer::create_billing_portal_session(self.spark.stripe(), stripe_id, return_url)
+                .await
         } else {
             Err(SparkError::CustomerNotFound(self.user_id.clone()))
         }
@@ -588,6 +596,11 @@ impl BillingInterval {
             BillingInterval::Yearly => "year",
         }
     }
+}
+
+fn stripe_timestamp(field: &str, seconds: i64) -> SparkResult<Timestamp> {
+    Timestamp::from_second(seconds)
+        .map_err(|_| SparkError::StripeError(format!("Invalid {field} timestamp")))
 }
 
 #[cfg(test)]

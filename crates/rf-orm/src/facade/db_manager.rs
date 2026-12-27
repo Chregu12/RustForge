@@ -74,13 +74,16 @@
 //! is **unchanged** — it retains its `Mutex`-free `&mut self` API backed by a
 //! single connection.
 
+#[cfg(feature = "mysql")]
+use super::mysql;
+use super::postgres_sql;
 #[cfg(feature = "sqlserver")]
 use super::sqlserver;
-use super::{mysql, postgres_sql};
 mod insert_error;
 pub(super) use insert_error::InsertError;
 pub(super) mod savepoint;
 use once_cell::sync::Lazy;
+#[cfg(feature = "sqlite")]
 use rusqlite::{params_from_iter, types::ValueRef, Connection};
 use serde_json::{Map, Value};
 use std::sync::RwLock;
@@ -97,7 +100,9 @@ use sqlx::{Arguments, AssertSqlSafe, Column, Row, TypeInfo};
 
 // ── r2d2 SQLite pool imports ──────────────────────────────────────────────────
 
-use r2d2::Pool;
+#[cfg(feature = "sqlite")]
+use r2d2::{ManageConnection, Pool};
+#[cfg(feature = "sqlite")]
 use r2d2_sqlite::SqliteConnectionManager;
 use std::cell::RefCell;
 use std::future::Future;
@@ -122,10 +127,14 @@ async fn commit_postgres(mut txn: PgTransaction) -> Result<(), String> {
 
 /// The active database backend for a [`DBManager`].
 enum Backend {
+    #[cfg(not(feature = "sqlite"))]
+    Unconfigured,
     #[cfg(feature = "sqlserver")]
     SqlServer(Box<sqlserver::Session>),
+    #[cfg(feature = "mysql")]
     MySql(Box<mysql::Session>),
     /// Synchronous SQLite (default). Zero async overhead.
+    #[cfg(feature = "sqlite")]
     Sqlite(Connection),
     /// Async Postgres pool bridged to the sync facade via a dedicated worker
     /// thread.
@@ -142,9 +151,59 @@ enum Backend {
     },
 }
 
+#[cfg(not(feature = "sqlite"))]
+fn unconfigured_database() -> String {
+    "database is not configured; provide a database URL".into()
+}
+
+#[cfg(feature = "sqlite")]
+fn validate_sqlite_target(target: &str) -> Result<(), String> {
+    if target.contains("://") && !target.starts_with("file:") {
+        return Err("unsupported database URL".into());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_open_error(error: rusqlite::Error) -> String {
+    match error.sqlite_error_code() {
+        Some(code) => format!("could not open SQLite database ({code:?})"),
+        None => "could not open SQLite database".into(),
+    }
+}
+
+// Retry only WAL initialization when a competing connection opened the file.
+#[cfg(feature = "sqlite")]
+fn initialize_sqlite_file(conn: &mut Connection) -> rusqlite::Result<()> {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut delay = Duration::from_millis(5);
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;") {
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(DatabaseBusy | DatabaseLocked)
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn sqlite_is_memory(target: &str) -> bool {
+    matches!(target, "default" | ":memory:" | "sqlite::memory:")
+}
+
 // ── SQLite helpers ────────────────────────────────────────────────────────────
 
 /// Convert a JSON binding value into a SQLite value for parameter binding.
+#[cfg(feature = "sqlite")]
 fn sqlite_args(bindings: &[Value]) -> Result<Vec<rusqlite::types::Value>, String> {
     use rusqlite::types::Value as Sql;
     bindings
@@ -166,6 +225,7 @@ fn sqlite_args(bindings: &[Value]) -> Result<Vec<rusqlite::types::Value>, String
 }
 
 /// Convert a SQLite column value into a JSON value for result rows.
+#[cfg(feature = "sqlite")]
 fn sqlite_to_json(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => Value::Null,
@@ -324,10 +384,10 @@ fn pg_col_to_json(row: &PgRow, idx: usize, type_name: &str) -> Result<Value, Str
             }
             Value::String(value.to_plain_string())
         }
-        "DATE" => Value::String(get!(chrono::NaiveDate).to_string()),
-        "TIME" => Value::String(get!(chrono::NaiveTime).to_string()),
-        "TIMESTAMP" => Value::String(get!(chrono::NaiveDateTime).to_string()),
-        "TIMESTAMPTZ" => Value::String(get!(chrono::DateTime<chrono::Utc>).to_rfc3339()),
+        "DATE" => Value::String(get!(time::Date).to_string()),
+        "TIME" => Value::String(super::temporal::clock(get!(time::Time))),
+        "TIMESTAMP" => Value::String(super::temporal::wall(get!(time::PrimitiveDateTime), ' ')),
+        "TIMESTAMPTZ" => Value::String(super::temporal::instant(get!(time::OffsetDateTime))),
         "UUID" => Value::String(get!(sqlx::types::Uuid).to_string()),
         "BYTEA" => Value::from(get!(Vec<u8>)),
         "INT2[]" => Value::from(get!(Vec<Option<i16>>)),
@@ -389,15 +449,38 @@ pub struct DBManager {
     connection: String,
 }
 
+impl Drop for DBManager {
+    fn drop(&mut self) {
+        let Backend::Postgres {
+            bridge, txn_conn, ..
+        } = &mut self.backend
+        else {
+            return;
+        };
+        if let Some(transaction) = txn_conn.take() {
+            // Roll back before the private bridge shuts down so the
+            // abandoned session releases server locks.
+            bridge.block_on(async move {
+                let _ = transaction.rollback().await;
+            });
+        }
+    }
+}
+
 impl std::fmt::Debug for DBManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let backend_name = match &self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => "unconfigured",
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) if session.active() => "SqlServer(in-transaction)",
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(_) => "SqlServer",
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) if session.active() => "MySQL(in-transaction)",
+            #[cfg(feature = "mysql")]
             Backend::MySql(_) => "MySQL",
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(_) => "SQLite",
             Backend::Postgres { txn_conn, .. } => {
                 if txn_conn.is_some() {
@@ -418,6 +501,14 @@ impl DBManager {
     /// Create a new database manager backed by a fresh in-memory SQLite
     /// database.
     pub fn new() -> Self {
+        #[cfg(not(feature = "sqlite"))]
+        {
+            Self {
+                backend: Backend::Unconfigured,
+                connection: String::new(),
+            }
+        }
+        #[cfg(feature = "sqlite")]
         Self {
             backend: Backend::Sqlite(
                 Connection::open_in_memory().expect("failed to open in-memory SQLite database"),
@@ -435,9 +526,13 @@ impl DBManager {
     /// the held transaction connection when a transaction is active.
     pub fn select(&mut self, query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
         match &mut self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session.select(query, bindings),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.select(query, bindings),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => sqlite_select(conn, query, bindings),
             Backend::Postgres {
                 pool,
@@ -453,6 +548,7 @@ impl DBManager {
                     let (rows_result, c_back) = bridge.block_on(async move {
                         let mut c = c;
                         let rows = sqlx::query_with(AssertSqlSafe(pg_sql), args)
+                            .persistent(false)
                             .fetch_all(&mut *c)
                             .await
                             .map_err(|e| e.to_string());
@@ -465,6 +561,7 @@ impl DBManager {
                     let pool = pool.clone();
                     let rows: Vec<PgRow> = bridge.block_on(async move {
                         sqlx::query_with(AssertSqlSafe(pg_sql), args)
+                            .persistent(false)
                             .fetch_all(&pool)
                             .await
                             .map_err(|e| e.to_string())
@@ -484,11 +581,15 @@ impl DBManager {
     /// framework primary-key convention is a column named `id`.
     pub fn insert(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
         match &mut self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session
                 .insert_checked(query, bindings)
                 .map_err(InsertError::message),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.insert(query, bindings),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 let params = sqlite_args(bindings)?;
                 conn.execute(query, params_from_iter(params.iter()))
@@ -535,9 +636,13 @@ impl DBManager {
     /// Execute an `UPDATE` query and return the number of affected rows.
     pub fn update(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
         match &mut self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session.update(query, bindings),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.update(query, bindings),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 let params = sqlite_args(bindings)?;
                 let affected = conn
@@ -585,9 +690,13 @@ impl DBManager {
     /// Execute a `DELETE` query and return the number of affected rows.
     pub fn delete(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
         match &mut self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session.update(query, bindings),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.update(query, bindings),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 let params = sqlite_args(bindings)?;
                 let affected = conn
@@ -635,9 +744,13 @@ impl DBManager {
     /// Execute one or more statements (e.g. DDL) that return no rows.
     pub fn statement(&mut self, query: &str) -> Result<bool, String> {
         match &mut self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session.statement(query),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.statement(query),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 conn.execute_batch(query).map_err(|e| e.to_string())?;
                 Ok(true)
@@ -690,11 +803,15 @@ impl DBManager {
     /// `DROP TABLE … CASCADE` for each user table.
     pub fn refresh(&mut self) -> Result<(), String> {
         match &self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(_) => {
                 Err("use DB::wipe_sqlserver_schema to confirm the target".into())
             }
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.refresh(),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => {
                 // Collect table names first so the borrow from `prepare`/`query`
                 // is released before we execute the DROPs.
@@ -765,9 +882,13 @@ impl DBManager {
     /// that connection until `commit()` or `rollback()` is called.
     pub fn begin_transaction(&mut self) -> Result<(), String> {
         match &mut self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session.begin(),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.begin(),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => conn.execute_batch("BEGIN").map_err(|e| e.to_string()),
             Backend::Postgres {
                 pool,
@@ -793,9 +914,13 @@ impl DBManager {
     /// Commit the current transaction.
     pub fn commit(&mut self) -> Result<(), String> {
         match &mut self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session.finish(true),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.finish(true),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
             Backend::Postgres {
                 bridge, txn_conn, ..
@@ -811,9 +936,13 @@ impl DBManager {
     /// Roll back the current transaction.
     pub fn rollback(&mut self) -> Result<(), String> {
         match &mut self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => Err(unconfigured_database()),
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session.finish(false),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.finish(false),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => conn.execute_batch("ROLLBACK").map_err(|e| e.to_string()),
             Backend::Postgres {
                 bridge, txn_conn, ..
@@ -846,9 +975,13 @@ impl DBManager {
             return Err("database connection must not be empty".into());
         }
         let active = match &self.backend {
+            #[cfg(not(feature = "sqlite"))]
+            Backend::Unconfigured => false,
             #[cfg(feature = "sqlserver")]
             Backend::SqlServer(session) => session.active(),
+            #[cfg(feature = "mysql")]
             Backend::MySql(session) => session.active(),
+            #[cfg(feature = "sqlite")]
             Backend::Sqlite(conn) => !conn.is_autocommit(),
             Backend::Postgres { txn_conn, .. } => txn_conn.is_some(),
         };
@@ -868,7 +1001,12 @@ impl DBManager {
                 return Err("SQL Server requires the rf-orm sqlserver feature".into());
             }
         } else if connection.starts_with("mysql://") {
-            Backend::MySql(Box::new(mysql::Database::connect(&connection)?.session()))
+            #[cfg(feature = "mysql")]
+            {
+                Backend::MySql(Box::new(mysql::Database::connect(&connection)?.session()))
+            }
+            #[cfg(not(feature = "mysql"))]
+            return Err("MySQL support is disabled".into());
         } else if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
             let bridge = AsyncBridge::new();
             let url = connection.clone();
@@ -886,13 +1024,19 @@ impl DBManager {
                 txn_conn: None,
             }
         } else {
-            let conn = if connection == "default" || connection == ":memory:" {
-                Connection::open_in_memory()
-            } else {
-                Connection::open(&connection)
+            #[cfg(feature = "sqlite")]
+            {
+                validate_sqlite_target(&connection)?;
+                let conn = if sqlite_is_memory(&connection) {
+                    Connection::open_in_memory()
+                } else {
+                    Connection::open(&connection)
+                }
+                .map_err(sqlite_open_error)?;
+                Backend::Sqlite(conn)
             }
-            .map_err(|e| e.to_string())?;
-            Backend::Sqlite(conn)
+            #[cfg(not(feature = "sqlite"))]
+            return Err("SQLite support is disabled".into());
         };
         self.backend = backend;
         self.connection = if connection.starts_with("sqlserver:") {
@@ -904,11 +1048,12 @@ impl DBManager {
     }
 }
 
-// ── SQLite helpers ────────────
+// ── SQLite rows ──
 
+#[cfg(feature = "sqlite")]
 fn sqlite_select(conn: &Connection, query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
     let mut stmt = conn.prepare(query).map_err(|e| e.to_string())?;
-    let column_names: Vec<String> = stmt.column_names().map(str::to_string).collect();
+    let mut column_names = None;
 
     let params = sqlite_args(bindings)?;
     let mut rows = stmt
@@ -918,7 +1063,14 @@ fn sqlite_select(conn: &Connection, query: &str, bindings: &[Value]) -> Result<V
     let mut out = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let mut obj = Map::new();
-        for (i, name) in column_names.iter().enumerate() {
+        // SQLite may recompile a statement on its first step after DDL.
+        let names = column_names.get_or_insert_with(|| {
+            row.as_ref()
+                .column_names()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        });
+        for (i, name) in names.iter().enumerate() {
             let value = row.get_ref(i).map_err(|e| e.to_string())?;
             obj.insert(name.clone(), sqlite_to_json(value));
         }
@@ -927,6 +1079,7 @@ fn sqlite_select(conn: &Connection, query: &str, bindings: &[Value]) -> Result<V
     Ok(out)
 }
 
+#[cfg(feature = "sqlite")]
 fn sqlite_list_tables(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -963,16 +1116,40 @@ impl Default for DBManager {
 //     for the active transaction; no global serialisation.
 //   • `set_connection`: takes a write lock briefly to swap the backend.
 
+// Restore autocommit before returning a connection to another request.
+#[cfg(feature = "sqlite")]
+struct PooledSqliteManager(SqliteConnectionManager);
+
+#[cfg(feature = "sqlite")]
+impl ManageConnection for PooledSqliteManager {
+    type Connection = Connection;
+    type Error = rusqlite::Error;
+
+    fn connect(&self) -> Result<Connection, Self::Error> {
+        self.0.connect()
+    }
+    fn is_valid(&self, conn: &mut Connection) -> Result<(), Self::Error> {
+        self.0.is_valid(conn)
+    }
+    fn has_broken(&self, conn: &mut Connection) -> bool {
+        !conn.is_autocommit() && conn.execute_batch("ROLLBACK").is_err()
+    }
+}
+
 // ── Pool-based backend (cheaply Clone-able via Arc) ───────────────────────────
 
 #[derive(Clone)]
 enum ConcurrentBackend {
+    #[cfg(not(feature = "sqlite"))]
+    Unconfigured,
     #[cfg(feature = "sqlserver")]
     SqlServer(sqlserver::Database),
+    #[cfg(feature = "mysql")]
     MySql(mysql::Database),
     /// r2d2 SQLite pool — WAL mode for file DBs, single-connection for
     /// in-memory.  `r2d2::Pool<M>` is internally Arc-based; clone is O(1).
-    Sqlite(Pool<SqliteConnectionManager>),
+    #[cfg(feature = "sqlite")]
+    Sqlite(Pool<PooledSqliteManager>),
     /// sqlx::PgPool is internally Arc-based + concurrent; `AsyncBridge` is
     /// also Arc-based.  Both clone in O(1).
     Postgres {
@@ -987,10 +1164,12 @@ enum ConcurrentBackend {
 enum TxnState {
     #[cfg(feature = "sqlserver")]
     SqlServer(Box<sqlserver::Session>),
+    #[cfg(feature = "mysql")]
     MySql(Box<mysql::Session>),
     None,
     /// Active SQLite transaction: checked-out pool connection with open BEGIN.
-    Sqlite(r2d2::PooledConnection<SqliteConnectionManager>),
+    #[cfg(feature = "sqlite")]
+    Sqlite(r2d2::PooledConnection<PooledSqliteManager>),
     /// Active Postgres transaction: dedicated pool connection with open BEGIN.
     Postgres {
         conn: PgTransaction,
@@ -1104,13 +1283,23 @@ impl ConcurrentDB {
     }
 
     fn new() -> Self {
-        let pool = Pool::builder()
-            .max_size(1)
-            .build(SqliteConnectionManager::memory())
-            .expect("failed to create in-memory SQLite pool");
-        Self {
-            backend: ConcurrentBackend::Sqlite(pool),
-            connection: "default".to_string(),
+        #[cfg(not(feature = "sqlite"))]
+        {
+            Self {
+                backend: ConcurrentBackend::Unconfigured,
+                connection: String::new(),
+            }
+        }
+        #[cfg(feature = "sqlite")]
+        {
+            let pool = Pool::builder()
+                .max_size(1)
+                .build(PooledSqliteManager(SqliteConnectionManager::memory()))
+                .expect("failed to create in-memory SQLite pool");
+            Self {
+                backend: ConcurrentBackend::Sqlite(pool),
+                connection: "default".to_string(),
+            }
         }
     }
 
@@ -1150,13 +1339,18 @@ impl ConcurrentDB {
                 Err("SQL Server requires the rf-orm sqlserver feature".into())
             }
         } else if connection.starts_with("mysql://") {
-            Ok(Self {
-                backend: ConcurrentBackend::MySql(mysql::Database::connect_with_options(
-                    &connection,
-                    lazy,
-                )?),
-                connection,
-            })
+            #[cfg(feature = "mysql")]
+            {
+                Ok(Self {
+                    backend: ConcurrentBackend::MySql(mysql::Database::connect_with_options(
+                        &connection,
+                        lazy,
+                    )?),
+                    connection,
+                })
+            }
+            #[cfg(not(feature = "mysql"))]
+            Err("MySQL support is disabled".into())
         } else if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
             let bridge = AsyncBridge::new();
             let url = connection.clone();
@@ -1176,33 +1370,31 @@ impl ConcurrentDB {
                 connection,
             })
         } else {
-            let is_memory = connection == "default" || connection == ":memory:";
-            let pool_result = if is_memory {
-                // Single connection for in-memory: all ops see the same DB.
-                Pool::builder()
-                    .max_size(1)
+            #[cfg(feature = "sqlite")]
+            {
+                validate_sqlite_target(&connection)?;
+                let is_memory = sqlite_is_memory(&connection);
+                let (manager, size) = if is_memory {
+                    (SqliteConnectionManager::memory(), 1)
+                } else {
+                    let manager = SqliteConnectionManager::file(&connection)
+                        .with_init(initialize_sqlite_file);
+                    manager.connect().map_err(sqlite_open_error)?;
+                    (manager, 8)
+                };
+                let pool_result = Pool::builder()
+                    .max_size(size)
                     .connection_timeout(timeout)
-                    .build(SqliteConnectionManager::memory())
-            } else {
-                // File DB: up to 8 concurrent connections with WAL journal mode
-                // (readers don't block each other).
-                Pool::builder()
-                    .max_size(8)
-                    .connection_timeout(timeout)
-                    .build(
-                        SqliteConnectionManager::file(&connection).with_init(|conn| {
-                            conn.execute_batch(
-                                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
-                            )?;
-                            Ok(())
-                        }),
-                    )
-            };
-            let pool = pool_result.map_err(|e| e.to_string())?;
-            Ok(Self {
-                backend: ConcurrentBackend::Sqlite(pool),
-                connection,
-            })
+                    .build(PooledSqliteManager(manager));
+                let pool =
+                    pool_result.map_err(|_| "could not initialize SQLite connection pool")?;
+                Ok(Self {
+                    backend: ConcurrentBackend::Sqlite(pool),
+                    connection,
+                })
+            }
+            #[cfg(not(feature = "sqlite"))]
+            Err("SQLite support is disabled".into())
         }
     }
 }
@@ -1271,6 +1463,7 @@ pub(super) fn select_on(
 ) -> Result<Vec<Value>, String> {
     savepoint::check_access()?;
     // ── SQLite txn on this thread ─────────────────────────────────────────
+    #[cfg(any(feature = "sqlite", feature = "mysql", feature = "sqlserver"))]
     {
         let maybe = with_transaction(|txn| {
             let mut state = txn.borrow_mut();
@@ -1278,14 +1471,15 @@ pub(super) fn select_on(
             if let TxnState::SqlServer(session) = &mut *state {
                 return Some(session.select(query, bindings));
             }
+            #[cfg(feature = "mysql")]
             if let TxnState::MySql(session) = &mut *state {
                 return Some(session.select(query, bindings));
             }
-            if let TxnState::Sqlite(conn) = &*state {
-                Some(sqlite_select(conn, query, bindings))
-            } else {
-                None
+            #[cfg(feature = "sqlite")]
+            if let TxnState::Sqlite(conn) = &mut *state {
+                return Some(sqlite_select(conn, query, bindings));
             }
+            None
         });
         if let Some(r) = maybe {
             return r;
@@ -1306,6 +1500,7 @@ pub(super) fn select_on(
         let (rows_result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
             let rows = sqlx::query_with(AssertSqlSafe(pg_sql), args)
+                .persistent(false)
                 .fetch_all(&mut *c)
                 .await
                 .map_err(|e| e.to_string());
@@ -1351,10 +1546,16 @@ fn select_from_pool(
     pg_sql: &str,
     bindings: &[Value],
 ) -> Result<Vec<Value>, SelectFailure> {
+    #[cfg(not(any(feature = "sqlite", feature = "mysql", feature = "sqlserver")))]
+    let _ = query;
     match backend {
+        #[cfg(not(feature = "sqlite"))]
+        ConcurrentBackend::Unconfigured => Err(SelectFailure::Unavailable(unconfigured_database())),
         #[cfg(feature = "sqlserver")]
         ConcurrentBackend::SqlServer(db) => db.select_from_pool(query, bindings),
+        #[cfg(feature = "mysql")]
         ConcurrentBackend::MySql(db) => db.select_from_pool(query, bindings),
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool
                 .get()
@@ -1370,6 +1571,7 @@ fn select_from_pool(
                     .await
                     .map_err(|e| SelectFailure::Unavailable(e.to_string()))?;
                 sqlx::query_with(AssertSqlSafe(pg_sql), args)
+                    .persistent(false)
                     .fetch_all(&mut *connection)
                     .await
                     .map_err(|e| SelectFailure::Query(e.to_string()))
@@ -1395,6 +1597,7 @@ pub(super) fn insert_checked(query: &str, bindings: &[Value]) -> Result<u64, Ins
 
 fn insert_operation(query: &str, bindings: &[Value]) -> Result<u64, InsertError> {
     // ── SQLite txn ────────────────────────────────────────────────────────
+    #[cfg(any(feature = "sqlite", feature = "mysql", feature = "sqlserver"))]
     {
         let maybe = with_transaction(|txn| {
             let mut state = txn.borrow_mut();
@@ -1402,10 +1605,12 @@ fn insert_operation(query: &str, bindings: &[Value]) -> Result<u64, InsertError>
             if let TxnState::SqlServer(session) = &mut *state {
                 return Some(session.insert_checked(query, bindings));
             }
+            #[cfg(feature = "mysql")]
             if let TxnState::MySql(session) = &mut *state {
                 return Some(session.insert_checked(query, bindings));
             }
-            if let TxnState::Sqlite(conn) = &*state {
+            #[cfg(feature = "sqlite")]
+            if let TxnState::Sqlite(conn) = &mut *state {
                 let params = match sqlite_args(bindings) {
                     Ok(params) => params,
                     Err(err) => return Some(Err(err.into())),
@@ -1414,10 +1619,9 @@ fn insert_operation(query: &str, bindings: &[Value]) -> Result<u64, InsertError>
                     .execute(query, params_from_iter(params.iter()))
                     .map_err(InsertError::from)
                     .map(|_| conn.last_insert_rowid() as u64);
-                Some(r)
-            } else {
-                None
+                return Some(r);
             }
+            None
         });
         if let Some(r) = maybe {
             return r;
@@ -1452,9 +1656,13 @@ fn insert_operation(query: &str, bindings: &[Value]) -> Result<u64, InsertError>
 
     // ── Pool path ─────────────────────────────────────────────────────────
     match snapshot_backend() {
+        #[cfg(not(feature = "sqlite"))]
+        ConcurrentBackend::Unconfigured => Err(InsertError::Other(unconfigured_database())),
         #[cfg(feature = "sqlserver")]
         ConcurrentBackend::SqlServer(db) => db.session().insert_checked(query, bindings),
+        #[cfg(feature = "mysql")]
         ConcurrentBackend::MySql(db) => db.session().insert_checked(query, bindings),
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let params = sqlite_args(bindings)?;
@@ -1487,6 +1695,7 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
 
 fn update_operation(query: &str, bindings: &[Value]) -> Result<u64, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
+    #[cfg(any(feature = "sqlite", feature = "mysql", feature = "sqlserver"))]
     {
         let maybe = with_transaction(|txn| {
             let mut state = txn.borrow_mut();
@@ -1494,22 +1703,23 @@ fn update_operation(query: &str, bindings: &[Value]) -> Result<u64, String> {
             if let TxnState::SqlServer(session) = &mut *state {
                 return Some(session.update(query, bindings));
             }
+            #[cfg(feature = "mysql")]
             if let TxnState::MySql(session) = &mut *state {
                 return Some(session.update(query, bindings));
             }
-            if let TxnState::Sqlite(conn) = &*state {
+            #[cfg(feature = "sqlite")]
+            if let TxnState::Sqlite(conn) = &mut *state {
                 let params = match sqlite_args(bindings) {
                     Ok(params) => params,
                     Err(err) => return Some(Err(err)),
                 };
-                Some(
+                return Some(
                     conn.execute(query, params_from_iter(params.iter()))
                         .map_err(|e| e.to_string())
                         .map(|n| n as u64),
-                )
-            } else {
-                None
+                );
             }
+            None
         });
         if let Some(r) = maybe {
             return r;
@@ -1544,9 +1754,13 @@ fn update_operation(query: &str, bindings: &[Value]) -> Result<u64, String> {
 
     // ── Pool path ─────────────────────────────────────────────────────────
     match snapshot_backend() {
+        #[cfg(not(feature = "sqlite"))]
+        ConcurrentBackend::Unconfigured => Err(unconfigured_database()),
         #[cfg(feature = "sqlserver")]
         ConcurrentBackend::SqlServer(db) => db.session().update(query, bindings),
+        #[cfg(feature = "mysql")]
         ConcurrentBackend::MySql(db) => db.session().update(query, bindings),
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let params = sqlite_args(bindings)?;
@@ -1579,6 +1793,7 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
 
 fn delete_operation(query: &str, bindings: &[Value]) -> Result<u64, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
+    #[cfg(any(feature = "sqlite", feature = "mysql", feature = "sqlserver"))]
     {
         let maybe = with_transaction(|txn| {
             let mut state = txn.borrow_mut();
@@ -1586,22 +1801,23 @@ fn delete_operation(query: &str, bindings: &[Value]) -> Result<u64, String> {
             if let TxnState::SqlServer(session) = &mut *state {
                 return Some(session.update(query, bindings));
             }
+            #[cfg(feature = "mysql")]
             if let TxnState::MySql(session) = &mut *state {
                 return Some(session.update(query, bindings));
             }
-            if let TxnState::Sqlite(conn) = &*state {
+            #[cfg(feature = "sqlite")]
+            if let TxnState::Sqlite(conn) = &mut *state {
                 let params = match sqlite_args(bindings) {
                     Ok(params) => params,
                     Err(err) => return Some(Err(err)),
                 };
-                Some(
+                return Some(
                     conn.execute(query, params_from_iter(params.iter()))
                         .map_err(|e| e.to_string())
                         .map(|n| n as u64),
-                )
-            } else {
-                None
+                );
             }
+            None
         });
         if let Some(r) = maybe {
             return r;
@@ -1636,9 +1852,13 @@ fn delete_operation(query: &str, bindings: &[Value]) -> Result<u64, String> {
 
     // ── Pool path ─────────────────────────────────────────────────────────
     match snapshot_backend() {
+        #[cfg(not(feature = "sqlite"))]
+        ConcurrentBackend::Unconfigured => Err(unconfigured_database()),
         #[cfg(feature = "sqlserver")]
         ConcurrentBackend::SqlServer(db) => db.session().update(query, bindings),
+        #[cfg(feature = "mysql")]
         ConcurrentBackend::MySql(db) => db.session().update(query, bindings),
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let params = sqlite_args(bindings)?;
@@ -1672,6 +1892,7 @@ pub fn global_statement(query: &str) -> Result<bool, String> {
 
 fn statement_operation(query: &str) -> Result<bool, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
+    #[cfg(any(feature = "sqlite", feature = "mysql", feature = "sqlserver"))]
     {
         let maybe = with_transaction(|txn| {
             let mut state = txn.borrow_mut();
@@ -1679,18 +1900,19 @@ fn statement_operation(query: &str) -> Result<bool, String> {
             if let TxnState::SqlServer(session) = &mut *state {
                 return Some(session.statement(query));
             }
+            #[cfg(feature = "mysql")]
             if let TxnState::MySql(session) = &mut *state {
                 return Some(session.statement(query));
             }
-            if let TxnState::Sqlite(conn) = &*state {
-                Some(
+            #[cfg(feature = "sqlite")]
+            if let TxnState::Sqlite(conn) = &mut *state {
+                return Some(
                     conn.execute_batch(query)
                         .map(|_| true)
                         .map_err(|e| e.to_string()),
-                )
-            } else {
-                None
+                );
             }
+            None
         });
         if let Some(r) = maybe {
             return r;
@@ -1716,9 +1938,13 @@ fn statement_operation(query: &str) -> Result<bool, String> {
 
     // ── Pool path ─────────────────────────────────────────────────────────
     match snapshot_backend() {
+        #[cfg(not(feature = "sqlite"))]
+        ConcurrentBackend::Unconfigured => Err(unconfigured_database()),
         #[cfg(feature = "sqlserver")]
         ConcurrentBackend::SqlServer(db) => db.session().statement(query),
+        #[cfg(feature = "mysql")]
         ConcurrentBackend::MySql(db) => db.session().statement(query),
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             conn.execute_batch(query)
@@ -1752,11 +1978,15 @@ fn refresh_operation() -> Result<(), String> {
         return Err("cannot refresh during a transaction".into());
     }
     match snapshot_backend() {
+        #[cfg(not(feature = "sqlite"))]
+        ConcurrentBackend::Unconfigured => Err(unconfigured_database()),
         #[cfg(feature = "sqlserver")]
         ConcurrentBackend::SqlServer(_) => {
             Err("use DB::wipe_sqlserver_schema to confirm the target".into())
         }
+        #[cfg(feature = "mysql")]
         ConcurrentBackend::MySql(db) => db.session().refresh(),
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let names = sqlite_list_tables(&conn)?;
@@ -1827,26 +2057,37 @@ pub(super) fn wipe_sqlserver_schema(database: &str, schema: &str) -> Result<(), 
     Ok(())
 }
 
-fn start_transaction() -> Result<TxnState, String> {
+fn start_transaction(reserve_writer: bool) -> Result<TxnState, String> {
+    #[cfg(not(feature = "sqlite"))]
+    let _ = reserve_writer;
     savepoint::check_access()?;
     if in_transaction() {
         return Err("a transaction is already active in this scope".into());
     }
     match snapshot_backend() {
+        #[cfg(not(feature = "sqlite"))]
+        ConcurrentBackend::Unconfigured => Err(unconfigured_database()),
         #[cfg(feature = "sqlserver")]
         ConcurrentBackend::SqlServer(db) => {
             let mut session = db.session();
             session.begin()?;
             Ok(TxnState::SqlServer(Box::new(session)))
         }
+        #[cfg(feature = "mysql")]
         ConcurrentBackend::MySql(db) => {
             let mut session = db.session();
             session.begin()?;
             Ok(TxnState::MySql(Box::new(session)))
         }
+        #[cfg(feature = "sqlite")]
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
-            conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
+            let begin = if reserve_writer {
+                "BEGIN IMMEDIATE"
+            } else {
+                "BEGIN"
+            };
+            conn.execute_batch(begin).map_err(|e| e.to_string())?;
             Ok(TxnState::Sqlite(conn))
         }
         ConcurrentBackend::Postgres { pool, bridge } => {
@@ -1861,8 +2102,10 @@ fn finish_transaction(state: TxnState, commit: bool) -> Result<(), String> {
     match state {
         #[cfg(feature = "sqlserver")]
         TxnState::SqlServer(mut session) => session.finish(commit),
+        #[cfg(feature = "mysql")]
         TxnState::MySql(mut session) => session.finish(commit),
         TxnState::None => Err("no active transaction".into()),
+        #[cfg(feature = "sqlite")]
         TxnState::Sqlite(conn) => {
             let result = conn.execute_batch(if commit { "COMMIT" } else { "ROLLBACK" });
             // A deferred constraint can fail at COMMIT, keeping the transaction open.
@@ -1890,7 +2133,7 @@ where
 {
     use super::db::{TransactionFailure, TransactionPhase};
     let slot = TransactionSlot::new(
-        start_transaction().map_err(TransactionFailure::at(TransactionPhase::Start))?,
+        start_transaction(false).map_err(TransactionFailure::at(TransactionPhase::Start))?,
     );
     let (value, callbacks) =
         super::named::on_commit(savepoint::scope(ASYNC_TXN.scope(slot, async move {
@@ -1920,10 +2163,14 @@ where
 /// Start a synchronous transaction. An async task can migrate between workers,
 /// so it must use the scope API instead of leaving state on a worker thread.
 pub fn global_begin_transaction() -> Result<(), String> {
+    begin_manual(false)
+}
+
+pub(super) fn begin_manual(reserve_writer: bool) -> Result<(), String> {
     if in_async_scope() || tokio::task::try_id().is_some() || super::named::current().is_some() {
         return Err("use DB::transaction in Tokio tasks".into());
     }
-    let state = start_transaction()?;
+    let state = start_transaction(reserve_writer)?;
     THREAD_TXN.with(|slot| slot.state.replace(state));
     Ok(())
 }
@@ -1957,22 +2204,29 @@ pub(super) enum Dialect {
     SqlServer,
     Sqlite,
     Postgres,
+    #[cfg(feature = "mysql")]
     MySql,
 }
 
 pub(super) fn dialect() -> Dialect {
     with_transaction(|txn| match &*txn.borrow() {
         TxnState::None => match snapshot_backend() {
+            #[cfg(not(feature = "sqlite"))]
+            ConcurrentBackend::Unconfigured => Dialect::Sqlite,
+            #[cfg(feature = "sqlite")]
             ConcurrentBackend::Sqlite(_) => Dialect::Sqlite,
             ConcurrentBackend::Postgres { .. } => Dialect::Postgres,
             #[cfg(feature = "sqlserver")]
             ConcurrentBackend::SqlServer(_) => Dialect::SqlServer,
+            #[cfg(feature = "mysql")]
             ConcurrentBackend::MySql(_) => Dialect::MySql,
         },
+        #[cfg(feature = "sqlite")]
         TxnState::Sqlite(_) => Dialect::Sqlite,
         TxnState::Postgres { .. } => Dialect::Postgres,
         #[cfg(feature = "sqlserver")]
         TxnState::SqlServer(_) => Dialect::SqlServer,
+        #[cfg(feature = "mysql")]
         TxnState::MySql(_) => Dialect::MySql,
     })
 }
@@ -1987,7 +2241,12 @@ pub(super) fn is_sqlserver() -> bool {
 }
 
 pub(super) fn is_mysql() -> bool {
-    dialect() == Dialect::MySql
+    #[cfg(feature = "mysql")]
+    {
+        dialect() == Dialect::MySql
+    }
+    #[cfg(not(feature = "mysql"))]
+    false
 }
 
 /// Open the new connection before taking the global write lock.

@@ -6,10 +6,11 @@
 
 use async_trait::async_trait;
 use bcrypt::{hash, verify, DEFAULT_COST};
-use chrono::{DateTime, Duration, Utc};
-use sea_orm::DatabaseConnection;
+use jiff::{SignedDuration, Timestamp};
+use sea_orm::{DatabaseConnection, QueryResult};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use time::{format_description::well_known::Rfc3339, OffsetDateTime, PrimitiveDateTime, UtcOffset};
 
 use super::guard::{AuthError, Authenticatable, Credentials, Provider};
 use super::session::{Session, SessionStore};
@@ -23,13 +24,90 @@ pub struct DbUser {
     pub name: String,
     pub password_hash: String,
     pub is_active: bool,
-    pub email_verified_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub email_verified_at: Option<OffsetDateTime>,
     pub remember_token: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+/// Read native timestamp columns and legacy text values. Timestamps written
+/// without an offset by earlier RF versions represent UTC.
+fn optional_timestamp(
+    row: &QueryResult,
+    column: &str,
+) -> Result<Option<OffsetDateTime>, AuthError> {
+    let utc = |value: OffsetDateTime| {
+        value
+            .checked_to_offset(UtcOffset::UTC)
+            .filter(|value| (0..=9999).contains(&value.year()))
+            .ok_or_else(|| {
+                AuthError::Internal(format!("Timestamp out of RFC3339 range in {column}"))
+            })
+    };
+    if let Ok(value) = row.try_get::<Option<OffsetDateTime>>("", column) {
+        return value.map(utc).transpose();
+    }
+    if let Ok(value) = row.try_get::<Option<PrimitiveDateTime>>("", column) {
+        return value
+            .map(PrimitiveDateTime::assume_utc)
+            .map(utc)
+            .transpose();
+    }
+    let text: Option<String> = row
+        .try_get("", column)
+        .map_err(|error| AuthError::Internal(format!("Cannot read {column}: {error}")))?;
+    text.map(|value| {
+        OffsetDateTime::parse(&value, &Rfc3339)
+            .or_else(|_| {
+                PrimitiveDateTime::parse(
+                    &value,
+                    time::macros::format_description!(
+                        "[year]-[month]-[day] [hour]:[minute]:[second][optional [.[subsecond]]]"
+                    ),
+                )
+                .map(PrimitiveDateTime::assume_utc)
+            })
+            .map_err(|_| AuthError::Internal(format!("Invalid timestamp in {column}")))
+            .and_then(utc)
+    })
+    .transpose()
+}
+
+pub(super) fn get_timestamp(row: &QueryResult, column: &str) -> Result<OffsetDateTime, AuthError> {
+    optional_timestamp(row, column)?
+        .ok_or_else(|| AuthError::Internal(format!("Missing timestamp in {column}")))
+}
+
+fn session_timestamp(row: &QueryResult, column: &str) -> Result<Timestamp, AuthError> {
+    let value = get_timestamp(row, column)?;
+    Timestamp::from_nanosecond(value.unix_timestamp_nanos())
+        .map_err(|_| AuthError::Internal(format!("Unsupported session timestamp in {column}")))
+}
+
+fn session_timestamp_text(value: Timestamp) -> String {
+    // Keep UTC offsets compatible with legacy text columns and compare with fixed precision.
+    value.strftime("%Y-%m-%dT%H:%M:%S%.9f+00:00").to_string()
 }
 
 impl DbUser {
+    fn from_row(row: &QueryResult) -> Result<Self, AuthError> {
+        let column_error = |error| AuthError::Internal(format!("Column error: {error}"));
+        Ok(Self {
+            id: row.try_get("", "id").map_err(column_error)?,
+            email: row.try_get("", "email").map_err(column_error)?,
+            name: row.try_get("", "name").map_err(column_error)?,
+            password_hash: row.try_get("", "password_hash").map_err(column_error)?,
+            is_active: row.try_get("", "is_active").map_err(column_error)?,
+            email_verified_at: optional_timestamp(row, "email_verified_at")?,
+            remember_token: row.try_get("", "remember_token").unwrap_or(None),
+            created_at: get_timestamp(row, "created_at")?,
+            updated_at: get_timestamp(row, "updated_at")?,
+        })
+    }
+
     /// Check if email is verified
     pub fn is_email_verified(&self) -> bool {
         self.email_verified_at.is_some()
@@ -82,10 +160,15 @@ impl DatabaseUserProvider {
         use sea_orm::{ConnectionTrait, DbBackend, Statement};
 
         let password_hash = DbUser::hash_password(&password)?;
-        let now = Utc::now();
-        let now_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
-
+        let now = OffsetDateTime::now_utc();
         let backend = self.db.get_database_backend();
+        let created_at = match backend {
+            DbBackend::Postgres => now.into(),
+            _ => sea_orm::Value::String(Some(now.format(&Rfc3339).map_err(|_| {
+                AuthError::Internal("Cannot format the user timestamp".to_string())
+            })?)),
+        };
+
         let (p1, p2, p3, p4, p5) = match backend {
             DbBackend::Postgres => ("$1", "$2", "$3", "$4", "$5"),
             _ => ("?", "?", "?", "?", "?"),
@@ -104,8 +187,8 @@ impl DatabaseUserProvider {
                     sea_orm::Value::String(Some(email.clone())),
                     sea_orm::Value::String(Some(name)),
                     sea_orm::Value::String(Some(password_hash)),
-                    sea_orm::Value::String(Some(now_str.clone())),
-                    sea_orm::Value::String(Some(now_str)),
+                    created_at.clone(),
+                    created_at,
                 ],
             ))
             .await
@@ -142,46 +225,7 @@ impl DatabaseUserProvider {
             .await
             .map_err(|e| AuthError::Internal(format!("Database error: {}", e)))?;
 
-        match result {
-            None => Ok(None),
-            Some(row) => {
-                let id: i64 = row
-                    .try_get("", "id")
-                    .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-                let email: String = row
-                    .try_get("", "email")
-                    .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-                let name: String = row
-                    .try_get("", "name")
-                    .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-                let password_hash: String = row
-                    .try_get("", "password_hash")
-                    .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-                let is_active: bool = row
-                    .try_get("", "is_active")
-                    .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-                let email_verified_at: Option<DateTime<Utc>> =
-                    row.try_get("", "email_verified_at").unwrap_or(None);
-                let remember_token: Option<String> =
-                    row.try_get("", "remember_token").unwrap_or(None);
-                let created_at: DateTime<Utc> =
-                    row.try_get("", "created_at").unwrap_or_else(|_| Utc::now());
-                let updated_at: DateTime<Utc> =
-                    row.try_get("", "updated_at").unwrap_or_else(|_| Utc::now());
-
-                Ok(Some(DbUser {
-                    id,
-                    email,
-                    name,
-                    password_hash,
-                    is_active,
-                    email_verified_at,
-                    remember_token,
-                    created_at,
-                    updated_at,
-                }))
-            }
-        }
+        result.as_ref().map(DbUser::from_row).transpose()
     }
 
     /// Update user
@@ -226,15 +270,7 @@ impl Provider for DatabaseUserProvider {
             .await
             .map_err(|e| AuthError::Internal(format!("Database error: {}", e)))?;
 
-        match result {
-            None => Ok(None),
-            Some(row) => {
-                let email: String = row
-                    .try_get("", "email")
-                    .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-                self.find_by_email(&email).await
-            }
-        }
+        result.as_ref().map(DbUser::from_row).transpose()
     }
 
     async fn retrieve_by_credentials(
@@ -252,12 +288,12 @@ impl Provider for DatabaseUserProvider {
 /// Database-backed session store using SeaORM
 pub struct DatabaseSessionStore {
     db: Arc<DatabaseConnection>,
-    ttl: Duration,
+    ttl: SignedDuration,
 }
 
 impl DatabaseSessionStore {
     /// Create a new database session store
-    pub fn new(db: Arc<DatabaseConnection>, ttl: Duration) -> Self {
+    pub fn new(db: Arc<DatabaseConnection>, ttl: SignedDuration) -> Self {
         Self { db, ttl }
     }
 
@@ -323,9 +359,9 @@ impl DatabaseSessionStore {
                     Value::String(Some(session.id.clone())),
                     Value::BigInt(session.user_id),
                     Value::String(Some(payload)),
-                    Value::String(Some(session.created_at.to_rfc3339())),
-                    Value::String(Some(session.last_activity.to_rfc3339())),
-                    Value::String(Some(session.expires_at.to_rfc3339())),
+                    Value::String(Some(session_timestamp_text(session.created_at))),
+                    Value::String(Some(session_timestamp_text(session.last_activity))),
+                    Value::String(Some(session_timestamp_text(session.expires_at))),
                 ],
             ))
             .await
@@ -380,32 +416,15 @@ impl DatabaseSessionStore {
         let payload: String = row
             .try_get("", "payload")
             .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-        let created_at_raw: String = row
-            .try_get("", "created_at")
-            .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-        let last_activity_raw: String = row
-            .try_get("", "last_activity")
-            .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-        let expires_at_raw: String = row
-            .try_get("", "expires_at")
-            .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-
-        let parse_ts = |raw: &str| -> Result<DateTime<Utc>, AuthError> {
-            DateTime::parse_from_rfc3339(raw)
-                .map(|dt| dt.with_timezone(&Utc))
-                .map_err(|e| AuthError::Internal(format!("Invalid timestamp: {}", e)))
-        };
-
         let data = serde_json::from_str(&payload)
-            .map_err(|e| AuthError::Internal(format!("Failed to deserialize session: {}", e)))?;
-
+            .map_err(|error| AuthError::Internal(format!("Invalid session payload: {error}")))?;
         let session = Session {
             id,
             user_id,
             data,
-            created_at: parse_ts(&created_at_raw)?,
-            last_activity: parse_ts(&last_activity_raw)?,
-            expires_at: parse_ts(&expires_at_raw)?,
+            created_at: session_timestamp(&row, "created_at")?,
+            last_activity: session_timestamp(&row, "last_activity")?,
+            expires_at: session_timestamp(&row, "expires_at")?,
         };
 
         if session.is_expired() {
@@ -466,7 +485,9 @@ impl DatabaseSessionStore {
             .execute_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
-                [Value::String(Some(Utc::now().to_rfc3339()))],
+                [Value::String(Some(
+                    session_timestamp_text(Timestamp::now()),
+                ))],
             ))
             .await
             .map_err(|e| AuthError::Internal(format!("Failed to clean up sessions: {}", e)))?;
@@ -477,12 +498,7 @@ impl DatabaseSessionStore {
 #[async_trait]
 impl SessionStore for DatabaseSessionStore {
     async fn create(&self, session_id: impl Into<String> + Send) -> Session {
-        let session = Session::new(
-            session_id.into(),
-            self.ttl
-                .to_std()
-                .unwrap_or(std::time::Duration::from_secs(7200)),
-        );
+        let session = Session::new(session_id.into(), self.ttl());
         // Ignore errors for now
         let _ = self.create_session(&session).await;
         session
@@ -501,9 +517,7 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     fn ttl(&self) -> std::time::Duration {
-        self.ttl
-            .to_std()
-            .unwrap_or(std::time::Duration::from_secs(7200))
+        self.ttl.try_into().unwrap_or_default()
     }
 }
 
@@ -532,10 +546,10 @@ mod tests {
             name: "Test User".to_string(),
             password_hash: hash,
             is_active: true,
-            email_verified_at: Some(Utc::now()),
+            email_verified_at: Some(OffsetDateTime::now_utc()),
             remember_token: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         assert!(user.verify_password(password));
@@ -550,10 +564,10 @@ mod tests {
             name: "Test User".to_string(),
             password_hash: "hash".to_string(),
             is_active: true,
-            email_verified_at: Some(Utc::now()),
+            email_verified_at: Some(OffsetDateTime::now_utc()),
             remember_token: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         assert_eq!(user.get_auth_id(), 1);
@@ -572,7 +586,7 @@ mod tests {
         assert!(!unverified_user.is_active());
     }
 
-    async fn memory_store(ttl: Duration) -> DatabaseSessionStore {
+    async fn memory_store(ttl: SignedDuration) -> DatabaseSessionStore {
         use sea_orm::{ConnectOptions, Database};
 
         // A single pooled connection keeps every statement on the same
@@ -586,8 +600,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stored_user_timestamps_preserve_utc_and_reject_bad_data() {
+        use sea_orm::ConnectionTrait;
+
+        let db = memory_store(SignedDuration::from_hours(1)).await.db;
+        db.execute_unprepared(
+            "CREATE TABLE users (
+                id INTEGER PRIMARY KEY, name TEXT, email TEXT, password_hash TEXT,
+                is_active BOOLEAN, email_verified_at TEXT, remember_token TEXT,
+                created_at TEXT, updated_at TEXT
+            )",
+        )
+        .await
+        .unwrap();
+        db.execute_unprepared(
+            "INSERT INTO users VALUES (
+                1, 'Example', 'user@example.com', 'hash', true,
+                '2024-02-29T11:30:00+01:00', NULL, '2024-02-29 10:30:00',
+                '2024-02-29T10:30:00.123456789Z'
+            )",
+        )
+        .await
+        .unwrap();
+        let provider = DatabaseUserProvider::new(db.clone());
+        let user = provider.retrieve_by_id(1).await.unwrap().unwrap();
+        assert_eq!(user.email_verified_at, Some(user.created_at));
+        let value = serde_json::to_value(&user).unwrap();
+        assert_eq!(value["email_verified_at"], "2024-02-29T10:30:00Z");
+        assert_eq!(value["created_at"], value["email_verified_at"]);
+        assert_eq!(value["updated_at"], "2024-02-29T10:30:00.123456789Z");
+        let loaded: DbUser = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.updated_at, user.updated_at);
+
+        for sql in [
+            "UPDATE users SET updated_at = 'invalid'",
+            "UPDATE users SET updated_at = '9999-12-31T23:59:59-01:00'",
+            "UPDATE users SET updated_at = NULL",
+        ] {
+            db.execute_unprepared(sql).await.unwrap();
+            assert!(provider.retrieve_by_id(1).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn negative_database_session_ttl_does_not_grant_time() {
+        let store = memory_store(SignedDuration::from_secs(-1)).await;
+        assert!(store.create("expired").await.is_expired());
+        assert!(store.load_session("expired").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn database_session_save_and_load_roundtrip() {
-        let store = memory_store(Duration::hours(1)).await;
+        let store = memory_store(SignedDuration::from_hours(1)).await;
 
         let mut session = Session::new("sess-roundtrip", std::time::Duration::from_secs(3600));
         session.user_id = Some(42);
@@ -610,18 +674,21 @@ mod tests {
         assert_eq!(loaded.get("theme").as_deref(), Some("dark"));
         assert_eq!(loaded.get("locale").as_deref(), Some("de"));
         assert_eq!(loaded.data, session.data);
+        assert_eq!(loaded.created_at, session.created_at);
+        assert_eq!(loaded.last_activity, session.last_activity);
+        assert_eq!(loaded.expires_at, session.expires_at);
     }
 
     #[tokio::test]
     async fn database_session_missing_returns_none() {
-        let store = memory_store(Duration::hours(1)).await;
+        let store = memory_store(SignedDuration::from_hours(1)).await;
         let loaded = store.load_session("does-not-exist").await.expect("load ok");
         assert!(loaded.is_none());
     }
 
     #[tokio::test]
     async fn database_session_update_overwrites() {
-        let store = memory_store(Duration::hours(1)).await;
+        let store = memory_store(SignedDuration::from_hours(1)).await;
 
         let mut session = Session::new("sess-update", std::time::Duration::from_secs(3600));
         session.put("count", "1");
@@ -642,11 +709,11 @@ mod tests {
 
     #[tokio::test]
     async fn database_session_expired_returns_none() {
-        let store = memory_store(Duration::hours(1)).await;
+        let store = memory_store(SignedDuration::from_hours(1)).await;
 
         // Build a session that already expired an hour ago.
         let mut session = Session::new("sess-expired", std::time::Duration::from_secs(3600));
-        session.expires_at = Utc::now() - Duration::hours(1);
+        session.expires_at = Timestamp::now() - SignedDuration::from_hours(1);
         store.create_session(&session).await.expect("create");
 
         let loaded = store.load_session("sess-expired").await.expect("load ok");
@@ -655,7 +722,7 @@ mod tests {
 
     #[tokio::test]
     async fn database_session_delete_then_load_none() {
-        let store = memory_store(Duration::hours(1)).await;
+        let store = memory_store(SignedDuration::from_hours(1)).await;
 
         let session = Session::new("sess-delete", std::time::Duration::from_secs(3600));
         store.create_session(&session).await.expect("create");
@@ -672,13 +739,13 @@ mod tests {
 
     #[tokio::test]
     async fn database_session_cleanup_removes_expired() {
-        let store = memory_store(Duration::hours(1)).await;
+        let store = memory_store(SignedDuration::from_hours(1)).await;
 
         let live = Session::new("live", std::time::Duration::from_secs(3600));
         store.create_session(&live).await.expect("create live");
 
         let mut dead = Session::new("dead", std::time::Duration::from_secs(3600));
-        dead.expires_at = Utc::now() - Duration::hours(2);
+        dead.expires_at = Timestamp::now() - SignedDuration::from_hours(2);
         store.create_session(&dead).await.expect("create dead");
 
         let removed = store.cleanup_expired_sessions().await.expect("cleanup");

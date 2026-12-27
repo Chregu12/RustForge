@@ -122,7 +122,7 @@ async fn facade_records_real_routing_metadata_and_leaves_every_backend_empty() {
         assert_eq!(
             metadata
                 .execute_at
-                .map(|at| (at - metadata.created_at).to_std().unwrap()),
+                .map(|at| std::time::Duration::try_from(at - metadata.created_at).unwrap()),
             record.delay()
         );
     }

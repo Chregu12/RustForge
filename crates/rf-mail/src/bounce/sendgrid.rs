@@ -103,7 +103,7 @@ impl SendGridBounceHandler {
             return Err(BounceError::Authentication);
         }
         let signed_at: i64 = timestamp.parse().map_err(|_| BounceError::Authentication)?;
-        let age = chrono::Utc::now().timestamp().saturating_sub(signed_at);
+        let age = jiff::Timestamp::now().as_second().saturating_sub(signed_at);
         if age < -FUTURE_SKEW_SECS || age > self.max_age.as_secs() as i64 {
             return Err(BounceError::Timestamp);
         }

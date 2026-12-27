@@ -10,7 +10,7 @@ use axum::{
     response::Response,
     Router,
 };
-use chrono::Utc;
+use jiff::Timestamp;
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use rf_auth::{
     password_reset::routes::password_reset_routes, verification::routes::verification_routes,
@@ -297,7 +297,7 @@ async fn shared_key_mail_routes_reject_other_purposes_and_legacy_links() {
         .await;
     let reset_token = reset_link.strip_prefix("/reset-password?token=").unwrap();
 
-    let now = Utc::now().timestamp() as usize;
+    let now = Timestamp::now().as_second() as usize;
     let legacy_token = encode(
         &Header::new(Algorithm::HS256),
         &VerificationClaims {

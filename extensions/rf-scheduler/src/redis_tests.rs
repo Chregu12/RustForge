@@ -82,7 +82,7 @@ async fn redis_scheduler_elects_one_worker_per_occurrence() {
     let ttl = Duration::from_secs(3);
     let worker_a = worker(&namespace, ttl, &starts, None, true).await;
     let worker_b = worker(&namespace, ttl, &starts, None, true).await;
-    let slot = Utc::now();
+    let slot = Timestamp::now();
     let window = Duration::from_millis(650);
     let (a, b) = tokio::join!(
         worker_a.run_until(sleep(window), || slot),
@@ -109,7 +109,7 @@ async fn redis_overlap_lease_is_renewed_and_released_during_shutdown() {
     let ttl = Duration::from_millis(1200);
     let runner = worker(&namespace, ttl, &starts, Some(Arc::clone(&started)), false).await;
     let contender = worker(&namespace, ttl, &starts, None, false).await;
-    let slot = Utc::now();
+    let slot = Timestamp::now();
     let (stop, stopped) = oneshot::channel();
     let runner = tokio::spawn(runner.run_until(async { stopped.await.unwrap() }, move || slot));
 
@@ -155,7 +155,7 @@ async fn redis_expired_owner_cannot_release_a_replacement_lease() {
     )
     .await
     .unwrap();
-    let slot = Utc::now();
+    let slot = Timestamp::now();
     let options = (true, false);
     let old_lease = first
         .claim("shared-task", slot, options)
@@ -201,7 +201,7 @@ async fn redis_overlap_lease_expires_after_scheduler_abort() {
     let runner = worker(&namespace, ttl, &starts, Some(Arc::clone(&started)), false).await;
     let contender = worker(&namespace, ttl, &starts, None, false).await;
     let successor = worker(&namespace, ttl, &starts, None, false).await;
-    let slot = Utc::now();
+    let slot = Timestamp::now();
     let runner = tokio::spawn(runner.run_until(pending(), move || slot));
     timeout(Duration::from_secs(5), started.notified())
         .await
@@ -259,7 +259,7 @@ async fn redis_due_reports_conditions_and_skips_already_claimed_slot_required() 
         .await
         .unwrap();
 
-    let slot = Utc::now() - chrono::TimeDelta::seconds(2);
+    let slot = Timestamp::now() - jiff::SignedDuration::from_secs(2);
     let reports = rejecting.run_due_at(slot).await.unwrap();
     assert!(matches!(
         reports[0].outcome,
@@ -274,7 +274,7 @@ async fn redis_due_reports_conditions_and_skips_already_claimed_slot_required() 
     ));
     assert_eq!(starts.load(Ordering::SeqCst), 1);
 
-    let next = slot + chrono::TimeDelta::seconds(1);
+    let next = slot + jiff::SignedDuration::from_secs(1);
     let (a, b) = tokio::join!(accepting.run_due_at(next), replica.run_due_at(next));
     let outcomes: Vec<_> = a.unwrap().into_iter().chain(b.unwrap()).collect();
     assert_eq!(

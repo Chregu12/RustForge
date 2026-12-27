@@ -12,7 +12,7 @@ rf-orm          = { path = "../../crates/rf-orm" }
 # ValidatedJson extractor + Validate trait re-export
 rf-validation   = { path = "../../crates/rf-validation" }
 # sea-orm types needed directly (Statement, DbBackend, Value, ConnectionTrait)
-sea-orm         = { workspace = true }
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 # HTTP framework
 axum            = { workspace = true }
 tokio           = { workspace = true }

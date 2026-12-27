@@ -18,6 +18,15 @@ pub struct JobReservation {
 }
 
 impl JobReservation {
+    /// Build a reservation for a backend that increments its counter on claim.
+    /// This leaves the metadata counter untouched and identifies the current attempt.
+    pub fn at_attempt(metadata: JobMetadata, attempt_number: u32) -> Self {
+        Self {
+            attempt_number: attempt_number.max(1),
+            ..Self::from(metadata)
+        }
+    }
+
     /// The reserved job's metadata.
     pub fn metadata(&self) -> &JobMetadata {
         &self.metadata
@@ -169,7 +178,7 @@ pub trait Queue: Send + Sync {
     async fn creation_time_of_oldest_pending_job(
         &self,
         _queue: &str,
-    ) -> QueueResult<Option<chrono::DateTime<chrono::Utc>>> {
+    ) -> QueueResult<Option<time::OffsetDateTime>> {
         Err(crate::QueueError::ConfigError(
             "Queue driver does not support creation_time_of_oldest_pending_job".into(),
         ))

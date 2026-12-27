@@ -50,7 +50,7 @@ fn event(id: u64, target: &str, record: &str, code: u32) -> Value {
         "MessageID": "fixture-message",
         "ServerID": SERVER,
         "Email": target,
-        "BouncedAt": chrono::Utc::now().to_rfc3339(),
+        "BouncedAt": jiff::Timestamp::now().to_string(),
         "Content": "this fixture body must not be persisted",
         "Inactive": true,
     })

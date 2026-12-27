@@ -34,6 +34,7 @@ impl From<String> for InsertError {
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl From<rusqlite::Error> for InsertError {
     fn from(error: rusqlite::Error) -> Self {
         use rusqlite::ffi::{

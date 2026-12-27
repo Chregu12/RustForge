@@ -5,7 +5,6 @@ use crate::{
     token::TokenRepository,
 };
 use async_trait::async_trait;
-use chrono::Utc;
 use sea_orm::DatabaseConnection;
 
 /// Trait for models that can create personal access tokens
@@ -23,6 +22,10 @@ pub trait HasApiTokens {
         config: &PassportConfig,
     ) -> PassportResult<String> {
         let user_id = self.get_id();
+        let lifetime = config
+            .personal_access_token_lifetime
+            .unwrap_or(36_500 * 86_400);
+        let expires_at = crate::credential::expires_at(lifetime)?;
 
         // Ensure personal access client exists
         let client_repo = ClientRepository::new(db);
@@ -30,13 +33,6 @@ pub trait HasApiTokens {
 
         // Create access token
         let token_repo = TokenRepository::new(db);
-
-        let expires_at = if let Some(lifetime) = config.personal_access_token_duration() {
-            Utc::now() + lifetime
-        } else {
-            // Far future expiration (100 years)
-            Utc::now() + chrono::Duration::days(36500)
-        };
 
         let access_token = token_repo
             .create_access_token(

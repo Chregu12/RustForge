@@ -1,7 +1,7 @@
 //! Signed URLs with expiration support.
 
-use chrono::{DateTime, Duration, Utc};
 use hmac::{Hmac, Mac};
+use jiff::{SignedDuration, Timestamp};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -12,17 +12,17 @@ use std::fmt;
 pub struct SignedUrl {
     url: String,
     signature: String,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
 }
 
 impl SignedUrl {
     /// Create a new signed URL.
-    pub fn new(url: impl Into<String>, secret: &str, expires_at: Option<DateTime<Utc>>) -> Self {
+    pub fn new(url: impl Into<String>, secret: &str, expires_at: Option<Timestamp>) -> Self {
         let mut url = url.into();
         if let Some(expires_at) = expires_at {
             let separator = query_separator(&url);
             url.push(separator);
-            url.push_str(&format!("expires={}", expires_at.timestamp()));
+            url.push_str(&format!("expires={}", expires_at.as_second()));
         }
         let signature = hex::encode(mac(secret, &url).finalize().into_bytes());
         Self {
@@ -44,7 +44,7 @@ impl SignedUrl {
     /// Check if the URL has expired.
     pub fn is_expired(&self) -> bool {
         if let Some(expires) = self.expires_at {
-            Utc::now() > expires
+            Timestamp::now() > expires
         } else {
             false
         }
@@ -56,7 +56,7 @@ impl SignedUrl {
     }
 
     /// Get the expiration time.
-    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+    pub fn expires_at(&self) -> Option<Timestamp> {
         self.expires_at
     }
 }
@@ -96,7 +96,7 @@ pub struct SignedUrlBuilder {
     url: String,
     secret: String,
     expires_in_minutes: Option<i64>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
 }
 
 impl SignedUrlBuilder {
@@ -123,7 +123,7 @@ impl SignedUrlBuilder {
     }
 
     /// Set exact expiration time.
-    pub fn expires_at(mut self, expires_at: DateTime<Utc>) -> Self {
+    pub fn expires_at(mut self, expires_at: Timestamp) -> Self {
         self.expires_at = Some(expires_at);
         self
     }
@@ -132,9 +132,14 @@ impl SignedUrlBuilder {
     pub fn build(self) -> SignedUrl {
         let expires_at = self.expires_at.or_else(|| {
             self.expires_in_minutes.map(|minutes| {
-                Duration::try_minutes(minutes)
-                    .and_then(|duration| Utc::now().checked_add_signed(duration))
-                    .unwrap_or(DateTime::<Utc>::MIN_UTC)
+                minutes
+                    .checked_mul(60)
+                    .and_then(|seconds| {
+                        Timestamp::now()
+                            .checked_add(SignedDuration::from_secs(seconds))
+                            .ok()
+                    })
+                    .unwrap_or(Timestamp::MIN)
             })
         });
 
@@ -167,7 +172,7 @@ pub(crate) fn parse_signature(url: &str, ignore: &[&str]) -> Option<SignedUrl> {
                 signature = Some(value?.to_owned());
             }
             "expires" if expires_at.is_none() && key == "expires" => {
-                expires_at = Some(DateTime::from_timestamp(value?.parse().ok()?, 0)?);
+                expires_at = Some(Timestamp::from_second(value?.parse().ok()?).ok()?);
                 original_params.push(param);
             }
             "signature" | "expires" => return None,
@@ -241,7 +246,7 @@ mod tests {
 
     #[test]
     fn test_signed_url_with_expiration() {
-        let expires = Utc::now() + Duration::hours(1);
+        let expires = Timestamp::now() + SignedDuration::from_hours(1);
         let signed = SignedUrl::new("/users/123", TEST_SECRET, Some(expires));
 
         assert!(!signed.is_expired());
@@ -250,7 +255,7 @@ mod tests {
 
     #[test]
     fn test_signed_url_expired() {
-        let expires = Utc::now() - Duration::hours(1);
+        let expires = Timestamp::now() - SignedDuration::from_hours(1);
         let signed = SignedUrl::new("/users/123", TEST_SECRET, Some(expires));
 
         assert!(signed.is_expired());
@@ -275,6 +280,18 @@ mod tests {
 
         assert!(signed.expires_at().is_some());
         assert!(!signed.is_expired());
+    }
+
+    #[test]
+    fn expiration_must_be_representable() {
+        let signed = SignedUrlBuilder::new("/posts", "secret")
+            .expires_in_hours(i64::MAX)
+            .build();
+        assert!(signed.is_expired());
+        for raw in ["", "tomorrow", "9223372036854775807"] {
+            let url = format!("/posts?signature=test&expires={raw}");
+            assert!(parse_signed_url(&url, "secret").is_none());
+        }
     }
 
     #[test]

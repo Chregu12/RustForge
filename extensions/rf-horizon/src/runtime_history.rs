@@ -1,7 +1,7 @@
 //! Durable metadata for acknowledged Redis job attempts.
 
 use crate::{JobMetricsSnapshot, MetricSnapshot};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use rf_queue::{JobOutcome, JobReservation};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::num::NonZeroUsize;
@@ -31,7 +31,7 @@ pub struct JobAttempt {
     pub queue: String,
     pub attempt: u32,
     pub outcome: AttemptOutcome,
-    pub recorded_at: DateTime<Utc>,
+    pub recorded_at: Timestamp,
     #[serde(default)]
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,7 +64,7 @@ impl JobAttempt {
                 JobOutcome::Retry(_) => AttemptOutcome::Retrying,
                 JobOutcome::Failed(_) => AttemptOutcome::Failed,
             },
-            recorded_at: Utc::now(),
+            recorded_at: Timestamp::now(),
             duration_ms,
             wait_ms,
         }
@@ -109,7 +109,7 @@ impl RuntimeHistory {
 
     pub(crate) async fn append(&self, attempt: JobAttempt) -> anyhow::Result<()> {
         let mut connection = self.connection.clone();
-        let captured = attempt.recorded_at.timestamp_micros();
+        let captured = attempt.recorded_at.as_microsecond();
         let cutoff = captured - RETENTION_SECONDS * 1_000_000;
         let payload = serde_json::to_string(&attempt)?;
         redis::pipe()
@@ -210,14 +210,14 @@ impl RuntimeHistory {
             .arg(LIMIT - 1)
             .query_async(&mut connection)
             .await?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let attempts = values
             .iter()
             .map(|value| serde_json::from_str::<JobAttempt>(value))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(attempts
             .into_iter()
-            .filter(|item| (now - item.recorded_at).num_seconds() < RETENTION_SECONDS)
+            .filter(|item| now.duration_since(item.recorded_at).as_secs() < RETENTION_SECONDS)
             .collect())
     }
 }

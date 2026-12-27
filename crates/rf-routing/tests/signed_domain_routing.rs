@@ -212,7 +212,7 @@ async fn signed_query_round_trips_and_ambiguous_expiration_metadata_is_rejected(
     let duplicate_expiry = format!(
         "{}&expires={}",
         expiring_url,
-        expiring_url.expires_at().unwrap().timestamp()
+        expiring_url.expires_at().unwrap().as_second()
     );
     assert_eq!(
         get(

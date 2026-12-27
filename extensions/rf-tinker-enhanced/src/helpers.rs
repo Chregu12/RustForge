@@ -1,7 +1,7 @@
 //! Built-in helper functions for Tinker REPL
 
 use anyhow::{anyhow, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::env;
@@ -22,8 +22,8 @@ impl TinkerHelpers {
     }
 
     /// Get current timestamp
-    pub fn now(&self) -> DateTime<Utc> {
-        Utc::now()
+    pub fn now(&self) -> Timestamp {
+        Timestamp::now()
     }
 
     /// Get environment variable with optional default
@@ -101,7 +101,7 @@ mod tests {
     fn test_now() {
         let helpers = TinkerHelpers::new();
         let now = helpers.now();
-        assert!(now <= Utc::now());
+        assert!(now <= Timestamp::now());
     }
 
     #[test]

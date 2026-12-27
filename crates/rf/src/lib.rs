@@ -7,59 +7,57 @@
 //! use rf::prelude::*;
 //! ```
 //!
-//! ## Canonical workflow: request → validate → persist → respond
+//! ## Request, validation and persistence
 //!
-//! The snippet below is taken directly from the shipped `blog-slice` example.
-//! Every primitive shown is real (SQLite-backed ORM, real axum routing).
+//! The blog example uses `#[controller]` to resolve model calls. Explicit
+//! `.await` is also supported. Run `cargo run --locked -p blog-slice`.
 //!
-//! ```rust,ignore
+//! ```rust,no_run
 //! use rf::prelude::*;
 //!
-//! // One declaration gives you the struct, the `posts` DB-table mapping, and the
-//! // companion `CreatePost` / `UpdatePost` DTOs with type-inferred validation.
 //! Model!(Post: title, body);
 //!
-//! // Argument-less handler — the body is available via `input()` after the
-//! // `capture_request` middleware buffers it into the task-local scope.
-//! async fn create_post() -> impl axum::response::IntoResponse {
-//!     // Typed validation DSL: title must be a non-empty string ≤ 100 chars;
-//!     // body must be present. Returns Err on failure.
-//!     if validate! { title: string.max(100), body: string }.is_err() {
-//!         return json(serde_json::json!({"error": "validation failed"}));
+//! struct Posts;
+//!
+//! #[controller]
+//! impl Posts {
+//!     pub fn index() -> AppResult<impl IntoResponse> {
+//!         Ok(json(Post::all()?))
 //!     }
-//!     let title: String = input("title").unwrap_or_default();
-//!     let body: String  = input("body").unwrap_or_default();
-//!     // `create!` expands to a real INSERT; returns the new row as
-//!     // `serde_json::Value` (including the generated `id`).
-//!     match create!(Post, title = title, body = body) {
-//!         Ok(row) => json(row),
-//!         Err(e)  => json(serde_json::json!({"error": e})),
+//!
+//!     pub fn show() -> AppResult<impl IntoResponse> {
+//!         let id = input::<i64>("id").or_404()?;
+//!         Ok(json(Post::findOrFail(id)?))
+//!     }
+//!
+//!     pub fn store() -> AppResult<impl IntoResponse> {
+//!         let data = validate! { title: string.max(100), body: string }?;
+//!         Ok(json(Post::create(data)?).status(StatusCode::CREATED))
 //!     }
 //! }
 //!
-//! async fn list_posts() -> impl axum::response::IntoResponse {
-//!     match Post::all().await {
-//!         Ok(posts) => json(posts),
-//!         Err(e)    => json(serde_json::json!({"error": e})),
-//!     }
+//! fn routes() {
+//!     Route::get("/posts", Posts::index);
+//!     Route::get("/posts/{id}", Posts::show).name("posts.show");
+//!     Route::post("/posts", Posts::store);
 //! }
 //!
-//! fn build_app() -> axum::Router {
-//!     post("/posts", create_post);
-//!     get("/posts",  list_posts);
-//!     // `capture_request` buffers the body and populates the task-local that
-//!     // `input()` / `has()` / `all()` / `file()` read from.
-//!     rf::global_router()
-//!         .build_router()
-//!         .layer(axum::middleware::from_fn(rf::web::capture_request))
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     DB::statement("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)")?;
+//!     routes();
+//!     rf::run("127.0.0.1:3000")?;
+//!     Ok(())
 //! }
 //! ```
+//!
+//! To reuse your own runtime, serve [`app()`] with [`serve`]. The request
+//! helpers require the request context installed by [`app()`] or [`run`].
 //!
 //! ## What is real (as of 1.0)
 //!
 //! | Primitive | Engine |
 //! |-----------|--------|
-//! | `Model!(T: fields)` / `Model!(T { … })` | Real SQLite via rusqlite |
+//! | `Model!(T: fields)` / `Model!(T { … })` | SQLite via rusqlite or PostgreSQL via SQLx |
 //! | `validate! { field: type.mods }` | Real rule engine (48 rules) |
 //! | `create!` / `find!` / `update!` / `delete!` | Real INSERT / SELECT / UPDATE / DELETE |
 //! | `get` / `post` / `put` / `patch` / `delete` routing | Real axum `Router` |
@@ -69,7 +67,7 @@
 //! | `Cache::get` / `Cache::put` | In-memory default; Redis optional |
 //! | `Auth` / `require_auth` | JWT bearer auth, 401 before body extraction |
 //! | `Mail::to(..).send(..)` | In-memory default; SMTP / Mailgun / SES optional |
-//! | `Storage::put` / `Storage::get` | In-memory default; S3 optional |
+//! | `Storage::put` / `Storage::get` | Local files by default. Use `Storage::disk(name)` for S3. |
 //! | `Broadcast::event` | WebSocket pub/sub |
 //!
 //! ## Module overview
@@ -77,7 +75,7 @@
 //! | Module | Description | Key exports |
 //! |--------|-------------|-------------|
 //! | `rf::prelude` | Everything a typical handler file needs | `Model!`, `validate!`, `create!`, `json`, `input`, `DB`, `Auth`, … |
-//! | `rf::web` | HTTP, routing, sessions, views | `get`, `post`, `build_router`, `capture_request`, `Session`, `View` |
+//! | `rf::web` | HTTP, routing, sessions, views | `get`, `post`, `build_router`, `capture_request`, `Session`, `View` (with `views`) |
 //! | `rf::data` | ORM, cache, validation, collections | `DB`, `QueryBuilder`, `Cache`, `Validator`, `Collection` |
 //! | `rf::background` | Jobs, queue, events, broadcasting | `Job`, `Queue`, `Event`, `Broadcast` |
 //! | `rf::services` | Auth, mail, storage, logging, metrics | `Auth`, `Mail`, `Storage`, `Log` |
@@ -102,6 +100,21 @@ extern crate self as rf;
 #[doc(hidden)]
 pub mod __macro_support;
 mod application;
+mod date;
+pub mod head;
+mod jobs;
+pub mod precognition;
+mod server;
+mod transactional_queue;
+
+pub use date::{now, today, Date};
+pub use head::Head;
+pub use jobs::Jobs;
+pub use precognition::Precognition;
+pub use rf_macros::{auto_await, await_calls};
+pub use rf_validation::{ValidatedData, ValidatedJson, ValidationRules, Validator};
+pub use server::{app, run, serve};
+pub use transactional_queue::TransactionalQueue;
 mod deferred_http;
 #[cfg(feature = "feature-flags")]
 mod feature_guard;
@@ -142,7 +155,7 @@ pub use rf_routing::{
 };
 // Ready-made bearer-auth guard: `route_layer(from_fn(rf::require_auth))` rejects
 // unauthenticated requests with a JSON 401 before the handler + its body extractors.
-pub use rf_auth::require_auth;
+pub use rf_auth::{require_auth, require_auth_with, Claims, JwtManager};
 #[cfg(feature = "cache-redis")]
 pub use rf_cache::CacheStore;
 pub use rf_cache::{
@@ -170,14 +183,15 @@ pub use rf_orm::mongo;
 #[cfg(feature = "sqlserver")]
 pub use rf_orm::sqlserver;
 pub use rf_orm::DB;
-pub use rf_queue::{CommitDispatch, CommitDispatchError, Jobs, JobsFake, RecordedJob};
+pub use rf_queue::{CommitDispatch, CommitDispatchError, Jobs as QueueJobs, JobsFake, RecordedJob};
 pub use rf_storage::{StorageFacade as Storage, StorageFake};
 // Process-global broadcasting facade: `Broadcast::event(channel, name, data)`
 // (and `Broadcast::to(..).event(..).with(..)`) publish over the global default
 // broadcaster with no `Arc` threaded — callable from inside a background job.
 pub use rf_broadcast::Broadcast;
 pub use rf_config::Config;
-pub use rf_view::{Folio, Head, ViewFacade as View};
+#[cfg(feature = "views")]
+pub use rf_view::{Folio, Head as HtmlHead, ViewFacade as View};
 pub use rf_web::SessionFacade as Session;
 
 // Ambient request globals (behind the `capture_request` middleware):
@@ -292,11 +306,13 @@ pub mod prelude {
         discover_packages, inject, Application as ProviderApplication, Injectable,
         Lifetime as ServiceLifetime, ServiceProvider,
     };
-    pub use crate::Application;
     #[cfg(feature = "feature-flags")]
     pub use crate::Feature;
     #[cfg(feature = "http-client")]
     pub use crate::Http;
+    pub use crate::{
+        now, today, Application, Date, Head, Jobs, Precognition, QueueJobs, TransactionalQueue,
+    };
     #[cfg(feature = "providers")]
     pub use crate::{App, Service};
     pub use crate::{
@@ -322,20 +338,25 @@ pub mod prelude {
     // Ready-made bearer-auth guard middleware for protected routes:
     // `.route_layer(axum::middleware::from_fn(require_auth))` returns a JSON 401
     // before the handler and its body extractors run (so auth precedes any 422).
-    pub use rf_auth::require_auth;
-    pub use rf_cache::{Cache as CacheBackend, CacheFacade as Cache};
+    pub use rf_auth::{require_auth, require_auth_with, Claims, JwtManager};
+    #[cfg(feature = "cache-redis")]
+    pub use rf_cache::RedisCache;
+    pub use rf_cache::{Cache as CacheBackend, CacheError, CacheFacade as Cache};
     pub use rf_events::EventFacade as Event;
     pub use rf_logging::Log;
     pub use rf_mail::MailFacade as Mail;
-    pub use rf_orm::DB;
-    pub use rf_storage::StorageFacade as Storage;
+    pub use rf_orm::{Migrator, DB};
+    #[cfg(feature = "storage-s3")]
+    pub use rf_storage::S3Config;
+    pub use rf_storage::{StorageDisk, StorageFacade as Storage};
     // Process-global broadcasting facade (handle-free, job-safe): mirrors the
     // Cache/Mail/Event facades. `Broadcast::event(channel, name, data)` publishes
     // over the global default broadcaster that `websocket_router_default()`
     // serves, so a background job can broadcast with no `Arc` threaded.
     pub use rf_broadcast::Broadcast;
     pub use rf_config::Config;
-    pub use rf_view::{Folio, Head, ViewFacade as View};
+    #[cfg(feature = "views")]
+    pub use rf_view::{Folio, Head as HtmlHead, ViewFacade as View};
     pub use rf_web::SessionFacade as Session;
 
     // Helpers
@@ -356,10 +377,10 @@ pub mod prelude {
     // `view(name, data)` renders `resources/views/<name>.blade.html`, interpolating
     // `{{ var }}` from the data, and returns a `text/html` response (a
     // `rf_response::ViewResponse`, which implements `IntoResponse`).
-    pub use rf_response::{download, download_async, json, view};
+    pub use rf_response::{download, download_async, json, view, IntoResponse, StatusCode};
 
     // Macros
-    pub use rf_macros::{controller, route, rules, Model};
+    pub use rf_macros::{auto_await, await_calls, controller, route, rules, Model};
     // `controller_block!` — the vision controller syntax (function-like macro that
     // generates a struct + async, argument-less handler methods returning
     // `IntoResponse`). Its expansion names `rf_response::IntoResponse` by path,
@@ -370,7 +391,8 @@ pub mod prelude {
     pub use rf_macros::{dispatch, migration, request, routes, send_mail}; // Laravel helper macros
     pub use rf_validation::{
         precognitive_files, precognitive_json, precognitive_json_nested, FilePreviewRule,
-        FilePreviewRules, PRECOGNITION_CLIENT_JS,
+        FilePreviewRules, ValidatedData, ValidatedJson, ValidationRules, Validator,
+        PRECOGNITION_CLIENT_JS,
     };
     // The facade exports qualified session, redirect and job macros as well.
     pub use crate::Validate;
@@ -382,7 +404,8 @@ pub mod prelude {
     // Direct trait calls and legacy expansions still use these names.
     // Qualified Model! and CRUD calls also work without a prelude import.
     pub use rf_db_facade::{self, Model, QueryBuilder};
-    pub use {chrono, serde_json};
+    pub use rf_orm::facade::LookupError;
+    pub use {jiff, serde, serde_json};
 
     // Keep legacy crate paths for prelude users and older macro expansions.
     pub use {
@@ -395,6 +418,8 @@ pub mod prelude {
     #[cfg(feature = "localization")]
     pub use rf_i18n::{AcceptLanguage, I18n, TranslationCatalog};
     pub use {rf_request, rf_validation};
+    // routes! uses the same executable registry and guard as Route::get.
+    pub use {rf_auth, rf_routing};
 
     // Core Types
     pub use rf_response::{Response, StreamedEvent};
@@ -432,7 +457,7 @@ pub mod prelude {
     //   `Job`        — the trait to impl for each job struct
     //   `Worker`     — spawns async workers that drain a Queue
     //   `MemoryQueue`— the zero-config development driver (panic-isolated, DLQ-capable)
-    pub use rf_queue::{Job as QueueJob, Jobs, MemoryQueue, Queue, Worker};
+    pub use rf_queue::{Job as QueueJob, JobHandler, MemoryQueue, Queue, QueueError, Worker};
 }
 
 // ============================================================================
@@ -448,6 +473,7 @@ pub mod prelude {
 /// use rf::web::{Request, Response, Router};
 /// ```
 pub mod web {
+    pub use axum;
     // Request & Response
     pub use rf_request::*;
     pub use rf_response::*;
@@ -471,6 +497,7 @@ pub mod web {
     }
 
     // Views & Templates (Tera-backed engine; Blade is in rf-full)
+    #[cfg(feature = "views")]
     pub mod views {
         pub use rf_view::*;
     }
@@ -508,6 +535,7 @@ pub mod data {
     pub use rf_collections::{collect, Collection, LazyCollection};
 
     // Validation
+    pub use rf_validation::Validator;
     pub mod validation {
         pub use rf_macros::rules;
         pub use rf_validation::*;
@@ -570,8 +598,8 @@ pub mod background {
 /// Extension services (Testing/Pest, Payments/Cashier, AI/MCP, Monitoring/Nightwatch,
 /// Authorization/Gate, file uploads) are available via `rf-full`.
 ///
-/// ```ignore
-/// use rf::services::storage::Disk;
+/// ```rust
+/// use rf::services::storage::StorageDisk;
 /// use rf::services::mail::Mailable;
 /// use rf::services::auth::Guard;
 /// ```
@@ -628,9 +656,12 @@ pub mod facades {
     #[cfg(feature = "http-client")]
     pub use crate::Http;
     pub use crate::{
-        Auth, Broadcast, Cache, Concurrency, Config, Event, Folio, Hash, Head, Jobs, Log, Mail,
-        Process, Response, Route, Session, Storage, View, DB,
+        Auth, Broadcast, Cache, Concurrency, Config, Date, Event, Hash, Head, Jobs, Log, Mail,
+        Precognition, Process, QueueJobs, Response, Route, Session, Storage, TransactionalQueue,
+        Validator, DB,
     };
+    #[cfg(feature = "views")]
+    pub use crate::{Folio, View};
     pub use rf_sanctum::Sanctum;
 }
 

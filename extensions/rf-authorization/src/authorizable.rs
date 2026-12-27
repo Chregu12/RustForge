@@ -158,6 +158,7 @@ mod tests {
         let user = TestUser { id: 1 };
         let other_post = TestPost { user_id: 2 };
 
+        assert!(!user.cannot("delete", &TestPost { user_id: 1 }).unwrap());
         assert!(user.cannot("delete", &other_post).unwrap());
     }
 

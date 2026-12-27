@@ -97,7 +97,7 @@ pub struct TaggedJob {
     pub queue: String,
     pub tags: JobTags,
     pub payload: serde_json::Value,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: jiff::Timestamp,
 }
 
 impl TaggedJob {
@@ -114,7 +114,7 @@ impl TaggedJob {
             queue: queue.into(),
             tags,
             payload: serde_json::Value::Null,
-            created_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
         }
     }
 

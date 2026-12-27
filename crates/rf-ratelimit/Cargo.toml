@@ -6,16 +6,15 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+jiff.workspace = true
 rf-tls = { path = "../rf-tls", optional = true }
 async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true
-jiff = { version = "0.2.46", default-features = false, features = ["std"] }
 
 # Redis support (optional)
 redis = { workspace = true, optional = true }

@@ -324,6 +324,26 @@ impl DB {
         global_begin_transaction()
     }
 
+    /// Reserve SQLite's writer before running synchronous read-modify-write work.
+    /// Other drivers open their normal transaction.
+    pub fn write_transaction<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        super::db_manager::begin_manual(true)?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(Ok(value)) => {
+                Self::commit()?;
+                Ok(value)
+            }
+            Ok(Err(error)) => {
+                Self::rollback()?;
+                Err(error)
+            }
+            Err(panic) => {
+                let _ = Self::rollback();
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
     /// Commit the current transaction
     pub fn commit() -> Result<(), String> {
         global_commit()
@@ -340,7 +360,7 @@ impl DB {
         global_set_connection(name.to_string())
     }
 
-    /// Get the current connection name
+    /// Get the current connection name. It can contain credentials. Do not log it.
     pub fn connection_name() -> String {
         global_connection_name()
     }
@@ -349,9 +369,14 @@ impl DB {
     /// This identifier contains no connection details or credentials.
     pub fn driver_name() -> &'static str {
         use super::db_manager::{dialect, Dialect};
+        #[cfg(not(feature = "sqlite"))]
+        if Self::connection_name().is_empty() {
+            return "unconfigured";
+        }
         match dialect() {
             Dialect::Sqlite => "sqlite",
             Dialect::Postgres => "pgsql",
+            #[cfg(feature = "mysql")]
             Dialect::MySql => "mysql",
             #[cfg(feature = "sqlserver")]
             Dialect::SqlServer => "sqlserver",

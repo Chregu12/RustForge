@@ -1,8 +1,9 @@
 //! Application helpers delegate to the same facades used by the request pipeline.
-use crate::{Auth, Broadcast, Cache, Config, Context, Jobs, Log, Response, Session, View};
-use chrono::{DateTime, NaiveDate, Utc};
+pub use crate::{now, today};
+use crate::{Auth, Broadcast, Cache, Config, Context, Log, Response, Session, View};
 use rf_auth::authorization::{Policy, PolicyRegistry};
 use rf_broadcast::{BroadcastResult, Channel, Event};
+use rf_queue::Jobs;
 use rf_queue::{Job, QueueError};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -95,16 +96,6 @@ pub fn info(message: &str) {
 /// Select a configured channel for structured log records.
 pub fn logger(channel: &str) -> rf_logging::Logger {
     Log::channel(channel)
-}
-
-/// Current instant. The timezone is always explicit.
-pub fn now() -> DateTime<Utc> {
-    Utc::now()
-}
-
-/// Current calendar date in UTC.
-pub fn today() -> NaiveDate {
-    now().date_naive()
 }
 
 /// Resolve a model's policy from an explicit registry, including the principal type.

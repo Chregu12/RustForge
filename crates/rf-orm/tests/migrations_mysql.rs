@@ -1,3 +1,5 @@
+#![cfg(feature = "mysql")]
+
 use async_trait::async_trait;
 use rf_orm::migrations::{Migration, MigrationError, MigrationResult, Migrator, SchemaContext};
 use sea_orm::{
@@ -184,7 +186,7 @@ async fn mysql_migration_history_and_ddl_required() {
     let after = restarted.status().await.unwrap();
     for (before, after) in before.iter().zip(&after) {
         assert_eq!(before.executed_at, after.executed_at);
-        assert!((started_at..=finished_at).contains(&after.executed_at.unwrap().timestamp()));
+        assert!((started_at..=finished_at).contains(&after.executed_at.unwrap().unix_timestamp()));
     }
     assert_eq!(
         after.iter().map(|record| record.batch).collect::<Vec<_>>(),

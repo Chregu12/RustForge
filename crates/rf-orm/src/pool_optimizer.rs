@@ -35,7 +35,7 @@
 //! # }
 //! ```
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, Statement};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -234,7 +234,7 @@ pub struct PoolStats {
     pub max_acquire_time_ms: f64,
 
     /// Pool creation time
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl Default for PoolStats {
@@ -251,7 +251,7 @@ impl Default for PoolStats {
             connection_errors: 0,
             avg_acquire_time_ms: 0.0,
             max_acquire_time_ms: 0.0,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 }
@@ -283,9 +283,9 @@ impl PoolStats {
 
     /// Calculate uptime
     pub fn uptime(&self) -> Duration {
-        let now = Utc::now();
-        let elapsed = now.signed_duration_since(self.created_at);
-        Duration::from_secs(elapsed.num_seconds().max(0) as u64)
+        let now = Timestamp::now();
+        let elapsed = now.duration_since(self.created_at);
+        Duration::from_secs(elapsed.as_secs().max(0) as u64)
     }
 
     /// Check if pool is healthy
@@ -345,6 +345,10 @@ impl PoolOptimizer {
         config: &PoolConfig,
         database_url: &str,
     ) -> PoolResult<DatabaseConnection> {
+        #[cfg(not(feature = "sqlite"))]
+        crate::config::require_database_url(database_url)
+            .map_err(|error| PoolError::ConfigError(error.into()))?;
+
         let options = config.to_connect_options(database_url);
 
         let db = Database::connect(options)

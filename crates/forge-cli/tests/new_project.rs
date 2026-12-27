@@ -96,6 +96,14 @@ fn forge_new_api_emits_a_standalone_workspace_and_real_http_tests() {
     checked(forge(&app).args(["make", "test", "StarterHealth"]));
     let model = fs::read_to_string(app.join("src/models/mod.rs")).unwrap();
     assert!(model.contains("pub use book_note::BookNote;"));
+    let model = fs::read_to_string(app.join("src/models/book_note.rs")).unwrap();
+    assert!(model.contains("pub created_at: time::OffsetDateTime"));
+    assert!(model.contains("created_at: time::OffsetDateTime::UNIX_EPOCH"));
+    assert!(manifest["dependencies"]["sea-orm"]["features"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|feature| feature.as_str() == Some("with-time")));
     assert!(app
         .join("src/controllers/book_note_controller.rs")
         .is_file());
@@ -1483,9 +1491,13 @@ pub async fn register(scheduler: &Scheduler) -> SchedulerResult<()> {
     assert_eq!(rows[0]["name"], "minute fixture");
     assert_eq!(rows[0]["expression"], "* * * * *");
     assert_eq!(rows[0]["timezone"], "UTC");
-    let next = chrono::DateTime::parse_from_rfc3339(rows[0]["next_run"].as_str().unwrap()).unwrap();
-    assert_eq!(next.offset().local_minus_utc(), 0);
-    assert_eq!(next.timestamp() % 60, 0);
+    let next = time::OffsetDateTime::parse(
+        rows[0]["next_run"].as_str().unwrap(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .unwrap();
+    assert_eq!(next.offset(), time::UtcOffset::UTC);
+    assert_eq!(next.unix_timestamp() % 60, 0);
     let text = checked(forge_command().arg("schedule:list"));
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("Timezone  Next run"));

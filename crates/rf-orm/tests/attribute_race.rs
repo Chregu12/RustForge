@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 //! Multiple callers racing for a single, tenant-qualified unique key.
 use rf_orm::DB;
 use serde_json::json;

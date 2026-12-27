@@ -82,14 +82,11 @@ impl PreparedDispatch {
     }
 }
 
-pub(crate) fn available_after(
-    delay: Duration,
-) -> Result<chrono::DateTime<chrono::Utc>, QueueError> {
+pub(crate) fn available_after(delay: Duration) -> Result<jiff::Timestamp, QueueError> {
     let invalid = || QueueError::InvalidConfig("Invalid delay duration".into());
-    let delay = chrono::Duration::from_std(delay).map_err(|_| invalid())?;
-    chrono::Utc::now()
-        .checked_add_signed(delay)
-        .ok_or_else(invalid)
+    jiff::Timestamp::now()
+        .checked_add(delay)
+        .map_err(|_| invalid())
 }
 
 fn make_pool(redis_url: &str) -> Result<Pool, QueueError> {
@@ -365,7 +362,7 @@ impl QueueManager {
 
         let json = serde_json::to_string(&payload)?;
         // Keep scores in Unix seconds so jobs written by earlier workers still work.
-        let score = payload.available_at.timestamp_millis() as f64 / 1000.0;
+        let score = payload.available_at.as_millisecond() as f64 / 1000.0;
 
         conn.zadd::<_, _, _, ()>("queue:delayed", json, score)
             .await?;
@@ -446,7 +443,7 @@ impl QueueManager {
     pub async fn move_delayed_jobs(&self) -> Result<u64, QueueError> {
         let mut conn = self.connection().await?;
 
-        let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+        let now = jiff::Timestamp::now().as_millisecond() as f64 / 1000.0;
         const BATCH_SIZE: isize = 128;
         let promote = redis::Script::new(
             "

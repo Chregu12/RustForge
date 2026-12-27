@@ -381,8 +381,8 @@ fn payload() -> JobPayload {
         data: json!({ "message": "private-payload" }),
         attempt: 1,
         max_attempts: 3,
-        dispatched_at: chrono::Utc::now(),
-        available_at: chrono::Utc::now(),
+        dispatched_at: jiff::Timestamp::now(),
+        available_at: jiff::Timestamp::now(),
         backoff_seconds: 0,
     }
 }

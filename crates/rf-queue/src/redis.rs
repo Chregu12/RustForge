@@ -475,19 +475,19 @@ impl RedisQueue {
         })
     }
 
-    fn retry_at(attempts: u32) -> chrono::DateTime<chrono::Utc> {
+    fn retry_at(attempts: u32) -> time::OffsetDateTime {
         let exponent = attempts.saturating_sub(1).min(62);
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         60_i64
             .checked_mul(1_i64 << exponent)
-            .and_then(chrono::Duration::try_seconds)
-            .and_then(|delay| now.checked_add_signed(delay))
-            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+            .map(time::Duration::seconds)
+            .and_then(|delay| now.checked_add(delay))
+            .unwrap_or(time::PrimitiveDateTime::MAX.assume_utc())
     }
 
-    fn delayed_score(at: chrono::DateTime<chrono::Utc>) -> f64 {
+    fn delayed_score(at: time::OffsetDateTime) -> f64 {
         // Keep scores in seconds for compatibility with existing delayed jobs.
-        at.timestamp() as f64 + f64::from(at.timestamp_subsec_nanos()) / 1_000_000_000.0
+        at.unix_timestamp() as f64 + f64::from(at.nanosecond()) / 1_000_000_000.0
     }
 
     /// Move delayed jobs that are ready to execute.
@@ -511,7 +511,7 @@ impl RedisQueue {
         );
         let delayed_key = self.delayed_key(queue);
         let queue_key = self.queue_key(queue);
-        let now = Self::delayed_score(chrono::Utc::now());
+        let now = Self::delayed_score(time::OffsetDateTime::now_utc());
 
         loop {
             let moved: usize = promote
@@ -893,7 +893,7 @@ impl Queue for RedisQueue {
     async fn creation_time_of_oldest_pending_job(
         &self,
         queue: &str,
-    ) -> QueueResult<Option<chrono::DateTime<chrono::Utc>>> {
+    ) -> QueueResult<Option<time::OffsetDateTime>> {
         // Producers use LPUSH. Workers take the tail via RPOP.
         let mut conn = self.connection().await?;
         let oldest: Option<Vec<u8>> = conn
@@ -1111,7 +1111,7 @@ mod tests {
         let prefix = format!("rf-test-{}", uuid::Uuid::new_v4());
         let queue = create_test_queue(&prefix).await;
         let mut metadata = test_metadata("due");
-        metadata.execute_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+        metadata.execute_at = Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(1));
         let id = queue.push(metadata).await.unwrap();
         let mut conn = queue.connection().await.unwrap();
         let ready_key = queue.queue_key("default");
@@ -1245,11 +1245,15 @@ mod tests {
             retry.deserialize::<TestJob>().unwrap().message,
             "retry payload"
         );
-        assert!(*score > chrono::Utc::now().timestamp() as f64 + 45.0);
+        assert!(*score > time::OffsetDateTime::now_utc().unix_timestamp() as f64 + 45.0);
 
-        conn.zadd::<_, _, _, ()>(&delayed_key, serialized, chrono::Utc::now().timestamp() - 1)
-            .await
-            .unwrap();
+        conn.zadd::<_, _, _, ()>(
+            &delayed_key,
+            serialized,
+            time::OffsetDateTime::now_utc().unix_timestamp() - 1,
+        )
+        .await
+        .unwrap();
         let retry = queue.reserve("default").await.unwrap().unwrap();
         assert_eq!(retry.id, id);
         assert_eq!(retry.attempts, 1);
@@ -1282,7 +1286,8 @@ mod tests {
         let mut expected = Vec::new();
         for _ in 0..20 {
             let mut metadata = test_metadata("concurrent");
-            metadata.execute_at = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+            metadata.execute_at =
+                Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(1));
             expected.push(queue.push(metadata).await.unwrap());
         }
 
@@ -1334,7 +1339,9 @@ mod tests {
         let serialized: Vec<u8> = conn.get(queue.job_key(&id)).await.unwrap();
         let retry = JobMetadata::from_bytes(&serialized).unwrap();
         assert_eq!(retry.attempts, 59);
-        assert!(retry.execute_at.unwrap() > chrono::Utc::now() + chrono::Duration::days(365));
+        assert!(
+            retry.execute_at.unwrap() > time::OffsetDateTime::now_utc() + time::Duration::days(365)
+        );
         queue.clear("default").await.unwrap();
         conn.del::<_, ()>(queue.job_key(&id)).await.unwrap();
     }
@@ -1363,7 +1370,7 @@ mod tests {
         conn.zadd::<_, _, _, ()>(
             &delayed_key,
             &scheduled[0],
-            chrono::Utc::now().timestamp() - 1,
+            time::OffsetDateTime::now_utc().unix_timestamp() - 1,
         )
         .await
         .unwrap();

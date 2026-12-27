@@ -1,7 +1,7 @@
 # RustForge reference API
 
 The reference app combines the `rf` facade with an Axum router, JWT authentication,
-PostgreSQL or SQLite, and private local uploads. The Go-live profile runs one
+PostgreSQL or SQLite, and private local or S3 uploads. The Go-live profile runs one
 application instance with PostgreSQL 18 and a persistent volume for uploads.
 
 ## Run locally
@@ -21,9 +21,40 @@ Development welcome emails go to a local mailbox. Set `MAIL_MAILBOX` to choose i
 | `GET /posts/{id}` | Reads a public post. |
 | `POST /posts` | Creates a post from JSON `title` and `body` for the bearer account. |
 | `PUT /posts/{id}`, `DELETE /posts/{id}` | Changes a post owned by the bearer account. |
-| `POST /upload` | Accepts an authenticated multipart upload with a `file` field, up to 2 MiB including multipart framing. Returns a private storage key. |
-| `GET /files/{id}` | Downloads a private upload for its owner. Other accounts receive 404. |
+| `POST /upload` | Accepts an authenticated multipart upload with a `file` field, up to 2 MiB plus 16 KiB of multipart framing. Returns the ID, key, original name and private download URL. |
+| `GET /files/{uuid}` | Downloads a private upload by the UUID at the end of its storage key. |
+| `GET /storage/{id}` | Downloads a private upload by its numeric ID. Other accounts receive 404 on either path. |
 | `GET /health/live`, `GET /health/ready`, `GET /metrics` | Process liveness, database readiness and Prometheus metrics. |
+
+## Build profiles
+
+`cargo build --release --locked -p reference-app` includes the local disk,
+SQLite and PostgreSQL. Add `--features s3` for S3-compatible object storage.
+With `--no-default-features` the API requires a PostgreSQL URL. In every
+profile `APP_ENV=production` requires PostgreSQL. A requested but unavailable
+storage driver stops startup.
+
+## Private uploads
+
+Use `RF_STORAGE_DISK=local` with persistent `RF_STORAGE_ROOT`, or set
+`RF_STORAGE_DISK=s3` with `S3_BUCKET`, `S3_REGION`, `S3_ACCESS_KEY_ID`
+and `S3_SECRET_ACCESS_KEY`. An optional `S3_ENDPOINT` selects a custom
+endpoint. `S3_PATH_STYLE` accepts `true` or `false`. Test verified TLS,
+permissions and persistence with a disposable bucket before migration.
+
+The server selects a UUID key under the authenticated account. It writes
+pending metadata, uploads the object, then publishes its row. Both download
+routes require matching ownership, disk and publication state. An interrupted
+write may leave an orphan or pending row. Reconcile pending objects before
+backing up or pruning storage. Keep the database and object backups together.
+
+## Database and probes
+
+Keep the database on the primary for schema setup, session checks and
+writes. Give the app a private schema and permission to create the cache
+generation triggers. `/health/ready` checks database and storage. After a
+storage outage the probe writes, reads and removes a marker. A successful
+`/health/live` alone cannot qualify a backend for traffic.
 
 ## Linux staging
 
@@ -32,6 +63,8 @@ deployment with nginx, PostgreSQL 18, Mailpit, encrypted backups, outage
 drills, certificate rotation and rollback. Use `cargo staging posts` with the
 local RustForge client. The ingress requires TLS 1.3 and pure ML-KEM-768.
 Clients limited to hybrid or classical groups cannot connect.
+
+### Container deployment
 
 For an isolated app and PostgreSQL pair, use an empty, private directory
 outside the repository for the Compose credentials. Install OpenSSL 3.5 or
@@ -65,8 +98,11 @@ Production mode requires `DATABASE_URL`, a randomly generated 64-character hex
 `JWT_SECRET` and an absolute writable `RF_STORAGE_ROOT`. Use the same JWT secret
 when restarting the service, so existing tokens remain valid. For mounted secrets
 use `DATABASE_URL_FILE`, `JWT_SECRET_FILE` and `SMTP_PASS_FILE` instead of the
-corresponding inline variables. Each secret is a single non-empty line. Welcome mail is
-optional. To enable it, set `SMTP_HOST` to the relay hostname and supply
+corresponding inline variables. Each secret is a single non-empty line.
+
+### SMTP delivery
+
+Welcome mail is optional. To enable it, set `SMTP_HOST` to the relay hostname and supply
 `MAIL_FROM`, `SMTP_USER` and `SMTP_PASS`. Supply the password through your
 secret manager. Set `SMTP_ENCRYPTION=tls` for implicit TLS (default port 465)
 or `SMTP_ENCRYPTION=starttls` for required STARTTLS (default port 587).
@@ -92,8 +128,9 @@ development, `MAIL_MAILBOX` selects the directory for the file transport.
 ### Welcome mail and restarts
 
 With mail enabled, PostgreSQL and file-backed SQLite save the account and
-the `reference-welcome` job together in one transaction. The job contains
-the account ID. The worker looks up the current email address at delivery
+the `reference-welcome` job together in one transaction. The job holds the account ID and a random delivery key. Replaying the same
+job in the file mailbox reuses the existing delivery while its file exists.
+An SMTP relay can still deliver duplicates. The worker looks up the current email address at delivery
 time. The in-memory SQLite development mode also keeps its queue in memory.
 
 The app creates `jobs` and `failed_jobs` in a fresh database. Use a dedicated
@@ -115,7 +152,39 @@ recovery can send another message. Check `failed_jobs` and the age of pending
 jobs before replaying or restoring a backup. Keep SMTP disabled on restored
 test copies.
 
+## Running several instances
+
+Use a shared database, the same JWT secret and the same uploads disk on
+all replicas. Set `RF_QUEUE_WORKER=false` only on processes that delegate
+delivery to another instance with a persistent database and the worker
+enabled. If all workers are disabled, jobs accumulate.
+
+By default the first page of posts is cached locally. To share the cache,
+set `RF_POSTS_REDIS_URL` and a deployment-specific `RF_POSTS_REDIS_PREFIX`.
+Each read checks the database generation. A write changes the generation
+in the same transaction. A Redis outage falls back to the database.
+Requests with a nonzero `after` cursor bypass this cache.
+
+## Rehearse a driver upgrade
+
+Back up the database, uploads and queue state. Restore them to an isolated
+environment without real mail delivery. Stop old writers and drain the old
+worker before changing queue schemas. Verify logins, revoked tokens,
+owned and denied downloads, pending files and cache invalidation. Validate
+the uploaded object count against published metadata on the selected disk.
+Changing the disk setting does not copy objects or update ownership.
+
+## Concurrency and recovery
+
+The [replica test](../../scripts/reference-app-replicas.py) runs concurrent
+instances on a disposable database and Redis Unix socket. It exercises
+a killed publisher, a failed delivery, worker restart and cache recovery.
+Use [the VM drill](../../docs/LINUX_VM_STAGING.md#encrypted-backup-and-restore)
+for cold recovery and key rotation.
+
 ## Release checks
+
+### Test the running API
 
 ```bash
 bash scripts/reference-app-smoke.sh

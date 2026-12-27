@@ -33,11 +33,10 @@ use crate::await_transformer::AwaitTransformer;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
+use syn::visit_mut::VisitMut;
 use syn::{
     parse::{Parse, ParseStream},
-    parse_macro_input,
-    visit_mut::VisitMut,
-    Block, Ident, Token, Type,
+    parse_macro_input, Block, Ident, Token, Type,
 };
 
 struct ControllerBlock {
@@ -127,6 +126,7 @@ impl Parse for ControllerMethod {
 }
 
 pub fn controller_block_impl(input: TokenStream) -> TokenStream {
+    let input = crate::transform_where_tokens(input);
     let ControllerBlock { name, methods } = parse_macro_input!(input as ControllerBlock);
 
     let method_tokens: Vec<TokenStream2> = methods

@@ -20,6 +20,7 @@
 //! # }
 //! ```
 
+use crate::backends::file::DeliveryKey;
 use crate::bridge::BridgedSmtpMailer;
 use crate::{
     Address, FileMailer, Mail as MailMessage, MailBuilder, MailResult, Mailable, MemoryMailer,
@@ -117,7 +118,20 @@ impl Mail {
     /// # }
     /// ```
     pub fn send<M: Mailable>(mailable: M) -> MailResult<()> {
-        deliver(mailable, None)
+        deliver(mailable, None, None)
+    }
+
+    /// Send a mailable with a stable delivery key shared by its retry attempts.
+    ///
+    /// The file transport publishes at most one `.eml` per key in the configured
+    /// mailbox while that file remains in place. The filesystem must support hard
+    /// links. Fake and SMTP transports deliver normally on each call.
+    ///
+    /// Keys must be 1–96 ASCII letters, digits, underscores, or hyphens. Use a
+    /// different key for each distinct message.
+    pub fn send_with_key<M: Mailable>(mailable: M, key: &str) -> MailResult<()> {
+        let key = DeliveryKey::parse(key)?;
+        deliver(mailable, None, Some(&key))
     }
 
     /// Send a mailable using the current asynchronous transport. Await SMTP
@@ -125,6 +139,14 @@ impl Mail {
     /// Cancellation cannot recall a message already accepted by the relay.
     pub async fn send_async(mailable: impl Mailable) -> MailResult<()> {
         deliver_mail_async(build_mail(&mailable, None)?).await
+    }
+
+    /// Send asynchronously with the same file-delivery key contract as
+    /// [Self::send_with_key]. A cancelled caller may leave a file containing
+    /// the complete message. Retrying the same key preserves that delivery.
+    pub async fn send_async_with_key(mailable: impl Mailable, key: &str) -> MailResult<()> {
+        let key = DeliveryKey::parse(key)?;
+        deliver_mail_async_with_key(build_mail(&mailable, None)?, Some(key)).await
     }
 
     /// Queue a mailable on its configured connection. Configure the queue and
@@ -197,6 +219,11 @@ impl Mail {
             .expect("rf-mail default-from lock poisoned") = address.into();
     }
 
+    /// Get the configured sender for use in a custom `Mailable`.
+    pub fn default_from() -> String {
+        default_from()
+    }
+
     /// Configure the mailbox directory used by the default file transport.
     ///
     /// Every subsequent `Mail::to(..).send(..)` writes `.eml` files here.
@@ -235,7 +262,7 @@ impl Mail {
     /// # fn example() -> rf_mail::MailResult<()> {
     /// Mail::smtp(SmtpConfig {
     ///     host: "smtp.example.com".into(),
-    ///     port: 587,
+    ///     port: 465,
     ///     username: "user".into(),
     ///     password: "secret".into(),
     ///     from_address: "noreply@example.com".into(),
@@ -272,8 +299,12 @@ fn build_mail(mailable: &impl Mailable, recipient: Option<&str>) -> MailResult<M
         .build()
 }
 
-fn deliver(mailable: impl Mailable, recipient: Option<&str>) -> MailResult<()> {
-    deliver_mail(build_mail(&mailable, recipient)?)
+fn deliver(
+    mailable: impl Mailable,
+    recipient: Option<&str>,
+    key: Option<&DeliveryKey>,
+) -> MailResult<()> {
+    deliver_mail_with_key(build_mail(&mailable, recipient)?, key)
 }
 
 #[cfg(feature = "queue")]
@@ -296,6 +327,10 @@ async fn enqueue(
 /// synchronous `Mail::send` — a queued email lands as a real `.eml` (or over the
 /// configured SMTP), never swallowed by the in-memory [`crate::MemoryMailer`].
 pub fn deliver_mail(mail: MailMessage) -> MailResult<()> {
+    deliver_mail_with_key(mail, None)
+}
+
+fn deliver_mail_with_key(mail: MailMessage, key: Option<&DeliveryKey>) -> MailResult<()> {
     if let Some(fake) = crate::testing::get_fake() {
         fake.record(mail);
         return Ok(());
@@ -309,14 +344,23 @@ pub fn deliver_mail(mail: MailMessage) -> MailResult<()> {
     }
 
     let mailer = GLOBAL_FILE_MAILER.read().unwrap();
-    mailer.deliver(&mail)?;
-    Ok(())
+    match key {
+        Some(key) => mailer.deliver_once(&mail, key),
+        None => mailer.deliver(&mail).map(|_| ()),
+    }
 }
 
 /// Send a built message without blocking the async executor on SMTP. The
 /// transport is selected once, before any await point. No configuration lock
 /// is held across I/O. The file transport publishes on a blocking thread.
 pub async fn deliver_mail_async(mail: MailMessage) -> MailResult<()> {
+    deliver_mail_async_with_key(mail, None).await
+}
+
+async fn deliver_mail_async_with_key(
+    mail: MailMessage,
+    key: Option<DeliveryKey>,
+) -> MailResult<()> {
     use crate::Mailer as _;
 
     if let Some(fake) = crate::testing::get_fake() {
@@ -335,7 +379,10 @@ pub async fn deliver_mail_async(mail: MailMessage) -> MailResult<()> {
         .read()
         .map_err(|_| crate::MailError::ConfigError("Mailbox configuration unavailable".into()))?
         .clone();
-    mailer.send(mail).await
+    match key {
+        Some(key) => mailer.send_once(mail, key).await,
+        None => mailer.send(mail).await,
+    }
 }
 
 pub struct Mailer {
@@ -360,7 +407,7 @@ impl Mailer {
     /// # }
     /// ```
     pub fn send<M: Mailable>(self, mailable: M) -> MailResult<()> {
-        deliver(mailable, Some(&self.to))
+        deliver(mailable, Some(&self.to), None)
     }
 
     /// Send to this recipient through the same transport as [Mail::send_async].

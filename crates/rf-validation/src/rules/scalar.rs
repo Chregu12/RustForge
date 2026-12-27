@@ -11,6 +11,10 @@ pub struct BooleanRule {
     strict: bool,
 }
 
+/// The default form rule, available as a value for Laravel-style rule lists.
+#[allow(non_upper_case_globals)]
+pub const BooleanRule: BooleanRule = BooleanRule::new();
+
 impl BooleanRule {
     pub const fn strict() -> Self {
         Self { strict: true }

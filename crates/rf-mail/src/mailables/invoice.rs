@@ -72,7 +72,7 @@ Accounts Receivable
             invoice_number = self.invoice_number,
             customer_name = self.customer_name,
             amount = self.amount,
-            date = chrono::Utc::now().format("%B %d, %Y"),
+            date = jiff::Timestamp::now().strftime("%B %d, %Y"),
         );
 
         let builder = MailBuilder::new()

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
-use chrono::{Timelike, Utc};
 use deadpool_redis::redis::{Client, ConnectionAddr};
+use jiff::Timestamp;
 use rf_jobs::{
     Job, JobContext, JobRegistry, JobResult, JobRouter, JobWithRegistry, QueueManager, Scheduler,
     TimeZone, WorkerConfig, WorkerPool,
@@ -92,9 +92,9 @@ async fn due_scheduled_jobs_enqueue_once_across_replicas_and_execute_on_routed_w
     let queue = format!("scheduler-receipts-{namespace}");
     JobRouter::route_to::<ScheduledReceipt>(&queue, TENANT);
 
-    let second = Utc::now().second();
+    let second = Timestamp::now().as_second().rem_euclid(60) as u64;
     if second >= 50 {
-        sleep(Duration::from_secs(u64::from(60 - second))).await;
+        sleep(Duration::from_secs(60 - second)).await;
     }
     let now = jiff::Timestamp::now().to_zoned(TimeZone::get("Asia/Kathmandu").unwrap());
     let cron = format!("{} {} * * *", now.minute(), now.hour());

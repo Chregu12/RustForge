@@ -1,7 +1,7 @@
 //! Subscription management
 
-use crate::{validate_stripe_id, Spark, SparkError, SparkResult};
-use chrono::{DateTime, Utc};
+use crate::{stripe_timestamp, validate_stripe_id, Spark, SparkError, SparkResult};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use stripe_billing::subscription::{
     CancelSubscription, CreateSubscription, CreateSubscriptionAutomaticTax,
@@ -51,9 +51,9 @@ pub struct Subscription {
     pub stripe_status: SubscriptionStatus,
     pub stripe_price: String,
     pub quantity: i64,
-    pub trial_ends_at: Option<DateTime<Utc>>,
-    pub ends_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+    pub trial_ends_at: Option<Timestamp>,
+    pub ends_at: Option<Timestamp>,
+    pub created_at: Timestamp,
     pub items: Vec<SubscriptionItem>,
 }
 
@@ -63,7 +63,7 @@ impl Subscription {
         matches!(
             self.stripe_status,
             SubscriptionStatus::Active | SubscriptionStatus::Trialing
-        ) && self.ends_at.is_some_and(|end| end > Utc::now())
+        ) && self.ends_at.is_some_and(|end| end > Timestamp::now())
     }
 }
 
@@ -188,7 +188,7 @@ impl<'a> SubscriptionBuilder<'a> {
         }
         let subscription = request.send(self.spark.stripe()).await?;
 
-        Ok(convert_subscription(&self.name, subscription))
+        convert_subscription(&self.name, subscription)
     }
 }
 
@@ -261,7 +261,7 @@ pub async fn list_subscriptions(
         .send(client)
         .await?;
 
-    Ok(subscriptions
+    subscriptions
         .data
         .into_iter()
         .filter(|sub| sub.customer.id().as_str() == customer_id)
@@ -273,7 +273,7 @@ pub async fn list_subscriptions(
                 .unwrap_or_else(|| "default".to_string());
             convert_subscription(&name, s)
         })
-        .collect())
+        .collect()
 }
 
 /// Schedule cancellation at the end of the current billing period.
@@ -330,7 +330,7 @@ pub(crate) async fn portal_cancellation(
             "Subscription is unavailable for this customer".into(),
         ));
     }
-    let subscription = convert_subscription("", subscription);
+    let subscription = convert_subscription("", subscription)?;
     if if cancel {
         !matches!(
             subscription.stripe_status,
@@ -390,7 +390,7 @@ pub async fn swap(
         .send(client)
         .await?;
 
-    Ok(convert_subscription(name, updated))
+    convert_subscription(name, updated)
 }
 
 pub use crate::metering::{
@@ -398,7 +398,7 @@ pub use crate::metering::{
 };
 
 /// Convert Stripe subscription to our type
-fn convert_subscription(name: &str, sub: StripeSubscription) -> Subscription {
+fn convert_subscription(name: &str, sub: StripeSubscription) -> SparkResult<Subscription> {
     let items: Vec<SubscriptionItem> = sub
         .items
         .data
@@ -410,7 +410,7 @@ fn convert_subscription(name: &str, sub: StripeSubscription) -> Subscription {
         })
         .collect();
 
-    Subscription {
+    Ok(Subscription {
         id: sub.id.to_string(),
         name: name.to_string(),
         stripe_id: sub.id.to_string(),
@@ -420,7 +420,10 @@ fn convert_subscription(name: &str, sub: StripeSubscription) -> Subscription {
             .map(|i| i.price_id.clone())
             .unwrap_or_default(),
         quantity: items.first().map(|i| i.quantity).unwrap_or(1),
-        trial_ends_at: sub.trial_end.and_then(|ts| DateTime::from_timestamp(ts, 0)),
+        trial_ends_at: sub
+            .trial_end
+            .map(|ts| stripe_timestamp("subscription trial end", ts))
+            .transpose()?,
         ends_at: sub
             .ended_at
             .or(sub.cancel_at)
@@ -435,10 +438,11 @@ fn convert_subscription(name: &str, sub: StripeSubscription) -> Subscription {
                     })
                     .flatten()
             })
-            .and_then(|ts| DateTime::from_timestamp(ts, 0)),
-        created_at: DateTime::from_timestamp(sub.created, 0).unwrap_or_else(Utc::now),
+            .map(|ts| stripe_timestamp("subscription end", ts))
+            .transpose()?,
+        created_at: stripe_timestamp("subscription creation", sub.created)?,
         items,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -485,17 +489,22 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let spark = Spark {
-            config: crate::SparkConfig::default(),
-            stripe: {
-                rf_tls::install_default_provider().unwrap();
-                stripe::ClientBuilder::new("sk_test_fixture")
-            }
-            .url(server.uri())
+        rf_tls::install_default_provider().unwrap();
+        let secret = "sk_test_fixture";
+        let base = server.uri();
+        let sdk = stripe::ClientBuilder::new(secret)
+            .url(&base)
             .timeout(std::time::Duration::from_secs(5))
             .build()
-            .unwrap(),
-        };
+            .unwrap();
+        let spark = Spark::with_sdk(
+            crate::SparkConfig {
+                stripe_key: secret.into(),
+                ..crate::SparkConfig::default()
+            },
+            sdk,
+            &base,
+        );
 
         let subscription = spark
             .customer("local-user", "cus_fixture")
@@ -511,7 +520,7 @@ mod tests {
         assert_eq!(subscription.stripe_id, "sub_fixture");
         assert_eq!(subscription.stripe_status, SubscriptionStatus::Trialing);
         assert_eq!(
-            subscription.trial_ends_at.unwrap().timestamp(),
+            subscription.trial_ends_at.unwrap().as_second(),
             1_701_209_600
         );
     }

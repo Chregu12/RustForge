@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 /// Socialite manager
 ///
-/// Manages OAuth2 providers and their configurations
+/// Keep a manager or its clones across redirect and callback requests.
+/// Each new manager has an independent, bounded state store.
 #[derive(Clone)]
 pub struct SocialiteManager {
     config: Arc<SocialiteConfig>,
@@ -220,12 +221,12 @@ impl SocialiteManager {
         &self.state_manager
     }
 
-    /// Generate a state token for CSRF protection
+    /// Generate standalone state. Route callbacks require a provider-bound login.
     pub fn generate_state(&self) -> String {
         self.state_manager.generate()
     }
 
-    /// Verify a state token
+    /// Consume standalone state. This cannot consume state owned by route helpers.
     pub fn verify_state(&self, state: &str) -> bool {
         self.state_manager.verify(state)
     }

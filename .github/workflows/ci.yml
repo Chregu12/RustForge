@@ -305,7 +305,7 @@ jobs:
   # Phase 21: Laravel Parity
   # ===========================================
   laravel-parity:
-    name: "🚀 Laravel Parity (Phase 21)"
+    name: "Laravel chapter coverage and extensions"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -510,32 +510,7 @@ jobs:
   # Full Workspace Test Suite (enforced — no || true, no continue-on-error)
   # ===========================================
   #
-  # Runs the widest deterministic test set: cargo test --workspace.
-  #
-  # Root-cause fixes applied so the full suite is now reliable:
-  #
-  #   * rf-socialite  src/manager.rs test_driver_with_config:
-  #       ProviderConfig was out-of-scope in the test module.
-  #       Fix: added `use crate::ProviderConfig;` to the test mod.
-  #
-  #   * rf-telescope  src/middleware.rs error_handler:
-  #       `into_response()` call without IntoResponse in scope.
-  #       Fix: replaced dead test imports with the minimal
-  #       `use axum::response::{IntoResponse, Response};`.
-  #
-  #   * deployment-tests  test_auth.rs  (auth_manager_login_logout,
-  #       guard_creation, auth_facade_basic_operations):
-  #       All three touch the process-global FALLBACK_STATE (AuthManager,
-  #       Guard, Auth facade) and race each other when run in parallel.
-  #       Fix: wrapped each test body in with_auth_scope_sync() so each
-  #       test gets its own isolated per-test task-local auth scope.
-  #
-  #   * deployment-tests  test_events.rs  (event_facade_dispatch_and_listen,
-  #       event_facade_multiple_listeners):
-  #       Tests share the process-global EventFacade; a concurrent
-  #       forget_all() in one test removed another's listener before dispatch.
-  #       Fix: added a static EVENT_GLOBAL_GUARD mutex serialising all
-  #       EventFacade tests (same pattern used in rf-events own unit tests).
+  # Include Rustdoc examples in the default-feature test suite.
   tests:
     name: "Full Workspace Test Suite"
     runs-on: ubuntu-24.04
@@ -598,7 +573,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
 
-      # Tier annotation gate: every crates/*/Cargo.toml must carry
+      # Tier annotation gate: every crate and extension manifest must carry
       # [package.metadata.rustforge] tier = "<stable|beta|experimental|stub>".
       # This step runs before the Rust compiler
       # so a missing annotation is caught immediately without a full cargo build.
@@ -606,6 +581,7 @@ jobs:
         run: |
           bash scripts/check-tiers.sh
           python3 scripts/check-release-docs.py
+          python3 -B scripts/check-doc-links.py
           python3 scripts/test-backend-suite.py
           python3 scripts/test-release-e2e.py
           python3 -B scripts/test-staging.py
@@ -615,9 +591,12 @@ jobs:
       # 0-warning clean. Test targets are NOT held to -Dwarnings because test
       # fixtures legitimately carry unused fields (e.g. deserialize-only structs).
       - name: cargo check --workspace (0 warnings enforced)
-        run: cargo check --locked --workspace
         env:
           RUSTFLAGS: "-Dwarnings"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          cargo check --workspace --locked
+          cargo check --workspace --locked --all-features --lib --tests
 
       # Clippy gate: stable public surface with -D warnings.
       # Covers the crates that form the 1.0 public API contract.
@@ -632,6 +611,9 @@ jobs:
             -p rf-request \
             -p rf-response \
             -p rf-validation \
+            -p rf-validation-derive \
+            -p rf-metrics \
+            -p rf-global-helpers \
             -p rf-orm \
             -p rf-eloquent \
             -p rf-auth \
@@ -641,12 +623,41 @@ jobs:
             -p rf-storage \
             -p rf-facades \
             -- -D warnings
+          cargo clippy --locked -p rf-notifications --features database --all-targets -- -D warnings
+          cargo clippy --locked --no-default-features \
+            -p rf -p rf-orm -p rf-storage -p reference-app -- -D warnings
 
-      - name: rf-validation lib tests
-        run: cargo test -p rf-validation --lib
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Facades, optional await, HTTP handlers and README example
+        run: |
+          cargo test --locked -p rf -p rf-routing -p rf-macros -p rf-request -p rf-validation \
+            -p rf-validation-derive -p rf-response -p rf-metrics -p rf-global-helpers -p rf-orm -p blog-slice -p reference-app --lib --tests
+          cargo check --locked -p rf --no-default-features --features mysql
+          cargo test --locked -p rf -p rf-orm -p rf-queue -p rf-routing -p rf-mail -p rf-storage \
+            -p rf-global-helpers -p rf-response -p rf-web -p rf-validation --doc
+          cargo test --locked -p rf-storage --no-default-features --lib
+          cargo check --locked -p reference-app --no-default-features --features sqlite
+          cargo check --locked -p reference-app --no-default-features --features s3
+          cargo test --locked -p rf-swagger
+          cargo test --locked -p rf-testing --test factory_sqlite
+          APP_ENV=production cargo test --locked -p blog-slice
+          cargo test --locked -p forge-cli --test minimal --test deploy
+          python3 scripts/check-guide-examples.py --http --postgres-bin "$(pg_config --bindir)"
 
-      - name: rf-macros lib tests
-        run: cargo test -p rf-macros --lib
+      - name: Queue, local disks, shared cache and scheduling
+        run: |
+          cargo test --locked -p rf -p rf-queue -p rf-storage -p rf-jobs -p rf-scheduler \
+            --features rf/database-queue,rf/redis-cache --lib --tests
+
+      - name: Cache shared between two processes
+        run: |
+          if ! command -v redis-server >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends redis-server
+          fi
+          cargo test --locked -p rf-cache --features redis-backend --test redis_shared_process -- --ignored
 
       - name: Check Laravel 13 helpers and collection contracts
         run: |
@@ -745,16 +756,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
-      # Bring up only the services these tests need. The CI override aligns
-      # MinIO's root credentials with the minioadmin/minioadmin the rf-storage
-      # test authenticates with (the base file ships minioadmin123).
+      # The CI storage service creates a fresh test-bucket at startup.
       - name: Start backend services
         run: |
           docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
             up -d redis memcached mailhog minio postgres
 
       # Wait on the raw TCP ports rather than the compose healthchecks: the
-      # MailHog / MinIO images do not all ship nc/curl, and the tests probe the
+      # MailHog / S3 images do not all ship nc/curl, and the tests probe the
       # ports directly anyway. If a port never opens we fail here (rather than
       # silently letting the test skip and defeat the purpose of this job).
       # Postgres (5432) is included so RF_PG_TEST_URL can be used without race.
@@ -775,17 +784,25 @@ jobs:
             fi
           done
 
-      # test_s3_operations does a real put/get/delete against a bucket that must
-      # exist first. Create it with the MinIO client using the aligned creds.
-      - name: Create MinIO test bucket
+      - name: Wait for the S3 endpoint to respond
         run: |
-          docker run --rm --network host --entrypoint /bin/sh minio/mc -c '
-            for i in $(seq 1 30); do
-              mc alias set local http://127.0.0.1:9000 minioadmin minioadmin && break
-              sleep 2
-            done
-            mc mb --ignore-existing local/test-bucket
-          '
+          # An anonymous request can return 403. Expect an HTTP response
+          # before the authenticated put/get/delete round trip below.
+          for i in {1..60}; do
+            if curl -s --max-time 3 -o /dev/null http://127.0.0.1:9000/; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Scheduled jobs, queue and broadcasting on Redis
+        env:
+          RF_JOBS_SCHEDULER_TEST_REDIS_URL: redis://127.0.0.1:6379/
+          RF_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:6379/
+          RF_BROADCAST_TEST_REDIS_URL: redis://127.0.0.1:6379/
+        run: |
+          cargo test --locked -p rf-jobs --lib scheduler_enqueues_a_job_once_at_a_due_poll -- --ignored
+          cargo test --locked -p rf-queue --features redis-backend --lib -- --ignored
+          cargo test --locked -p rf-broadcast --features redis-backend --lib test_redis_ -- --ignored
 
       - name: rf-cache Redis Pub/Sub round-trip (live)
         env:
@@ -1439,7 +1456,13 @@ jobs:
 
       - name: Verify authenticated signup mail with private TLS and required STARTTLS
         if: matrix.backend == 'sqlite'
-        run: python3 scripts/reference-app-e2e.py --binary target/release/reference-app --smtp
+        run: |
+          python3 scripts/reference-app-e2e.py --binary target/release/reference-app --smtp
+          python3 scripts/reference-app-smtp.py target/release/reference-app
+
+      - name: Verify file ownership through upgrades and partial writes
+        if: matrix.backend == 'sqlite'
+        run: python3 scripts/reference-app-smoke.py target/release/reference-app
 
       - name: Verify recovery from a live database outage with concurrent accounts
         if: matrix.backend == 'sqlite'
@@ -1450,6 +1473,13 @@ jobs:
           fi
           python3 scripts/reference-app-recovery.py --binary target/release/reference-app \
             --postgres-bin /usr/lib/postgresql/16/bin
+          if ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends redis-server redis-tools
+          fi
+          python3 scripts/reference-app-smoke.py target/release/reference-app --postgres-bin /usr/lib/postgresql/16/bin
+          python3 scripts/reference-app-replicas.py target/release/reference-app
+          python3 scripts/reference-app-replicas.py target/release/reference-app --postgres-bin /usr/lib/postgresql/16/bin
 
   # ===========================================
   # Supply Chain — cargo audit + cargo deny
@@ -1476,7 +1506,11 @@ jobs:
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked
 
+      - name: Check reference driver selection and unfiltered dependency findings
+        run: python3 scripts/check-reference-dependencies.py --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --target x86_64-pc-windows-msvc
+
       - name: cargo audit
+        if: ${{ !cancelled() }}
         run: cargo audit
 
       - name: cargo deny check

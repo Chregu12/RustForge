@@ -25,7 +25,7 @@ struct State {
 
 struct Owner {
     id: String,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    expires_at: Option<time::OffsetDateTime>,
 }
 
 impl State {
@@ -44,7 +44,7 @@ impl State {
         let id = job.id.clone();
         if let Some(policy) = &job.enqueue_policy {
             let field = Self::owner_key(&job, policy);
-            let now = chrono::Utc::now();
+            let now = time::OffsetDateTime::now_utc();
             self.owners
                 .retain(|_, owner| owner.expires_at.is_none_or(|at| at > now));
             let expires_at = match policy {
@@ -52,7 +52,7 @@ impl State {
                     if let Some(owner) = self.owners.get(&field) {
                         return owner.id.clone();
                     }
-                    Some(now + chrono::Duration::seconds(*seconds as i64))
+                    Some(now + time::Duration::seconds(*seconds as i64))
                 }
                 EnqueuePolicy::Debounce { .. } => {
                     if let (Some(owner), Some(pending)) =
@@ -206,7 +206,7 @@ impl Queue for MemoryQueue {
                 delete_when_missing_models: false,
                 retry_until: None,
                 release_after: None,
-                created_at: chrono::Utc::now(),
+                created_at: time::OffsetDateTime::now_utc(),
                 execute_at: None,
                 last_error: None,
             });
@@ -245,7 +245,7 @@ impl Queue for MemoryQueue {
 
     async fn pending_size(&self, queue: &str) -> QueueResult<usize> {
         let state = self.state.lock().await;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         Ok(state
             .queues
             .get(queue)
@@ -257,7 +257,7 @@ impl Queue for MemoryQueue {
 
     async fn delayed_size(&self, queue: &str) -> QueueResult<usize> {
         let state = self.state.lock().await;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         Ok(state
             .queues
             .get(queue)
@@ -281,9 +281,9 @@ impl Queue for MemoryQueue {
     async fn creation_time_of_oldest_pending_job(
         &self,
         queue: &str,
-    ) -> QueueResult<Option<chrono::DateTime<chrono::Utc>>> {
+    ) -> QueueResult<Option<time::OffsetDateTime>> {
         let state = self.state.lock().await;
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         Ok(state
             .queues
             .get(queue)

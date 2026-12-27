@@ -1,8 +1,14 @@
 //! Docker Compose file generation
 
 use crate::{SailConfig, SailError, SailResult, Service};
+use noyalib::compat::serde_yaml as yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// YAML value for volume and network definitions. Use this in place of
+/// `serde_yaml::Value` when building a [`ComposeConfig`] by hand.
+/// Nested mappings use string keys, as in Compose files.
+pub use yaml::Value as ComposeValue;
 
 /// Docker Compose configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +245,49 @@ mod tests {
         assert!(yaml.contains("services:"));
         assert!(yaml.contains("postgres:"));
         assert!(yaml.contains("redis:"));
+    }
+
+    #[test]
+    fn compose_preserves_strings_and_volume_declarations() {
+        let config = SailConfig::new("web").env("MESSAGE", "ok: yes # literal\nsecond line");
+        let output = ComposeGenerator::new(&config).generate().unwrap();
+        let compose: ComposeConfig = yaml::from_str(&output).unwrap();
+        assert_eq!(compose.version, "3.8");
+        let web = &compose.services["web"];
+        assert_eq!(web.ports.as_ref().unwrap(), &["127.0.0.1:8000:8000"]);
+        assert!(web
+            .environment
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|line| line == "MESSAGE=ok: yes # literal\nsecond line"));
+        let volumes = compose.volumes.unwrap();
+        assert!(volumes["postgres_data"].is_null());
+        assert!(volumes["redis_data"].is_null());
+        assert!(compose.networks.is_none());
+    }
+
+    #[test]
+    fn custom_volume_and_network_options_round_trip() {
+        let source = r#"
+version: "3.8"
+services: {}
+volumes:
+  cache:
+    driver: local
+    labels:
+      build: "007"
+networks:
+  edge:
+    external: true
+"#;
+        let compose: ComposeConfig = yaml::from_str(source).unwrap();
+        let output = yaml::to_string(&compose).unwrap();
+        let parsed: ComposeConfig = yaml::from_str(&output).unwrap();
+        let cache = &parsed.volumes.as_ref().unwrap()["cache"];
+        assert_eq!(cache["labels"]["build"].as_str(), Some("007"));
+        let edge = &parsed.networks.as_ref().unwrap()["edge"];
+        assert_eq!(edge["external"].as_bool(), Some(true));
     }
 
     #[test]

@@ -315,7 +315,7 @@ impl BeanstalkdQueue {
             || delivery
                 .metadata
                 .retry_until
-                .is_some_and(|until| chrono::Utc::now() >= until)
+                .is_some_and(|until| time::OffsetDateTime::now_utc() >= until)
         {
             self.finish(
                 &delivery,
@@ -433,9 +433,7 @@ impl Queue for BeanstalkdQueue {
         let delay = metadata
             .execute_at
             .map(|scheduled| {
-                (scheduled - chrono::Utc::now())
-                    .to_std()
-                    .unwrap_or_default()
+                Duration::try_from(scheduled - time::OffsetDateTime::now_utc()).unwrap_or_default()
             })
             .unwrap_or_default();
         self.send(tube, &metadata, seconds(delay)?).await?;

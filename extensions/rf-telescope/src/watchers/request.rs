@@ -1,7 +1,7 @@
 //! Request watcher for HTTP request monitoring
 
 use crate::{Entry, EntryType, Storage};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -20,8 +20,8 @@ pub struct RequestInfo {
     pub ip_address: String,
     pub user_id: Option<String>,
     pub session_id: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub completed_at: Timestamp,
 }
 
 impl RequestInfo {
@@ -41,8 +41,8 @@ impl RequestInfo {
             ip_address: ip_address.into(),
             user_id: None,
             session_id: None,
-            started_at: Utc::now(),
-            completed_at: Utc::now(),
+            started_at: Timestamp::now(),
+            completed_at: Timestamp::now(),
         }
     }
 
@@ -57,9 +57,9 @@ impl RequestInfo {
         self.duration_ms = duration_ms;
         self.completed_at = i64::try_from(duration_ms)
             .ok()
-            .and_then(chrono::Duration::try_milliseconds)
-            .and_then(|duration| self.started_at.checked_add_signed(duration))
-            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+            .map(jiff::SignedDuration::from_millis)
+            .and_then(|duration| self.started_at.checked_add(duration).ok())
+            .unwrap_or(Timestamp::MAX);
         self
     }
 

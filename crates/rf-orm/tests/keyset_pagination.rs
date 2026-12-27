@@ -85,6 +85,7 @@ async fn exercise(db: DatabaseConnection) {
     db.close().await.unwrap();
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_keyset_pages_preserve_scope_and_composite_boundaries() {
     exercise(Database::connect("sqlite::memory:").await.unwrap()).await;
@@ -114,6 +115,7 @@ async fn postgres_keyset_pages_preserve_scope_and_composite_boundaries() {
         .unwrap();
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test]
 #[ignore = "requires an isolated MySQL fixture in RF_ORM_TEST_MYSQL_URL"]
 async fn mysql_keyset_pages_preserve_scope_and_composite_boundaries() {
@@ -139,6 +141,7 @@ async fn mysql_keyset_pages_preserve_scope_and_composite_boundaries() {
         .unwrap();
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn facade_keyset_groups_or_predicates_before_applying_boundaries() {
     use rf_orm::DB;

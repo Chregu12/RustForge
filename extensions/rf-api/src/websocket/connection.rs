@@ -62,7 +62,7 @@ impl ConnectionMetadata {
     /// Erstellt neue Metadaten
     pub fn new() -> Self {
         Self {
-            connected_at: chrono::Utc::now().timestamp(),
+            connected_at: jiff::Timestamp::now().as_second(),
             remote_addr: None,
             user_agent: None,
             custom: None,

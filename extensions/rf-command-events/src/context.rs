@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 
 /// Context information for event execution
@@ -6,8 +6,8 @@ use std::collections::HashMap;
 pub struct EventContext {
     pub command_name: String,
     pub args: Vec<String>,
-    pub start_time: DateTime<Utc>,
-    pub end_time: Option<DateTime<Utc>>,
+    pub start_time: Timestamp,
+    pub end_time: Option<Timestamp>,
     pub exit_code: Option<i32>,
     pub output: String,
     pub metadata: HashMap<String, String>,
@@ -18,7 +18,7 @@ impl EventContext {
         Self {
             command_name: command_name.into(),
             args: Vec::new(),
-            start_time: Utc::now(),
+            start_time: Timestamp::now(),
             end_time: None,
             exit_code: None,
             output: String::new(),
@@ -37,7 +37,7 @@ impl EventContext {
     }
 
     pub fn finish(mut self, exit_code: i32, output: impl Into<String>) -> Self {
-        self.end_time = Some(Utc::now());
+        self.end_time = Some(Timestamp::now());
         self.exit_code = Some(exit_code);
         self.output = output.into();
         self
@@ -45,7 +45,7 @@ impl EventContext {
 
     pub fn duration(&self) -> Option<i64> {
         self.end_time
-            .map(|end| (end - self.start_time).num_milliseconds())
+            .map(|end| end.duration_since(self.start_time).as_millis() as i64)
     }
 }
 

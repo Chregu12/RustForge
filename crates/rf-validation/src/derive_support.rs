@@ -1,6 +1,6 @@
 //! Synchronous checks shared by generated validators. Keep all external
 //! dependencies here so applications can depend on the facade alone.
-use chrono::NaiveDate;
+use jiff::civil::Date;
 use serde::Serialize;
 use serde_json::{to_value, Value};
 
@@ -46,8 +46,8 @@ pub fn numeric_size(value: &str, min: Option<usize>, max: Option<usize>) -> bool
     })
 }
 
-pub fn date(value: &str, format: &str) -> Option<NaiveDate> {
-    NaiveDate::parse_from_str(value, format).ok()
+pub fn date(value: &str, format: &str) -> Option<Date> {
+    crate::rules::date::parse_calendar_date(value, format)
 }
 
 pub fn dates(value: &str, boundary: &str) -> Option<std::cmp::Ordering> {

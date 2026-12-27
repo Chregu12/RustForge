@@ -1,7 +1,10 @@
 //! Explicit model serialization with visibility, appended fields and loaded relationships.
 
 use crate::{CastError, EagerLoadable, HasCasts};
-use chrono::format::{Item, StrftimeItems};
+use jiff::{
+    fmt::strtime::{BrokenDownTime, Config, PosixCustom},
+    Timestamp,
+};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::{
@@ -9,6 +12,27 @@ use std::{
     sync::Arc,
 };
 use thiserror::Error;
+
+fn model_date_format(format: &str) -> String {
+    let mut result = String::with_capacity(format.len());
+    let mut chars = format.chars();
+    while let Some(character) = chars.next() {
+        if character != '%' {
+            result.push(character);
+            continue;
+        }
+        // Preserve the established RFC 3339 shorthand and escaped percent.
+        match chars.next() {
+            Some('+') => result.push_str("%Y-%m-%dT%H:%M:%S%.f%:z"),
+            Some(spec) => {
+                result.push('%');
+                result.push(spec);
+            }
+            None => result.push('%'),
+        }
+    }
+    result
+}
 
 type Fields = Map<String, Value>;
 type Source<M> = Arc<dyn Fn(&M) -> Result<Fields, SerializationError> + Send + Sync>;
@@ -128,23 +152,28 @@ impl<M: 'static> ModelSerialization<M> {
         })
     }
 
-    /// Apply a custom Chrono format to a date attribute. A SQL null becomes a
-    /// JSON null.
-    pub fn date<Tz: chrono::TimeZone>(
+    /// Apply a strftime format to a Jiff date or timestamp. A missing value
+    /// becomes JSON null.
+    pub fn date<D: Into<BrokenDownTime>>(
         self,
         name: impl Into<String>,
         format: impl Into<String>,
-        read: impl Fn(&M) -> Option<chrono::DateTime<Tz>> + Send + Sync + 'static,
-    ) -> Result<Self, SerializationError>
-    where
-        Tz::Offset: std::fmt::Display,
-    {
-        let format = format.into();
-        if StrftimeItems::new(&format).any(|item| item == Item::Error) {
-            return Err(SerializationError::DateFormat);
-        }
-        Ok(self.append(name, move |model| {
-            read(model).map(|date| date.format(&format).to_string())
+        read: impl Fn(&M) -> Option<D> + Send + Sync + 'static,
+    ) -> Result<Self, SerializationError> {
+        let format = model_date_format(&format.into());
+        let config = Config::new().custom(PosixCustom::new());
+        BrokenDownTime::from(Timestamp::UNIX_EPOCH)
+            .to_string_with_config(&config, &format)
+            .map_err(|_| SerializationError::DateFormat)?;
+        Ok(self.try_append(name, move |model| {
+            read(model)
+                .map(|value| {
+                    value
+                        .into()
+                        .to_string_with_config(&config, &format)
+                        .map_err(|_| SerializationError::DateFormat)
+                })
+                .transpose()
         }))
     }
 

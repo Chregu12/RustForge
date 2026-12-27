@@ -1,6 +1,6 @@
 use crate::{PassportError, PassportResult};
-use chrono::{DateTime, TimeDelta, Utc};
 use sha2::{Digest, Sha256};
+use time::{Duration, OffsetDateTime};
 
 pub(crate) fn digest(credential: &str) -> String {
     hex::encode(Sha256::digest(credential.as_bytes()))
@@ -16,9 +16,9 @@ pub(crate) fn management_id(value: &str) -> String {
     credential_id(value).unwrap_or_else(|| value.to_owned())
 }
 
-pub(crate) fn expires_at(seconds: i64) -> PassportResult<DateTime<Utc>> {
-    TimeDelta::try_seconds(seconds)
-        .filter(|duration| *duration > TimeDelta::zero())
-        .and_then(|duration| Utc::now().checked_add_signed(duration))
+pub(crate) fn expires_at(seconds: i64) -> PassportResult<OffsetDateTime> {
+    (seconds > 0)
+        .then(|| OffsetDateTime::now_utc().checked_add(Duration::seconds(seconds)))
+        .flatten()
         .ok_or_else(|| PassportError::ConfigurationError("Invalid OAuth lifetime".into()))
 }

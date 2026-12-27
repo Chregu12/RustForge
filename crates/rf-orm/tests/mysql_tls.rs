@@ -1,3 +1,5 @@
+#![cfg(feature = "mysql")]
+
 //! Drive MySQL's real SSLRequest upgrade through SQLx and the RustForge facade.
 use rf_orm::DB;
 use sqlx::{mysql::MySqlConnectOptions, Connection, MySqlConnection};

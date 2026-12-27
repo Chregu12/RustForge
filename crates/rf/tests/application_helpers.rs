@@ -114,9 +114,9 @@ async fn fields_validation_logging_dates_and_view_errors_use_the_real_facades() 
         let _record = h::logger("stderr").field("count", 3);
     })
     .await;
-    let before = h::now().date_naive();
+    let before = h::now().to_zoned(jiff::tz::TimeZone::UTC).date();
     let today = h::today();
-    assert!((before..=h::now().date_naive()).contains(&today));
+    assert!((before..=h::now().to_zoned(jiff::tz::TimeZone::UTC).date()).contains(&today));
 
     let mut validator = h::validator(HashMap::new());
     let rule: Box<dyn rf_validation::Rule> = Box::new(rf_validation::rules::string::RequiredRule);

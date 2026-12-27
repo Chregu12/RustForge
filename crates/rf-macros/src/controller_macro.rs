@@ -1,6 +1,5 @@
 //! Controller transformation and declarative RouteFacade registration.
 
-use crate::await_transformer::AwaitTransformer;
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as Tokens;
 use quote::{format_ident, quote};
@@ -10,7 +9,6 @@ use syn::{
     parse::{Parse, ParseStream},
     parse_macro_input,
     punctuated::Punctuated,
-    visit_mut::VisitMut,
     Attribute, Error, FnArg, Ident, ImplItem, ImplItemFn, ItemImpl, LitStr, Meta, Path, Result,
     Token, Visibility,
 };
@@ -401,28 +399,17 @@ fn presence(meta: &Meta) -> Result<Option<Tokens>> {
 }
 
 fn process_controller_method(method: &mut ImplItemFn) {
-    if !matches!(method.vis, Visibility::Public(_)) {
+    if !matches!(method.vis, Visibility::Public(_))
+        || method.sig.constness.is_some()
+        || method.sig.abi.is_some()
+        || crate::has_await_attribute(&method.attrs)
+    {
         return;
     }
     if method.sig.asyncness.is_none() {
         method.sig.asyncness = Some(syn::token::Async::default());
     }
-
-    let mut transformer = AwaitTransformer::new();
-    for stmt in &mut method.block.stmts {
-        if let syn::Stmt::Expr(expr, _) = stmt {
-            transformer.visit_expr_mut(expr);
-        } else if let syn::Stmt::Local(local) = stmt {
-            if let Some(init) = &mut local.init {
-                transformer.visit_expr_mut(&mut init.expr);
-            }
-        }
-    }
-    if transformer.wrapped {
-        let mut stmts = AwaitTransformer::adapter_prelude();
-        stmts.append(&mut method.block.stmts);
-        method.block.stmts = stmts;
-    }
+    crate::transform_function_body(&mut method.sig, &mut method.block, &[]);
 }
 
 #[cfg(test)]

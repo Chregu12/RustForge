@@ -37,7 +37,7 @@ pub struct MailRecord {
     pub attachments: Vec<Attachment>,
 
     /// When the mail was recorded/sent
-    pub sent_at: chrono::DateTime<chrono::Utc>,
+    pub sent_at: jiff::Timestamp,
 }
 
 impl From<Mail> for MailRecord {
@@ -51,7 +51,7 @@ impl From<Mail> for MailRecord {
             subject: mail.subject,
             body: mail.body,
             attachments: mail.attachments,
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
         }
     }
 }
@@ -397,7 +397,7 @@ mod tests {
             subject: "Test".to_string(),
             body: MailBody::Text("Test body".to_string()),
             attachments: vec![],
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
         };
         fake.record_send(record);
         assert_eq!(fake.count(), 1);
@@ -425,7 +425,7 @@ mod tests {
             subject: "Test".to_string(),
             body: MailBody::Text("Test body".to_string()),
             attachments: vec![],
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
         };
         fake.record_send(record);
         fake.assert_nothing_sent();
@@ -443,7 +443,7 @@ mod tests {
             subject: "Welcome".to_string(),
             body: MailBody::Text("Test body".to_string()),
             attachments: vec![],
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
         };
         fake.record_send(record);
 
@@ -463,7 +463,7 @@ mod tests {
             subject: "Test".to_string(),
             body: MailBody::Text("Test body".to_string()),
             attachments: vec![],
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
         };
         fake.record_send(record);
 
@@ -486,7 +486,7 @@ mod tests {
                 subject: "Newsletter".to_string(),
                 body: MailBody::Text("Test body".to_string()),
                 attachments: vec![],
-                sent_at: chrono::Utc::now(),
+                sent_at: jiff::Timestamp::now(),
             };
             fake.record_send(record);
         }
@@ -507,7 +507,7 @@ mod tests {
             subject: "Welcome to our platform!".to_string(),
             body: MailBody::Text("Test body".to_string()),
             attachments: vec![],
-            sent_at: chrono::Utc::now(),
+            sent_at: jiff::Timestamp::now(),
         };
         fake.record_send(record);
 

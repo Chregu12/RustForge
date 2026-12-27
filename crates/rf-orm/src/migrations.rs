@@ -69,7 +69,6 @@
 //! ```
 
 use async_trait::async_trait;
-use chrono::{DateTime, NaiveDateTime, Utc};
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult,
     IsolationLevel, QueryResult, SqliteTransactionMode, Statement, TransactionOptions,
@@ -80,6 +79,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::schema_builder::{Blueprint, Schema};
 
@@ -281,6 +281,82 @@ pub trait Migration: Send + Sync {
     async fn down(&self, schema: &SchemaContext) -> MigrationResult<()>;
 }
 
+/// Build a migration that creates one table on `up` and drops it on `down`.
+/// The stable ledger name is `create_<table>`. Register it once with the migrator.
+pub fn create_table_migration(
+    table: &'static str,
+    define: fn(&mut crate::Blueprint),
+) -> Box<dyn Migration> {
+    Box::new(TableMigration {
+        name: format!("create_{table}"),
+        table,
+        define,
+        change: TableChange::Create,
+    })
+}
+
+/// Implementation of the named `add_columns` form of `migration!`.
+/// The macro derives the rollback column names from the same definitions.
+#[doc(hidden)]
+pub fn add_columns_migration(
+    name: &'static str,
+    table: &'static str,
+    columns: &'static [&'static str],
+    define: fn(&mut crate::Blueprint),
+) -> Box<dyn Migration> {
+    Box::new(TableMigration {
+        name: name.to_string(),
+        table,
+        define,
+        change: TableChange::AddColumns(columns),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum TableChange {
+    Create,
+    AddColumns(&'static [&'static str]),
+}
+
+struct TableMigration {
+    change: TableChange,
+    name: String,
+    table: &'static str,
+    define: fn(&mut crate::Blueprint),
+}
+
+#[async_trait]
+impl Migration for TableMigration {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn up(&self, schema: &SchemaContext) -> MigrationResult<()> {
+        match self.change {
+            TableChange::Create => schema.create(self.table, self.define).await,
+            TableChange::AddColumns(_) => schema.table(self.table, self.define).await,
+        }
+        .map_err(|error| MigrationError::SchemaError(error.to_string()))
+    }
+
+    async fn down(&self, schema: &SchemaContext) -> MigrationResult<()> {
+        match self.change {
+            TableChange::Create => schema
+                .drop(self.table)
+                .await
+                .map_err(|error| MigrationError::SchemaError(error.to_string())),
+            TableChange::AddColumns(columns) => {
+                for column in columns.iter().rev() {
+                    Schema::drop_column_on(schema.connection(), self.table, column)
+                        .await
+                        .map_err(|error| MigrationError::SchemaError(error.to_string()))?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Result of migration operations
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchResult {
@@ -350,8 +426,9 @@ pub struct MigrationStatus {
     /// Batch number (if executed)
     pub batch: Option<usize>,
 
-    /// Execution timestamp (if executed)
-    pub executed_at: Option<DateTime<Utc>>,
+    /// Execution timestamp (if executed), serialized as an RFC 3339 string.
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub executed_at: Option<OffsetDateTime>,
 }
 
 impl fmt::Display for MigrationStatus {
@@ -363,7 +440,11 @@ impl fmt::Display for MigrationStatus {
                 self.name,
                 self.batch.unwrap_or(0),
                 self.executed_at
-                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .map(|dt| dt
+                        .format(time::macros::format_description!(
+                            "[year]-[month]-[day] [hour]:[minute]:[second]"
+                        ))
+                        .unwrap_or_else(|_| "unknown".to_string()))
                     .unwrap_or_else(|| "unknown".to_string())
             )
         } else {
@@ -377,7 +458,7 @@ impl fmt::Display for MigrationStatus {
 struct MigrationRecord {
     migration: String,
     batch: usize,
-    executed_at: Option<DateTime<Utc>>,
+    executed_at: Option<OffsetDateTime>,
 }
 
 /// Migration manager
@@ -537,7 +618,7 @@ impl Migrator {
                 let executed_at = if backend == DbBackend::MySql {
                     row.try_get::<Option<i64>>("", "executed_at")?
                         .map(|seconds| {
-                            DateTime::from_timestamp(seconds, 0).ok_or_else(|| {
+                            OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| {
                                 MigrationError::InvalidState(format!(
                                     "Migration '{migration}' has an invalid execution time"
                                 ))
@@ -545,8 +626,8 @@ impl Migrator {
                         })
                         .transpose()?
                 } else {
-                    row.try_get::<Option<NaiveDateTime>>("", "executed_at")?
-                        .map(|time| time.and_utc())
+                    row.try_get::<Option<PrimitiveDateTime>>("", "executed_at")?
+                        .map(PrimitiveDateTime::assume_utc)
                 };
                 Ok(MigrationRecord {
                     migration,
@@ -575,7 +656,8 @@ impl Migrator {
             _ => "INSERT INTO migrations (migration, batch, executed_at) VALUES (?, ?, ?)",
         };
         if backend != DbBackend::MySql {
-            values.push(Utc::now().naive_utc().into());
+            let now = OffsetDateTime::now_utc();
+            values.push(PrimitiveDateTime::new(now.date(), now.time()).into());
         }
         let inserted = db
             .execute_raw(Statement::from_sql_and_values(backend, sql, values))
@@ -617,6 +699,19 @@ impl Migrator {
             self.run_pending(db, &executed).await
         })
         .await
+    }
+
+    /// Apply pending migrations and surface the first failed step as an error.
+    /// Use [Self::run] to inspect all completed entries in the batch.
+    pub async fn run_checked(&self) -> MigrationResult<BatchResult> {
+        let report = self.run().await?;
+        if let Some((migration, error)) = report.failed.first() {
+            return Err(MigrationError::ExecutionFailed {
+                migration: migration.clone(),
+                error: error.clone(),
+            });
+        }
+        Ok(report)
     }
 
     async fn run_pending(
@@ -1087,7 +1182,7 @@ mod tests {
             name: "test_migration".to_string(),
             executed: true,
             batch: Some(1),
-            executed_at: Some(Utc::now()),
+            executed_at: Some(OffsetDateTime::now_utc()),
         };
 
         let display = status.to_string();

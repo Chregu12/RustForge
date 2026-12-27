@@ -106,7 +106,7 @@ pub async fn run(command: ScheduleCommands) -> Result<()> {
                             "name": task.name,
                             "expression": task.expression,
                             "timezone": task.timezone,
-                            "next_run": task.next_run.map(|run| run.to_rfc3339()),
+                            "next_run": task.next_run.map(|run| run.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()),
                         })
                     })
                     .collect();
@@ -121,7 +121,7 @@ pub async fn run(command: ScheduleCommands) -> Result<()> {
                         .join(" ");
                     let next = task
                         .next_run
-                        .map_or_else(|| "—".into(), |run| run.to_rfc3339());
+                        .map_or_else(|| "—".into(), |run| run.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string());
                     println!("{expression}  {}  {next}  {}", task.timezone, task.name);
                 }
             }

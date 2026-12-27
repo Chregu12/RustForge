@@ -89,7 +89,7 @@ impl DatabaseChannel {
         NotificationEntity::update_many()
             .col_expr(
                 notification::Column::ReadAt,
-                Expr::value(chrono::Utc::now()),
+                Expr::value(time::OffsetDateTime::now_utc()),
             )
             .filter(scope)
             .filter(notification::Column::ReadAt.is_null())
@@ -212,7 +212,7 @@ impl DatabaseDelivery {
                 "data": self.message.data,
             })),
             read_at: Set(None),
-            created_at: Set(chrono::Utc::now()),
+            created_at: Set(time::OffsetDateTime::now_utc()),
         }
     }
 }

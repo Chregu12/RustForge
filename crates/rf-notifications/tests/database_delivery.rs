@@ -69,7 +69,7 @@ where
         notifiable_type: Set("Group".into()),
         data: Set(serde_json::json!({"message": "group's inbox"})),
         read_at: Set(None),
-        created_at: Set(chrono::Utc::now()),
+        created_at: Set(time::OffsetDateTime::now_utc()),
     })
     .exec_without_returning(&db)
     .await
@@ -195,10 +195,13 @@ async fn postgres_database_delivery_and_recipient_isolation_survive_reopen_requi
     let rows = inbox.get_read_notifications(17).await.unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].data["data"]["id"], 3);
-    assert_eq!(rows[0].created_at.to_rfc3339(), "2025-01-09T10:00:00+00:00");
     assert_eq!(
-        rows[0].read_at.unwrap().to_rfc3339(),
-        "2025-01-10T10:00:00+00:00"
+        rows[0].created_at.unix_timestamp(),
+        time::macros::datetime!(2025-01-09 10:00 UTC).unix_timestamp()
+    );
+    assert_eq!(
+        rows[0].read_at.unwrap().unix_timestamp(),
+        time::macros::datetime!(2025-01-10 10:00 UTC).unix_timestamp()
     );
     drop(inbox);
     db.close().await.unwrap();

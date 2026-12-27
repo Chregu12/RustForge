@@ -1,6 +1,6 @@
 use crate::{Storage, StorageError, StorageResult, TemporaryUpload};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::{sync::Arc, time::Duration};
 
 /// Expose a prefix of a configured disk, optionally without write access.
@@ -132,7 +132,7 @@ impl Storage for ScopedStorage {
             .unwrap_or_default()
     }
 
-    async fn last_modified(&self, path: &str) -> StorageResult<Option<DateTime<Utc>>> {
+    async fn last_modified(&self, path: &str) -> StorageResult<Option<Timestamp>> {
         self.disk.last_modified(&self.key(path)?).await
     }
 

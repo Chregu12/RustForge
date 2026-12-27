@@ -326,7 +326,10 @@ impl GlobalRouter {
             let declarations = self.routes.read();
             let bindings = self.bindings.read();
             let handlers = self.handlers.read();
-            let routes: Vec<_> = declarations.iter().map(|info| info.route.clone()).collect();
+            let routes: Vec<_> = declarations
+                .iter()
+                .map(|info| (info.route.clone(), info.registered))
+                .collect();
             (routes, bindings.clone(), handlers.clone())
         };
         let mut names = HashSet::new();
@@ -358,18 +361,20 @@ impl GlobalRouter {
                     http::Method::PUT => HttpMethod::Put,
                     http::Method::PATCH => HttpMethod::Patch,
                     http::Method::DELETE => HttpMethod::Delete,
+                    http::Method::OPTIONS => HttpMethod::Options,
+                    http::Method::HEAD => HttpMethod::Head,
                     _ => return Err(RouteBuildError(format!("unsupported method {method}"))),
                 };
                 let entry = endpoints.entry((path.clone(), key)).or_default();
                 entry.direct = true;
                 entry.fallback = Some(apply_constraints(
-                    handler.clone(),
+                    handler.build(),
                     constraints(path, std::iter::empty(), &bindings.parameter_patterns)?,
                 ));
             }
         }
 
-        for route in &routes {
+        for (route, registered) in &routes {
             let path = route.uri.as_str();
             let patterns = route_patterns(path)?;
             if route.methods.is_empty() {
@@ -379,6 +384,11 @@ impl GlobalRouter {
                 if !names.insert(name) {
                     return Err(RouteBuildError(format!("duplicate route name {name:?}")));
                 }
+            }
+            // An Axum handler already owns this endpoint. Its name is still
+            // checked alongside the declarative routes above.
+            if *registered {
+                continue;
             }
             let service = bindings.resolve(route)?;
             for pattern in patterns {

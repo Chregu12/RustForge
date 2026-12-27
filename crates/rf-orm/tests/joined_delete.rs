@@ -1,8 +1,9 @@
 use rf_orm::{DeleteBuilder, Model as _};
+#[cfg(feature = "mysql")]
+use sea_orm::sqlx::mysql::MySqlConnectOptions;
 use sea_orm::{
-    sqlx::{mysql::MySqlConnectOptions, postgres::PgConnectOptions},
-    ColumnTrait, Condition, ConnectionTrait, Database, DbBackend, EntityTrait, Order, QueryOrder,
-    TransactionTrait, Value,
+    sqlx::postgres::PgConnectOptions, ColumnTrait, Condition, ConnectionTrait, Database, DbBackend,
+    EntityTrait, Order, QueryOrder, TransactionTrait, Value,
 };
 
 mod target {
@@ -73,6 +74,7 @@ fn unmatched() -> DeleteBuilder<target::Entity> {
         .unwrap()
 }
 
+#[cfg(feature = "mysql")]
 fn mysql_url() -> String {
     let url = std::env::var("RF_ORM_TEST_MYSQL_URL").expect("set RF_ORM_TEST_MYSQL_URL");
     let parsed: MySqlConnectOptions = url.parse().expect("valid dedicated MySQL fixture URL");
@@ -95,6 +97,7 @@ fn postgres_url() -> String {
     url
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_scoped_joined_delete() {
     exercise("sqlite::memory:").await;
@@ -106,6 +109,7 @@ async fn postgres_scoped_joined_delete_required() {
     exercise(&postgres_url()).await;
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test]
 #[ignore = "requires a disposable loopback MySQL database in RF_ORM_TEST_MYSQL_URL"]
 async fn mysql_scoped_joined_delete_required() {

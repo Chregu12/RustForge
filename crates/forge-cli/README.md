@@ -29,6 +29,25 @@ ML-KEM database transports. Keep the checkout available during the build.
 For compatibility tests only, `--legacy` selects the older Git tag
 `v1.0.0-rc.2` without this policy, middleware or database worker.
 
+## Create a small example app
+
+Use `--minimal` to generate the blog example with one `rf` dependency. The
+framework dependency and transport overrides use paths relative to the app.
+Create the app on the same volume as the RustForge checkout.
+
+```sh
+forge new ../my-blog --minimal --framework-path "$PWD"
+cd ../my-blog
+cargo run
+```
+
+The example creates its table and serves `GET /posts`, `POST /posts` and
+`GET /posts/{id}` on `127.0.0.1:3000`. Set `PORT` to change the loopback port.
+By default the example uses in-memory SQLite. For persistent posts, pass
+`--minimal --postgres` and set `DATABASE_URL` to a dedicated PostgreSQL database
+before starting the app. For an authenticated, deployable API with migrations,
+use `forge new my-api --template api`.
+
 ## Verify an existing project
 
 Cargo reads dependency patches from the workspace root. Run the following

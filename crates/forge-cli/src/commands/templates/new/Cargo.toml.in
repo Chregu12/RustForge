@@ -24,8 +24,9 @@ tempfile = "3.12"
 axum = "0.8"
 tokio = { version = "1.51.7", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
 anyhow = "1"
-chrono = { version = "0.4", features = ["serde"] }
-serde = { version = "1", features = ["derive"] }
+jiff = { version = "0.2.46", features = ["serde"] }
+time = { version = "0.3.53", features = ["serde-well-known"] }
+@LEGACY_TIME_DEPENDENCY@serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 @SCHEDULER_FEATURES@[dev-dependencies]

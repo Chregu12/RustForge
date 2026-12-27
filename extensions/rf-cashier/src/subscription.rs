@@ -3,7 +3,6 @@
 use crate::errors::{validate_stripe_id, CashierError, CashierResult};
 use crate::store::{subscription_store, SubscriptionStore};
 use crate::CashierConfig;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stripe::{IdempotencyKey, RequestStrategy, StripeRequest};
@@ -15,6 +14,7 @@ use stripe_billing::subscription::{
 use stripe_billing::{
     Subscription as StripeSubscription, SubscriptionStatus as StripeSubscriptionStatus,
 };
+use time::OffsetDateTime;
 
 /// Subscription status
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,10 +75,14 @@ pub struct Subscription {
     pub stripe_status: SubscriptionStatus,
     pub stripe_price: Option<String>,
     pub quantity: i32,
-    pub trial_ends_at: Option<DateTime<Utc>>,
-    pub ends_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub trial_ends_at: Option<OffsetDateTime>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    pub ends_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 impl Subscription {
@@ -87,7 +91,9 @@ impl Subscription {
         matches!(
             self.stripe_status,
             SubscriptionStatus::Active | SubscriptionStatus::Trialing
-        ) && self.ends_at.is_none_or(|ends_at| ends_at > Utc::now())
+        ) && self
+            .ends_at
+            .is_none_or(|ends_at| ends_at > OffsetDateTime::now_utc())
     }
 
     /// Check if subscription is on trial
@@ -105,13 +111,15 @@ impl Subscription {
         matches!(
             self.stripe_status,
             SubscriptionStatus::Canceled | SubscriptionStatus::IncompleteExpired
-        ) || self.ends_at.is_some_and(|ends_at| ends_at <= Utc::now())
+        ) || self
+            .ends_at
+            .is_some_and(|ends_at| ends_at <= OffsetDateTime::now_utc())
     }
 
     /// Check if subscription is on grace period
     pub fn on_grace_period(&self) -> bool {
         if let Some(ends_at) = self.ends_at {
-            ends_at > Utc::now()
+            ends_at > OffsetDateTime::now_utc()
         } else {
             false
         }
@@ -332,7 +340,7 @@ pub struct SubscriptionBuilder {
     price: String,
     quantity: i32,
     trial_days: Option<i32>,
-    trial_until: Option<DateTime<Utc>>,
+    trial_until: Option<OffsetDateTime>,
     coupon: Option<String>,
     metadata: std::collections::HashMap<String, String>,
 }
@@ -379,7 +387,7 @@ impl SubscriptionBuilder {
     }
 
     /// Set trial end date
-    pub fn trial_until(mut self, until: DateTime<Utc>) -> Self {
+    pub fn trial_until(mut self, until: OffsetDateTime) -> Self {
         self.trial_until = Some(until);
         self
     }
@@ -476,7 +484,8 @@ impl SubscriptionBuilder {
             .default_payment_method(payment_method)
             .items(vec![item]);
         if let Some(end) = self.trial_until {
-            request = request.trial_end(CreateSubscriptionTrialEnd::Timestamp(end.timestamp()));
+            request =
+                request.trial_end(CreateSubscriptionTrialEnd::Timestamp(end.unix_timestamp()));
         } else if let Some(days) = self.trial_days.or(config.trial_days) {
             let days = u32::try_from(days)
                 .map_err(|_| CashierError::Other("Trial days must be non-negative".into()))?;
@@ -638,7 +647,7 @@ mod tests {
             .await;
         let mut scheduled = stripe_subscription("active", 2);
         scheduled["cancel_at_period_end"] = true.into();
-        scheduled["cancel_at"] = (Utc::now().timestamp() + 3600).into();
+        scheduled["cancel_at"] = (OffsetDateTime::now_utc().unix_timestamp() + 3600).into();
         Mock::given(method("POST"))
             .and(path("/v1/subscriptions/sub_fixture"))
             .and(body_string_contains("cancel_at_period_end=true"))

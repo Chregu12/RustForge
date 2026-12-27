@@ -225,6 +225,7 @@ mod tests {
 
     #[derive(Clone)]
     struct GateUser {
+        id: u64,
         roles: Vec<String>,
     }
 
@@ -237,14 +238,22 @@ mod tests {
         });
 
         let admin = GateUser {
+            id: 1,
             roles: vec!["admin".into()],
         };
         let user = GateUser {
+            id: 2,
             roles: vec!["user".into()],
         };
 
         assert!(gate.allows(&admin, "admin").await);
         assert!(gate.denies(&user, "admin").await);
+        gate.define("owner", |user: &GateUser| {
+            let owns_record = user.id == 2;
+            async move { owns_record }
+        });
+        assert!(gate.denies(&admin, "owner").await);
+        assert!(gate.allows(&user, "owner").await);
     }
 
     #[tokio::test]
@@ -257,12 +266,14 @@ mod tests {
         });
 
         let admin = GateUser {
+            id: 1,
             roles: vec!["admin".into()],
         };
         assert!(gate.any(&admin, &["edit", "delete"]).await);
         assert!(gate.all(&admin, &["edit", "delete"]).await);
 
         let user = GateUser {
+            id: 2,
             roles: vec!["user".into()],
         };
         assert!(gate.any(&user, &["edit", "delete"]).await);

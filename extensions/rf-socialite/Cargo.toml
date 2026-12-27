@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [features]
-postgres = ["dep:rf-encryption", "dep:sqlx"]
+postgres = ["dep:rf-encryption", "dep:sqlx", "dep:time"]
 
 [dependencies]
 rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
@@ -17,14 +17,15 @@ thiserror.workspace = true
 tokio.workspace = true
 reqwest = { workspace = true }
 url = "2.5"
-chrono = { version = "0.4", features = ["serde"] }
+jiff.workspace = true
+time = { workspace = true, optional = true }
 base64 = "0.22"
 rand = "0.8"
 sha2 = "0.10"
 jsonwebtoken = "9.3"
 anyhow = "1.0"
 rf-encryption = { path = "../rf-encryption", optional = true }
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono"], optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "time"], optional = true }
 
 [dev-dependencies]
 aws-lc-rs = "1.20.0"

@@ -22,7 +22,9 @@ fixtures. The AWS client requires a numeric loopback IP for a plaintext
 fixture URL. A local Compose project can keep supported backends on
 Unix sockets and avoid opening a TCP listener.
 
-## Select features
+## Configuration
+
+### Select features
 
 The following Cargo features belong to the `rf` facade. Enable only the
 drivers you deploy. The default application can run without Redis.
@@ -151,6 +153,73 @@ support one election per UTC occurrence and renewable overlap leases. Give
 each task a unique stable name. Even with locks, clock skew, Redis state loss
 and a worker crash between election and work can affect execution. Reconcile
 business-critical scheduled work against a durable record of completion.
+
+## Transactional queue
+
+Use `TransactionalQueue` to commit work alongside database changes on
+SQLite or PostgreSQL. Run the schema setup on the primary connection before
+starting the web and worker processes. Both processes need the same database.
+
+```rust
+use rf::{background::queue::{Job, Worker}, Jobs, TransactionalQueue};
+use std::sync::Arc;
+
+fn install_queue<J: Job + 'static>() -> Result<Worker, String> {
+    TransactionalQueue::migrate()?;
+    let queue = Arc::new(TransactionalQueue);
+    Jobs::set_queue(queue.clone());
+    Ok(Worker::new(queue).register::<J>())
+}
+
+fn enqueue_during_transaction<J: Job>(job: J) -> Result<String, String> {
+    TransactionalQueue::enqueue(job)
+}
+```
+
+Call `enqueue_during_transaction` inside `DB::transaction` on its owning
+thread. Propagate any error to roll back both writes. Outside the transaction,
+use `Jobs::dispatch(job).await`. A lease can expire after a side effect but
+before acknowledgement. Use an idempotency key for external effects. The
+driver rejects unsupported uniqueness and debounce options. The reference
+app uses the separate `DatabaseQueue` schema and worker.
+
+## Storage
+
+Configure each disk before serving traffic. Use server-generated keys and
+check ownership in the application before reading a private object. Bound
+the download even when the backend advertises a smaller content length.
+
+```rust
+use rf::services::storage::StorageDisk;
+
+async fn read_upload(disk: &StorageDisk, key: &str) -> Result<Vec<u8>, String> {
+    disk.get_bounded_async(key, 2 * 1024 * 1024).await
+}
+```
+
+For S3, enable `storage-s3`, provide a verified endpoint and exercise
+put, read and delete in a disposable bucket. See the [reference upload
+flow](../examples/reference-app/README.md#private-uploads).
+
+## Mail delivery
+
+Configure the relay and a validated sender before the worker accepts jobs.
+Use a trusted PEM CA bundle for an internal relay. SMTP connections require
+a peer that supports the configured post-quantum transport.
+
+```rust
+use rf::{Mail, services::mail::{MailError, SmtpEnvConfig, SmtpMailer}};
+
+fn configure_relay(settings: SmtpEnvConfig, pem: &[u8]) -> Result<(), MailError> {
+    let relay = SmtpMailer::from_env_config_with_roots(settings, pem)?;
+    Mail::use_smtp_transport(relay);
+    Ok(())
+}
+```
+
+Test a successful delivery, a rejected certificate and a temporary outage
+with your relay. Inspect failed jobs and retry only when duplicate delivery
+is safe. See [SMTP delivery](../examples/reference-app/README.md#smtp-delivery).
 
 ## Database, session and worker state
 

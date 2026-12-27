@@ -148,7 +148,7 @@ impl<'a, C: ConnectionTrait> ClientRepository<'a, C> {
     /// Update client
     pub async fn update(&self, client: model::Model) -> PassportResult<model::Model> {
         let mut active: model::ActiveModel = client.into();
-        active.updated_at = Set(chrono::Utc::now());
+        active.updated_at = Set(time::OffsetDateTime::now_utc());
         let updated = active.update(self.db).await?;
         Ok(updated)
     }
@@ -162,7 +162,7 @@ impl<'a, C: ConnectionTrait> ClientRepository<'a, C> {
 
         let mut active: model::ActiveModel = client.into();
         active.revoked = Set(true);
-        active.updated_at = Set(chrono::Utc::now());
+        active.updated_at = Set(time::OffsetDateTime::now_utc());
         active.update(self.db).await?;
 
         Ok(())

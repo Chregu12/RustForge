@@ -313,8 +313,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tokio = { version = "1.51.7", features = ["macros", "rt-multi-thread", "signal"] }
 dotenvy = "0.15"
-chrono = { version = "0.4", features = ["serde", "clock"] }
-sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "macros", "with-rust_decimal", "with-chrono"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-postgres", "macros", "with-rust_decimal", "with-time"] }
 axum = { version = "0.8", features = ["macros", "json", "multipart", "ws"] }
 toml = "0.8"
 rustyline = "14.0"
@@ -329,15 +328,14 @@ jsonwebtoken = "9.2"
 argon2 = "0.5"
 tower-sessions = "0.12"
 bcrypt = "0.15"
-async-graphql = { version = "7.2.1", features = ["chrono"] }
+async-graphql = { version = "7.2.1", features = ["time"] }
 async-graphql-axum = "7.2.1"
 
 # Performance Optimizations (Phase 3)
 rustc-hash = "1.1"
 smallvec = { version = "1.13", features = ["serde"] }
-rkyv = { version = "0.7", features = ["validation"] }
 once_cell = "1.19"
-sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "postgres", "sqlite"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "postgres"] }
 criterion = { version = "0.5", features = ["html_reports", "async_tokio"] }
 dhat = "0.3"
 base64 = "0.21"
@@ -349,7 +347,10 @@ validator = { version = "0.21.0", features = ["derive"] }
 redis = { version = "0.32.7", features = ["aio", "tokio-comp", "connection-manager"] }
 deadpool-redis = "0.22.1"
 config = "0.14"
+jiff-cron = "0.3"
 cron = "0.13"
+jiff = { version = "0.2.46", features = ["serde"] }
+time = { version = "0.3.53", features = ["serde", "serde-well-known", "formatting", "parsing", "macros"] }
 num_cpus = "1.16"
 
 # Cargo only resolves patches at the workspace root. Keep the matching

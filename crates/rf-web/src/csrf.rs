@@ -21,7 +21,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration as Duration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
@@ -242,7 +242,7 @@ fn parse_multipart_token(body: &[u8], boundary: &str, field_name: &str) -> Optio
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CsrfToken {
     token: String,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
 }
 
 impl CsrfToken {
@@ -255,13 +255,13 @@ impl CsrfToken {
 
         Self {
             token: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
     /// Verify a token using constant-time comparison
     pub fn verify(&self, input: &str) -> bool {
-        self.verify_with_lifetime(input, Duration::hours(2))
+        self.verify_with_lifetime(input, Duration::from_hours(2))
     }
 
     pub(crate) fn verify_with_lifetime(&self, input: &str, lifetime: Duration) -> bool {
@@ -276,12 +276,12 @@ impl CsrfToken {
 
     /// Check if the token has expired (default: 2 hours)
     pub fn is_expired(&self) -> bool {
-        self.is_expired_with_duration(Duration::hours(2))
+        self.is_expired_with_duration(Duration::from_hours(2))
     }
 
     /// Check if the token has expired with custom duration
     pub fn is_expired_with_duration(&self, duration: Duration) -> bool {
-        Utc::now().signed_duration_since(self.created_at) > duration
+        Timestamp::now().duration_since(self.created_at) > duration
     }
 
     /// Get the token value
@@ -290,7 +290,7 @@ impl CsrfToken {
     }
 
     /// Get the creation timestamp
-    pub fn created_at(&self) -> DateTime<Utc> {
+    pub fn created_at(&self) -> Timestamp {
         self.created_at
     }
 
@@ -361,8 +361,8 @@ impl CsrfConfig {
     }
 
     fn token_lifetime(&self) -> Option<Duration> {
-        Duration::try_hours(self.token_lifetime_hours)
-            .filter(|duration| *duration > Duration::zero())
+        Duration::try_from_hours(self.token_lifetime_hours)
+            .filter(|duration| *duration > Duration::ZERO)
     }
 }
 
@@ -469,7 +469,7 @@ impl CsrfTokenStore {
     pub async fn validate(&self, submitted: &str, lifetime_hours: i64) -> bool {
         let mut store = self.tokens.write().await;
         let Some(duration) =
-            Duration::try_hours(lifetime_hours).filter(|duration| *duration > Duration::zero())
+            Duration::try_from_hours(lifetime_hours).filter(|duration| *duration > Duration::ZERO)
         else {
             return false;
         };
@@ -827,7 +827,7 @@ mod tests {
     fn test_csrf_token_generation() {
         let token = CsrfToken::generate();
         assert!(!token.token().is_empty());
-        assert_eq!(token.created_at().date_naive(), Utc::now().date_naive());
+        assert!(token.created_at() <= Timestamp::now());
     }
 
     #[test]
@@ -845,17 +845,17 @@ mod tests {
         assert!(!token.is_expired());
 
         // Simulate expired token
-        token.created_at = Utc::now() - Duration::hours(3);
+        token.created_at = Timestamp::now() - Duration::from_hours(3);
         assert!(token.is_expired());
     }
 
     #[test]
     fn test_csrf_token_custom_expiration() {
         let mut token = CsrfToken::generate();
-        token.created_at = Utc::now() - Duration::minutes(30);
+        token.created_at = Timestamp::now() - Duration::from_mins(30);
 
-        assert!(!token.is_expired_with_duration(Duration::hours(1)));
-        assert!(token.is_expired_with_duration(Duration::minutes(15)));
+        assert!(!token.is_expired_with_duration(Duration::from_hours(1)));
+        assert!(token.is_expired_with_duration(Duration::from_mins(15)));
     }
 
     #[test]
@@ -946,7 +946,7 @@ mod tests {
         let value = token.token().to_string();
 
         // Backdate the token so it is already expired
-        token.created_at = Utc::now() - Duration::hours(3);
+        token.created_at = Timestamp::now() - Duration::from_hours(3);
         store.register(&token).await;
 
         // Validate with a 2-hour lifetime → expired

@@ -234,7 +234,7 @@ async fn write_configured_migration(
     );
 
     // Generate timestamp
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let timestamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
     let migration_name = name.to_snake_case();
 
     // Canonical convention: a timestamped directory with up.sql + down.sql.
@@ -353,18 +353,23 @@ fn render_model(model: &str, table: &str, timestamps: bool, soft_deletes: bool) 
         "invalid table name"
     );
     let timestamps = if timestamps {
-        ("    pub created_at: chrono::DateTime<chrono::Utc>,\n    pub updated_at: chrono::DateTime<chrono::Utc>,\n",
+        ("    #[serde(with = \"time::serde::rfc3339\")]\n    pub created_at: time::OffsetDateTime,\n    #[serde(with = \"time::serde::rfc3339\")]\n    pub updated_at: time::OffsetDateTime,\n",
          ", created_at, updated_at", ", updated_at = CURRENT_TIMESTAMP")
     } else {
         ("", "", "")
     };
     let mut columns = timestamps.0.to_owned();
     let mut fields = timestamps.1.to_owned();
+    let mut defaults = String::new();
+    if !columns.is_empty() {
+        defaults.push_str("            created_at: time::OffsetDateTime::UNIX_EPOCH,\n            updated_at: time::OffsetDateTime::UNIX_EPOCH,\n");
+    }
     let mut active = "";
     let mut restore = "";
     let mut delete = "DELETE FROM \"@TABLE@\"";
     if soft_deletes {
-        columns.push_str("    pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,\n");
+        columns.push_str("    #[serde(default, with = \"time::serde::rfc3339::option\")]\n    pub deleted_at: Option<time::OffsetDateTime>,\n");
+        defaults.push_str("            deleted_at: None,\n");
         fields.push_str(", deleted_at");
         active = " AND deleted_at IS NULL";
         restore = include_str!("templates/make/soft_deletes.rs.in");
@@ -377,6 +382,7 @@ fn render_model(model: &str, table: &str, timestamps: bool, soft_deletes: bool) 
         .replace("@MODEL@", model)
         .replace("@TABLE@", table)
         .replace("@TIMESTAMPS@", &columns)
+        .replace("@DEFAULT_TIMESTAMPS@", &defaults)
         .replace("@FIELDS@", &fields)
         .replace("@SET_UPDATED@", timestamps.2))
 }
@@ -1140,18 +1146,18 @@ impl {{policy_name}} {
 
 fn generate_event_content(event_name: &str) -> Result<String> {
     let template = r#"use serde::{Deserialize, Serialize};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct {{event_name}} {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     // Add your event data fields here
 }
 
 impl {{event_name}} {
     pub fn new() -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             // Initialize fields
         }
     }

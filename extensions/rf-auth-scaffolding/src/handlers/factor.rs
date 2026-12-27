@@ -12,10 +12,10 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::{Any, Transaction};
 use std::sync::Arc;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub(super) fn routes() -> Router<Arc<AuthState>> {
@@ -80,7 +80,7 @@ fn open(keys: &KeyRing, id: Uuid, sealed: &str) -> AuthResult<String> {
 
 fn verify(service: &AuthService, secret: &str, code: &str) -> AuthResult<i64> {
     TwoFactorService::new(service.config.app_name.clone())
-        .matching_step(secret, code, Utc::now().timestamp())
+        .matching_step(secret, code, OffsetDateTime::now_utc().unix_timestamp())
         .map_err(|_| AuthError::InvalidConfiguration)?
         .ok_or(AuthError::InvalidTwoFactorCode)
 }
@@ -189,7 +189,7 @@ async fn confirm(
     let id = account.user.id.to_string();
     let sealed:String=sqlx::query_scalar(
         "SELECT sealed FROM rf_browser_factor_requests WHERE user_id=$1 AND generation=$2 AND expires_at > $3"
-    ).bind(&id).bind(&account.generation).bind(Utc::now().timestamp())
+    ).bind(&id).bind(&account.generation).bind(OffsetDateTime::now_utc().unix_timestamp())
         .fetch_optional(&store.pool).await.map_err(storage_error)?.ok_or(AuthError::InvalidToken)?;
     let secret = open(keys(service)?, account.user.id, &sealed)?;
     let step = verify(service, &secret, &form.code)?;
@@ -197,7 +197,7 @@ async fn confirm(
     revoke_sessions(&mut tx, &account).await?;
     let removed=sqlx::query(
         "DELETE FROM rf_browser_factor_requests WHERE user_id=$1 AND generation=$2 AND sealed=$3 AND expires_at > $4"
-    ).bind(&id).bind(&account.generation).bind(&sealed).bind(Utc::now().timestamp())
+    ).bind(&id).bind(&account.generation).bind(&sealed).bind(OffsetDateTime::now_utc().unix_timestamp())
         .execute(&mut *tx).await.map_err(storage_error)?.rows_affected();
     if removed != 1 {
         return Err(AuthError::InvalidToken);

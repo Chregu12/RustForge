@@ -137,13 +137,50 @@ start. A running `rollback` performs these checks in the opposite direction.
 A stopped `rollback` only changes the selection. A second successful rollback
 switches back to the other release.
 
-To renew certificates, run `upgrade` with the same trusted binaries and
-package inputs before expiry. With an expired certificate, stop the guest
-and run `install` with just `--binaries` and `--packages`, then `up` and
-`drill`. This offline replacement cannot verify the old HTTPS deployment.
-`switch.json`, `test.json`, `drill.json` and `load.json` contain results from
-the last successful invocation of each operation. Check the recorded release
-identifier before using them as evidence.
+## Renew certificates
+
+Run `cargo staging-vm renew-tls` before the 30-day leaf certificates
+expire. The manager verifies the installed release, preserves the app,
+helpers and PostgreSQL packages, and issues a fresh local CA and service
+keys. A running guest goes through the same restart and persistence checks
+as an upgrade. Refresh any separately pinned copy of the CA afterwards.
+
+For an expired certificate, stop the guest, run `renew-tls` offline and then
+run `up`, `tls-test` and `drill`. Offline renewal cannot check the old API.
+The reports `switch.json`, `test.json`, `drill.json` and `load.json` describe
+the last successful operation. Check the release identifier in each report.
+
+## Encrypted backup and restore
+
+Use OpenSSL 3.6 or newer with CMS ML-KEM support, e2fsprogs and enough
+free space for a temporary copy of both disks. A cold backup briefly shuts
+down a running guest. The manager brings it back up after copying the data
+disk, then compresses, encrypts and verifies both disks. Capture the
+`backup` identifier printed in the JSON report.
+
+```sh
+cargo staging-vm backup
+cargo staging-vm verify-backup "$BACKUP_ID"
+cargo staging-vm restore "$BACKUP_ID" --as restore1 --port 28543 --backend 28544
+cargo staging-vm --instance restore1 up
+cargo staging-vm --instance restore1 status
+cargo staging-vm --instance restore1 down
+```
+
+Readback authenticates the manifest, decrypts both disks and checks the
+filesystems. Restore requires a new name and unused loopback ports. It
+creates separate state in `.rustforge/linux-vm-restore1/`, rotates session
+and service keys, tests the recovered API and stops the recovered guest.
+For a full exercise with pre-existing records, start the primary guest and run
+`cargo staging-vm backup-drill --as drill1 --port 28643 --backend 28644`.
+Keep the resulting `restore.json` with the rehearsal record.
+
+Encrypted archives live in `.rustforge/linux-vm/backups-pq/`. Keep an
+independent, access-controlled copy of the matching `recovery-pq/` directory
+separate from the archives. Losing those keys prevents recovery. The backup
+uses a single ML-KEM-768 recipient, AES-256-GCM and an authenticated manifest.
+The running disk, temporary recovery files and restored disk contain plaintext.
+Protect the host volume and never commit the state directory.
 
 Run `python3 -B scripts/test-staging-vm.py` to check the host controls, failed
 switch handling, manifest validation and local byte forwarding. For a live

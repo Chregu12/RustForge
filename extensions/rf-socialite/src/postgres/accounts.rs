@@ -1,8 +1,9 @@
 use super::{storage_error, PostgresSocialiteStore};
 use crate::{SocialAccount, SocialAccountStore, SocialiteError};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct TokenOwner {
@@ -23,10 +24,14 @@ type AccountRow = (
     i64,
     i64,
     String,
-    Option<DateTime<Utc>>,
-    DateTime<Utc>,
-    DateTime<Utc>,
+    Option<OffsetDateTime>,
+    OffsetDateTime,
+    OffsetDateTime,
 );
+
+fn from_database_timestamp(value: OffsetDateTime) -> Result<Timestamp, SocialiteError> {
+    Timestamp::from_nanosecond(value.unix_timestamp_nanos()).map_err(storage_error)
+}
 
 #[async_trait]
 impl SocialAccountStore for PostgresSocialiteStore {
@@ -70,9 +75,9 @@ impl SocialAccountStore for PostgresSocialiteStore {
             provider_user_id: owner.subject,
             access_token: payload.access_token,
             refresh_token: payload.refresh_token,
-            expires_at,
-            created_at,
-            updated_at,
+            expires_at: expires_at.map(from_database_timestamp).transpose()?,
+            created_at: from_database_timestamp(created_at)?,
+            updated_at: from_database_timestamp(updated_at)?,
         }))
     }
 
@@ -111,7 +116,15 @@ impl SocialAccountStore for PostgresSocialiteStore {
         .bind(&payload.owner.provider)
         .bind(&payload.owner.subject)
         .bind(sealed)
-        .bind(account.expires_at)
+        .bind(
+            account
+                .expires_at
+                .map(|timestamp| {
+                    OffsetDateTime::from_unix_timestamp_nanos(timestamp.as_nanosecond())
+                })
+                .transpose()
+                .map_err(storage_error)?,
+        )
         .execute(&self.pool)
         .await
         .map_err(storage_error)?;

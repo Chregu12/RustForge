@@ -5,7 +5,7 @@ use axum::{
 };
 use rf::{
     background::queue::{async_trait, Job, JobMetadata, MemoryQueue, Queue, QueueError, Worker},
-    current_trace_id, scope_trace_id, Application, Context, Jobs,
+    current_trace_id, scope_trace_id, Application, Context, Jobs, QueueJobs,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -45,7 +45,7 @@ async fn dispatch(
         index
     );
     assert!(!json.contains("private-value"));
-    Jobs::dispatch_on(job, name, "notices").unwrap();
+    Jobs::dispatch_on(job, name, "notices").await.unwrap();
     trace.to_string()
 }
 
@@ -97,7 +97,7 @@ async fn exercise(connection: &'static str, driver: Arc<dyn Queue>) {
     assert!(!std::str::from_utf8(&bytes).unwrap().contains("context"));
     assert!(!std::str::from_utf8(&bytes).unwrap().contains("trace_id"));
     assert!(JobMetadata::from_bytes(&bytes).unwrap().trace_id.is_none());
-    Jobs::dispatch_on(Notice(3), connection, "notices").unwrap();
+    QueueJobs::dispatch_on(Notice(3), connection, "notices").unwrap();
     expected.insert(3, None);
     let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
     let worker = Worker::new(Jobs::connection(connection).unwrap())

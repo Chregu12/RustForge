@@ -34,6 +34,7 @@ async fn generated_models_and_handlers_compile_and_their_tests_pass() {
                 fields: vec![
                     ("events", "Vec<(i64, String)>"),
                     ("joined_at", "NaiveDateTime"),
+                    ("seen_at", "Option<NaiveDateTime>"),
                 ],
                 with_migration: false,
                 with_factory: false,
@@ -69,7 +70,7 @@ edition = "2021"
 async-trait = "0.1"
 anyhow = "1"
 axum = "0.8"
-chrono = { version = "0.4", features = ["serde"] }
+jiff = { version = "0.2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -193,10 +193,6 @@ name = "rf-notifications"
 
 [[licenses.exceptions]]
 allow = ["MIT", "Apache-2.0"]
-name = "rf-oauth-server"
-
-[[licenses.exceptions]]
-allow = ["MIT", "Apache-2.0"]
 name = "rf-pagination"
 
 [[licenses.exceptions]]

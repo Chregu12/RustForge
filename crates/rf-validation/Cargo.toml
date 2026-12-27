@@ -13,7 +13,8 @@ keywords = ["validation", "validator", "laravel", "form", "input"]
 categories = ["web-programming", "data-structures"]
 
 [features]
-default = []
+default = ["sqlite"]
+sqlite = ["rf-orm/sqlite"]
 derive = ["rf-validation-derive"]
 localization = ["dep:rf-i18n"]
 dns = ["dep:hickory-resolver", "dep:hickory-proto"]
@@ -29,7 +30,6 @@ anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
 
 # Axum integration
 axum.workspace = true
@@ -39,7 +39,7 @@ tower.workspace = true
 # Database integration (for database rules)
 sea-orm.workspace = true
 # Real DB facade (rusqlite-backed) used by the validate! unique/exists rules
-rf-orm = { path = "../rf-orm" }
+rf-orm = { path = "../rf-orm", default-features = false }
 
 # Validation
 validator = { version = "0.21.0", features = ["derive"] }

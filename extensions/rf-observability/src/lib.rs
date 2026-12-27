@@ -1,27 +1,4 @@
-//! # Foundry Observability
-//!
-//! Comprehensive observability system for RustForge applications featuring:
-//! - OpenTelemetry integration for distributed tracing
-//! - Prometheus metrics collection and exposition
-//! - Structured logging with trace correlation
-//! - Health check endpoints
-//! - Performance monitoring
-//!
-//! ## Quick Start
-//!
-//! ```rust,no_run
-//! use rf_observability::{ObservabilityConfig, init_observability};
-//!
-//! #[tokio::main]
-//! async fn main() -> anyhow::Result<()> {
-//!     let config = ObservabilityConfig::default();
-//!     init_observability(config).await?;
-//!
-//!     // Your application code here
-//!
-//!     Ok(())
-//! }
-//! ```
+#![doc = include_str!("../README.md")]
 
 pub mod config;
 pub mod health;
@@ -38,7 +15,7 @@ pub use health::{
 pub use logging::{init_logging, LogEntry, StructuredLogger};
 pub use metrics::{Metrics, METRICS};
 pub use span_builder::SpanBuilder;
-pub use telemetry::{init_telemetry, shutdown_telemetry};
+pub use telemetry::{init_telemetry, init_telemetry_with_private_roots, shutdown_telemetry};
 pub use tracing_middleware::TracingMiddleware;
 
 use anyhow::Result;

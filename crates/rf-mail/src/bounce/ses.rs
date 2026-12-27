@@ -125,9 +125,9 @@ impl SesBounceHandler {
         let message_id =
             uuid::Uuid::parse_str(&envelope.message_id).map_err(|_| BounceError::InvalidPayload)?;
         let timestamp = parse_timestamp(&envelope.timestamp)?;
-        let age = chrono::Utc::now()
-            .timestamp()
-            .saturating_sub(timestamp.timestamp());
+        let age = jiff::Timestamp::now()
+            .as_second()
+            .saturating_sub(timestamp.as_second());
         if age < -FUTURE_SKEW_SECS || age > self.max_age.as_secs() as i64 {
             return Err(BounceError::Timestamp);
         }
@@ -218,7 +218,7 @@ impl SesBounceHandler {
         }
         let timestamp = parse_timestamp(&timestamp)?;
         let timestamp =
-            timestamp.timestamp() as f64 + f64::from(timestamp.timestamp_subsec_nanos()) / 1e9;
+            timestamp.as_second() as f64 + f64::from(timestamp.subsec_nanosecond()) / 1e9;
         let mut events = BTreeMap::new();
         for record in recipients {
             let recipient = mailbox(&record.email_address).ok_or(BounceError::InvalidPayload)?;
@@ -512,8 +512,8 @@ fn regional_host(topic: &str) -> Option<String> {
     Some(format!("sns.{region}.{suffix}"))
 }
 
-fn parse_timestamp(value: &str) -> Result<chrono::DateTime<chrono::FixedOffset>, BounceError> {
-    chrono::DateTime::parse_from_rfc3339(value).map_err(|_| BounceError::InvalidPayload)
+fn parse_timestamp(value: &str) -> Result<jiff::Timestamp, BounceError> {
+    str::parse::<jiff::Timestamp>(value).map_err(|_| BounceError::InvalidPayload)
 }
 
 fn valid_identifier(value: &str) -> bool {

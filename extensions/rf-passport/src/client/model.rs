@@ -1,10 +1,10 @@
 //! OAuth Client model
 
-use chrono::{DateTime, Utc};
 use sea_orm::entity::prelude::*;
 use sea_orm::ActiveValue::Set;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 
 /// OAuth Client Entity
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Serialize, Deserialize)]
@@ -39,10 +39,12 @@ pub struct Model {
     pub revoked: bool,
 
     /// Created at timestamp
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 
     /// Updated at timestamp
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -51,8 +53,8 @@ pub enum Relation {}
 impl ActiveModelBehavior for ActiveModel {
     fn new() -> Self {
         Self {
-            created_at: Set(Utc::now()),
-            updated_at: Set(Utc::now()),
+            created_at: Set(OffsetDateTime::now_utc()),
+            updated_at: Set(OffsetDateTime::now_utc()),
             ..ActiveModelTrait::default()
         }
     }
@@ -167,8 +169,8 @@ mod tests {
             personal_access_client: false,
             password_client: false,
             revoked: false,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         assert!(client.verify_secret(secret));
@@ -187,8 +189,8 @@ mod tests {
             personal_access_client: false,
             password_client: false,
             revoked: false,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         assert!(client.is_redirect_uri_valid("http://localhost:3000/callback"));
@@ -208,8 +210,8 @@ mod tests {
             personal_access_client: false,
             password_client: false,
             revoked: false,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         assert!(confidential.is_confidential());
@@ -225,8 +227,8 @@ mod tests {
             personal_access_client: false,
             password_client: false,
             revoked: false,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
         };
 
         assert!(!public.is_confidential());

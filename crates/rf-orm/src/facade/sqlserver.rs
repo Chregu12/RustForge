@@ -425,7 +425,7 @@ fn bind(sql: &str, values: &[Value]) -> Result<Query<'static>, String> {
 }
 
 fn decode_row(row: &Row) -> Result<Value, String> {
-    use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
+    use time::{Date, OffsetDateTime, PrimitiveDateTime, Time};
 
     let mut output = Map::new();
     for (index, column) in row.columns().iter().enumerate() {
@@ -454,25 +454,25 @@ fn decode_row(row: &Row) -> Result<Value, String> {
             ColumnData::Xml(value) => Value::from(value.as_ref().map(ToString::to_string)),
             ColumnData::DateTime(_) | ColumnData::DateTime2(_) | ColumnData::SmallDateTime(_) => {
                 Value::from(
-                    row.try_get::<NaiveDateTime, _>(index)
+                    row.try_get::<PrimitiveDateTime, _>(index)
                         .map_err(decode)?
-                        .map(|time| time.format("%Y-%m-%dT%H:%M:%S%.f").to_string()),
+                        .map(|time| super::temporal::wall(time, 'T')),
                 )
             }
             ColumnData::DateTimeOffset(_) => Value::from(
-                row.try_get::<DateTime<FixedOffset>, _>(index)
+                row.try_get::<OffsetDateTime, _>(index)
                     .map_err(decode)?
-                    .map(|time| time.to_rfc3339()),
+                    .map(super::temporal::instant),
             ),
             ColumnData::Date(_) => Value::from(
-                row.try_get::<NaiveDate, _>(index)
+                row.try_get::<Date, _>(index)
                     .map_err(decode)?
                     .map(|date| date.to_string()),
             ),
             ColumnData::Time(_) => Value::from(
-                row.try_get::<NaiveTime, _>(index)
+                row.try_get::<Time, _>(index)
                     .map_err(decode)?
-                    .map(|time| time.to_string()),
+                    .map(super::temporal::clock),
             ),
         };
         output.insert(column.name().to_owned(), value);
@@ -494,6 +494,32 @@ mod tests {
 
     use super::*;
     use tiberius::{numeric::Numeric, ColumnType};
+
+    #[test]
+    fn sqlserver_decodes_calendar_times_and_offsets_without_changing_wire_shapes() {
+        use tiberius::ToSql;
+        use time::macros::{date, datetime, time};
+
+        static DAY: time::Date = date!(1899 - 12 - 31);
+        static CLOCK: time::Time = time!(07:01:02.003);
+        static WALL: time::PrimitiveDateTime = datetime!(1899-12-31 07:01:02.1234567);
+        static INSTANT: time::OffsetDateTime = datetime!(2026-12-27 00:00:01.1234 -03:30);
+        let row = Row::builder()
+            .column("day", ColumnType::Daten, DAY.to_sql())
+            .column("clock", ColumnType::Timen, CLOCK.to_sql())
+            .column("wall", ColumnType::Datetime2, WALL.to_sql())
+            .column("instant", ColumnType::DatetimeOffsetn, INSTANT.to_sql())
+            .build();
+        assert_eq!(
+            decode_row(&row).unwrap(),
+            serde_json::json!({
+                "day": "1899-12-31",
+                "clock": "07:01:02.003",
+                "wall": "1899-12-31T07:01:02.123456700",
+                "instant": "2026-12-27T00:00:01.123400-03:30",
+            })
+        );
+    }
 
     #[test]
     fn sqlserver_decodes_exact_numeric_and_binary_values() {

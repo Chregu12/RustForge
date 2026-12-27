@@ -11,6 +11,7 @@ use crate::{
     },
 };
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::Value;
 use std::{borrow::Cow, collections::HashMap};
 
@@ -19,8 +20,11 @@ pub type RuleResult = Result<(), String>;
 
 /// Validated data wrapper
 ///
-/// Contains the original data after successful validation.
-#[derive(Debug, Clone)]
+/// The wrapper serializes directly as an object. Flat validation retains
+/// present fields with rules; nested validation retains the input shape after
+/// applying explicit exclusion rules.
+#[derive(Debug, Clone, Serialize)]
+#[serde(transparent)]
 pub struct ValidatedData {
     pub data: HashMap<String, Value>,
 }
@@ -81,7 +85,7 @@ pub trait Rule: Send + Sync {
     /// Validate a value
     ///
     /// Returns Ok(()) if valid, Err(message) if invalid.
-    /// The data parameter contains all fields being validated, allowing
+    /// The data parameter contains the original input, allowing
     /// for cross-field validation.
     async fn validate(&self, value: &Value, data: &HashMap<String, Value>) -> RuleResult;
 
@@ -256,6 +260,15 @@ pub struct Validator {
 }
 
 impl Validator {
+    /// Create a validator with both the input and its rules.
+    ///
+    /// Call `validate().await` for flat fields or `validate_nested().await` for paths.
+    pub fn make(data: HashMap<String, Value>, rules: HashMap<&str, Vec<Box<dyn Rule>>>) -> Self {
+        let mut validator = Self::new(data);
+        validator.rules(rules);
+        validator
+    }
+
     /// Create a new validator with data to validate
     pub fn new(data: HashMap<String, Value>) -> Self {
         Self {
@@ -315,7 +328,18 @@ impl Validator {
         let (data, excluded) = self.effective_data(mode, false);
         let targets = self.effective_targets(targets, mode, &data, &excluded);
         self.validate_targets(targets, &data, false).await?;
-        Ok(ValidatedData::new(data.into_owned()))
+        let validated = match mode {
+            FieldMode::Flat => self
+                .rules
+                .iter()
+                .filter(|(_, rules)| !rules.is_empty())
+                .filter_map(|(field, _)| {
+                    data.get(field).map(|value| (field.clone(), value.clone()))
+                })
+                .collect(),
+            FieldMode::Nested => data.into_owned(),
+        };
+        Ok(ValidatedData::new(validated))
     }
 
     /// Plan validation before running any rules so a bad selector cannot
@@ -525,9 +549,7 @@ impl Validator {
         data: HashMap<String, Value>,
         rules: HashMap<&str, Vec<Box<dyn Rule>>>,
     ) -> Result<ValidatedData, ValidationErrors> {
-        let mut validator = Self::new(data);
-        validator.rules(rules);
-        validator.validate().await
+        Self::make(data, rules).validate().await
     }
 
     /// Validate a submission using the same nested rule paths as Precognition.
@@ -594,6 +616,8 @@ pub fn rules_from_spec(spec: &[FieldSpec]) -> HashMap<&'static str, Vec<Box<dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rules::{SameRule, StringRule};
+    use serde_json::json;
 
     // Simple test rule
     struct AlwaysFailRule;
@@ -643,6 +667,32 @@ mod tests {
 
         let result = validator.validate().await;
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn validated_data_serializes_only_present_fields_checked_by_rules() {
+        let mut validator = Validator::new(HashMap::from([
+            ("title".to_string(), json!("Draft")),
+            ("original_title".to_string(), json!("Draft")),
+            ("summary".to_string(), Value::Null),
+            ("no_rules".to_string(), json!(true)),
+            ("is_published".to_string(), json!(true)),
+        ]));
+        validator.rules(HashMap::from([
+            (
+                "title",
+                vec![Box::new(SameRule::new("original_title")) as Box<dyn Rule>],
+            ),
+            ("summary", vec![Box::new(StringRule) as Box<dyn Rule>]),
+            ("subtitle", vec![Box::new(StringRule) as Box<dyn Rule>]),
+            ("no_rules", vec![]),
+        ]));
+
+        let validated = validator.validate().await.unwrap();
+        assert_eq!(
+            serde_json::to_value(&validated).unwrap(),
+            json!({"title": "Draft", "summary": null})
+        );
     }
 
     #[tokio::test]

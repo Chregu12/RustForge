@@ -6,12 +6,12 @@ use super::{
     PaddleBilling, PaddleStatus, PaddleSubscription, PaddleTransaction,
 };
 use crate::{CashierError, CashierResult};
-use chrono::DateTime;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter,
     QueryOrder, QuerySelect, Schema, TransactionTrait, TryInsertResult,
 };
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 
 impl PaddleBilling {
     /// Create the Paddle tables during application migration. Stripe tables are separate.
@@ -118,7 +118,7 @@ impl PaddleBilling {
         {
             return Ok(None);
         }
-        Ok(Some(paddle_transaction(row)))
+        paddle_transaction(row).map(Some)
     }
 
     /// List recent subscriptions and completed transactions for an owned customer.
@@ -159,7 +159,7 @@ impl PaddleBilling {
             .await?
             .into_iter()
             .map(paddle_transaction)
-            .collect();
+            .collect::<CashierResult<Vec<_>>>()?;
         Ok((subscriptions, transactions))
     }
 
@@ -371,17 +371,22 @@ fn paddle_subscription(row: subscription::Model) -> CashierResult<PaddleSubscrip
         status: row.status.as_deref().map(PaddleStatus::parse).transpose()?,
         current_period_ends_at: row.current_period_ends_at,
         scheduled_cancellation_at: row.scheduled_cancellation_at,
-        occurred_at: row.occurred_at_ns.map(DateTime::from_timestamp_nanos),
+        occurred_at: row.occurred_at_ns.map(paddle_time).transpose()?,
     })
 }
 
-fn paddle_transaction(row: transaction::Model) -> PaddleTransaction {
-    PaddleTransaction {
+fn paddle_transaction(row: transaction::Model) -> CashierResult<PaddleTransaction> {
+    Ok(PaddleTransaction {
         id: row.transaction_id,
         customer_id: row.customer_id,
         subscription_id: row.subscription_id,
         currency: row.currency,
         grand_total_minor: row.grand_total_minor,
-        occurred_at: DateTime::from_timestamp_nanos(row.occurred_at_ns),
-    }
+        occurred_at: paddle_time(row.occurred_at_ns)?,
+    })
+}
+
+fn paddle_time(nanos: i64) -> CashierResult<OffsetDateTime> {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))
+        .map_err(|_| CashierError::DatabaseError("Invalid stored Paddle time".into()))
 }

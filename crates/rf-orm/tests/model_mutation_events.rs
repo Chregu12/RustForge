@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 use rf_orm::events::{EventResult, ModelEvents, ModelMutation};
 use sea_orm::{
     ConnectionTrait, Database, DbErr, EntityTrait, IntoActiveModel, PaginatorTrait, Set,

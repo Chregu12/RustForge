@@ -1,7 +1,7 @@
 # RustForge Wiki
 
 This directory contains the wiki pages for the RustForge project.
-The pages are written in standard Markdown and can be published directly to GitHub Wiki.
+The pages use repository-relative links. When publishing them on GitHub Wiki, adjust repository links to point to the main repository.
 
 ---
 
@@ -10,8 +10,8 @@ The pages are written in standard Markdown and can be published directly to GitH
 | File | Title | Summary |
 |------|-------|---------|
 | [Home.md](Home.md) | Home | Framework overview, quick orientation, links to all pages and key repo docs |
-| [Installation.md](Installation.md) | Installation | Cargo setup, `forge` CLI install, environment variables |
-| [Quick-Start.md](Quick-Start.md) | Quick Start | Step-by-step tutorial: first working app from zero |
+| [Installation.md](Installation.md) | Installation | Pinned toolchain and local checkout setup |
+| [Quick-Start.md](Quick-Start.md) | Quick Start | Run the blog and verify its HTTP responses |
 | [Laravel-Syntax.md](Laravel-Syntax.md) | Laravel Syntax | DX-layer guide: `Model!`, `validate!`, facades, request globals, `Auth` |
 | [Features.md](Features.md) | Features | Full capability list with maturity tags (stable / beta / experimental) |
 | [API-Documentation.md](API-Documentation.md) | API Documentation | Per-module API reference tables |
@@ -26,9 +26,10 @@ These live under `docs/` and are the authoritative technical references:
 
 | Doc | Purpose |
 |-----|---------|
-| [docs/STABLE_CORE.md](../STABLE_CORE.md) | Exact v1 API contract — every stable entry point, grep-verified |
+| [Getting started](../GETTING_STARTED.md) | Controller syntax, validation, runtime setup and REST examples |
+| [docs/STABLE_CORE.md](../STABLE_CORE.md) | Stable API and server entry points |
 | [docs/API_PHILOSOPHY.md](../API_PHILOSOPHY.md) | Two-layer architecture and honest trade-offs |
-| [docs/TIERS.md](../TIERS.md) | Complete crate maturity roster (34 stable / 76 beta / 8 experimental) |
+| [docs/TIERS.md](../TIERS.md) | Complete crate maturity roster (34 stable / 71 beta / 8 experimental / 9 stub) |
 | [docs/COOKBOOK.md](../COOKBOOK.md) | Task-oriented recipes with CI-tested snippets |
 | [docs/RELEASING.md](../RELEASING.md) | SemVer policy, MSRV, deprecation policy |
 | [SECURITY.md](../../SECURITY.md) | Security policy and responsible disclosure |
@@ -72,6 +73,6 @@ To update a wiki page:
 1. Edit the relevant `.md` file in `docs/wiki/`
 2. Keep examples grounded in real code — see `docs/STABLE_CORE.md` and the `examples/` directory
 3. Update maturity tags if crate tiers change in `docs/TIERS.md`
-4. Open a pull request; the wiki is synced after merge
+4. Open a pull request for the documentation changes
 
 Do not list experimental crates (`rf-nova`, `rf-swagger`, `rf-telescope`, `rf-cms`, `rf-breeze`, `rf-vite`, `rf-livereload`, `rf-nova-macros`) as stable or production-ready. Consult `docs/TIERS.md` for the authoritative tier of every crate.

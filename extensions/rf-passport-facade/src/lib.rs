@@ -21,7 +21,7 @@
 //!
 //! ```rust,no_run
 //! use rf_passport_facade::Passport;
-//! use chrono::Duration;
+//! use time::Duration;
 //!
 //! # fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! // Configure token lifetimes
@@ -138,7 +138,7 @@
 //!
 //! ```rust,no_run
 //! use rf_passport_facade::Passport;
-//! use chrono::Duration;
+//! use time::Duration;
 //!
 //! # fn example() {
 //! // Configure various token lifetimes

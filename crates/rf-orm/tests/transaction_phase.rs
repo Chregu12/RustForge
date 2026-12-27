@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 //! The application must distinguish a refused transaction from a failed commit.
 use rf_orm::{TransactionPhase, DB};
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -8,11 +8,11 @@ use crate::payment::PaymentMethodBuilder;
 use crate::portal::PortalSession;
 use crate::subscription::{Subscription, SubscriptionBuilder};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use stripe_core::customer::CreateCustomer;
 use stripe_core::{Customer as StripeCustomer, PaymentIntent as StripePaymentIntent};
 use stripe_payment::payment_method::{ListPaymentMethod, ListPaymentMethodType};
 use stripe_payment::PaymentMethod as StripePaymentMethod;
+use time::OffsetDateTime;
 
 /// Trait for models that can be billed (like User)
 #[async_trait]
@@ -48,7 +48,7 @@ pub trait Billable: Send + Sync {
     fn pm_last_four(&self) -> Option<&str>;
 
     /// Get the trial end date
-    fn trial_ends_at(&self) -> Option<DateTime<Utc>>;
+    fn trial_ends_at(&self) -> Option<OffsetDateTime>;
 
     /// Check if the billable has a Stripe customer ID
     fn has_stripe_id(&self) -> bool {
@@ -58,7 +58,7 @@ pub trait Billable: Send + Sync {
     /// Check if on trial
     fn on_trial(&self) -> bool {
         if let Some(trial_ends) = self.trial_ends_at() {
-            trial_ends > Utc::now()
+            trial_ends > OffsetDateTime::now_utc()
         } else {
             false
         }

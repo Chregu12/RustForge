@@ -67,7 +67,7 @@ pub mod container;
 pub mod services;
 pub mod watcher;
 
-pub use compose::{ComposeConfig, ComposeGenerator};
+pub use compose::{ComposeConfig, ComposeGenerator, ComposeValue};
 pub use container::ContainerManager;
 pub use services::Service;
 pub use watcher::FileWatcher;

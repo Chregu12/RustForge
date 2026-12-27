@@ -3,6 +3,7 @@
 //! This module contains all built-in validation rules organized by category.
 
 pub mod array;
+pub mod boolean;
 pub mod composite;
 pub mod conditional;
 pub mod database;

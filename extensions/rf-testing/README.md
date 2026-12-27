@@ -90,7 +90,7 @@ struct User {
     email: String,
     password: String,
     role: String,
-    created_at: DateTime<Utc>,
+    created_at: jiff::Timestamp,
 }
 
 struct UserFactory {

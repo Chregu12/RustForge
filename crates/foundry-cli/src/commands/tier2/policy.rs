@@ -201,12 +201,12 @@ mod tests {{
             id,
             name: "Test User".to_string(),
             email: "test@example.com".to_string(),
-            email_verified_at: Some(chrono::Utc::now()),
+            email_verified_at: Some(jiff::Timestamp::now()),
             password: "hashed".to_string(),
             remember_token: None,
             is_admin: Some(is_admin),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         }}
     }}
 
@@ -215,8 +215,8 @@ mod tests {{
             id: Uuid::new_v4(),
             user_id: Some(user_id),
             // Add other fields as needed
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            created_at: jiff::Timestamp::now(),
+            updated_at: jiff::Timestamp::now(),
         }}
     }}
 

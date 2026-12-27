@@ -92,7 +92,7 @@ use syn::{
 struct ModelPaths {
     serde: syn::Path,
     json: syn::Path,
-    chrono: syn::Path,
+    jiff: syn::Path,
     db: syn::Path,
     validation: syn::Path,
     serde_crate: syn::LitStr,
@@ -118,7 +118,7 @@ impl ModelPaths {
         Self {
             serde,
             json: resolve("serde_json"),
-            chrono: resolve("chrono"),
+            jiff: resolve("jiff"),
             db: resolve("rf_db_facade"),
             validation: resolve("rf_validation"),
             serde_crate,
@@ -848,7 +848,7 @@ fn generate_full_model(
     let ModelPaths {
         serde,
         json,
-        chrono,
+        jiff,
         db,
         validation,
         serde_crate,
@@ -1068,8 +1068,8 @@ fn generate_full_model(
     // Generate timestamp fields
     let timestamp_fields = if timestamps {
         quote! {
-            pub created_at: Option<#chrono::DateTime<#chrono::Utc>>,
-            pub updated_at: Option<#chrono::DateTime<#chrono::Utc>>,
+            pub created_at: Option<#jiff::Timestamp>,
+            pub updated_at: Option<#jiff::Timestamp>,
         }
     } else {
         quote! {}
@@ -1087,7 +1087,7 @@ fn generate_full_model(
     // Generate soft delete field
     let soft_delete_field = if soft_deletes {
         quote! {
-            pub deleted_at: Option<#chrono::DateTime<#chrono::Utc>>,
+            pub deleted_at: Option<#jiff::Timestamp>,
         }
     } else {
         quote! {}
@@ -1835,7 +1835,7 @@ fn generate_full_model(
         quote! {
             /// Soft delete this record
             pub async fn soft_delete(&mut self) -> Result<(), String> {
-                self.deleted_at = Some(#chrono::Utc::now());
+                self.deleted_at = Some(#jiff::Timestamp::now());
                 Ok(())
             }
 
@@ -2409,7 +2409,7 @@ fn generate_simple_model(
     let ModelPaths {
         serde,
         json,
-        chrono,
+        jiff,
         db,
         serde_crate,
         ..
@@ -2605,8 +2605,8 @@ fn generate_simple_model(
         pub struct #name {
             pub id: Option<i64>,
             #(#field_defs,)*
-            pub created_at: Option<#chrono::DateTime<#chrono::Utc>>,
-            pub updated_at: Option<#chrono::DateTime<#chrono::Utc>>,
+            pub created_at: Option<#jiff::Timestamp>,
+            pub updated_at: Option<#jiff::Timestamp>,
         }
 
         impl Default for #name {

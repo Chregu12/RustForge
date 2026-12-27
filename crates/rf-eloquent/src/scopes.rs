@@ -24,7 +24,7 @@
 //! #     pub struct Model {
 //! #         #[sea_orm(primary_key)] pub id: i32,
 //! #         pub active: bool,
-//! #         pub email_verified_at: Option<DateTimeUtc>,
+//! #         pub email_verified_at: Option<TimeDateTimeWithTimeZone>,
 //! #         pub subscription_tier: String,
 //! #     }
 //! #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)] pub enum Relation {}
@@ -53,7 +53,6 @@
 //! # }
 //! ```
 
-use chrono::{DateTime, Duration, Utc};
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use sea_orm::{
@@ -65,6 +64,7 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use thiserror::Error;
+use time::{Duration, OffsetDateTime};
 
 /// Scope system errors
 #[derive(Error, Debug)]
@@ -127,7 +127,7 @@ static GLOBAL_SCOPE_REGISTRY: Lazy<RwLock<ErasedScopes>> =
 /// #     use sea_orm::entity::prelude::*;
 /// #     #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
 /// #     #[sea_orm(table_name = "users")]
-/// #     pub struct Model { #[sea_orm(primary_key)] pub id: i32, pub deleted_at: Option<DateTimeUtc> }
+/// #     pub struct Model { #[sea_orm(primary_key)] pub id: i32, pub deleted_at: Option<TimeDateTimeWithTimeZone> }
 /// #     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)] pub enum Relation {}
 /// #     impl ActiveModelBehavior for ActiveModel {}
 /// # }
@@ -361,7 +361,7 @@ impl CommonScopes {
         C: ColumnTrait,
         S: QueryFilter,
     {
-        let threshold = Utc::now() - Duration::days(days);
+        let threshold = OffsetDateTime::now_utc() - Duration::days(days);
         select.filter(column.gt(threshold))
     }
 
@@ -406,7 +406,7 @@ impl CommonScopes {
         select.filter(
             Condition::all()
                 .add(published_col.eq(true))
-                .add(published_at_col.lte(Utc::now())),
+                .add(published_at_col.lte(OffsetDateTime::now_utc())),
         )
     }
 
@@ -441,7 +441,7 @@ impl CommonScopes {
     }
 
     /// Scope for records created after a specific date
-    pub fn created_after<E, C, S>(select: S, column: C, date: DateTime<Utc>) -> S
+    pub fn created_after<E, C, S>(select: S, column: C, date: OffsetDateTime) -> S
     where
         E: EntityTrait,
         C: ColumnTrait,
@@ -451,7 +451,7 @@ impl CommonScopes {
     }
 
     /// Scope for records created before a specific date
-    pub fn created_before<E, C, S>(select: S, column: C, date: DateTime<Utc>) -> S
+    pub fn created_before<E, C, S>(select: S, column: C, date: OffsetDateTime) -> S
     where
         E: EntityTrait,
         C: ColumnTrait,
@@ -464,8 +464,8 @@ impl CommonScopes {
     pub fn created_between<E, C, S>(
         select: S,
         column: C,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: OffsetDateTime,
+        end: OffsetDateTime,
     ) -> S
     where
         E: EntityTrait,

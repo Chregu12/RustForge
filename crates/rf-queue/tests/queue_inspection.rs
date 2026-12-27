@@ -34,7 +34,7 @@ async fn lifecycle(driver: &dyn Queue, observer: &dyn Queue) {
         .unwrap()
         .is_none());
     let mut oldest = job(name, false);
-    oldest.created_at -= chrono::Duration::seconds(10);
+    oldest.created_at -= time::Duration::seconds(10);
     let created = oldest.created_at;
     let first = driver.push(oldest).await.unwrap();
     driver.push(job("other", false)).await.unwrap();
@@ -99,7 +99,7 @@ async fn memory_and_failover_inspection_preserve_dispatch_order() {
         backup.clone(),
     ));
     let mut old = job("orders", false);
-    old.created_at -= chrono::Duration::seconds(30);
+    old.created_at -= time::Duration::seconds(30);
     let time = old.created_at;
     backup.push(old).await.unwrap();
     primary.push(job("orders", false)).await.unwrap();

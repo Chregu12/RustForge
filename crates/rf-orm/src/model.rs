@@ -20,8 +20,8 @@ use crate::{query_builder::QueryBuilder, DeleteBuilder};
 ///     pub title: String,
 ///     pub body: String,
 ///     pub published: bool,
-///     pub created_at: DateTimeUtc,
-///     pub updated_at: DateTimeUtc,
+///     pub created_at: TimeDateTimeWithTimeZone,
+///     pub updated_at: TimeDateTimeWithTimeZone,
 /// }
 ///
 /// #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

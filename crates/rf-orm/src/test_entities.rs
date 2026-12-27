@@ -14,7 +14,7 @@ pub mod record {
         pub name: String,
         pub category_id: i32,
         pub amount: i32,
-        pub created_at: DateTime,
+        pub created_at: TimeDateTime,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

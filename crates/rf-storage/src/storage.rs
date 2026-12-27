@@ -2,7 +2,7 @@
 
 use crate::StorageError;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::time::Duration;
 
 /// A short-lived upload grant. The client must send a PUT and preserve these headers.
@@ -65,7 +65,7 @@ pub trait Storage: Send + Sync {
     fn url(&self, path: &str) -> String;
 
     /// Get last modified time (optional, returns None if not supported)
-    async fn last_modified(&self, path: &str) -> Result<Option<DateTime<Utc>>, StorageError> {
+    async fn last_modified(&self, path: &str) -> Result<Option<Timestamp>, StorageError> {
         // Default implementation returns None
         let _ = path;
         Ok(None)

@@ -9,6 +9,7 @@ static DATABASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn server(key: &str, scheme: &str) -> String {
     let url = std::env::var(key).unwrap_or_else(|_| panic!("missing {key}"));
+    #[cfg(feature = "mysql")]
     if scheme == "mysql://" {
         let options: sqlx::mysql::MySqlConnectOptions = url.parse().unwrap();
         if let Some(socket) = options.get_socket() {
@@ -21,6 +22,7 @@ fn server(key: &str, scheme: &str) -> String {
     url
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_facade_roundtrip() {
     exercise(":memory:", "INTEGER PRIMARY KEY").await;
@@ -36,6 +38,7 @@ async fn postgres_facade_roundtrip() {
     .await;
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test]
 #[ignore = "requires RF_ORM_TEST_MYSQL_URL on loopback"]
 async fn mysql_facade_roundtrip() {
@@ -57,8 +60,9 @@ async fn exercise(url: &str, key: &str) {
             .unwrap()
             .as_nanos()
     );
-    // Use the same real server through a named pool while the default
-    // remains on SQLite. Exercise the SQL dialect inside a scoped transaction.
+    // Use a named pool without changing the default writer. Exercise the
+    // selected SQL dialect inside a scoped transaction.
+    let default_driver = DB::driver_name();
     if mysql || postgres {
         // Two independent pools against one server. The separate SQLite
         // fixtures in named_connections also model a delayed replica.
@@ -137,7 +141,7 @@ async fn exercise(url: &str, key: &str) {
     .await
     .unwrap();
     DB::unregister_connection("reporting").unwrap();
-    assert_eq!(DB::driver_name(), "sqlite");
+    assert_eq!(DB::driver_name(), default_driver);
     DB::connection(url).unwrap();
     attribute_helpers(&format!("{table}_search"), key)
         .await
@@ -403,6 +407,26 @@ async fn exercise(url: &str, key: &str) {
         }
         assert_eq!(reader.select(&select, &[json!(2)]).unwrap()[0]["amount"], 1);
     }
+    if mysql {
+        let update = format!("UPDATE {table} SET amount = ? WHERE id = ?");
+        {
+            let mut abandoned = DBManager::new();
+            abandoned.try_set_connection(url.into()).unwrap();
+            abandoned.begin_transaction().unwrap();
+            assert_eq!(
+                abandoned.update(&update, &[json!(18), json!(2)]).unwrap(),
+                1
+            );
+        }
+        let mut observer = DBManager::new();
+        observer.try_set_connection(url.into()).unwrap();
+        observer.begin_transaction().unwrap();
+        observer
+            .statement("SET SESSION innodb_lock_wait_timeout = 2")
+            .unwrap();
+        assert_eq!(observer.update(&update, &[json!(19), json!(2)]).unwrap(), 1);
+        observer.rollback().unwrap();
+    }
     DB::rollback().unwrap();
     assert_eq!(
         query().where_eq("id", 1).first().await.unwrap().unwrap()["amount"],
@@ -534,6 +558,7 @@ async fn exercise(url: &str, key: &str) {
         assert_eq!(query().count().await.unwrap(), 3);
     }
     DB::statement(&format!("DROP TABLE {table}")).unwrap();
+    #[cfg(feature = "sqlite")]
     DB::connection(":memory:").unwrap();
 }
 

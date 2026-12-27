@@ -116,7 +116,7 @@ async fn sendgrid_signed_batches_deduplicate_and_suppress_permanent_failures() {
         .unwrap();
     });
 
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let event = |id, kind, subkind, email| {
         json!({
             "sg_event_id": id, "sg_message_id": "fixture-message", "event": kind, "type": subkind,

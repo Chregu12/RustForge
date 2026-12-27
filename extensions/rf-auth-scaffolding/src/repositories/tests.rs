@@ -181,7 +181,7 @@ async fn postgres_repositories_enforce_indexes_expiry_and_single_use() {
         .await
         .unwrap()
         .is_none());
-    old.expires_at = chrono::Utc::now() + chrono::Duration::minutes(5);
+    old.expires_at = time::OffsetDateTime::now_utc() + time::Duration::minutes(5);
     assert!(matches!(
         sessions.update_session(old).await,
         Err(RepositoryError::NotFound)

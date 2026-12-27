@@ -53,9 +53,9 @@
 //! ```
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use cron::{Schedule, TimeUnitSpec};
 pub use jiff::tz::TimeZone;
+use jiff::Timestamp;
+use jiff_cron::{Schedule, TimeUnitSpec};
 use std::{
     collections::HashMap,
     future::{poll_fn, Future},
@@ -119,7 +119,7 @@ pub trait Task: Send + Sync {
 #[derive(Debug)]
 pub struct TaskRun {
     pub name: String,
-    pub scheduled_for: DateTime<Utc>,
+    pub scheduled_for: Timestamp,
     pub outcome: TaskRunOutcome,
 }
 
@@ -130,7 +130,7 @@ pub struct ScheduledTaskInfo {
     pub expression: String,
     pub timezone: String,
     /// Earliest cron occurrence strictly after the listing time, in the task's timezone.
-    pub next_run: Option<DateTime<chrono::FixedOffset>>,
+    pub next_run: Option<jiff::Zoned>,
 }
 
 #[derive(Debug)]
@@ -149,11 +149,9 @@ pub enum TaskSkipReason {
     Paused,
 }
 
-type TaskCondition = Box<dyn Fn(DateTime<chrono::FixedOffset>) -> bool + Send + Sync>;
+type TaskCondition = Box<dyn Fn(&jiff::Zoned) -> bool + Send + Sync>;
 type TaskHook = Box<
-    dyn Fn(DateTime<Utc>) -> Pin<Box<dyn Future<Output = SchedulerResult<()>> + Send>>
-        + Send
-        + Sync,
+    dyn Fn(Timestamp) -> Pin<Box<dyn Future<Output = SchedulerResult<()>> + Send>> + Send + Sync,
 >;
 
 #[derive(Default)]
@@ -195,8 +193,8 @@ struct ScheduledTask {
 }
 
 impl ScheduledTask {
-    fn next_due(&mut self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let timestamp = now.timestamp();
+    fn next_due(&mut self, now: Timestamp) -> Option<Timestamp> {
+        let timestamp = now.as_second();
         let current = if self.minute_resolution {
             timestamp.div_euclid(60) * 60
         } else {
@@ -217,51 +215,41 @@ impl ScheduledTask {
         // time skipped by the spring transition has no candidate.
         (earliest..=current)
             .rev()
-            .filter_map(|timestamp| DateTime::from_timestamp(timestamp, 0))
+            .filter_map(|timestamp| Timestamp::from_second(timestamp).ok())
             .find(|slot| {
-                local_time(*slot, &self.task.timezone)
-                    .is_some_and(|local| self.schedule.includes(local))
+                self.schedule
+                    .includes(slot.to_zoned(self.task.timezone.clone()))
             })
     }
 }
 
-fn local_time(slot: DateTime<Utc>, timezone: &TimeZone) -> Option<DateTime<chrono::FixedOffset>> {
-    let timestamp = jiff::Timestamp::from_second(slot.timestamp()).ok()?;
-    let offset = chrono::FixedOffset::east_opt(timezone.to_offset(timestamp).seconds())?;
-    Some(slot.with_timezone(&offset))
-}
-
-/// Find a future cron occurrence without making assumptions about DST.
+/// Find a future occurrence over consecutive fixed-offset IANA segments.
+/// A nonexistent local time has no candidate. The two segments around a
+/// repeated local hour each get an independent chance to return a UTC slot.
 fn next_cron_run(
     schedule: &Schedule,
     timezone: &TimeZone,
-    after: DateTime<Utc>,
-) -> Option<DateTime<chrono::FixedOffset>> {
-    let last_year = i32::try_from(schedule.years().iter().next_back()?).ok()?;
-    // Negative offsets can place a local December 31 occurrence in January 1 UTC.
-    let horizon = chrono::NaiveDate::from_ymd_opt(last_year + 1, 1, 2)?
-        .and_hms_opt(0, 0, 0)?
-        .and_utc();
-    let timestamp = jiff::Timestamp::from_second(after.timestamp()).ok()?;
-    let mut transitions = timezone.following(timestamp).peekable();
+    after: Timestamp,
+) -> Option<jiff::Zoned> {
+    let last_year = i16::try_from(schedule.years().iter().next_back()?).ok()?;
+    let horizon = TimeZone::UTC
+        .to_timestamp(jiff::civil::DateTime::new(last_year.checked_add(1)?, 1, 2, 0, 0, 0, 0).ok()?)
+        .ok()?;
+    let mut transitions = timezone.following(after).peekable();
     let mut anchor = after;
-    let mut offset = chrono::FixedOffset::east_opt(timezone.to_offset(timestamp).seconds())?;
+    let mut offset = timezone.to_offset(after);
 
-    // Cron's iterator advances within a fixed-offset segment. Restart from the
-    // instant just before each new segment so skipped times have no occurrence
-    // and both UTC occurrences in a repeated local hour are independently visible.
     while anchor < horizon {
-        let transition = transitions
-            .peek()
-            .map(|transition| transition.timestamp().as_second());
-        if let Some(candidate) = schedule.after(&anchor.with_timezone(&offset)).next() {
-            if transition.is_none_or(|transition| candidate.timestamp() < transition) {
+        let end = transitions.peek().map(|transition| transition.timestamp());
+        let fixed = anchor.to_zoned(TimeZone::fixed(offset));
+        if let Some(candidate) = schedule.after(fixed).next() {
+            if end.is_none_or(|end| candidate.timestamp() < end) {
                 return Some(candidate);
             }
         }
         let transition = transitions.next()?;
-        anchor = DateTime::from_timestamp(transition.timestamp().as_second().checked_sub(1)?, 0)?;
-        offset = chrono::FixedOffset::east_opt(transition.offset().seconds())?;
+        anchor = Timestamp::from_second(transition.timestamp().as_second().checked_sub(1)?).ok()?;
+        offset = transition.offset();
     }
     None
 }
@@ -463,11 +451,11 @@ impl Scheduler {
 
     /// Return the actual registered task definitions in registration order.
     pub async fn tasks(&self) -> Vec<ScheduledTaskInfo> {
-        self.tasks_at(Utc::now()).await
+        self.tasks_at(Timestamp::now()).await
     }
 
     /// Inspect schedules from a fixed clock instant without evaluating runtime conditions.
-    pub async fn tasks_at(&self, after: DateTime<Utc>) -> Vec<ScheduledTaskInfo> {
+    pub async fn tasks_at(&self, after: Timestamp) -> Vec<ScheduledTaskInfo> {
         self.tasks
             .lock()
             .await
@@ -498,7 +486,7 @@ impl Scheduler {
     /// Stop taking new tasks when shutdown resolves, cancel in-flight tasks,
     /// and wait for their lock cleanup.
     pub async fn start_until(self, shutdown: impl Future<Output = ()>) -> SchedulerResult<()> {
-        self.run_until(shutdown, Utc::now).await
+        self.run_until(shutdown, Timestamp::now).await
     }
 
     /// Run under operator pause control. A pause leaves active tasks running.
@@ -507,13 +495,13 @@ impl Scheduler {
         shutdown: impl Future<Output = ()>,
         is_paused: impl Fn() -> bool,
     ) -> SchedulerResult<()> {
-        self.run_controlled_until(shutdown, Utc::now, is_paused)
+        self.run_controlled_until(shutdown, Timestamp::now, is_paused)
             .await
     }
 
     /// Run a shared scheduler until shutdown, draining its active tasks.
     pub async fn work_until(&self, shutdown: impl Future<Output = ()>) -> SchedulerResult<()> {
-        self.run_controlled_until(shutdown, Utc::now, || false)
+        self.run_controlled_until(shutdown, Timestamp::now, || false)
             .await
     }
 
@@ -524,7 +512,7 @@ impl Scheduler {
     /// completion order. An empty vector means nothing was due. Use
     /// [`Self::start_until`] to keep evaluating sub-minute occurrences.
     pub async fn run_due(&self) -> SchedulerResult<Vec<TaskRun>> {
-        self.run_due_at(Utc::now()).await
+        self.run_due_at(Timestamp::now()).await
     }
 
     /// Run a cron invocation for the current minute. If no sub-minute task is
@@ -534,7 +522,7 @@ impl Scheduler {
         &self,
         shutdown: impl Future<Output = ()>,
     ) -> SchedulerResult<Vec<TaskRun>> {
-        self.run_minute(shutdown, Utc::now).await
+        self.run_minute(shutdown, Timestamp::now).await
     }
 
     /// Evaluate the current minute under operator pause control.
@@ -543,14 +531,14 @@ impl Scheduler {
         shutdown: impl Future<Output = ()>,
         is_paused: impl Fn() -> bool,
     ) -> SchedulerResult<Vec<TaskRun>> {
-        self.run_controlled_minute(shutdown, Utc::now, is_paused)
+        self.run_controlled_minute(shutdown, Timestamp::now, is_paused)
             .await
     }
 
     async fn run_minute(
         &self,
         shutdown: impl Future<Output = ()>,
-        now: impl Fn() -> DateTime<Utc>,
+        now: impl Fn() -> Timestamp,
     ) -> SchedulerResult<Vec<TaskRun>> {
         self.run_controlled_minute(shutdown, now, || false).await
     }
@@ -558,17 +546,18 @@ impl Scheduler {
     async fn run_controlled_minute(
         &self,
         shutdown: impl Future<Output = ()>,
-        now: impl Fn() -> DateTime<Utc>,
+        now: impl Fn() -> Timestamp,
         is_paused: impl Fn() -> bool,
     ) -> SchedulerResult<Vec<TaskRun>> {
         let started = now();
-        let minute = started.timestamp().div_euclid(60);
+        let minute = started.as_second().div_euclid(60);
         let minute_end = (minute + 1) * 60;
         let repeating = self.tasks.lock().await.iter().any(|entry| {
             !entry.minute_resolution
-                && (started.timestamp()..minute_end).any(|second| {
-                    DateTime::from_timestamp(second, 0)
-                        .and_then(|slot| local_time(slot, &entry.task.timezone))
+                && (started.as_second()..minute_end).any(|second| {
+                    Timestamp::from_second(second)
+                        .ok()
+                        .map(|slot| slot.to_zoned(entry.task.timezone.clone()))
                         .is_some_and(|slot| entry.schedule.includes(slot))
                 })
         });
@@ -601,7 +590,7 @@ impl Scheduler {
                 }
                 _ = ticks.tick(), if scheduling => {
                     let instant = now();
-                    scheduling = instant.timestamp().div_euclid(60) == minute;
+                    scheduling = instant.as_second().div_euclid(60) == minute;
                     if scheduling {
                         self.launch_due(instant, &stop, &mut jobs, is_paused()).await;
                     }
@@ -613,7 +602,7 @@ impl Scheduler {
 
     /// Evaluate a supplied UTC instant, for applications with an injected
     /// clock or deterministic scheduling tests.
-    pub async fn run_due_at(&self, now: DateTime<Utc>) -> SchedulerResult<Vec<TaskRun>> {
+    pub async fn run_due_at(&self, now: Timestamp) -> SchedulerResult<Vec<TaskRun>> {
         let (stop, _) = watch::channel(false);
         let mut jobs = JoinSet::new();
         self.launch_due(now, &stop, &mut jobs, false).await;
@@ -629,7 +618,7 @@ impl Scheduler {
     async fn run_until(
         self,
         shutdown: impl Future<Output = ()>,
-        now: impl Fn() -> DateTime<Utc>,
+        now: impl Fn() -> Timestamp,
     ) -> SchedulerResult<()> {
         self.run_controlled_until(shutdown, now, || false).await
     }
@@ -637,7 +626,7 @@ impl Scheduler {
     async fn run_controlled_until(
         &self,
         shutdown: impl Future<Output = ()>,
-        now: impl Fn() -> DateTime<Utc>,
+        now: impl Fn() -> Timestamp,
         is_paused: impl Fn() -> bool,
     ) -> SchedulerResult<()> {
         let mut jobs = JoinSet::new();
@@ -670,7 +659,7 @@ impl Scheduler {
 
     async fn launch_due(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
         stop: &watch::Sender<bool>,
         jobs: &mut JoinSet<TaskRun>,
         paused: bool,
@@ -711,7 +700,7 @@ impl Scheduler {
 
 async fn run_occurrence(
     task: &RegisteredTask,
-    slot: DateTime<Utc>,
+    slot: Timestamp,
     running: &Running,
     mut cancel: watch::Receiver<bool>,
     #[cfg(feature = "redis-locks")] redis: Option<&redis_locks::RedisLocks>,
@@ -720,11 +709,10 @@ async fn run_occurrence(
         return TaskRunOutcome::Cancelled;
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        local_time(slot, &task.timezone).is_some_and(|local_slot| {
-            task.conditions
-                .iter()
-                .all(|condition| condition(local_slot))
-        })
+        let local_slot = slot.to_zoned(task.timezone.clone());
+        task.conditions
+            .iter()
+            .all(|condition| condition(&local_slot))
     })) {
         Ok(true) => {}
         Ok(false) => return TaskRunOutcome::Skipped(TaskSkipReason::Condition),
@@ -775,7 +763,7 @@ async fn run_occurrence(
     outcome
 }
 
-fn report_outcome(name: &str, slot: DateTime<Utc>, outcome: &TaskRunOutcome) {
+fn report_outcome(name: &str, slot: Timestamp, outcome: &TaskRunOutcome) {
     match outcome {
         TaskRunOutcome::Completed => {
             tracing::info!(task = %name, scheduled_for = %slot, "Scheduled task completed");
@@ -815,7 +803,7 @@ async fn execute_task(task: &dyn Task, _name: &str) -> SchedulerResult<()> {
     .await
 }
 
-async fn execute_with_hooks(task: &RegisteredTask, slot: DateTime<Utc>) -> SchedulerResult<()> {
+async fn execute_with_hooks(task: &RegisteredTask, slot: Timestamp) -> SchedulerResult<()> {
     let primary = match run_hooks(&task.hooks.before, slot).await {
         Ok(()) => execute_task(task.task.as_ref(), &task.name).await,
         Err(error) => Err(error),
@@ -830,7 +818,7 @@ async fn execute_with_hooks(task: &RegisteredTask, slot: DateTime<Utc>) -> Sched
     result.and(run_hooks(hooks, slot).await)
 }
 
-async fn run_hooks(hooks: &[TaskHook], slot: DateTime<Utc>) -> SchedulerResult<()> {
+async fn run_hooks(hooks: &[TaskHook], slot: Timestamp) -> SchedulerResult<()> {
     for hook in hooks {
         let mut work = pin!(async { hook(slot).await });
         poll_fn(
@@ -931,10 +919,17 @@ mod tests {
         }
     }
 
-    fn simulated_clock() -> impl Fn() -> DateTime<Utc> {
-        let base = DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+    fn rfc3339(zoned: &jiff::Zoned) -> String {
+        zoned
+            .timestamp()
+            .display_with_offset(zoned.offset())
+            .to_string()
+    }
+
+    fn simulated_clock() -> impl Fn() -> Timestamp {
+        let base = Timestamp::new(1_704_067_200, 0).unwrap();
         let start = Instant::now();
-        move || base + chrono::TimeDelta::from_std(start.elapsed()).unwrap()
+        move || base + jiff::SignedDuration::try_from(start.elapsed()).unwrap()
     }
 
     #[tokio::test(start_paused = true)]
@@ -958,15 +953,15 @@ mod tests {
         let began = Instant::now();
         let runs = scheduler
             .run_minute(std::future::pending(), || {
-                clock() + chrono::TimeDelta::seconds(58)
+                clock() + jiff::SignedDuration::from_secs(58)
             })
             .await
             .unwrap();
 
         assert_eq!(starts.load(Ordering::SeqCst), 2);
         assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].scheduled_for.timestamp().rem_euclid(60), 58);
-        assert_eq!(runs[1].scheduled_for.timestamp().rem_euclid(60), 59);
+        assert_eq!(runs[0].scheduled_for.as_second().rem_euclid(60), 58);
+        assert_eq!(runs[1].scheduled_for.as_second().rem_euclid(60), 59);
         assert!(runs
             .iter()
             .all(|run| matches!(run.outcome, TaskRunOutcome::Completed)));
@@ -1008,13 +1003,13 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let recorder = |label| {
             let events = Arc::clone(&events);
-            move |slot: DateTime<Utc>| {
+            move |slot: Timestamp| {
                 let events = Arc::clone(&events);
                 async move {
                     events
                         .lock()
                         .unwrap()
-                        .push((label, slot.timestamp().rem_euclid(60)));
+                        .push((label, slot.as_second().rem_euclid(60)));
                     Ok(())
                 }
             }
@@ -1100,7 +1095,7 @@ mod tests {
     #[tokio::test]
     async fn minute_jobs_only_run_in_their_due_minute() {
         let scheduler = Scheduler::new();
-        let minute = DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+        let minute = Timestamp::new(1_704_067_200, 0).unwrap();
         let starts = Arc::new(AtomicUsize::new(0));
         for name in ["due", "late-registration"] {
             scheduler
@@ -1119,7 +1114,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(starts.load(Ordering::SeqCst), 0);
-        let later = minute + chrono::TimeDelta::seconds(27);
+        let later = minute + jiff::SignedDuration::from_secs(27);
         let (left, right) = tokio::join!(scheduler.run_due_at(later), scheduler.run_due_at(later));
         let outcomes: Vec<_> = left.unwrap().into_iter().chain(right.unwrap()).collect();
         assert_eq!(outcomes.len(), 2);
@@ -1128,7 +1123,7 @@ mod tests {
         }));
         assert!(scheduler.run_due_at(minute).await.unwrap().is_empty());
         assert!(scheduler
-            .run_due_at(minute + chrono::TimeDelta::minutes(1))
+            .run_due_at(minute + jiff::SignedDuration::from_mins(1))
             .await
             .unwrap()
             .is_empty());
@@ -1143,7 +1138,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let after_hour = minute + chrono::TimeDelta::minutes(60) + chrono::TimeDelta::seconds(12);
+        let after_hour =
+            minute + jiff::SignedDuration::from_mins(60) + jiff::SignedDuration::from_secs(12);
         let runs = scheduler.run_due_at(after_hour).await.unwrap();
         assert_eq!(runs.len(), 3);
         assert!(runs.iter().any(|run| run.name == "new-at-boot"));
@@ -1167,7 +1163,7 @@ mod tests {
         let clock = simulated_clock();
         scheduler
             .run_until(sleep(Duration::from_secs(1)), || {
-                clock() + chrono::TimeDelta::seconds(20)
+                clock() + jiff::SignedDuration::from_secs(20)
             })
             .await
             .unwrap();
@@ -1195,7 +1191,7 @@ mod tests {
         let scheduler = Scheduler::new();
         let checks = Arc::new(AtomicUsize::new(0));
         let attempts = Arc::new(AtomicUsize::new(0));
-        let minute = DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+        let minute = Timestamp::new(1_704_067_200, 0).unwrap();
         let count = Arc::clone(&checks);
         scheduler
             .schedule_builder()
@@ -1207,10 +1203,10 @@ mod tests {
             .unwrap();
         assert_eq!(checks.load(Ordering::SeqCst), 0);
 
-        let off_slot = minute + chrono::TimeDelta::seconds(4);
+        let off_slot = minute + jiff::SignedDuration::from_secs(4);
         assert!(scheduler.run_due_at(off_slot).await.unwrap().is_empty());
         for second in [5, 10, 15] {
-            let slot = minute + chrono::TimeDelta::seconds(second);
+            let slot = minute + jiff::SignedDuration::from_secs(second);
             let reports = scheduler.run_due_at(slot).await.unwrap();
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0].scheduled_for, slot);
@@ -1236,7 +1232,7 @@ mod tests {
         let scheduler = Scheduler::new();
         let checks = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&checks);
-        let slot = DateTime::from_timestamp(1_704_067_201, 0).unwrap();
+        let slot = Timestamp::new(1_704_067_201, 0).unwrap();
         scheduler
             .schedule_builder()
             .every_second()
@@ -1276,7 +1272,7 @@ mod tests {
             run.name == "always-ready" && matches!(run.outcome, TaskRunOutcome::Completed)
         }));
         let reports = scheduler
-            .run_due_at(slot + chrono::TimeDelta::seconds(1))
+            .run_due_at(slot + jiff::SignedDuration::from_secs(1))
             .await
             .unwrap();
         assert_eq!(reports.len(), 2);
@@ -1288,7 +1284,7 @@ mod tests {
     #[tokio::test]
     async fn narrow_time_window_does_not_expand_daily_cadence() {
         let scheduler = Scheduler::new();
-        let day = DateTime::from_timestamp(1_704_067_200, 0).unwrap();
+        let day = Timestamp::new(1_704_067_200, 0).unwrap();
         scheduler
             .schedule_builder()
             .daily()
@@ -1303,12 +1299,16 @@ mod tests {
             .await
             .unwrap();
         assert!(scheduler
-            .run_due_at(day + chrono::TimeDelta::hours(22) + chrono::TimeDelta::minutes(45))
+            .run_due_at(
+                day + jiff::SignedDuration::from_hours(22) + jiff::SignedDuration::from_mins(45)
+            )
             .await
             .unwrap()
             .is_empty());
         let reports = scheduler
-            .run_due_at(day + chrono::TimeDelta::hours(23) + chrono::TimeDelta::minutes(30))
+            .run_due_at(
+                day + jiff::SignedDuration::from_hours(23) + jiff::SignedDuration::from_mins(30),
+            )
             .await
             .unwrap();
         assert_eq!(reports.len(), 1);
@@ -1334,20 +1334,25 @@ mod tests {
 
     #[test]
     fn five_field_cron_uses_unix_weekdays() {
-        let sunday = DateTime::from_timestamp(1_703_980_800, 0).unwrap();
-        let monday = sunday + chrono::TimeDelta::days(1);
-        let nine = chrono::TimeDelta::hours(9);
+        let sunday = Timestamp::new(1_703_980_800, 0).unwrap();
+        let monday = sunday + jiff::SignedDuration::from_hours(24);
+        let nine = jiff::SignedDuration::from_hours(9);
 
         assert_eq!(
-            parse_cron("0 9 * * 1").unwrap().after(&sunday).next(),
+            parse_cron("0 9 * * 1")
+                .unwrap()
+                .after(sunday.to_zoned(TimeZone::UTC))
+                .next()
+                .map(|slot| slot.timestamp()),
             Some(monday + nine)
         );
         for day in [0, 7] {
             assert_eq!(
                 parse_cron(&format!("0 9 * * {day}"))
                     .unwrap()
-                    .after(&sunday)
-                    .next(),
+                    .after(sunday.to_zoned(TimeZone::UTC))
+                    .next()
+                    .map(|slot| slot.timestamp()),
                 Some(sunday + nine),
             );
         }
@@ -1441,7 +1446,7 @@ mod tests {
             ("2026-10-25T01:30:00Z", "2026-10-26T02:30:00+01:00"),
         ] {
             let tasks = scheduler.tasks_at(after.parse().unwrap()).await;
-            assert_eq!(tasks[0].next_run.unwrap().to_rfc3339(), next);
+            assert_eq!(rfc3339(tasks[0].next_run.as_ref().unwrap()), next);
         }
     }
 
@@ -1471,11 +1476,11 @@ mod tests {
             .tasks_at("2026-03-29T00:59:59Z".parse().unwrap())
             .await;
         assert_eq!(
-            tasks[0].next_run.unwrap().to_rfc3339(),
+            rfc3339(tasks[0].next_run.as_ref().unwrap()),
             "2026-03-29T03:00:00+02:00"
         );
         assert_eq!(
-            tasks[1].next_run.unwrap().to_rfc3339(),
+            rfc3339(tasks[1].next_run.as_ref().unwrap()),
             "2026-03-29T01:00:00+00:00"
         );
         let tasks = scheduler
@@ -1521,6 +1526,67 @@ mod tests {
             })
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn late_poll_runs_the_most_recent_seconds_slot_once() {
+        let scheduler = Scheduler::new();
+        scheduler
+            .schedule(
+                "*/5 * * * * *",
+                CountTask {
+                    starts: Arc::new(AtomicUsize::new(0)),
+                    duration: Duration::ZERO,
+                    panic_first: false,
+                },
+            )
+            .await
+            .unwrap();
+        let start = "2026-01-01T00:00:04Z".parse::<Timestamp>().unwrap();
+        assert!(scheduler.run_due_at(start).await.unwrap().is_empty());
+        let late = start + jiff::SignedDuration::from_secs(8);
+        let outcomes = scheduler.run_due_at(late).await.unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0].scheduled_for,
+            start + jiff::SignedDuration::from_secs(6)
+        );
+        assert!(scheduler.run_due_at(late).await.unwrap().is_empty());
+        assert!(scheduler.run_due_at(start).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn fluent_weekdays_use_the_named_utc_days() {
+        let scheduler = Scheduler::new();
+        scheduler
+            .schedule_builder()
+            .at("09:00")
+            .weekdays()
+            .schedule(
+                &scheduler,
+                CountTask {
+                    starts: Arc::new(AtomicUsize::new(0)),
+                    duration: Duration::ZERO,
+                    panic_first: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sunday = "2026-01-04T09:00:00Z".parse::<Timestamp>().unwrap();
+        assert!(scheduler.run_due_at(sunday).await.unwrap().is_empty());
+        let monday = sunday + jiff::SignedDuration::from_hours(24);
+        assert_eq!(scheduler.run_due_at(monday).await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn same_name_run_claims_track_each_concurrent_run() {
+        let tasks = Running::default();
+        let first = RunningGuard::acquire(&tasks, "observed", false).unwrap();
+        let second = RunningGuard::acquire(&tasks, "observed", false).unwrap();
+        drop(first);
+        assert!(RunningGuard::acquire(&tasks, "observed", true).is_none());
+        drop(second);
+        assert!(RunningGuard::acquire(&tasks, "observed", true).is_some());
     }
 }
 

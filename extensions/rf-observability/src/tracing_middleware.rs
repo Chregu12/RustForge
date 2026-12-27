@@ -1,7 +1,7 @@
 //! Distributed tracing middleware with W3C Trace Context propagation
 
 use axum::{
-    extract::Request,
+    extract::{MatchedPath, Request},
     http::{header, HeaderMap},
     middleware::Next,
     response::Response,
@@ -47,6 +47,14 @@ impl<'a> Injector for HeaderInjector<'a> {
 /// Tracing middleware for HTTP requests
 pub struct TracingMiddleware;
 
+struct InFlight;
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        METRICS.http_requests_in_flight.dec();
+    }
+}
+
 impl TracingMiddleware {
     /// Extract trace context from request headers (W3C Trace Context)
     pub fn extract_trace_context(headers: &HeaderMap) -> Context {
@@ -65,11 +73,16 @@ impl TracingMiddleware {
     /// Create middleware handler for Axum
     pub async fn middleware(request: Request, next: Next) -> Response {
         let start = Instant::now();
-        let method = request.method().to_string();
+        let method = request.method().clone();
+        let method = match method.as_str() {
+            standard @ ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+            | "CONNECT" | "TRACE") => standard,
+            _ => "OTHER",
+        };
         // Route templates keep identifiers and query strings out of metrics and spans.
         let path = request
             .extensions()
-            .get::<axum::extract::MatchedPath>()
+            .get::<MatchedPath>()
             .map(|matched| matched.as_str().to_owned())
             .unwrap_or_else(|| "<unmatched>".to_owned());
         let parent = Self::extract_trace_context(request.headers());
@@ -85,18 +98,15 @@ impl TracingMiddleware {
             let _ = span.set_parent(parent);
         }
 
-        struct InFlight;
-        impl Drop for InFlight {
-            fn drop(&mut self) {
-                METRICS.http_requests_in_flight.dec();
-            }
-        }
         METRICS.http_requests_in_flight.inc();
         let _in_flight = InFlight;
         let response = next.run(request).instrument(span.clone()).await;
         let status = response.status().as_u16();
         span.record("http.response.status_code", status);
-        METRICS.record_http_request(&method, &path, status, start.elapsed());
+        if response.status().is_server_error() {
+            span.set_status(opentelemetry::trace::Status::error("HTTP server error"));
+        }
+        METRICS.record_http_request(method, &path, status, start.elapsed());
         response
     }
 }

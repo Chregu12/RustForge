@@ -3,7 +3,7 @@
 //! Provides JWT-based authentication with access and refresh tokens.
 
 use crate::error::{AuthError, AuthResult};
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -46,11 +46,16 @@ impl Claims {
     /// * `roles` - User's roles (for authorization)
     /// * `expiry_hours` - Token expiry in hours
     pub fn new(user_id: i32, email: String, roles: Vec<String>, expiry_hours: u64) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
+        let expiry = expiry_hours
+            .checked_mul(3600)
+            .and_then(|seconds| i64::try_from(seconds).ok())
+            .and_then(|seconds| now.checked_add(SignedDuration::from_secs(seconds)).ok())
+            .unwrap_or(Timestamp::UNIX_EPOCH);
         Self {
             sub: email,
-            exp: (now + Duration::hours(expiry_hours as i64)).timestamp(),
-            iat: now.timestamp(),
+            exp: expiry.as_second(),
+            iat: now.as_second(),
             jti: Some(Uuid::new_v4().to_string()),
             user_id,
             roles,
@@ -59,7 +64,7 @@ impl Claims {
 
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
-        self.exp < Utc::now().timestamp()
+        self.exp < Timestamp::now().as_second()
     }
 
     /// Check if user has a specific role
@@ -179,9 +184,12 @@ impl JwtManager {
     /// JWT refresh token string
     pub fn generate_refresh_token(&self, claims: &Claims) -> AuthResult<String> {
         let mut refresh_claims = claims.clone();
-        let now = Utc::now();
-        refresh_claims.iat = now.timestamp();
-        refresh_claims.exp = (now + Duration::days(7)).timestamp();
+        let now = Timestamp::now();
+        refresh_claims.iat = now.as_second();
+        refresh_claims.exp = now
+            .checked_add(SignedDuration::from_hours(168))
+            .map_err(|error| AuthError::TokenGeneration(error.to_string()))?
+            .as_second();
         refresh_claims.jti = Some(Uuid::new_v4().to_string()); // New JTI for refresh token
 
         self.encode_token(&refresh_claims, REFRESH_TYPE)
@@ -253,6 +261,12 @@ impl JwtManager {
 mod tests {
     use super::*;
 
+    #[test]
+    fn overflowing_expiry_creates_expired_claims() {
+        let claims = Claims::new(1, "user@example.com".into(), vec![], u64::MAX);
+        assert!(claims.is_expired());
+    }
+
     const TEST_SECRET: &str = "test-secret-key-min-32-characters-long";
 
     #[test]
@@ -278,7 +292,7 @@ mod tests {
         assert!(!claims.is_expired());
 
         // Manually set expiry to past
-        claims.exp = (Utc::now() - Duration::hours(1)).timestamp();
+        claims.exp = (Timestamp::now() - SignedDuration::from_hours(1)).as_second();
         assert!(claims.is_expired());
     }
 
@@ -344,7 +358,7 @@ mod tests {
         let mut claims = Claims::new(1, "test@example.com".into(), vec![], 1);
 
         // Set expiry to past
-        claims.exp = (Utc::now() - Duration::hours(1)).timestamp();
+        claims.exp = (Timestamp::now() - SignedDuration::from_hours(1)).as_second();
 
         let token = jwt.generate_token(&claims).unwrap();
         let result = jwt.validate_token(&token);

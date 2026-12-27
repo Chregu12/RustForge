@@ -9,7 +9,6 @@ use axum::{
     routing::get,
     Extension, Form, Router,
 };
-use chrono::{DateTime, Utc};
 use rf_cashier::{
     paddle::{PaddleApi, PaddleBilling, PaddleCancellation, PaddleStatus},
     Billable, CashierError, CashierResult,
@@ -65,7 +64,7 @@ impl Billable for PortalAccount {
     fn pm_last_four(&self) -> Option<&str> {
         None
     }
-    fn trial_ends_at(&self) -> Option<DateTime<Utc>> {
+    fn trial_ends_at(&self) -> Option<time::OffsetDateTime> {
         None
     }
 }
@@ -161,7 +160,7 @@ struct SubscriptionRow {
     id: String,
     label: String,
     status: &'static str,
-    ends_at: Option<DateTime<Utc>>,
+    ends_at: Option<String>,
     action: Option<(&'static str, &'static str)>,
 }
 
@@ -196,7 +195,9 @@ async fn page(
                         status: stripe_status(row.stripe_status),
                         id: row.stripe_id,
                         label: row.name,
-                        ends_at: row.ends_at,
+                        ends_at: row
+                            .ends_at
+                            .map(|date| date.strftime("%Y-%m-%d").to_string()),
                     }
                 })
                 .collect();
@@ -206,7 +207,7 @@ async fn page(
                     label: format!(
                         "{} · {}",
                         row.number.as_deref().unwrap_or(&row.id),
-                        row.period_end.format("%Y-%m-%d")
+                        row.period_end.strftime("%Y-%m-%d")
                     ),
                     downloadable: row.pdf_url.as_deref().is_some_and(secure_billing_url),
                     id: row.id,
@@ -231,14 +232,16 @@ async fn page(
                         status: paddle_status(row.status),
                         label: row.id.clone(),
                         id: row.id,
-                        ends_at: row.scheduled_cancellation_at,
+                        ends_at: row
+                            .scheduled_cancellation_at
+                            .map(|date| date.date().to_string()),
                     }
                 })
                 .collect();
             let invoices = invoices
                 .into_iter()
                 .map(|row| InvoiceRow {
-                    label: format!("{} · {}", row.id, row.occurred_at.format("%Y-%m-%d")),
+                    label: format!("{} · {}", row.id, row.occurred_at.date()),
                     downloadable: true,
                     id: row.id,
                 })
@@ -501,8 +504,7 @@ fn render(
             escape(&row.label),
             row.status
         );
-        if let Some(ends_at) = row.ends_at {
-            let date = ends_at.format("%Y-%m-%d");
+        if let Some(date) = &row.ends_at {
             let _ = write!(page, " <time datetime=\"{date}\">{date}</time>");
         }
         if let Some((action, button)) = row.action {

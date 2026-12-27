@@ -4,13 +4,15 @@
 
 use crate::{Cache, CacheError, CacheResult};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use sea_orm::{
-    entity::prelude::*, ActiveModelBehavior, ColumnTrait, DatabaseConnection, EntityTrait,
+    entity::prelude::*,
+    sea_query::{Expr, ExprTrait},
+    ActiveModelBehavior, ColumnTrait, DatabaseBackend, DatabaseConnection, EntityTrait,
     QueryFilter, Set,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::time::Duration;
+use time::{Duration as SignedDuration, OffsetDateTime};
 
 /// Cache entry entity
 pub mod cache_entry {
@@ -22,7 +24,7 @@ pub mod cache_entry {
         #[sea_orm(primary_key, auto_increment = false)]
         pub key: String,
         pub value: Vec<u8>,
-        pub expires_at: Option<DateTime<Utc>>,
+        pub expires_at: Option<OffsetDateTime>,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -59,18 +61,51 @@ impl DatabaseDriver {
         Self { db }
     }
 
-    fn expiration(ttl: Duration) -> CacheResult<DateTime<Utc>> {
-        ChronoDuration::from_std(ttl)
+    fn expiration(ttl: Duration) -> CacheResult<OffsetDateTime> {
+        SignedDuration::try_from(ttl)
             .ok()
-            .and_then(|duration| Utc::now().checked_add_signed(duration))
+            .and_then(|duration| OffsetDateTime::now_utc().checked_add(duration))
             .ok_or_else(|| CacheError::Backend("Database cache TTL out of range".into()))
+    }
+
+    fn expires_by_now(&self, expired: bool) -> Expr {
+        let column = cache_entry::Column::ExpiresAt;
+        let now = OffsetDateTime::now_utc();
+        if self.db.get_database_backend() != DatabaseBackend::Sqlite {
+            return if expired {
+                column.lte(now)
+            } else {
+                column.gt(now)
+            };
+        }
+        // Cache expiry was always written in UTC. Compare a fixed-width
+        // local representation of UTC to handle +00:00 and Z spellings.
+        let col = Expr::col(column.as_column_ref());
+        let timestamp = Expr::cust_with_exprs(
+            "(substr(replace(?, ' ', 'T'), 1, 19) || '.' ||
+              substr(CASE WHEN substr(?, 20, 1) = '.' THEN
+                  replace(replace(substr(?, 21), '+00:00', ''), 'Z', '')
+                  ELSE '' END || '000000000', 1, 9))",
+            [col.clone(), col.clone(), col],
+        );
+        const CANONICAL: &[time::format_description::BorrowedFormatItem<'static>] = time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]"
+        );
+        let now = now
+            .format(CANONICAL)
+            .expect("UTC provides the canonical timestamp fields");
+        if expired {
+            timestamp.lte(now)
+        } else {
+            timestamp.gt(now)
+        }
     }
 
     // Re-check the expiry in the DELETE so a later writer cannot lose a fresh value.
     async fn remove_expired(&self, key: &str) -> CacheResult<()> {
         cache_entry::Entity::delete_many()
             .filter(cache_entry::Column::Key.eq(key))
-            .filter(cache_entry::Column::ExpiresAt.lte(Utc::now()))
+            .filter(self.expires_by_now(true))
             .exec(&self.db)
             .await
             .map_err(|e| CacheError::Backend(e.to_string()))?;
@@ -80,7 +115,7 @@ impl DatabaseDriver {
     /// Clean up expired cache entries
     pub async fn cleanup_expired(&self) -> Result<u64, CacheError> {
         let result = cache_entry::Entity::delete_many()
-            .filter(cache_entry::Column::ExpiresAt.lte(Utc::now()))
+            .filter(self.expires_by_now(true))
             .exec(&self.db)
             .await
             .map_err(|e| {
@@ -110,7 +145,7 @@ impl Cache for DatabaseDriver {
             Some(e) => {
                 // Check if expired
                 if let Some(expires_at) = e.expires_at {
-                    if expires_at <= Utc::now() {
+                    if expires_at <= OffsetDateTime::now_utc() {
                         // Delete expired entry
                         self.remove_expired(key).await?;
                         return Ok(None);
@@ -177,7 +212,7 @@ impl Cache for DatabaseDriver {
             Some(e) => {
                 // Check if expired
                 if let Some(expires_at) = e.expires_at {
-                    if expires_at <= Utc::now() {
+                    if expires_at <= OffsetDateTime::now_utc() {
                         // Delete expired entry
                         self.remove_expired(key).await?;
                         return Ok(false);
@@ -190,7 +225,6 @@ impl Cache for DatabaseDriver {
     }
 
     async fn touch(&self, key: &str, ttl: Duration) -> CacheResult<bool> {
-        use sea_orm::sea_query::Expr;
         let expires_at = Self::expiration(ttl)?;
         let result = cache_entry::Entity::update_many()
             .col_expr(cache_entry::Column::ExpiresAt, Expr::val(expires_at))
@@ -198,7 +232,7 @@ impl Cache for DatabaseDriver {
             .filter(
                 sea_orm::Condition::any()
                     .add(cache_entry::Column::ExpiresAt.is_null())
-                    .add(cache_entry::Column::ExpiresAt.gt(Utc::now())),
+                    .add(self.expires_by_now(false)),
             )
             .exec(&self.db)
             .await
@@ -397,5 +431,44 @@ mod tests {
         // Verify long key still exists
         assert!(driver.exists("long_key").await.unwrap());
         assert!(!driver.exists("short_key").await.unwrap());
+    }
+    #[tokio::test]
+    async fn cleanup_and_touch_accept_legacy_sqlite_expiration() {
+        let db = setup_test_db().await;
+        let driver = DatabaseDriver::new(db.clone());
+        for (key, expiry) in [
+            (
+                "expired",
+                OffsetDateTime::now_utc() - SignedDuration::hours(1),
+            ),
+            (
+                "fresh",
+                OffsetDateTime::now_utc() + SignedDuration::hours(1),
+            ),
+        ] {
+            let format =
+                time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+            db.execute_raw(sea_orm::Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "INSERT INTO cache_entries (key, value, expires_at) VALUES (?, ?, ?)",
+                [
+                    key.into(),
+                    b"7".to_vec().into(),
+                    expiry.format(format).unwrap().into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+        assert!(!driver
+            .touch("expired", Duration::from_secs(60))
+            .await
+            .unwrap());
+        assert!(driver
+            .touch("fresh", Duration::from_secs(60))
+            .await
+            .unwrap());
+        assert_eq!(driver.cleanup_expired().await.unwrap(), 1);
+        assert_eq!(driver.get::<u8>("fresh").await.unwrap(), Some(7));
     }
 }

@@ -15,7 +15,36 @@
 use crate::{Mail, MailError, Mailer};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
-use std::{fs, io::Write};
+use std::{fs, io, io::ErrorKind, io::Write};
+
+pub(crate) struct DeliveryKey(String);
+
+impl DeliveryKey {
+    pub(crate) fn parse(key: &str) -> Result<Self, MailError> {
+        if !(1..=96).contains(&key.len())
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(MailError::InvalidMessage(
+                "delivery key must contain 1–96 ASCII letters, digits, underscores, or hyphens"
+                    .into(),
+            ));
+        }
+
+        // Hex encodes uppercase and lowercase keys distinctly even on a
+        // case-insensitive filesystem. The longest filename is 200 bytes.
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut filename = String::with_capacity(8 + 2 * key.len());
+        filename.push_str("key-");
+        for byte in key.bytes() {
+            filename.push(HEX[(byte >> 4) as usize] as char);
+            filename.push(HEX[(byte & 0xf) as usize] as char);
+        }
+        filename.push_str(".eml");
+        Ok(Self(filename))
+    }
+}
 
 /// Mailer that writes each message to disk as an `.eml` file.
 ///
@@ -74,16 +103,9 @@ impl FileMailer {
     /// Returns an error for an invalid message or if the file cannot be published.
     pub fn deliver(&self, mail: &Mail) -> Result<PathBuf, MailError> {
         let eml = crate::mime::render(mail, true)?.formatted();
-        let mut directory = fs::DirBuilder::new();
-        directory.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            directory.mode(0o700);
-        }
-        directory.create(&self.mailbox)?;
+        self.ensure_mailbox()?;
 
-        let timestamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%3f");
+        let timestamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%3f");
         let path = self
             .mailbox
             .join(format!("{timestamp}-{}.eml", uuid::Uuid::new_v4()));
@@ -94,6 +116,58 @@ impl FileMailer {
             "Email delivered to mailbox"
         );
         Ok(path)
+    }
+
+    fn ensure_mailbox(&self) -> io::Result<()> {
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(&self.mailbox)
+    }
+
+    pub(crate) async fn send_once(&self, mail: Mail, key: DeliveryKey) -> Result<(), MailError> {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let mailer = self.clone();
+            runtime
+                .spawn_blocking(move || mailer.deliver_once(&mail, &key))
+                .await
+                .map_err(|_| MailError::SendFailed("File delivery task failed".into()))?
+        } else {
+            self.deliver_once(&mail, &key)
+        }
+    }
+
+    pub(crate) fn deliver_once(&self, mail: &Mail, key: &DeliveryKey) -> Result<(), MailError> {
+        self.ensure_mailbox()?;
+        let path = self.mailbox.join(&key.0);
+        if existing_delivery(&path)? {
+            return Ok(());
+        }
+        let eml = crate::mime::render(mail, true)?.formatted();
+        match publish(&self.mailbox, &path, &eml) {
+            Err(MailError::IoError(error))
+                if error.kind() == ErrorKind::AlreadyExists && existing_delivery(&path)? =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
+
+fn existing_delivery(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "delivery key is occupied by a non-file mailbox entry",
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

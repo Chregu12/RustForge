@@ -264,6 +264,14 @@ impl Worker {
         self.start_with_control(shutdown, None).await
     }
 
+    /// Run the worker until shutdown, draining already reserved work.
+    pub async fn run_until(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> QueueResult<()> {
+        self.start_until(shutdown).await
+    }
+
     /// Check operator admission before every reservation. Active work drains
     /// on shutdown, a stop directive, or an error reading the control store.
     pub async fn start_controlled_until(
@@ -327,8 +335,6 @@ impl Worker {
     ) -> QueueResult<()> {
         loop {
             let mut processed = false;
-
-            // Try each queue
             for queue_name in &self.queue_names {
                 if *stopping.borrow() {
                     return Ok(());
@@ -518,7 +524,7 @@ impl Worker {
             .min(metadata.max_attempts.unwrap_or(u32::MAX));
         if metadata
             .retry_until
-            .is_some_and(|at| chrono::Utc::now() > at)
+            .is_some_and(|at| time::OffsetDateTime::now_utc() > at)
         {
             return Execution::rejected(
                 JobException::RetryDeadlineExceeded,
@@ -593,7 +599,7 @@ impl Worker {
             && metadata.can_retry()
             && metadata
                 .retry_until
-                .is_none_or(|at| chrono::Utc::now() < at);
+                .is_none_or(|at| time::OffsetDateTime::now_utc() < at);
         if let Err(QueueError::Released(delay)) = result {
             return if can_retry {
                 Execution {

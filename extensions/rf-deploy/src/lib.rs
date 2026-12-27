@@ -59,6 +59,8 @@ pub struct ComposeService {
 /// Docker Compose configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerCompose {
+    /// Legacy Compose version, omitted for the current Compose specification.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version: String,
     pub services: std::collections::HashMap<String, ComposeService>,
 }
@@ -192,7 +194,7 @@ impl DockerComposeBuilder {
             return compose_starter::build(self, self.starter);
         }
         let compose = DockerCompose {
-            version: "3.8".to_string(),
+            version: String::new(),
             services: self.services.clone(),
         };
         noyalib::compat::serde_yaml::to_string(&compose)
@@ -432,6 +434,7 @@ impl Default for EnvFileBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noyalib::compat::serde_yaml as yaml;
 
     #[test]
     fn test_dockerfile_builder() {
@@ -459,12 +462,31 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(compose.contains("version:"));
+        assert!(!compose.contains("version:"));
         assert!(compose.contains("my-app:"));
         assert!(compose.contains("postgres:"));
         assert!(compose.contains("redis:"));
         assert!(compose.contains("postgres_data:"));
         assert!(compose.contains("redis_data:"));
+
+        let document: yaml::Value = yaml::from_str(&compose).unwrap();
+        assert!(document.get("version").is_none());
+        let app = &document["services"]["my-app"];
+        assert_eq!(app["ports"][0].as_str(), Some("127.0.0.1:3000:3000"));
+        assert!(document["services"]["postgres"].get("ports").is_none());
+        assert!(document["services"]["redis"].get("ports").is_none());
+        assert!(compose.contains("${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"));
+        for backend in ["postgres", "redis"] {
+            assert_eq!(
+                app["depends_on"][backend]["condition"].as_str(),
+                Some("service_healthy")
+            );
+            assert_eq!(
+                document["services"][backend]["network_mode"].as_str(),
+                Some("none")
+            );
+            assert!(document["volumes"].get(format!("{backend}_data")).is_some());
+        }
     }
 
     #[test]
@@ -518,6 +540,26 @@ mod tests {
     fn test_dockerfile_without_optimization() {
         let dockerfile = DockerfileBuilder::new().build().unwrap();
         assert!(!dockerfile.contains("strip"));
+        assert!(dockerfile.contains("FROM rust:1.96.0-bookworm"));
+        assert!(dockerfile.contains("COPY src ./src"));
+        assert!(dockerfile.contains("USER 10001:10001"));
+    }
+
+    #[test]
+    fn dockerfile_uses_the_selected_binary_for_every_stage() {
+        let dockerfile = DockerfileBuilder::new()
+            .binary("blog-server")
+            .optimize_for_size()
+            .build()
+            .unwrap();
+        assert!(dockerfile.contains("cargo build --release --locked --bin blog-server"));
+        assert!(dockerfile.contains("strip target/release/blog-server"));
+        assert!(dockerfile.contains(
+            "COPY --from=builder /build/target/release/blog-server /usr/local/bin/forge-app"
+        ));
+        for name in ["", "..", "two words", "server\nRUN something", "--version"] {
+            assert!(DockerfileBuilder::new().binary(name).build().is_err());
+        }
     }
 
     #[test]

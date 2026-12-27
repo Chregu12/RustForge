@@ -103,11 +103,11 @@ async fn retry_deadline_is_preserved_across_attempts_and_explicit_delay_wins() {
     let delayed = JobMetadata::new(&DeadlineJob).unwrap();
     assert_eq!(
         delayed.execute_at.unwrap() - delayed.created_at,
-        chrono::Duration::seconds(4)
+        time::Duration::seconds(4)
     );
     assert_eq!(
         delayed.retry_until.unwrap() - delayed.created_at,
-        chrono::Duration::seconds(60)
+        time::Duration::seconds(60)
     );
     assert_eq!(delayed.message_group.as_deref(), Some("billing"));
 
@@ -127,7 +127,7 @@ async fn retry_deadline_is_preserved_across_attempts_and_explicit_delay_wins() {
 
     now.id = uuid::Uuid::new_v4().to_string();
     now.queue = "expired".into();
-    now.retry_until = Some(chrono::Utc::now() - chrono::Duration::seconds(1));
+    now.retry_until = Some(time::OffsetDateTime::now_utc() - time::Duration::seconds(1));
     queue.push(now).await.unwrap();
     let worker = worker
         .queues(vec!["expired".into()])

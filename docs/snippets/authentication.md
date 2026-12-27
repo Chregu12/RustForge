@@ -361,7 +361,7 @@ pub async fn verify_token(req: Request, next: Next) -> Response {
 
     // Check expiration
     if let Some(expires_at) = api_token.expires_at {
-        if expires_at < Utc::now() {
+        if expires_at < time::OffsetDateTime::now_utc() {
             return Err(AuthError::TokenExpired.into());
         }
     }

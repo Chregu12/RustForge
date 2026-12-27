@@ -206,7 +206,7 @@ async fn send_to_pending_account(state: &VerificationState, account_id: i64) -> 
         account_id,
         email: account.email,
         email_revision: account.email_revision,
-        expires_at: state.verification.expiration(chrono::Utc::now())?,
+        expires_at: state.verification.expiration(jiff::Timestamp::now())?,
     };
     let token = state.verification.sign(&attempt, AUDIENCE)?;
     let url = format!(

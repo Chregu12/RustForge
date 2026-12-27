@@ -1,12 +1,10 @@
 //! Storage facade providing Laravel-style static storage API
 
-use crate::{fake::ACTIVE_FAKE, local_path, StorageFake, StorageManagerFacade, GLOBAL_STORAGE};
-use std::{
-    fmt::Write,
-    io,
-    path::{Component, PathBuf},
-    sync::RwLock,
-};
+#[cfg(feature = "s3")]
+use crate::storage_manager::ObjectDisk;
+use crate::storage_manager::StorageDisk;
+use crate::{fake::ACTIVE_FAKE, StorageFake, StorageManagerFacade, GLOBAL_STORAGE};
+use std::{fmt::Write, io, path::PathBuf, sync::RwLock};
 
 const PUBLIC_MOUNT: &str = "/storage";
 
@@ -20,7 +18,8 @@ fn with_manager<T>(run: impl FnOnce(&RwLock<StorageManagerFacade>) -> T) -> T {
 
 /// The StorageFacade providing a static-like API for file storage.
 ///
-/// Simple, Laravel-style API - no `.await` needed anywhere!
+/// Static operations use the default local disk. Named disks also expose
+/// async operations for local and, with the `s3` feature, S3 storage.
 ///
 /// # Examples
 ///
@@ -124,9 +123,47 @@ impl StorageFacade {
         with_manager(|manager| manager.read().unwrap().disk_name().to_string())
     }
 
-    /// Set the current disk label. A fake keeps using its private directory.
-    pub fn disk(name: &str) {
-        with_manager(|manager| manager.write().unwrap().set_disk(name.to_string()))
+    /// Return a handle to a named disk without changing the global default.
+    /// Fake scopes keep every alias on their private test disk.
+    pub fn disk(name: &str) -> StorageDisk {
+        if let Ok(fake) = ACTIVE_FAKE.try_with(Clone::clone) {
+            return fake
+                .manager()
+                .write()
+                .unwrap()
+                .alias_default_disk_for_fake(name);
+        }
+        GLOBAL_STORAGE.read().unwrap().disk(name)
+    }
+
+    /// Select a configured local disk for the static facade methods.
+    pub fn use_disk(name: &str) -> Result<(), String> {
+        with_manager(|manager| manager.write().unwrap().set_disk(name.to_owned()))
+    }
+
+    pub fn configure_local_disk(
+        name: &str,
+        root: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        if ACTIVE_FAKE.try_with(|_| ()).is_ok() {
+            return Err("Cannot register a storage disk inside a fake scope".into());
+        }
+        GLOBAL_STORAGE
+            .write()
+            .unwrap()
+            .configure_local_disk(name, root)
+    }
+
+    #[cfg(feature = "s3")]
+    pub async fn configure_s3_disk(name: &str, config: crate::S3Config) -> Result<(), String> {
+        if ACTIVE_FAKE.try_with(|_| ()).is_ok() {
+            return Err("Cannot register a storage disk inside a fake scope".into());
+        }
+        let disk = ObjectDisk::new(config).await?;
+        GLOBAL_STORAGE
+            .write()
+            .map_err(|_| "Storage registry lock poisoned")?
+            .register_s3(name, disk)
     }
 
     /// Get the base directory files are persisted under.
@@ -157,28 +194,18 @@ impl StorageFacade {
     /// uses its unique test-only mount. This method does not check whether
     /// the file exists or expose its location on disk.
     pub fn url(key: &str) -> Result<String, String> {
-        if key.contains('\\') {
-            return Err("Expected a forward-slash storage key".into());
-        }
-        let path = local_path::relative_key(key).map_err(|error| error.to_string())?;
+        let key = key.strip_prefix('/').unwrap_or(key);
+        let key = crate::storage_manager::object_key(key)?;
         let mut url = ACTIVE_FAKE
             .try_with(|fake| fake.public_mount().to_owned())
             .unwrap_or_else(|_| PUBLIC_MOUNT.to_owned());
-        let prefix_len = url.len();
-        for component in path.components() {
-            if let Component::Normal(segment) = component {
-                url.push('/');
-                for byte in segment.as_encoded_bytes() {
-                    if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-                        url.push(char::from(*byte));
-                    } else {
-                        write!(url, "%{byte:02X}").expect("writing to String cannot fail");
-                    }
-                }
+        url.push('/');
+        for byte in key.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+                url.push(char::from(byte));
+            } else {
+                write!(url, "%{byte:02X}").expect("writing to String cannot fail");
             }
-        }
-        if url.len() == prefix_len {
-            return Err("Expected a file key for the storage URL".into());
         }
         Ok(url)
     }
@@ -216,5 +243,41 @@ mod tests {
             StorageFacade::delete("file.txt").unwrap();
         });
         fake.assert_missing("file.txt");
+    }
+
+    #[test]
+    fn named_facade_handles_are_independent_of_the_default_and_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let uploads = dir.path().join("uploads");
+        let archives = dir.path().join("archives");
+        StorageFacade::configure_local_disk("test-uploads", &uploads).unwrap();
+        StorageFacade::configure_local_disk("test-archives", &archives).unwrap();
+
+        let path = "facade_named_shared.txt";
+        StorageFacade::put(path, b"default".to_vec()).unwrap();
+        let upload_disk = StorageFacade::disk("test-uploads");
+        let archive_disk = StorageFacade::disk("test-archives");
+        std::thread::scope(|scope| {
+            scope.spawn(|| upload_disk.put(path, b"upload".to_vec()).unwrap());
+            scope.spawn(|| archive_disk.put(path, b"archive".to_vec()).unwrap());
+        });
+
+        assert_eq!(upload_disk.get(path).unwrap(), b"upload");
+        assert_eq!(archive_disk.get(path).unwrap(), b"archive");
+        assert_eq!(std::fs::read(uploads.join(path)).unwrap(), b"upload");
+        assert_eq!(std::fs::read(archives.join(path)).unwrap(), b"archive");
+        assert_eq!(StorageFacade::get(path).unwrap(), b"default");
+        assert_eq!(StorageFacade::disk_name(), "local");
+
+        let missing = StorageFacade::disk("test-unconfigured");
+        for error in [
+            missing.put(path, b"wrong disk".to_vec()).unwrap_err(),
+            missing.get(path).unwrap_err(),
+            missing.exists(path).unwrap_err(),
+            missing.files().unwrap_err(),
+        ] {
+            assert!(error.contains("test-unconfigured") && error.contains("not configured"));
+        }
+        assert_eq!(StorageFacade::get(path).unwrap(), b"default");
     }
 }

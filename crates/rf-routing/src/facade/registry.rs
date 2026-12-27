@@ -12,6 +12,29 @@ use axum::Router;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+// Each registration owns its stack. Re-registering the same path and method
+// must not let a previous builder change the replacement handler.
+type LayerFn = Box<dyn Fn(MethodRouter) -> MethodRouter + Send + Sync>;
+pub(super) type RouteLayers = Arc<RwLock<Vec<LayerFn>>>;
+
+#[derive(Clone)]
+pub(super) struct HandlerEntry {
+    router: MethodRouter,
+    layers: RouteLayers,
+}
+
+impl HandlerEntry {
+    pub(super) fn build(&self) -> MethodRouter {
+        // The first declared middleware is outermost, so it runs first.
+        self.layers
+            .read()
+            .iter()
+            .rev()
+            .fold(self.router.clone(), |router, layer| layer(router))
+    }
+}
 
 /// Information about a registered route
 #[derive(Debug, Clone)]
@@ -40,7 +63,7 @@ pub struct GlobalRouter {
     /// [`build_router`](Self::build_router) merges each path's per-method routers
     /// (which are, by construction, non-overlapping) into a router that actually
     /// serves traffic.
-    pub(super) handlers: RwLock<HashMap<String, HashMap<Method, MethodRouter<()>>>>,
+    pub(super) handlers: RwLock<HashMap<String, HashMap<Method, HandlerEntry>>>,
 }
 
 impl std::fmt::Debug for GlobalRouter {
@@ -74,12 +97,18 @@ impl GlobalRouter {
     /// Distinct methods on the same path are kept side by side and merged in
     /// [`build_router`](Self::build_router). `global_router().clear()` is the
     /// supported way to reset the registry before rebuilding.
-    fn upsert_handler(&self, path: String, method: Method, method_router: MethodRouter<()>) {
+    pub(super) fn upsert_handler(
+        &self,
+        path: String,
+        method: Method,
+        router: MethodRouter,
+        layers: RouteLayers,
+    ) {
         let mut handlers = self.handlers.write();
         let previous = handlers
             .entry(path)
             .or_default()
-            .insert(method, method_router);
+            .insert(method, HandlerEntry { router, layers });
         drop(handlers);
         drop(previous);
     }
@@ -90,7 +119,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::GET, axum::routing::get(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::GET,
+            axum::routing::get(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a `POST` handler that will actually serve `path`.
@@ -99,7 +133,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::POST, axum::routing::post(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::POST,
+            axum::routing::post(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a `PUT` handler that will actually serve `path`.
@@ -108,7 +147,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::PUT, axum::routing::put(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::PUT,
+            axum::routing::put(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a `PATCH` handler that will actually serve `path`.
@@ -117,7 +161,12 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::PATCH, axum::routing::patch(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::PATCH,
+            axum::routing::patch(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a `DELETE` handler that will actually serve `path`.
@@ -126,11 +175,20 @@ impl GlobalRouter {
         H: Handler<T, ()>,
         T: 'static,
     {
-        self.upsert_handler(path.into(), Method::DELETE, axum::routing::delete(handler));
+        self.upsert_handler(
+            path.into(),
+            Method::DELETE,
+            axum::routing::delete(handler),
+            RouteLayers::default(),
+        );
     }
 
     /// Register a new route.
     pub fn register_route(&self, route: RfRoute) {
+        self.index_route(route, false);
+    }
+
+    pub(super) fn index_route(&self, route: RfRoute, registered: bool) {
         let mut routes = self.routes.write();
 
         let mut index = self.named_routes.write();
@@ -142,10 +200,7 @@ impl GlobalRouter {
             index.register_action(handler, &route.uri);
         }
 
-        routes.push(RouteInfo {
-            route,
-            registered: false,
-        });
+        routes.push(RouteInfo { route, registered });
     }
 
     /// Get all registered routes.

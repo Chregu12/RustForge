@@ -49,14 +49,14 @@ impl Database {
         let mut transaction = self.0.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO rf_telescope_entries (id, created, document) VALUES (?, ?, ?)
             ON CONFLICT (id) DO UPDATE SET created = excluded.created, document = excluded.document")
-            .bind(&entry.id).bind(entry.created_at.timestamp_micros()).bind(encoded)
+            .bind(&entry.id).bind(entry.created_at.as_microsecond()).bind(encoded)
             .execute(&mut *transaction).await?;
         sqlx::query(
             "DELETE FROM rf_telescope_entries WHERE created < ? OR id IN (
             SELECT id FROM rf_telescope_entries ORDER BY created DESC, id DESC LIMIT -1 OFFSET ?
         )",
         )
-        .bind(storage.visible_since().timestamp_micros())
+        .bind(storage.visible_since().as_microsecond())
         .bind(storage.capacity as i64)
         .execute(&mut *transaction)
         .await?;
@@ -76,7 +76,7 @@ impl Database {
         let kind = entry_type.map(serde_json::to_value).transpose()?;
         let kind = kind.as_ref().and_then(serde_json::Value::as_str);
         let allowed = allowed.map(serde_json::to_string).transpose()?;
-        let cutoff = storage.visible_since().timestamp_micros();
+        let cutoff = storage.visible_since().as_microsecond();
         let mut transaction = self.0.begin().await?;
         let total: i64 = sqlx::query_scalar("SELECT count(*) FROM rf_telescope_entries
             WHERE created >= ? AND (? IS NULL OR json_extract(document, '$.entry_type') = ?)
@@ -117,7 +117,7 @@ impl Database {
             WHERE id = ? AND created >= ?",
         )
         .bind(id)
-        .bind(storage.visible_since().timestamp_micros())
+        .bind(storage.visible_since().as_microsecond())
         .fetch_optional(&self.0)
         .await?;
         Ok(row.as_deref().map(serde_json::from_str).transpose()?)
@@ -125,7 +125,7 @@ impl Database {
 
     pub(super) async fn prune(&self, hours: i64) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM rf_telescope_entries WHERE created < ?")
-            .bind(super::cutoff(hours).timestamp_micros())
+            .bind(super::cutoff(hours).as_microsecond())
             .execute(&self.0)
             .await?;
         Ok(())

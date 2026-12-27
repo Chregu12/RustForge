@@ -1,7 +1,7 @@
 //! Real-time metrics collection for queue monitoring
 
 use crate::metrics::{JobHistoryEntry, JobHistoryStatus, QueueMetrics, WorkerInfo};
-use chrono::{TimeDelta, Utc};
+use jiff::Timestamp;
 use rf_jobs::QueueManager;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -69,7 +69,7 @@ impl MetricsCollector {
         let mut metrics = self.metrics.read().await.clone();
         let workers = self.workers.read().await;
         let history = self.job_history.read().await;
-        let cutoff = Utc::now() - TimeDelta::minutes(1);
+        let cutoff = Timestamp::now() - jiff::SignedDuration::from_mins(1);
 
         for worker in workers.iter() {
             if matches!(worker.status, crate::WorkerStatus::Processing { .. })
@@ -202,8 +202,8 @@ impl MetricsCollector {
     /// Remove inactive workers
     pub async fn cleanup_workers(&self, timeout_secs: i64) {
         let mut workers = self.workers.write().await;
-        let now = Utc::now();
-        workers.retain(|w| (now - w.last_activity).num_seconds() < timeout_secs);
+        let now = Timestamp::now();
+        workers.retain(|w| now.duration_since(w.last_activity).as_secs() < timeout_secs);
     }
 
     /// Get metrics for a specific queue

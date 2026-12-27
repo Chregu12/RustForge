@@ -207,7 +207,11 @@ fi
 # 21. Check Docker support
 print_check "Checking for Dockerfile..."
 if [ -f "Dockerfile" ]; then
-    print_success "Dockerfile found"
+    if cmp -s Dockerfile examples/reference-app/Dockerfile; then
+        print_success "Dockerfile matches the reference application"
+    else
+        print_error "Root Dockerfile differs from examples/reference-app/Dockerfile"
+    fi
     if command_exists docker; then
         print_check "Testing Docker build..."
         if docker build --iidfile "$logs/docker-image-id" . > "$logs/docker-build.log" 2>&1; then

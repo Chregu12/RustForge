@@ -83,7 +83,7 @@ def begin_starttls(connection, *, offer=True):
                 connection.sendall(b"221 Bye\r\n")
 
 
-def receive_message(connection, starttls, identity, sender, recipient):
+def receive_message(connection, starttls, identity, sender, recipient, *, acknowledge=True):
     with connection.makefile("rb") as reader:
         if not starttls:
             connection.sendall(b"220 localhost ESMTP\r\n")
@@ -106,9 +106,10 @@ def receive_message(connection, starttls, identity, sender, recipient):
                 break
             check(len(lines) < 256, "Test message too large")
             lines.append(line[1:] if line.startswith(b"..") else line)
-        connection.sendall(b"250 Delivered\r\n")
-        if reader.readline(8192) == b"QUIT\r\n":
-            connection.sendall(b"221 Bye\r\n")
+        if acknowledge:
+            connection.sendall(b"250 Delivered\r\n")
+            if reader.readline(8192) == b"QUIT\r\n":
+                connection.sendall(b"221 Bye\r\n")
         return BytesParser(policy=default).parsebytes(b"\r\n".join(lines))
 
 

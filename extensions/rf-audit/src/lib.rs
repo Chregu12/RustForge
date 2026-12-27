@@ -3,7 +3,7 @@
 //! This crate provides comprehensive audit trail functionality for compliance.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use thiserror::Error;
@@ -48,7 +48,7 @@ pub struct AuditEntry {
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
     pub metadata: HashMap<String, String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 impl AuditEntry {
@@ -68,7 +68,7 @@ impl AuditEntry {
             ip_address: None,
             user_agent: None,
             metadata: HashMap::new(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
         }
     }
 
@@ -113,7 +113,7 @@ pub trait AuditStorage: Send + Sync {
     async fn query(&self, query: AuditQuery) -> AuditResult<Vec<AuditEntry>>;
 
     /// Delete old entries (for retention policies)
-    async fn delete_before(&self, date: DateTime<Utc>) -> AuditResult<usize>;
+    async fn delete_before(&self, date: Timestamp) -> AuditResult<usize>;
 }
 
 /// Audit query builder
@@ -123,8 +123,8 @@ pub struct AuditQuery {
     pub model_id: Option<String>,
     pub user_id: Option<i64>,
     pub action: Option<AuditAction>,
-    pub start_date: Option<DateTime<Utc>>,
-    pub end_date: Option<DateTime<Utc>>,
+    pub start_date: Option<Timestamp>,
+    pub end_date: Option<Timestamp>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -154,7 +154,7 @@ impl AuditQuery {
         self
     }
 
-    pub fn between(mut self, start: DateTime<Utc>, end: DateTime<Utc>) -> Self {
+    pub fn between(mut self, start: Timestamp, end: Timestamp) -> Self {
         self.start_date = Some(start);
         self.end_date = Some(end);
         self
@@ -264,7 +264,7 @@ impl AuditStorage for MemoryAuditStorage {
         Ok(results)
     }
 
-    async fn delete_before(&self, date: DateTime<Utc>) -> AuditResult<usize> {
+    async fn delete_before(&self, date: Timestamp) -> AuditResult<usize> {
         let mut entries = self.entries.write().await;
         let before_count = entries.len();
         entries.retain(|entry| entry.created_at >= date);
@@ -379,7 +379,7 @@ impl AuditLogger {
     }
 
     /// Clean old entries (retention policy)
-    pub async fn clean_before(&self, date: DateTime<Utc>) -> AuditResult<usize> {
+    pub async fn clean_before(&self, date: Timestamp) -> AuditResult<usize> {
         self.storage.delete_before(date).await
     }
 }
@@ -592,9 +592,9 @@ mod tests {
     async fn test_query_with_date_range() {
         let logger = AuditLogger::new();
 
-        let now = Utc::now();
-        let one_hour_ago = now - chrono::Duration::hours(1);
-        let one_hour_later = now + chrono::Duration::hours(1);
+        let now = Timestamp::now();
+        let one_hour_ago = now - jiff::SignedDuration::from_hours(1);
+        let one_hour_later = now + jiff::SignedDuration::from_hours(1);
 
         logger
             .log_created("User", "1", serde_json::json!({}), None)
@@ -653,7 +653,7 @@ mod tests {
             .await
             .unwrap();
 
-        let future = Utc::now() + chrono::Duration::hours(1);
+        let future = Timestamp::now() + jiff::SignedDuration::from_hours(1);
         let deleted = logger.clean_before(future).await.unwrap();
 
         assert_eq!(deleted, 1);

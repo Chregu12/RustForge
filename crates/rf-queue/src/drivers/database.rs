@@ -4,16 +4,18 @@
 
 use crate::{JobMetadata, JobOutcome, JobReservation, Queue, QueueError, QueueResult};
 use async_trait::async_trait;
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc};
 use sea_orm::{
     entity::prelude::*,
     sea_query::{Alias, Condition, Expr, ExprTrait},
     ActiveModelBehavior,
     ActiveValue::NotSet,
-    ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    Set, TransactionTrait,
+    ColumnTrait, DatabaseBackend, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 use std::time::Duration;
+#[cfg(feature = "after-commit")]
+use time::format_description::well_known::Rfc3339;
+use time::{Duration as SignedDuration, OffsetDateTime};
 use uuid::Uuid;
 
 const RESERVATION_TOKEN: &str = "reservation_token";
@@ -31,9 +33,9 @@ pub mod job_entry {
         pub queue: String,
         pub payload: String,
         pub attempts: i32,
-        pub reserved_at: Option<DateTime<Utc>>,
-        pub available_at: DateTime<Utc>,
-        pub created_at: DateTime<Utc>,
+        pub reserved_at: Option<OffsetDateTime>,
+        pub available_at: OffsetDateTime,
+        pub created_at: OffsetDateTime,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -55,7 +57,7 @@ pub mod failed_job_entry {
         pub queue: String,
         pub payload: String,
         pub exception: String,
-        pub failed_at: DateTime<Utc>,
+        pub failed_at: OffsetDateTime,
     }
 
     #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -65,6 +67,19 @@ pub mod failed_job_entry {
 }
 
 /// Database queue driver
+///
+/// Use a file-backed SQLite connection for local persistence. Create the queue
+/// tables with [`get_migration_sql`] before installing the driver through
+/// [`crate::Jobs::set_queue`]. Build the worker from [`crate::Jobs::queue`] to
+/// share the configured backend with dispatch calls.
+///
+/// Use [`crate::Jobs::dispatch_async`] from async code so the runtime can drive
+/// pool maintenance while the job is enqueued. The synchronous facade may
+/// block the only thread available to the database runtime.
+///
+/// Reserved jobs require a worker to complete, release, or fail them. The
+/// driver does not automatically reclaim reservations from a crashed worker.
+/// See [`Self::recover_abandoned_reservations`] for manual recovery.
 pub struct DatabaseQueue {
     db: DatabaseConnection,
     connection_name: String,
@@ -111,9 +126,9 @@ impl DatabaseQueue {
     /// Use idempotent handlers. Manual consumers use [`Queue::reserve_job`]
     /// and [`Queue::finish_job`] while recovery is enabled.
     pub fn with_reservation_timeout(mut self, timeout: Duration) -> QueueResult<Self> {
-        let deadline = ChronoDuration::from_std(timeout)
+        let deadline = SignedDuration::try_from(timeout)
             .ok()
-            .and_then(|duration| Utc::now().checked_add_signed(duration));
+            .and_then(|duration| OffsetDateTime::now_utc().checked_add(duration));
         if timeout.is_zero() || deadline.is_none() {
             return Err(QueueError::ConfigError(
                 "Database reservation timeout must be positive and fit in milliseconds".into(),
@@ -139,10 +154,10 @@ impl DatabaseQueue {
     ) -> QueueResult<Option<JobReservation>> {
         use job_entry::Column;
         loop {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             let job = job_entry::Entity::find()
                 .filter(Column::Queue.eq(queue))
-                .filter(available_for_lease(now))
+                .filter(available_for_lease(self.db.get_database_backend(), now))
                 .order_by_asc(Column::Id)
                 .one(&self.db)
                 .await
@@ -151,7 +166,8 @@ impl DatabaseQueue {
 
             // Both reclamation and dead-lettering use the selected generation.
             // If another worker won the race, start again with a fresh read.
-            let selected = job_generation(&job).add(available_for_lease(now));
+            let selected = job_generation(self.db.get_database_backend(), &job)
+                .add(available_for_lease(self.db.get_database_backend(), now));
             let decoded = JobMetadata::from_bytes(job.payload.as_bytes());
             let mut metadata = match decoded {
                 Ok(metadata) => metadata,
@@ -188,14 +204,14 @@ impl DatabaseQueue {
                 continue;
             }
 
-            let started = Utc::now();
+            let started = OffsetDateTime::now_utc();
             let lease = timeout.max(
                 Duration::from_secs(std::cmp::max(metadata.timeout_secs, 1))
                     .saturating_add(Duration::from_secs(1)),
             );
             let next_attempt = job.attempts.checked_add(1);
             let expires =
-                millis(lease).and_then(|lease| started.timestamp_millis().checked_add(lease));
+                millis(lease).and_then(|lease| timestamp_millis(started).checked_add(lease));
             let (Some(next_attempt), Some(expires)) = (next_attempt, expires) else {
                 self.move_to_failed(
                     job.queue,
@@ -259,7 +275,7 @@ impl DatabaseQueue {
             queue: Set(queue),
             payload: Set(payload),
             exception: Set(error.to_string()),
-            failed_at: Set(Utc::now()),
+            failed_at: Set(OffsetDateTime::now_utc()),
         }
         .insert(&tx)
         .await
@@ -287,7 +303,7 @@ impl DatabaseQueue {
             .add(Column::Id.eq(id))
             .add(Column::Queue.eq(&metadata.queue))
             .add(lease_column(RESERVATION_TOKEN).eq(token.simple().to_string()))
-            .add(lease_column(LEASE_EXPIRY).gt(Utc::now().timestamp_millis()));
+            .add(lease_column(LEASE_EXPIRY).gt(timestamp_millis(OffsetDateTime::now_utc())));
         let finished = match outcome {
             JobOutcome::Completed => {
                 job_entry::Entity::delete_many()
@@ -317,7 +333,9 @@ impl DatabaseQueue {
                 job_entry::Entity::update_many()
                     .set(job_entry::ActiveModel {
                         payload: Set(encode_metadata(&metadata)?),
-                        available_at: Set(metadata.execute_at.unwrap_or_else(Utc::now)),
+                        available_at: Set(metadata
+                            .execute_at
+                            .unwrap_or_else(OffsetDateTime::now_utc)),
                         reserved_at: Set(None),
                         ..Default::default()
                     })
@@ -389,7 +407,7 @@ impl DatabaseQueue {
         };
         // The built-in MySQL table uses a whole-second TIMESTAMP. Rounding
         // up here also supports existing tables that truncate fractions.
-        let fraction = at.timestamp_subsec_nanos();
+        let fraction = at.nanosecond();
         if self.db.get_database_backend() == sea_orm::DatabaseBackend::Sqlite && at.year() > 9999 {
             return Err(QueueError::ConfigError(
                 "SQLite retry deadline exceeds the supported range".into(),
@@ -402,7 +420,7 @@ impl DatabaseQueue {
                 .is_some_and(|delay| !delay.is_zero())
         {
             at = at
-                .checked_add_signed(ChronoDuration::nanoseconds(i64::from(
+                .checked_add(SignedDuration::nanoseconds(i64::from(
                     1_000_000_000 - fraction,
                 )))
                 .ok_or_else(|| {
@@ -418,16 +436,78 @@ impl DatabaseQueue {
     /// Prune old legacy reservations. Recovery-enabled queues retain leases for redelivery.
     pub async fn prune(&self, hours: i64) -> Result<u64, QueueError> {
         self.require_legacy_reservations()?;
-        let cutoff = Utc::now() - ChronoDuration::hours(hours);
+        let cutoff = retention_cutoff(hours)?;
 
         let result = job_entry::Entity::delete_many()
-            .filter(job_entry::Column::CreatedAt.lt(cutoff))
+            .filter(
+                timestamp_expr(self.db.get_database_backend(), job_entry::Column::CreatedAt)
+                    .lt(timestamp_value(self.db.get_database_backend(), cutoff)),
+            )
             .filter(job_entry::Column::ReservedAt.is_not_null())
             .exec(&self.db)
             .await
             .map_err(|e| QueueError::Backend(format!("Failed to prune jobs: {}", e)))?;
 
         Ok(result.rows_affected)
+    }
+
+    /// Release aged legacy reservations for a single queue. Leased mode
+    /// already reclaims expired leases through its normal reservation path.
+    pub async fn recover_abandoned_reservations(
+        &self,
+        queue: &str,
+        min_age: std::time::Duration,
+    ) -> QueueResult<u64> {
+        self.require_legacy_reservations()?;
+        if min_age.is_zero() {
+            return Err(QueueError::ConfigError(
+                "Minimum reservation age must be positive".into(),
+            ));
+        }
+        let cutoff = SignedDuration::try_from(min_age)
+            .ok()
+            .and_then(|age| OffsetDateTime::now_utc().checked_sub(age))
+            .ok_or_else(|| {
+                QueueError::ConfigError("Minimum reservation age is too large".into())
+            })?;
+        let recovered = job_entry::Entity::update_many()
+            .filter(job_entry::Column::Queue.eq(queue))
+            .filter(
+                timestamp_expr(
+                    self.db.get_database_backend(),
+                    job_entry::Column::ReservedAt,
+                )
+                .lte(timestamp_value(self.db.get_database_backend(), cutoff)),
+            )
+            .col_expr(
+                job_entry::Column::ReservedAt,
+                Expr::val(Option::<OffsetDateTime>::None),
+            )
+            .exec(&self.db)
+            .await
+            .map_err(|error| {
+                QueueError::Backend(format!("Failed to recover reservations: {error}"))
+            })?;
+        Ok(recovered.rows_affected)
+    }
+
+    /// Remove old failed-job records while retaining live queue entries.
+    pub async fn prune_failed(&self, age_hours: i64) -> QueueResult<u64> {
+        let cutoff = retention_cutoff(age_hours)?;
+        let pruned = failed_job_entry::Entity::delete_many()
+            .filter(
+                timestamp_expr(
+                    self.db.get_database_backend(),
+                    failed_job_entry::Column::FailedAt,
+                )
+                .lt(timestamp_value(self.db.get_database_backend(), cutoff)),
+            )
+            .exec(&self.db)
+            .await
+            .map_err(|error| {
+                QueueError::Backend(format!("Failed to prune failed jobs: {error}"))
+            })?;
+        Ok(pruned.rows_affected)
     }
 
     /// Get all failed jobs for this connection.
@@ -486,7 +566,11 @@ impl DatabaseQueue {
                 .filter(self.failed_scope(Some(&failed.queue)))
                 .filter(Column::Id.eq(failed.id))
                 .filter(Column::Payload.eq(failed.payload))
-                .filter(Column::FailedAt.eq(failed.failed_at))
+                .filter(
+                    timestamp_expr(self.db.get_database_backend(), Column::FailedAt).eq(
+                        timestamp_value(self.db.get_database_backend(), failed.failed_at),
+                    ),
+                )
                 .exec(&tx)
                 .await
                 .map_err(|e| {
@@ -520,17 +604,20 @@ impl DatabaseQueue {
     ) -> QueueResult<u64> {
         let cutoff = older_than_hours
             .map(|hours| {
-                Utc::now()
-                    .checked_sub_signed(ChronoDuration::hours(i64::from(hours)))
+                OffsetDateTime::now_utc()
+                    .checked_sub(SignedDuration::hours(i64::from(hours)))
                     .ok_or_else(|| QueueError::ConfigError("Failed job age is out of range".into()))
             })
             .transpose()?;
         // One DELETE is atomic in an implicit database transaction.
         let result = failed_job_entry::Entity::delete_many()
-            .filter(
-                self.failed_scope(queue)
-                    .add_option(cutoff.map(|cutoff| failed_job_entry::Column::FailedAt.lt(cutoff))),
-            )
+            .filter(self.failed_scope(queue).add_option(cutoff.map(|cutoff| {
+                timestamp_expr(
+                    self.db.get_database_backend(),
+                    failed_job_entry::Column::FailedAt,
+                )
+                .lt(timestamp_value(self.db.get_database_backend(), cutoff))
+            })))
             .exec(&self.db)
             .await
             .map_err(|e| QueueError::Backend(format!("Failed to flush failed jobs: {e}")))?;
@@ -555,23 +642,65 @@ fn lease_column(name: &'static str) -> Expr {
     Expr::col((Alias::new("jobs"), Alias::new(name)))
 }
 
-fn available_for_lease(now: DateTime<Utc>) -> Condition {
-    use job_entry::Column;
-    Condition::all().add(Column::AvailableAt.lte(now)).add(
-        Condition::any()
-            .add(
-                Condition::all()
-                    .add(Column::ReservedAt.is_null())
-                    .add(lease_column(RESERVATION_TOKEN).is_null()),
-            )
-            .add(lease_column(LEASE_EXPIRY).lte(now.timestamp_millis())),
+// OffsetDateTime's representable years fit in signed epoch milliseconds.
+fn timestamp_millis(at: OffsetDateTime) -> i64 {
+    at.unix_timestamp_nanos().div_euclid(1_000_000) as i64
+}
+
+// SQLite keeps date-time values as text. Normalize the older UTC-offset
+// spelling, RFC3339 with Z, and SQL's space-delimited UTC default before
+// comparing. Separate whole-second/offset conversion preserves nanoseconds.
+fn timestamp_expr(backend: DatabaseBackend, column: impl ColumnTrait) -> Expr {
+    let expr = Expr::col(column.as_column_ref());
+    if backend != DatabaseBackend::Sqlite {
+        return expr;
+    }
+    Expr::cust_with_exprs(
+        "(strftime('%Y-%m-%dT%H:%M:%S', substr(?, 1, 19) ||
+            CASE WHEN substr(?, -6, 1) IN ('+', '-') THEN substr(?, -6) ELSE 'Z' END)
+          || '.' || substr(CASE WHEN substr(?, 20, 1) = '.' THEN
+            substr(?, 21, length(?) - 20 -
+                CASE WHEN substr(?, -6, 1) IN ('+', '-') THEN 6
+                     WHEN substr(?, -1) = 'Z' THEN 1 ELSE 0 END)
+            ELSE '' END || '000000000', 1, 9))",
+        std::iter::repeat_n(expr, 8),
     )
 }
 
-fn job_generation(job: &job_entry::Model) -> Condition {
+fn timestamp_value(backend: DatabaseBackend, value: OffsetDateTime) -> Expr {
+    if backend != DatabaseBackend::Sqlite {
+        return Expr::val(value);
+    }
+    const CANONICAL: &[time::format_description::BorrowedFormatItem<'static>] = time::macros::format_description!(
+        "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]"
+    );
+    Expr::val(
+        value
+            .to_offset(time::UtcOffset::UTC)
+            .format(CANONICAL)
+            .expect("offset date-time provides the canonical timestamp fields"),
+    )
+}
+
+fn available_for_lease(backend: DatabaseBackend, now: OffsetDateTime) -> Condition {
+    use job_entry::Column;
+    Condition::all()
+        .add(timestamp_expr(backend, Column::AvailableAt).lte(timestamp_value(backend, now)))
+        .add(
+            Condition::any()
+                .add(
+                    Condition::all()
+                        .add(Column::ReservedAt.is_null())
+                        .add(lease_column(RESERVATION_TOKEN).is_null()),
+                )
+                .add(lease_column(LEASE_EXPIRY).lte(timestamp_millis(now))),
+        )
+}
+
+fn job_generation(backend: DatabaseBackend, job: &job_entry::Model) -> Condition {
     use job_entry::Column;
     let reserved_at = match job.reserved_at {
-        Some(at) => Column::ReservedAt.eq(at),
+        Some(at) => timestamp_expr(backend, Column::ReservedAt).eq(timestamp_value(backend, at)),
         None => Column::ReservedAt.is_null(),
     };
     Condition::all()
@@ -606,13 +735,12 @@ impl crate::Jobs {
         DatabaseQueue::validate_deadline(&metadata, DB::driver_name() == "sqlite")?;
         let payload = encode_metadata(&metadata)?;
         let result = if let Some(at) = metadata.execute_at {
-            let timestamp = at
-                .timestamp_millis()
-                .saturating_add(i64::from(at.timestamp_subsec_nanos() % 1_000_000 != 0));
+            let timestamp =
+                timestamp_millis(at).saturating_add(i64::from(at.nanosecond() % 1_000_000 != 0));
             let (sql, deadline) = match DB::driver_name() {
                 "sqlite" => (
                     "INSERT INTO jobs (queue, payload, attempts, available_at, created_at) VALUES (?, ?, 0, ?, CURRENT_TIMESTAMP)",
-                    at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, false).into(),
+                    at.format(&Rfc3339).map_err(|_| QueueError::ConfigError("Invalid SQLite job deadline".into()))?.into(),
                 ),
                 "pgsql" => (
                     "INSERT INTO jobs (queue, payload, attempts, available_at, created_at) VALUES (?, ?, 0, to_timestamp(CAST(? AS BIGINT) / 1000.0), CURRENT_TIMESTAMP)",
@@ -644,9 +772,22 @@ fn queued_job(metadata: &JobMetadata) -> QueueResult<job_entry::ActiveModel> {
         payload: Set(encode_metadata(metadata)?),
         attempts: Set(0),
         reserved_at: Set(None),
-        available_at: Set(metadata.execute_at.unwrap_or_else(Utc::now)),
-        created_at: Set(Utc::now()),
+        available_at: Set(metadata.execute_at.unwrap_or_else(OffsetDateTime::now_utc)),
+        created_at: Set(OffsetDateTime::now_utc()),
     })
+}
+
+fn retention_cutoff(hours: i64) -> QueueResult<OffsetDateTime> {
+    if hours < 0 {
+        return Err(QueueError::ConfigError(
+            "Retention must be non-negative".into(),
+        ));
+    }
+    hours
+        .checked_mul(3600)
+        .map(SignedDuration::seconds)
+        .and_then(|duration| OffsetDateTime::now_utc().checked_sub(duration))
+        .ok_or_else(|| QueueError::ConfigError("Retention exceeds the supported date range".into()))
 }
 
 #[async_trait]
@@ -664,11 +805,17 @@ impl Queue for DatabaseQueue {
     async fn reserve(&self, queue: &str) -> QueueResult<Option<JobMetadata>> {
         self.require_legacy_reservations()?;
         loop {
-            let now = Utc::now();
+            let now = OffsetDateTime::now_utc();
             let job = job_entry::Entity::find()
                 .filter(job_entry::Column::Queue.eq(queue))
                 .filter(job_entry::Column::ReservedAt.is_null())
-                .filter(job_entry::Column::AvailableAt.lte(now))
+                .filter(
+                    timestamp_expr(
+                        self.db.get_database_backend(),
+                        job_entry::Column::AvailableAt,
+                    )
+                    .lte(timestamp_value(self.db.get_database_backend(), now)),
+                )
                 .order_by_asc(job_entry::Column::Id)
                 .one(&self.db)
                 .await
@@ -692,7 +839,13 @@ impl Queue for DatabaseQueue {
                 .filter(job_entry::Column::Id.eq(job.id))
                 .filter(job_entry::Column::ReservedAt.is_null())
                 .filter(job_entry::Column::Attempts.eq(job.attempts))
-                .filter(job_entry::Column::AvailableAt.lte(now))
+                .filter(
+                    timestamp_expr(
+                        self.db.get_database_backend(),
+                        job_entry::Column::AvailableAt,
+                    )
+                    .lte(timestamp_value(self.db.get_database_backend(), now)),
+                )
                 .exec(&self.db)
                 .await
                 .map_err(|e| QueueError::Backend(format!("Failed to reserve job: {e}")))?;
@@ -759,14 +912,13 @@ impl Queue for DatabaseQueue {
             .parse()
             .map_err(|e| QueueError::Backend(format!("Invalid job ID: {}", e)))?;
 
-        // Get the job
         let job = job_entry::Entity::find_by_id(id)
             .one(&self.db)
             .await
             .map_err(|e| QueueError::Backend(format!("Failed to find job: {}", e)))?
             .ok_or_else(|| QueueError::JobNotFound(job_id.to_string()))?;
 
-        let selected = job_generation(&job);
+        let selected = job_generation(self.db.get_database_backend(), &job);
         if !self
             .move_to_failed(job.queue, job.payload, selected, error)
             .await?
@@ -799,10 +951,10 @@ impl Queue for DatabaseQueue {
 
         // reserve already incremented the stored attempt count. Release this
         // reservation in place so the next reservation observes that count.
-        job_entry::Entity::update_many()
+        let released = job_entry::Entity::update_many()
             .set(job_entry::ActiveModel {
                 payload: Set(payload),
-                available_at: Set(metadata.execute_at.unwrap_or_else(Utc::now)),
+                available_at: Set(metadata.execute_at.unwrap_or_else(OffsetDateTime::now_utc)),
                 reserved_at: Set(None),
                 ..Default::default()
             })
@@ -813,6 +965,9 @@ impl Queue for DatabaseQueue {
             .exec(&self.db)
             .await
             .map_err(|e| QueueError::Backend(format!("Failed to release job for retry: {e}")))?;
+        if released.rows_affected == 0 {
+            return Err(QueueError::JobNotFound(metadata.id));
+        }
         Ok(())
     }
 
@@ -832,7 +987,11 @@ impl Queue for DatabaseQueue {
         let count = job_entry::Entity::find()
             .filter(Column::Queue.eq(queue))
             .filter(Column::ReservedAt.is_null())
-            .filter(Column::AvailableAt.lte(Utc::now()))
+            .filter(
+                timestamp_expr(self.db.get_database_backend(), Column::AvailableAt).lte(
+                    timestamp_value(self.db.get_database_backend(), OffsetDateTime::now_utc()),
+                ),
+            )
             .count(&self.db)
             .await
             .map_err(|_| QueueError::Backend("Could not count queue entries".into()))?;
@@ -845,7 +1004,11 @@ impl Queue for DatabaseQueue {
         let count = job_entry::Entity::find()
             .filter(Column::Queue.eq(queue))
             .filter(Column::ReservedAt.is_null())
-            .filter(Column::AvailableAt.gt(Utc::now()))
+            .filter(
+                timestamp_expr(self.db.get_database_backend(), Column::AvailableAt).gt(
+                    timestamp_value(self.db.get_database_backend(), OffsetDateTime::now_utc()),
+                ),
+            )
             .count(&self.db)
             .await
             .map_err(|_| QueueError::Backend("Could not count queue entries".into()))?;
@@ -868,18 +1031,25 @@ impl Queue for DatabaseQueue {
     async fn creation_time_of_oldest_pending_job(
         &self,
         queue: &str,
-    ) -> QueueResult<Option<chrono::DateTime<chrono::Utc>>> {
+    ) -> QueueResult<Option<time::OffsetDateTime>> {
         use job_entry::Column;
         use sea_orm::QuerySelect;
         job_entry::Entity::find()
             .filter(Column::Queue.eq(queue))
             .filter(Column::ReservedAt.is_null())
-            .filter(Column::AvailableAt.lte(Utc::now()))
-            .order_by_asc(Column::CreatedAt)
+            .filter(
+                timestamp_expr(self.db.get_database_backend(), Column::AvailableAt).lte(
+                    timestamp_value(self.db.get_database_backend(), OffsetDateTime::now_utc()),
+                ),
+            )
+            .order_by_asc(timestamp_expr(
+                self.db.get_database_backend(),
+                Column::CreatedAt,
+            ))
             .order_by_asc(Column::Id)
             .select_only()
             .column(Column::CreatedAt)
-            .into_tuple::<DateTime<Utc>>()
+            .into_tuple::<OffsetDateTime>()
             .one(&self.db)
             .await
             .map_err(|_| QueueError::Backend("Could not read oldest pending job".into()))
@@ -1114,6 +1284,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn database_queue_releases_only_the_current_attempt() {
+        let db = setup_test_db().await;
+        let queue = DatabaseQueue::new(db.clone(), "test".into());
+        let id = queue
+            .push(
+                JobMetadata::new(&TestJob {
+                    data: "test".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let first = queue.reserve("default").await.unwrap().unwrap();
+        queue.retry(first.clone()).await.unwrap();
+        let mut second = queue.reserve("default").await.unwrap().unwrap();
+        assert_eq!(second.id, id);
+        assert_eq!(second.attempts, first.attempts + 1);
+        assert!(matches!(
+            queue.retry(first).await,
+            Err(QueueError::JobNotFound(_))
+        ));
+
+        let next_attempt = OffsetDateTime::now_utc() + SignedDuration::hours(1);
+        second.execute_at = Some(next_attempt);
+        second.mark_error("retry later".into());
+        queue.retry(second).await.unwrap();
+        assert!(queue.reserve("default").await.unwrap().is_none());
+
+        let row = job_entry::Entity::find_by_id(id.parse::<i64>().unwrap())
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.available_at, next_attempt);
+        let metadata: JobMetadata = serde_json::from_str(&row.payload).unwrap();
+        assert_eq!(metadata.last_error.as_deref(), Some("retry later"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_reservations_claim_a_job_only_once() {
+        let queue = DatabaseQueue::new(setup_test_db().await, "test".into());
+        let id = queue
+            .push(
+                JobMetadata::new(&TestJob {
+                    data: "test".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let results = futures::future::join_all((0..8).map(|_| queue.reserve("default"))).await;
+        let reservations: Vec<_> = results.into_iter().filter_map(Result::unwrap).collect();
+        assert_eq!(reservations.len(), 1);
+        assert_eq!(reservations[0].id, id);
+        assert_eq!(reservations[0].attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn worker_reports_acknowledgement_failure() {
+        let db = setup_test_db().await;
+        db.execute_unprepared(
+            "CREATE TRIGGER reject_ack BEFORE DELETE ON jobs
+             BEGIN SELECT RAISE(ABORT, 'acknowledgement rejected'); END;",
+        )
+        .await
+        .unwrap();
+        let queue = std::sync::Arc::new(DatabaseQueue::new(db, "test".into()));
+        let worker = crate::Worker::new(queue.clone()).register::<TestJob>();
+        let new_job = || {
+            JobMetadata::new(&TestJob {
+                data: "test".into(),
+            })
+            .unwrap()
+        };
+
+        queue.push(new_job()).await.unwrap();
+        let error = worker.work_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            QueueError::Backend(message) if message.contains("acknowledgement rejected")
+        ));
+
+        queue.push(new_job()).await.unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            worker.concurrency(2).start(),
+        )
+        .await
+        .expect("worker should return when a task hits a backend error")
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            QueueError::Backend(message) if message.contains("acknowledgement rejected")
+        ));
+    }
+
+    #[tokio::test]
+    async fn worker_reports_retry_and_dead_letter_failures() {
+        let db = setup_test_db().await;
+        db.execute_unprepared(
+            "CREATE TRIGGER reject_retry BEFORE UPDATE OF reserved_at ON jobs
+             WHEN NEW.reserved_at IS NULL
+             BEGIN SELECT RAISE(ABORT, 'retry rejected'); END;
+             CREATE TRIGGER reject_dead_letter BEFORE INSERT ON failed_jobs
+             BEGIN SELECT RAISE(ABORT, 'dead-letter rejected'); END;",
+        )
+        .await
+        .unwrap();
+        let queue = std::sync::Arc::new(DatabaseQueue::new(db, "test".into()));
+        let new_job = || {
+            JobMetadata::new(&TestJob {
+                data: "test".into(),
+            })
+            .unwrap()
+        };
+
+        queue.push(new_job()).await.unwrap();
+        let worker = crate::Worker::new(queue.clone()).handle::<TestJob>(|_| {
+            Box::pin(async { Err(QueueError::JobFailed("failure".into())) })
+        });
+        let error = worker.work_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            QueueError::Backend(message) if message.contains("retry rejected")
+        ));
+
+        queue.push(new_job()).await.unwrap();
+        let worker = crate::Worker::new(queue);
+        let error = worker.work_once().await.unwrap_err();
+        assert!(matches!(
+            error,
+            QueueError::Backend(message) if message.contains("dead-letter rejected")
+        ));
+    }
+
+    #[tokio::test]
     async fn test_database_queue_fail() {
         let db = setup_test_db().await;
         let queue = DatabaseQueue::new(db, "test".to_string());
@@ -1156,6 +1464,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sqlite_legacy_timestamps_remain_ordered_and_replayable() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        let db = setup_test_db().await;
+        let queue = DatabaseQueue::new(db.clone(), "test".into());
+        let make = || {
+            JobMetadata::new(&TestJob {
+                data: "legacy".into(),
+            })
+            .unwrap()
+        };
+        let delayed_id = queue.push(make()).await.unwrap();
+        let ready_id = queue.push(make()).await.unwrap();
+        for (id, available) in [
+            (
+                &delayed_id,
+                OffsetDateTime::now_utc() + SignedDuration::hours(1),
+            ),
+            (
+                &ready_id,
+                OffsetDateTime::now_utc() - SignedDuration::hours(1),
+            ),
+        ] {
+            let legacy =
+                time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
+            db.execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Sqlite,
+                "UPDATE jobs SET available_at = ? WHERE id = ?",
+                [
+                    available.format(legacy).unwrap().into(),
+                    id.parse::<i64>().unwrap().into(),
+                ],
+            ))
+            .await
+            .unwrap();
+        }
+        assert_eq!(queue.delayed_size("default").await.unwrap(), 1);
+        assert_eq!(queue.pending_size("default").await.unwrap(), 1);
+        let claimed = queue.reserve("default").await.unwrap().unwrap();
+        assert_eq!(claimed.id, ready_id);
+        queue.fail(&claimed.id, "test failure").await.unwrap();
+        db.execute_unprepared(
+            "UPDATE failed_jobs SET failed_at = '2024-01-01T07:30:00.123456789+00:00'",
+        )
+        .await
+        .unwrap();
+        assert_eq!(queue.retry_failed(None, None).await.unwrap(), 1);
+        assert_eq!(queue.pending_size("default").await.unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn test_database_queue_retry_preserves_id_attempts_and_payload() {
         let db = setup_test_db().await;
         let queue = DatabaseQueue::new(db.clone(), "test".to_string());
@@ -1170,8 +1529,10 @@ mod tests {
         reserved.mark_error("retry after failure".into());
 
         let (first, second) = tokio::join!(queue.retry(reserved.clone()), queue.retry(reserved));
-        first.unwrap();
-        second.unwrap();
+        assert!(matches!(
+            (first, second),
+            (Ok(()), Err(QueueError::JobNotFound(_))) | (Err(QueueError::JobNotFound(_)), Ok(()))
+        ));
         assert_eq!(job_entry::Entity::find().count(&db).await.unwrap(), 1);
         let retried = queue.reserve("default").await.unwrap().unwrap();
         assert_eq!(retried.id, id);
@@ -1257,13 +1618,13 @@ mod tests {
         })
         .unwrap();
         metadata.queue = queue_name.clone();
-        metadata.execute_at = Some(Utc::now() + ChronoDuration::hours(1));
+        metadata.execute_at = Some(OffsetDateTime::now_utc() + SignedDuration::hours(1));
         let id = queue.push(metadata).await.unwrap();
         assert!(queue.reserve(&queue_name).await.unwrap().is_none());
 
         job_entry::Entity::update_many()
             .set(job_entry::ActiveModel {
-                available_at: Set(Utc::now()),
+                available_at: Set(OffsetDateTime::now_utc()),
                 ..Default::default()
             })
             .filter(job_entry::Column::Id.eq(id.parse::<i64>().unwrap()))

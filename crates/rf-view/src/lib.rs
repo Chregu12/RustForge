@@ -93,8 +93,12 @@ pub use facade::{ViewFacade, ViewFacadeResponse, GLOBAL_VIEW_ENGINE};
 pub use folio::{Folio, FolioError, FolioRoutes, PageData, PageRequest};
 pub use head::{Head, HeadError, HeadLink};
 pub use response::ViewResponse;
+pub mod template_builtins;
 pub use tera_builtins::{register_template_builtins, template_engine};
 pub use view::View;
 
-// Re-export commonly used types
-pub use tera::{Context, Tera, Value};
+pub use tera::{Context, Value};
+
+/// The upstream Tera 1 type. RF engines already register the compatibility
+/// built-ins. For a Tera instance you construct, call [`template_builtins::register`].
+pub use tera::Tera;

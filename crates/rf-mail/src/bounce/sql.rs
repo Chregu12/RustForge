@@ -56,16 +56,13 @@ impl SqlBounceStore {
     /// Remove old replay receipts without removing historical bounce events
     /// or address suppressions. Set the cutoff older than the maximum
     /// webhook age accepted by the handler.
-    pub async fn prune_receipts_before(
-        &self,
-        cutoff: chrono::DateTime<chrono::Utc>,
-    ) -> Result<u64, BounceError> {
+    pub async fn prune_receipts_before(&self, cutoff: jiff::Timestamp) -> Result<u64, BounceError> {
         let result = self
             .database
             .execute_raw(Statement::from_sql_and_values(
                 self.database.get_database_backend(),
                 "DELETE FROM rf_mail_webhook_receipts WHERE account = $1 AND received_at < $2",
-                [self.account.clone().into(), cutoff.timestamp().into()],
+                [self.account.clone().into(), cutoff.as_second().into()],
             ))
             .await
             .map_err(store_error)?;
@@ -108,7 +105,7 @@ impl BounceStore for SqlBounceStore {
                     self.account.clone().into(),
                     token_digest.into(),
                     payload_digest.into(),
-                    chrono::Utc::now().timestamp().into(),
+                    jiff::Timestamp::now().as_second().into(),
                 ],
             ))
             .await

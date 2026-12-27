@@ -120,7 +120,7 @@ impl LocalUploads {
         }
         let grant = Grant {
             path: path.into(),
-            expires: chrono::Utc::now().timestamp_millis() + lifetime.as_millis() as i64,
+            expires: jiff::Timestamp::now().as_millisecond() + lifetime.as_millis() as i64,
             content_type: content_type.map(str::to_owned),
         };
         let encoded =
@@ -156,7 +156,7 @@ impl LocalUploads {
         signer.verify_slice(&signature).map_err(|_| denied)?;
         let decoded = URL_SAFE_NO_PAD.decode(signed.grant).map_err(|_| denied)?;
         let grant: Grant = serde_json::from_slice(&decoded).map_err(|_| denied)?;
-        if grant.expires <= chrono::Utc::now().timestamp_millis() {
+        if grant.expires <= jiff::Timestamp::now().as_millisecond() {
             return Err(denied);
         }
         if let Some(expected) = &grant.content_type {
@@ -178,7 +178,7 @@ async fn upload(
 ) -> Result<StatusCode, StatusCode> {
     let config = disk.signed_uploads.as_ref().ok_or(StatusCode::NOT_FOUND)?;
     let grant = config.verify(signed, request.headers())?;
-    let remaining = grant.expires - chrono::Utc::now().timestamp_millis();
+    let remaining = grant.expires - jiff::Timestamp::now().as_millisecond();
     if remaining <= 0 {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -189,7 +189,7 @@ async fn upload(
     .await
     .map_err(|_| StatusCode::FORBIDDEN)?
     .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    if grant.expires <= chrono::Utc::now().timestamp_millis() {
+    if grant.expires <= jiff::Timestamp::now().as_millisecond() {
         return Err(StatusCode::FORBIDDEN);
     }
     match disk.publish_if_absent(&grant.path, body.to_vec()).await {

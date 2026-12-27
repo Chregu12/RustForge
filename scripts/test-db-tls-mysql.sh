@@ -9,7 +9,7 @@ docker image inspect "$image" >/dev/null || {
     echo "Make the MySQL 26.7 fixture image available locally: $image" >&2
     exit 1
 }
-cargo test --locked -p rf-orm --test mysql_tls --no-run
+cargo test --locked -p rf-orm --features mysql --test mysql_tls --no-run
 cargo test --locked -p rf-application --lib --no-run
 
 umask 077
@@ -67,7 +67,7 @@ esac
 ca="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$fixture/fixture-ca.pem")"
 export RF_MYSQL_TLS_PURE="mysql://root:$password@localhost:$port/forge_fixture?ssl-mode=verify_identity&ssl-ca=$ca"
 export RF_MYSQL_TLS_WRONG_CA="$fixture/wrong-ca.pem"
-cargo test --locked -p rf-orm --test mysql_tls -- --ignored --exact mysql_verified_pure_tls_round_trip
+cargo test --locked -p rf-orm --features mysql --test mysql_tls -- --ignored --exact mysql_verified_pure_tls_round_trip
 
 export RF_DATABASE_SETUP_MYSQL_PORT="$port"
 export RF_DATABASE_SETUP_MYSQL_PASSWORD="$password"

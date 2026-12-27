@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use stripe_billing::billing_meter::RetrieveBillingMeter;
 use stripe_billing::billing_meter_event::CreateBillingMeterEvent;
@@ -17,7 +17,7 @@ pub struct UsageRecord {
     pub id: String,
     pub quantity: i64,
     /// Inclusive start of the Stripe summary window.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
 }
 
 /// Report usage to the meter attached to the subscription item's recurring price.
@@ -25,7 +25,7 @@ pub async fn report_usage(
     client: &stripe::Client,
     subscription_item_id: &str,
     quantity: i64,
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
 ) -> SparkResult<()> {
     MeterUsage::load(client, subscription_item_id, None)
         .await?
@@ -38,7 +38,7 @@ pub async fn report_usage_with_identifier(
     client: &stripe::Client,
     subscription_item_id: &str,
     quantity: i64,
-    timestamp: Option<DateTime<Utc>>,
+    timestamp: Option<Timestamp>,
     identifier: &str,
 ) -> SparkResult<()> {
     MeterUsage::load(client, subscription_item_id, None)
@@ -119,7 +119,7 @@ impl<'a> MeterUsage<'a> {
     pub(crate) async fn report(
         &self,
         quantity: i64,
-        timestamp: Option<DateTime<Utc>>,
+        timestamp: Option<Timestamp>,
         identifier: Option<&str>,
     ) -> SparkResult<()> {
         let meter = RetrieveBillingMeter::new(self.meter.as_str())
@@ -150,7 +150,7 @@ impl<'a> MeterUsage<'a> {
         ]);
         let mut request = CreateBillingMeterEvent::new(meter.event_name, payload);
         if let Some(timestamp) = timestamp {
-            request = request.timestamp(timestamp.timestamp());
+            request = request.timestamp(timestamp.as_second());
         }
         if let Some(identifier) = identifier {
             if identifier.trim().is_empty() {
@@ -171,7 +171,7 @@ impl<'a> MeterUsage<'a> {
             .ok_or_else(|| {
                 SparkError::StripeError("Stripe returned an invalid billing period".into())
             })?;
-        let end = self.period_end.min(Utc::now().timestamp());
+        let end = self.period_end.min(Timestamp::now().as_second());
         let end = end.checked_sub(end.rem_euclid(60)).ok_or_else(|| {
             SparkError::StripeError("Stripe returned an invalid billing period".into())
         })?;
@@ -198,10 +198,9 @@ impl<'a> MeterUsage<'a> {
                         "Stripe meter aggregate is not an exact integer".into(),
                     ));
                 }
-                let timestamp =
-                    DateTime::from_timestamp(summary.start_time, 0).ok_or_else(|| {
-                        SparkError::StripeError("Stripe meter summary timestamp is invalid".into())
-                    })?;
+                let timestamp = Timestamp::from_second(summary.start_time).map_err(|_| {
+                    SparkError::StripeError("Stripe meter summary timestamp is invalid".into())
+                })?;
                 records.push(UsageRecord {
                     id: summary.id.to_string(),
                     quantity: value as i64,
@@ -327,16 +326,20 @@ mod tests {
             .mount(&server)
             .await;
 
-        let spark = Spark {
-            config: SparkConfig::default(),
-            stripe: stripe_client(&server),
-        };
+        let spark = Spark::with_sdk(
+            SparkConfig {
+                stripe_key: "sk_test_fixture".into(),
+                ..SparkConfig::default()
+            },
+            stripe_client(&server),
+            &server.uri(),
+        );
         spark
             .customer("account", "cus_fixture")
             .report_usage_with_identifier(
                 "si_fixture",
                 7,
-                DateTime::from_timestamp(START, 0),
+                Timestamp::from_second(START).ok(),
                 "request-123",
             )
             .await
@@ -382,17 +385,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [7, 8]
         );
-        assert_eq!(summaries[0].timestamp.timestamp(), START + 60);
+        assert_eq!(summaries[0].timestamp.as_second(), START + 60);
     }
 
     #[tokio::test]
     async fn rejects_other_customers_and_subscription_items_without_meters() {
         let other_customer = MockServer::start().await;
         mount_subscription(&other_customer, Some("mtr_fixture"), "sub_fixture").await;
-        let spark = Spark {
-            config: SparkConfig::default(),
-            stripe: stripe_client(&other_customer),
-        };
+        let spark = Spark::with_sdk(
+            SparkConfig {
+                stripe_key: "sk_test_fixture".into(),
+                ..SparkConfig::default()
+            },
+            stripe_client(&other_customer),
+            &other_customer.uri(),
+        );
         assert!(matches!(
             spark
                 .customer("account", "cus_other")

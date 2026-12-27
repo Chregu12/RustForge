@@ -4,7 +4,7 @@ use crate::error::{AuthError, AuthResult};
 use crate::mail_token;
 use crate::password::PasswordHasher;
 use async_trait::async_trait;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -100,18 +100,18 @@ impl PasswordReset {
     ///
     /// Returns `AuthError::TokenGeneration` if token generation fails
     pub fn generate_token(&self, user_id: i64, email: &str) -> AuthResult<String> {
-        let now = Utc::now();
-        let ttl = chrono::Duration::from_std(self.ttl)
+        let now = Timestamp::now();
+        let ttl = jiff::SignedDuration::try_from(self.ttl)
             .map_err(|e| AuthError::TokenGeneration(format!("Invalid TTL duration: {e}")))?;
-        let exp = now.checked_add_signed(ttl).ok_or_else(|| {
+        let exp = now.checked_add(ttl).map_err(|_| {
             AuthError::TokenGeneration("TTL exceeds the supported timestamp range".to_owned())
         })?;
 
         let claims = ResetClaims {
             sub: user_id,
             email: email.to_string(),
-            exp: exp.timestamp() as usize,
-            iat: now.timestamp() as usize,
+            exp: exp.as_second() as usize,
+            iat: now.as_second() as usize,
         };
 
         mail_token::issue(&claims, AUDIENCE, self.secret.as_bytes())
@@ -175,13 +175,13 @@ impl PasswordReset {
 
     /// Check if token is expired (without full validation)
     pub fn is_expired(&self, claims: &ResetClaims) -> bool {
-        let now = Utc::now().timestamp() as usize;
+        let now = Timestamp::now().as_second() as usize;
         claims.exp <= now
     }
 
     /// Get remaining time until token expiration
     pub fn time_until_expiration(&self, claims: &ResetClaims) -> Option<Duration> {
-        let now = Utc::now().timestamp() as usize;
+        let now = Timestamp::now().as_second() as usize;
         if claims.exp > now {
             Some(Duration::from_secs((claims.exp - now) as u64))
         } else {
@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn test_expired_token() {
         let reset = PasswordReset::with_default_ttl(TEST_SECRET.to_owned());
-        let now = Utc::now().timestamp() as usize;
+        let now = Timestamp::now().as_second() as usize;
         let claims = ResetClaims {
             sub: 123,
             email: "test@example.com".to_owned(),
@@ -463,8 +463,8 @@ mod tests {
         let claims = ResetClaims {
             sub: 123,
             email: "test@example.com".to_string(),
-            exp: (Utc::now() - chrono::Duration::hours(1)).timestamp() as usize,
-            iat: Utc::now().timestamp() as usize,
+            exp: (Timestamp::now() - jiff::SignedDuration::from_hours(1)).as_second() as usize,
+            iat: Timestamp::now().as_second() as usize,
         };
 
         assert!(reset.is_expired(&claims));
@@ -477,8 +477,8 @@ mod tests {
         let claims = ResetClaims {
             sub: 123,
             email: "test@example.com".to_string(),
-            exp: (Utc::now() + chrono::Duration::minutes(30)).timestamp() as usize,
-            iat: Utc::now().timestamp() as usize,
+            exp: (Timestamp::now() + jiff::SignedDuration::from_mins(30)).as_second() as usize,
+            iat: Timestamp::now().as_second() as usize,
         };
 
         let remaining = reset.time_until_expiration(&claims);

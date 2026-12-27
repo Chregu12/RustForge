@@ -21,6 +21,7 @@ runtime-watchers = [
 ]
 
 [dependencies]
+jiff.workspace = true
 rf-events = { path = "../../crates/rf-events", optional = true }
 rf-jobs = { path = "../../crates/rf-jobs", optional = true }
 rf-notifications = { path = "../../crates/rf-notifications", optional = true }
@@ -34,7 +35,6 @@ sysinfo = { version = "0.31", optional = true }
 tokio = { workspace = true, features = ["sync"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 tower = { workspace = true }
 axum = { workspace = true }
 async-trait = { workspace = true }

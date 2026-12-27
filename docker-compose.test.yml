@@ -4,11 +4,13 @@
 # - Redis and Memcached for queue and cache testing
 # - PostgreSQL: For database testing
 # - MailHog: For email testing
+# - Use the docker-compose.ci.yml overlay for a disposable S3 test bucket.
+# - The minio profile remains available for separate local MinIO setups.
 #
 # Usage:
-#   docker-compose -f docker-compose.test.yml up -d
-#   cargo test
-#   docker-compose -f docker-compose.test.yml down
+#   ./scripts/test-env-up.sh
+#   cargo test --locked --workspace --lib --tests
+#   ./scripts/test-env-down.sh
 
 services:
   # Redis service for queue and cache testing
@@ -75,7 +77,8 @@ services:
 
   # MinIO service for S3-compatible storage testing
   minio:
-    image: minio/minio:latest
+    profiles: ["minio"]
+    image: "${MINIO_IMAGE:-minio/minio:latest}"
     container_name: rustforge_minio_test
     command: server /data --console-address ":9001"
     environment:

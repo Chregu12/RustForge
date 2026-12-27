@@ -184,49 +184,24 @@ the commands and database prerequisites.
 
 ## Quick Start
 
-Add to your `Cargo.toml`:
+Run the [database demo](../../examples/database-demo/src/main.rs) from a
+checkout of RustForge. It creates an in-memory SQLite database, inserts
+users, runs queries and demonstrates transactions.
+
+```sh
+cargo run --locked -p database-demo
+```
+
+A project next to the checkout can use a path dependency. Adjust the path
+to match the name of the checkout on disk.
 
 ```toml
 [dependencies]
-rf-orm = "0.1"
-sea-orm = "1.2"
-tokio = { version = "1", features = ["full"] }
+rf-orm = { path = "../RustForge/crates/rf-orm" }
+sea-orm = { version = "2.0.4", default-features = false, features = ["macros", "with-time", "sqlx-sqlite", "runtime-tokio-rustls"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+time = "0.3"
 ```
-
-### Basic Usage
-
-```rust
-use rf_orm::prelude::*;
-use sea_orm::entity::prelude::*;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Connect to database
-    let db = DatabaseManager::connect(DatabaseConfig {
-        url: "sqlite::memory:".to_string(),
-        ..Default::default()
-    }).await?;
-
-    // Laravel-style query
-    let posts = Post::query(db.connection().clone())
-        .where_eq(post::Column::Published, true)
-        .where_gt(post::Column::Views, 100)
-        .order_by_desc(post::Column::CreatedAt)
-        .limit(10)
-        .get()
-        .await?;
-
-    // Relationships
-    for post in &posts {
-        let author = post.load_belongs_to::<User>(db.connection()).await?;
-        let comments = post.load_has_many::<Comment>(db.connection()).await?;
-    }
-
-    Ok(())
-}
-```
-
-## Documentation
 
 ### Guides
 - [SQLite, PostgreSQL and MySQL examples](tests/facade_sql.rs) cover queries, writes and transaction boundaries.
@@ -365,7 +340,7 @@ impl ModelEvents for post::ActiveModel {
 
     async fn before_update(&mut self) -> EventResult {
         // Update timestamp
-        self.updated_at = Set(chrono::Utc::now().naive_utc());
+        self.updated_at = Set(time::OffsetDateTime::now_utc());
         Ok(())
     }
 }
@@ -750,8 +725,8 @@ creation rights and creates an isolated schema inside it.
 | --- | --- |
 | SQLite, built in | `cargo test --locked -p rf-orm --test database_wipe` |
 | PostgreSQL, `RF_ORM_TEST_PG_URL` | `cargo test --locked -p rf-orm --test database_wipe -- --ignored --exact postgres_wipe_scopes_ddl_and_blocks_cross_schema_dependencies` |
-| MySQL, `RF_ORM_TEST_MYSQL_URL`, with database creation permissions | `cargo test --locked -p rf-orm --test database_wipe -- --ignored --exact mysql_wipe_confirms_database_and_removes_foreign_key_tables` |
-| MariaDB, `RF_ORM_TEST_MARIADB_URL` using the `mysql://` scheme | `cargo test --locked -p rf-orm --test mariadb_facade -- --ignored --exact mariadb_query_builder_transactions_and_upsert_on_live_database` |
+| MySQL, `RF_ORM_TEST_MYSQL_URL`, with database creation permissions | `cargo test --locked -p rf-orm --features mysql --test database_wipe -- --ignored --exact mysql_wipe_confirms_database_and_removes_foreign_key_tables` |
+| MariaDB, `RF_ORM_TEST_MARIADB_URL` using the `mysql://` scheme | `cargo test --locked -p rf-orm --features mysql --test mariadb_facade -- --ignored --exact mariadb_query_builder_transactions_and_upsert_on_live_database` |
 | PostgreSQL, `RF_ORM_TEST_PG_URL` | `cargo test --locked -p rf-orm --test replica_failover -- --ignored --exact postgres_read_replicas_rotate_and_fail_over_before_executing_queries` |
 | PostgreSQL primary and physical standby, `RF_ORM_TEST_PG_URL` and `RF_ORM_TEST_PG_REPLICA_URL` | `cargo test --locked -p rf-orm --test replica_failover -- --ignored --exact postgres_physical_replica_serves_reads_and_sticky_writes_stay_on_primary` |
 | MongoDB 8.0 service, `RF_ORM_TEST_MONGODB_URL`, such as `mongodb://127.0.0.1:27017/?tls=false&serverSelectionTimeoutMS=5000` | `cargo test --locked -p rf-orm --features mongodb --test nosql_databases -- --ignored --exact mongo_models_round_trip_on_live_database` |
@@ -801,7 +776,7 @@ after-commit boundary for external notifications.
 cargo test --locked -p rf-orm --test keyset_pagination
 cargo test --locked -p rf-orm --test model_mutation_events
 cargo test --locked -p rf-orm --test database_wipe -- --ignored --exact postgres_wipe_removes_dependent_views_and_materialized_views_atomically
-cargo test --locked -p rf-orm --test database_wipe -- --ignored --exact mysql_wipe_views_rejects_external_views_before_any_ddl
+cargo test --locked -p rf-orm --features mysql --test database_wipe -- --ignored --exact mysql_wipe_views_rejects_external_views_before_any_ddl
 ```
 
 Use `RF_ORM_TEST_PG_URL` for the PostgreSQL wipe and for the opt-in
@@ -809,7 +784,7 @@ Use `RF_ORM_TEST_PG_URL` for the PostgreSQL wipe and for the opt-in
 `keyset_pagination`. Use `RF_ORM_TEST_MYSQL_URL` for the MySQL wipe.
 
 For the MySQL cursor check, set `RF_ORM_TEST_MYSQL_URL` and run
-`cargo test --locked -p rf-orm --test keyset_pagination -- --ignored --exact mysql_keyset_pages_preserve_scope_and_composite_boundaries`.
+`cargo test --locked -p rf-orm --features mysql --test keyset_pagination -- --ignored --exact mysql_keyset_pages_preserve_scope_and_composite_boundaries`.
 
 The native `DB::table` facade also exposes `cursor_paginate_by` for a
 selected, unique string or numeric key, including with the SQL Server
@@ -906,7 +881,7 @@ native TLS path. [MySQL server TLS configuration](https://dev.mysql.com/doc/refm
 ```bash
 docker pull mysql:26.7
 bash scripts/test-db-tls-mysql.sh
-cargo test --locked -p rf-orm --test mysql_tls -- --ignored --exact mysql_verified_pure_tls_round_trip
+cargo test --locked -p rf-orm --features mysql --test mysql_tls -- --ignored --exact mysql_verified_pure_tls_round_trip
 ```
 
 The MySQL fixture also provisions an application account through

@@ -13,11 +13,11 @@ echo ""
 cd "$PROJECT_ROOT"
 
 # Stop services
-docker-compose -f docker-compose.test.yml down
+docker compose -f docker-compose.test.yml -f docker-compose.ci.yml down
 
 echo ""
 echo "✅ Test environment stopped"
 echo ""
 echo "💡 Tip: To remove volumes and data, run:"
-echo "   docker-compose -f docker-compose.test.yml down -v"
+echo "   docker compose -f docker-compose.test.yml -f docker-compose.ci.yml down -v"
 echo ""

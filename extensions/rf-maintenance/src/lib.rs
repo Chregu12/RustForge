@@ -75,7 +75,7 @@ mod tests {
         assert!(result.is_none());
 
         let state = MaintenanceState {
-            enabled_at: chrono::Utc::now().to_rfc3339(),
+            enabled_at: jiff::Timestamp::now().to_string(),
             message: Some("Test message".to_string()),
             secret: None,
             retry_after: None,

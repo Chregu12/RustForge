@@ -82,6 +82,12 @@ impl IntoTtl for Duration {
 pub struct Cache;
 
 impl Cache {
+    /// Connect a standalone shared Redis cache for use in application state.
+    #[cfg(feature = "redis-backend")]
+    pub async fn redis(url: &str, namespace: &str) -> CacheResult<crate::RedisCache> {
+        crate::RedisCache::new(url, namespace).await
+    }
+
     /// Use the default cache through the active request or job's memo.
     pub fn memo() -> CacheResult<crate::MemoizedCache> {
         crate::MemoizedCache::default_store()

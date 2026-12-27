@@ -306,6 +306,44 @@ impl CheckoutBuilder {
         setup_currency: &str,
         reference: Option<&str>,
     ) -> CashierResult<CheckoutSession> {
+        let request = self.request(customer_id, setup_currency)?;
+        let session = if let Some(reference) = reference {
+            let key = IdempotencyKey::new(reference)
+                .map_err(|error| CashierError::Other(error.to_string()))?;
+            request
+                .client_reference_id(reference)
+                .customize()
+                .request_strategy(RequestStrategy::Idempotent(key))
+                .send(client)
+                .await?
+        } else {
+            request.send(client).await?
+        };
+
+        let url = session.url.unwrap_or_default();
+        if reference.is_some()
+            && !reqwest::Url::parse(&url).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+            })
+        {
+            return Err(CashierError::StripeError(
+                "Checkout returned no valid hosted URL".into(),
+            ));
+        }
+        Ok(CheckoutSession {
+            id: session.id.to_string(),
+            url,
+        })
+    }
+
+    fn request(
+        self,
+        customer_id: &str,
+        setup_currency: &str,
+    ) -> CashierResult<CreateCheckoutSession> {
         let mode = match self.mode {
             CheckoutMode::Payment => CheckoutSessionMode::Payment,
             CheckoutMode::Subscription => CheckoutSessionMode::Subscription,
@@ -357,36 +395,48 @@ impl CheckoutBuilder {
             request = request.metadata(self.metadata);
         }
 
-        let session = if let Some(reference) = reference {
-            let key = IdempotencyKey::new(reference)
-                .map_err(|error| CashierError::Other(error.to_string()))?;
-            request
-                .client_reference_id(reference)
-                .customize()
-                .request_strategy(RequestStrategy::Idempotent(key))
-                .send(client)
-                .await?
-        } else {
-            request.send(client).await?
-        };
+        Ok(request)
+    }
+}
 
-        let url = session.url.unwrap_or_default();
-        if reference.is_some()
-            && !reqwest::Url::parse(&url).is_ok_and(|url| {
-                url.scheme() == "https"
-                    && url.host().is_some()
-                    && url.username().is_empty()
-                    && url.password().is_none()
-            })
-        {
-            return Err(CashierError::StripeError(
-                "Checkout returned no valid hosted URL".into(),
-            ));
-        }
-        Ok(CheckoutSession {
-            id: session.id.to_string(),
-            url,
-        })
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+    use stripe::StripeRequest;
+
+    #[test]
+    fn checkout_encodes_quantities_and_does_not_charge_setup_sessions() {
+        let checkout = CheckoutBuilder::new(1, "price_test")
+            .as_subscription()
+            .quantity(3)
+            .allow_promotion_codes()
+            .with_metadata("plan", "pro")
+            .request("cus_test", "usd")
+            .unwrap()
+            .build();
+        assert_eq!(checkout.path, "/checkout/sessions");
+        let form = checkout
+            .body
+            .unwrap()
+            .replace("%5B", "[")
+            .replace("%5D", "]");
+        assert!(form.contains("line_items[0][price]=price_test"), "{form}");
+        assert!(form.contains("line_items[0][quantity]=3"), "{form}");
+        assert!(form.contains("metadata[plan]=pro"), "{form}");
+        assert!(form.contains("mode=subscription"), "{form}");
+        assert!(form.contains("allow_promotion_codes=true"), "{form}");
+        let setup = CheckoutBuilder::new(1, "unused")
+            .as_setup()
+            .request("cus_test", "usd")
+            .unwrap()
+            .build();
+        let form = setup.body.unwrap();
+        assert!(!form.contains("line_items"));
+        assert!(form.contains("mode=setup"));
+        assert!(CheckoutBuilder::new(1, "price_test")
+            .quantity(-1)
+            .request("cus_test", "usd")
+            .is_err());
     }
 }
 

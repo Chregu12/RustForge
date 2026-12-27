@@ -2,6 +2,8 @@
 
 use opentelemetry::KeyValue;
 use std::future::Future;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 /// Builder for creating instrumented spans
 pub struct SpanBuilder {
@@ -37,16 +39,20 @@ impl SpanBuilder {
         self
     }
 
-    /// Execute a future within this span
+    fn build(self) -> tracing::Span {
+        let span = tracing::info_span!("operation", otel.name = %self.name);
+        for attribute in self.attributes {
+            span.set_attribute(attribute.key, attribute.value);
+        }
+        span
+    }
+
+    /// Enter the span on every poll and exit before giving the runtime control.
     pub async fn in_span<F, T>(self, future: F) -> T
     where
         F: Future<Output = T>,
     {
-        // Use tracing spans for now
-        // Full OpenTelemetry span integration requires compatible API versions
-        tracing::trace_span!("otel_span", name = %self.name)
-            .in_scope(|| future)
-            .await
+        future.instrument(self.build()).await
     }
 
     /// Execute a synchronous closure within this span
@@ -54,9 +60,7 @@ impl SpanBuilder {
     where
         F: FnOnce() -> T,
     {
-        // Use tracing for now
-        // Full OpenTelemetry span integration requires compatible API versions
-        f()
+        self.build().in_scope(f)
     }
 }
 

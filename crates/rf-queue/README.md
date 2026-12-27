@@ -169,13 +169,19 @@ Choose the null connection only for workflows where queued work should be
 discarded. Both entries are explicit opt-ins.
 
 ```rust
+# #[tokio::main(flavor = "current_thread")]
+# async fn main() -> rf_queue::QueueResult<()> {
 let queue = rf_queue::QueueConfig::discard_jobs().build().await?;
+assert_eq!(queue.size("default").await?, 0);
 // Select the backend by name when building from application configuration.
 let queue = rf_queue::QueueConfigBuilder::new()
     .backend("null")
     .allow_discarding_jobs()
     .build()
     .await?;
+assert_eq!(queue.size("default").await?, 0);
+# Ok(())
+# }
 ```
 
 Pass the returned connection to `Worker::new`, or install it for dispatch

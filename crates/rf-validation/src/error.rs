@@ -97,7 +97,7 @@ impl FieldError {
     }
 }
 
-/// Convert validator::ValidationErrors to our ValidationErrors
+/// Keep nested errors addressable by form clients, e.g. `contacts.1.email`.
 impl From<validator::ValidationErrors> for ValidationErrors {
     fn from(errors: validator::ValidationErrors) -> Self {
         fn collect(

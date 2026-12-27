@@ -146,6 +146,41 @@ mod tests {
     }
 
     #[test]
+    fn window_preserves_duration_strings() {
+        for (input, duration) in [
+            ("1h30min", Duration::from_secs(5400)),
+            ("1s 500ms 2us 3ns", Duration::new(1, 500_002_003)),
+            ("1M 1m", Duration::from_secs(2_630_076)),
+        ] {
+            let config: RateLimitConfig = serde_json::from_value(serde_json::json!({
+                "max_requests": 10, "window": input, "key_prefix": "api"
+            }))
+            .unwrap();
+            assert_eq!(config.window, duration);
+            let encoded = serde_json::to_value(config).unwrap();
+            assert!(encoded["window"].is_string());
+            let decoded: RateLimitConfig = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.window, duration);
+        }
+    }
+
+    #[test]
+    fn invalid_or_overflowing_windows_are_rejected() {
+        for input in [
+            "",
+            "-1s",
+            "10",
+            "1unknown",
+            "18446744073709551615s 1000000000ns",
+        ] {
+            let config = serde_json::json!({
+                "max_requests": 10, "window": input, "key_prefix": "api"
+            });
+            assert!(serde_json::from_value::<RateLimitConfig>(config).is_err());
+        }
+    }
+
+    #[test]
     fn test_custom() {
         let config = RateLimitConfig::custom(50, Duration::from_secs(30));
         assert_eq!(config.max_requests, 50);

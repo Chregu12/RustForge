@@ -1,7 +1,7 @@
 //! Sanctum configuration
 
-use chrono::Duration;
 use serde::{Deserialize, Serialize};
+use time::Duration;
 
 /// Configuration for Sanctum authentication
 #[derive(Debug, Clone, Serialize, Deserialize)]

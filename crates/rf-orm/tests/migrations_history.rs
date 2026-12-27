@@ -1,16 +1,17 @@
 use async_trait::async_trait;
 use rf_orm::migrations::{Migration, MigrationError, MigrationResult, Migrator, SchemaContext};
+#[cfg(feature = "sqlite")]
+use sea_orm::SqlxSqliteConnector;
 use sea_orm::{
-    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, SqlxSqliteConnector,
-    Statement,
+    ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement,
 };
-use sqlx::{
-    postgres::PgConnectOptions,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
+use sqlx::postgres::PgConnectOptions;
+#[cfg(feature = "sqlite")]
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+#[cfg(feature = "sqlite")]
+use std::path::PathBuf;
 use std::{
     net::IpAddr,
-    path::PathBuf,
     sync::atomic::{AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -18,8 +19,14 @@ use std::{
 const PG_ENV: &str = "RF_ORM_MIGRATIONS_TEST_PG_URL";
 
 enum Fixture {
-    Postgres { url: String, schema: String },
-    Sqlite { directory: PathBuf },
+    Postgres {
+        url: String,
+        schema: String,
+    },
+    #[cfg(feature = "sqlite")]
+    Sqlite {
+        directory: PathBuf,
+    },
 }
 
 impl Fixture {
@@ -31,24 +38,33 @@ impl Fixture {
             .unwrap()
             .as_nanos();
         let name = format!("migration_test_{}_{stamp}_{sequence}", std::process::id());
-        if backend == DbBackend::Postgres {
-            let url = std::env::var(PG_ENV).expect("set RF_ORM_MIGRATIONS_TEST_PG_URL");
-            let options: PgConnectOptions = url.parse().expect("valid PostgreSQL connection URL");
-            assert!(options
-                .get_host()
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()));
-            let admin = Database::connect(&url).await.unwrap();
-            admin
-                .execute_unprepared(&format!("CREATE SCHEMA {name}"))
-                .await
-                .unwrap();
-            admin.close().await.unwrap();
-            Self::Postgres { url, schema: name }
-        } else {
-            let directory = std::env::temp_dir().join(name);
-            std::fs::create_dir(&directory).unwrap();
-            Self::Sqlite { directory }
+        match backend {
+            DbBackend::Postgres => {
+                let url = std::env::var(PG_ENV).expect("set RF_ORM_MIGRATIONS_TEST_PG_URL");
+                let options: PgConnectOptions =
+                    url.parse().expect("valid PostgreSQL connection URL");
+                assert!(options.get_socket().map_or_else(
+                    || options
+                        .get_host()
+                        .parse::<IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback()),
+                    |socket| socket.is_absolute() && socket.is_dir(),
+                ));
+                let admin = Database::connect(&url).await.unwrap();
+                admin
+                    .execute_unprepared(&format!("CREATE SCHEMA {name}"))
+                    .await
+                    .unwrap();
+                admin.close().await.unwrap();
+                Self::Postgres { url, schema: name }
+            }
+            #[cfg(feature = "sqlite")]
+            DbBackend::Sqlite => {
+                let directory = std::env::temp_dir().join(name);
+                std::fs::create_dir(&directory).unwrap();
+                Self::Sqlite { directory }
+            }
+            _ => panic!("unsupported migration history test backend"),
         }
     }
 
@@ -61,6 +77,7 @@ impl Fixture {
                     .max_connections(1);
                 Database::connect(options).await.unwrap()
             }
+            #[cfg(feature = "sqlite")]
             Self::Sqlite { directory } => {
                 let options = SqliteConnectOptions::new()
                     .filename(directory.join("migrations.sqlite"))
@@ -76,17 +93,22 @@ impl Fixture {
     }
 
     async fn close(&self) {
-        if let Self::Postgres { url, schema } = self {
-            let admin = Database::connect(url).await.unwrap();
-            admin
-                .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
-                .await
-                .unwrap();
-            admin.close().await.unwrap();
+        match self {
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite { .. } => {}
+            Self::Postgres { url, schema } => {
+                let admin = Database::connect(url).await.unwrap();
+                admin
+                    .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
+                    .await
+                    .unwrap();
+                admin.close().await.unwrap();
+            }
         }
     }
 }
 
+#[cfg(feature = "sqlite")]
 impl Drop for Fixture {
     fn drop(&mut self) {
         if let Self::Sqlite { directory } = self {
@@ -235,7 +257,7 @@ async fn batches_survive_reopen(backend: DbBackend) {
     assert!(!table_exists(migrator.connection(), c.name).await);
     assert!(table_exists(migrator.connection(), d.name).await);
     // Read history written by versions that used the database's timestamp
-    // default rather than binding a chrono value.
+    // default rather than binding an application timestamp.
     migrator.connection().execute_unprepared(
         "UPDATE migrations SET executed_at = '2001-01-01 03:04:05' WHERE migration = 'first_table'"
     ).await.unwrap();
@@ -245,9 +267,16 @@ async fn batches_survive_reopen(backend: DbBackend) {
         [Some(1), Some(1), None, Some(3)]
     );
     assert_eq!(
-        before[0].executed_at.unwrap().to_rfc3339(),
-        "2001-01-01T03:04:05+00:00"
+        before[0].executed_at,
+        Some(time::macros::datetime!(2001-01-01 03:04:05 UTC))
     );
+    let serialized = serde_json::to_value(&before[0]).unwrap();
+    assert_eq!(serialized["executed_at"], "2001-01-01T03:04:05Z");
+    let mut legacy_record = serialized;
+    legacy_record["executed_at"] = "2001-01-01T03:04:05+00:00".into();
+    let legacy_status: rf_orm::migrations::MigrationStatus =
+        serde_json::from_value(legacy_record).unwrap();
+    assert_eq!(legacy_status.executed_at, before[0].executed_at);
     drop(migrator);
 
     let incomplete = register(fixture.connect().await, &[d]);
@@ -462,16 +491,19 @@ async fn concurrent_install(backend: DbBackend) {
     fixture.close().await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_migration_batches_survive_reopen_and_rollback() {
     batches_survive_reopen(DbBackend::Sqlite).await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_migration_failures_rollback_changes_and_allow_retry() {
     failures_are_retryable(DbBackend::Sqlite).await;
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_concurrent_migrators_initialize_and_apply_once() {
     concurrent_install(DbBackend::Sqlite).await;

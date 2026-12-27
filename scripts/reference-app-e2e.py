@@ -213,7 +213,11 @@ def release_sqlite_delivery(database, user_id):
         name, attempts, payload = rows[0]
         check(name == "reference-welcome" and attempts == 0, "Unexpected welcome reservation")
         job_data = json.loads(bytes(json.loads(payload)["data"]))
-        check(job_data == {"user_id": user_id}, "Welcome job must contain only the account ID")
+        from uuid import UUID
+        check(set(job_data) == {"user_id", "delivery_key"} and job_data["user_id"] == user_id,
+              "Welcome job must contain only an account ID and an opaque delivery key")
+        key = UUID(job_data["delivery_key"])
+        check(key.version == 4 and str(key) == job_data["delivery_key"], "Invalid delivery UUID")
         connection.execute("UPDATE jobs SET available_at='2000-01-01T00:00:00+00:00'")
         connection.commit()
 
@@ -297,7 +301,11 @@ def exercise_reference_app(binary, work, env, startup_timeout):
         file_content = b"Windows and Linux upload verification\x00\x01"
         disposition = 'name="file"; filename="release note.txt"'
         upload(port, 400, owner_token, b"No file", 'name="description"')
-        upload(port, 413, owner_token, bytes(2 * 1024 * 1024), disposition)
+        limit = 2 * 1024 * 1024
+        upload(port, 413, owner_token, bytes(limit + 1), disposition)
+        maximum = json.loads(upload(port, 201, owner_token, bytes(limit), disposition))
+        content, _ = request(port, "GET", maximum["storage_url"], 200, token=owner_token)
+        check(content == bytes(limit), "A maximum-size upload was truncated or changed")
         uploaded = json.loads(upload(port, 201, owner_token, file_content, disposition))
         check(uploaded["filename"] == "release note.txt", "Upload lost the supplied filename")
         check(

@@ -71,7 +71,11 @@ impl TwoFactorService {
     /// and rate limits. The browser flow performs both in the shared database.
     pub fn verify_code(&self, secret: &str, code: &str) -> Result<bool, String> {
         Ok(self
-            .matching_step(secret, code, chrono::Utc::now().timestamp())?
+            .matching_step(
+                secret,
+                code,
+                time::OffsetDateTime::now_utc().unix_timestamp(),
+            )?
             .is_some())
     }
 

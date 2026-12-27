@@ -2,8 +2,8 @@
 //! The request path never calls the mail transport. A job only contains a bucket
 //! digest, an optional account reference and delivery metadata, never a raw link.
 use super::{deadline, digest, storage_error, AuthError, AuthResult, AuthService, Notice};
-use chrono::Utc;
 use sqlx::Row;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 const LEASE_SECONDS: i64 = 60;
@@ -46,7 +46,7 @@ impl AuthService {
         .bind(digest(&format!("{}\0{email}", purpose.category())))
         .bind(purpose.category())
         .bind(expires)
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .bind(email)
         .execute(pool)
         .await
@@ -80,7 +80,7 @@ impl AuthService {
              WHERE available_at<=$1 AND expires_at>$1 AND attempts<$2
              ORDER BY available_at,request_id LIMIT $3",
         )
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .bind(MAX_ATTEMPTS)
         .bind(limit.min(100) as i64)
         .fetch_all(&self.browser()?.pool)
@@ -106,7 +106,7 @@ impl AuthService {
              AND available_at<=$2 AND expires_at>$2",
         )
         .bind(MAX_ATTEMPTS)
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .fetch_one(&self.browser()?.pool)
         .await
         .map_err(storage_error)
@@ -127,7 +127,7 @@ impl AuthService {
         .bind(&lease)
         .bind(deadline(LEASE_SECONDS)?)
         .bind(request)
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .bind(MAX_ATTEMPTS)
         .fetch_optional(pool)
         .await
@@ -157,7 +157,7 @@ impl AuthService {
         )
         .bind(request)
         .bind(&lease)
-        .bind(Utc::now().timestamp())
+        .bind(OffsetDateTime::now_utc().unix_timestamp())
         .bind(purpose.category())
         .fetch_optional(&mut *tx)
         .await
@@ -184,7 +184,7 @@ impl AuthService {
             .bind(expiry)
             .bind(request)
             .bind(&lease)
-            .bind(Utc::now().timestamp())
+            .bind(OffsetDateTime::now_utc().unix_timestamp())
             .execute(&mut *tx)
             .await
             .map_err(storage_error)?;

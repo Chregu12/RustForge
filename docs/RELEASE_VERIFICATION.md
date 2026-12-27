@@ -9,6 +9,24 @@ compatibility guarantee.
 
 ## Release candidate status, 27 December
 
+The integrated reference application passed the following checks on macOS
+ARM64 with Rust 1.96. These results cover the integration checkout.
+
+| Scenario | Result |
+| --- | --- |
+| [Private files](../scripts/reference-app-smoke.py) | Legacy ownership, rollback writes, unpublished rows and cross-account reads checked. A 2 MiB file round-tripped byte for byte. One more byte returned HTTP 413. |
+| [Outage and recovery](../scripts/reference-app-recovery.py) | PostgreSQL 16 stopped and restarted under the same API process. Three users retained their data. Readiness failed during the outage and revoked tokens stayed invalid. |
+| [Replicas](../scripts/reference-app-replicas.py) | SQLite and PostgreSQL each passed concurrent startup, a killed publisher, worker retry, Redis outage and replay into a restored file mailbox. |
+| [S3-compatible storage](../scripts/reference-app-storage.py) | Two instances with SQLite, then PostgreSQL 16, shared a private SeaweedFS 4.57 bucket. Reads and writes recovered after the storage service restarted. An interrupted upload remained private. |
+| [SMTP](../scripts/reference-app-smtp.py) | The client rejected an untrusted relay. A worker killed before the SMTP acknowledgement redelivered after its lease expired. SMTP delivery can occur more than once. |
+| [TLS](../scripts/reference-app-e2e.py) | Implicit TLS and required STARTTLS delivered mail. Unknown roots, mismatched identities and a relay omitting STARTTLS failed closed. |
+| [Staging checks](../scripts/test-staging.py) | 24 Compose tests and 14 [VM tests](../scripts/test-staging-vm.py) passed. They exercise the control scripts separately from a live deployment. |
+
+The [first Windows candidate](https://github.com/Chregu12/RustForge/actions/runs/52152836045)
+uses commit `5050da00`, before integration with `1f4e3257`. Use the
+[Windows workflow](https://github.com/Chregu12/RustForge/actions/workflows/windows.yml)
+to check the actual release revision.
+
 The following are observations from development snapshots. Record a green
 run for the commit you deploy. Test results from an earlier build do not
 automatically transfer to a different commit.
@@ -394,15 +412,20 @@ be able to deliver `CTRL_BREAK_EVENT` in a shared Windows console.
 
 ## Dependency review
 
-The `c28485945682` audit scanned 1,085 locked dependencies against 1,691
-RustSec advisories at `bc59f0e`. It reported no known vulnerability and four
-maintenance warnings. Cargo-deny passed the advisory, license, ban and source
-checks. Refresh the advisory database and registry index for the release
-candidate. [The audit configuration](../.cargo/audit.toml) ignores nothing.
+The integration audit checked 1,234 locked packages against 1,695 RustSec
+advisories at `a2b2d22`. It reported zero known vulnerabilities and four
+maintenance warnings. Cargo-deny passed its advisory, license, ban and
+source checks. [The audit configuration](../.cargo/audit.toml) ignores nothing.
+
+The [reference application check](../scripts/check-reference-dependencies.py)
+also matched the five driver selections on Linux x86-64, Linux ARM64 and
+Windows MSVC x64. PostgreSQL-only builds excluded SQLite. All fifteen
+dependency graphs excluded Chrono and MySQL. This is a dependency check.
+The corresponding binaries still require native execution before release.
 
 | Package | Disposition |
 | --- | --- |
-| `chrono 0.4.46` | Public types cross authentication, ORM and GraphQL boundaries. Plan the compatibility migration and review [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html). |
+| `chrono 0.4.46` | Present in optional transitive lockfile entries. The application, CLI, views and test utilities now use Jiff and time. Review [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html). |
 | `paste 1.0.15` | Transitive dependency of the AVIF encoder. Recheck the encoder for [RUSTSEC-2024-0436](https://rustsec.org/advisories/RUSTSEC-2024-0436.html). |
 | `async-std 1.13.2` and `pin-utils 0.1.0` | Retained by the optional dependency graph in the lockfile. Recheck the selected release features with `cargo tree --locked -i` for each package. |
 

@@ -144,11 +144,10 @@ impl RedisRateLimiter {
         let window_ms = i64::try_from(config.window.as_nanos().div_ceil(1_000_000))
             .ok()
             .filter(|ms| *ms > 0)
-            .and_then(chrono::Duration::try_milliseconds)
-            .and_then(|window| {
-                chrono::Utc::now()
-                    .checked_add_signed(window)
-                    .map(|_| window.num_milliseconds())
+            .filter(|ms| {
+                jiff::Timestamp::now()
+                    .checked_add(jiff::SignedDuration::from_millis(*ms))
+                    .is_ok()
             })
             .ok_or_else(|| RateLimitError::InvalidConfig("invalid Redis time window".into()))?;
         if config.max_requests > (1_u64 << 53) - 1 {
@@ -198,8 +197,8 @@ impl RedisRateLimiter {
         let (allowed, remaining, reset_ms, wait_ms): (bool, u64, i64, u64) =
             self.connection.query(&command).await?;
         let reset_after = wait_ms.div_ceil(1000);
-        let reset_at = chrono::DateTime::from_timestamp_millis(reset_ms)
-            .ok_or_else(|| RateLimitError::BackendError("invalid Redis reset time".into()))?;
+        let reset_at = jiff::Timestamp::from_millisecond(reset_ms)
+            .map_err(|_| RateLimitError::BackendError("invalid Redis reset time".into()))?;
         Ok(LimitResult {
             allowed,
             limit: self.config.max_requests,

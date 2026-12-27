@@ -337,6 +337,37 @@ mod tests {
     }
 
     #[test]
+    fn reload_preserves_builtins_and_application_filters() {
+        let (mut engine, temp_dir) = create_test_engine();
+        engine
+            .add_filter(
+                "marker",
+                |_: &tera::Value, _: &std::collections::HashMap<String, tera::Value>| {
+                    Ok(tera::Value::String("custom".into()))
+                },
+            )
+            .unwrap();
+
+        fs::write(
+            temp_dir.path().join("views/test.tera"),
+            r#"{{ "New Post" | slugify }}|{{ 0 | date }}|{{ "anything" | marker }}"#,
+        )
+        .unwrap();
+        engine.reload().unwrap();
+        assert_eq!(
+            engine.render_str("test").unwrap(),
+            "new-post|1970-01-01 00:00:00|custom"
+        );
+        assert_eq!(
+            engine
+                .tera()
+                .render("test.tera", &tera::Context::new())
+                .unwrap(),
+            "new-post|1970-01-01 00:00:00|custom"
+        );
+    }
+
+    #[test]
     fn test_csrf_token() {
         let (engine, _temp_dir) = create_test_engine();
 

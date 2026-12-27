@@ -131,7 +131,7 @@ match result {
 
 **Date Rules**: date, before, after
 
-See [VALIDATION_GUIDE.md](./VALIDATION_GUIDE.md) for complete documentation.
+See the [form validation rules](src/validation.rs) for their implementations.
 
 ### FormRequest Pattern
 

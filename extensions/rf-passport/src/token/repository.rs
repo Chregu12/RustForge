@@ -5,12 +5,12 @@ use super::refresh_token::{self, Entity as OAuthRefreshToken};
 use crate::client::ClientRepository;
 use crate::credential::{credential_id, digest, management_id};
 use crate::errors::{PassportError, PassportResult};
-use chrono::{DateTime, Utc};
 use sea_orm::{
     sea_query::Query, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
     EntityTrait, QueryFilter, Set, TransactionSession, TransactionTrait,
 };
 use serde_json::json;
+use time::OffsetDateTime;
 
 /// Repository for OAuth Token operations
 pub struct TokenRepository<'a, C = DatabaseConnection> {
@@ -34,7 +34,7 @@ impl<'a, C: ConnectionTrait + TransactionTrait> TokenRepository<'a, C> {
         user_id: Option<i64>,
         client_id: i64,
         scopes: Vec<String>,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         name: Option<String>,
     ) -> PassportResult<access_token::Model> {
         let token_id = access_token::Model::generate_token_id();
@@ -59,7 +59,7 @@ impl<'a, C: ConnectionTrait + TransactionTrait> TokenRepository<'a, C> {
     pub async fn create_refresh_token(
         &self,
         access_token_id: String,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
     ) -> PassportResult<refresh_token::Model> {
         self.create_refresh_in_family(access_token_id, expires_at, None)
             .await
@@ -68,7 +68,7 @@ impl<'a, C: ConnectionTrait + TransactionTrait> TokenRepository<'a, C> {
     pub(crate) async fn create_refresh_in_family(
         &self,
         access_token_id: String,
-        expires_at: DateTime<Utc>,
+        expires_at: OffsetDateTime,
         family_id: Option<String>,
     ) -> PassportResult<refresh_token::Model> {
         let token_id = refresh_token::Model::generate_token_id();
@@ -319,7 +319,7 @@ impl<'a, C: ConnectionTrait + TransactionTrait> TokenRepository<'a, C> {
             .from(OAuthRefreshToken)
             .to_owned();
         let result = OAuthAccessToken::delete_many()
-            .filter(access_token::Column::ExpiresAt.lt(Utc::now()))
+            .filter(access_token::Column::ExpiresAt.lt(OffsetDateTime::now_utc()))
             .filter(access_token::Column::Id.not_in_subquery(referenced))
             .exec(self.db)
             .await?;
@@ -330,7 +330,7 @@ impl<'a, C: ConnectionTrait + TransactionTrait> TokenRepository<'a, C> {
     /// Clean up expired refresh tokens
     pub async fn cleanup_expired_refresh_tokens(&self) -> PassportResult<u64> {
         let result = OAuthRefreshToken::delete_many()
-            .filter(refresh_token::Column::ExpiresAt.lt(Utc::now()))
+            .filter(refresh_token::Column::ExpiresAt.lt(OffsetDateTime::now_utc()))
             .exec(self.db)
             .await?;
 
@@ -343,7 +343,7 @@ impl<'a, C: ConnectionTrait + TransactionTrait> TokenRepository<'a, C> {
 fn revoked_access() -> access_token::ActiveModel {
     access_token::ActiveModel {
         revoked: Set(true),
-        updated_at: Set(Utc::now()),
+        updated_at: Set(OffsetDateTime::now_utc()),
         ..Default::default()
     }
 }
@@ -351,7 +351,7 @@ fn revoked_access() -> access_token::ActiveModel {
 fn revoked_refresh() -> refresh_token::ActiveModel {
     refresh_token::ActiveModel {
         revoked: Set(true),
-        updated_at: Set(Utc::now()),
+        updated_at: Set(OffsetDateTime::now_utc()),
         ..Default::default()
     }
 }

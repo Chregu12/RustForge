@@ -46,15 +46,15 @@
 //! **Model:**
 //! ```rust,ignore
 //! use serde::{Deserialize, Serialize};
-//! use chrono::{DateTime, Utc};
+//! use jiff::Timestamp;
 //!
 //! #[derive(Debug, Clone, Serialize, Deserialize)]
 //! pub struct User {
 //!     pub id: i64,
 //!     pub name: String,
 //!     pub email: String,
-//!     pub created_at: DateTime<Utc>,
-//!     pub updated_at: DateTime<Utc>,
+//!     pub created_at: Timestamp,
+//!     pub updated_at: Timestamp,
 //! }
 //! ```
 

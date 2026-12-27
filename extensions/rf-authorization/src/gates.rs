@@ -305,6 +305,7 @@ mod tests {
 
     #[derive(Clone)]
     struct TestUser {
+        id: u64,
         is_admin: bool,
         permissions: Vec<String>,
     }
@@ -321,10 +322,12 @@ mod tests {
         gate.define("create-post", Arc::new(|user: &TestUser, _| user.is_admin));
 
         let admin = TestUser {
+            id: 1,
             is_admin: true,
             permissions: vec![],
         };
         let regular = TestUser {
+            id: 2,
             is_admin: false,
             permissions: vec![],
         };
@@ -339,6 +342,7 @@ mod tests {
         gate.define("delete-post", Arc::new(|user: &TestUser, _| user.is_admin));
 
         let regular = TestUser {
+            id: 2,
             is_admin: false,
             permissions: vec![],
         };
@@ -355,10 +359,12 @@ mod tests {
         );
 
         let user_with_permission = TestUser {
+            id: 2,
             is_admin: false,
             permissions: vec!["view-dashboard".to_string()],
         };
         let user_without_permission = TestUser {
+            id: 3,
             is_admin: false,
             permissions: vec![],
         };
@@ -376,6 +382,7 @@ mod tests {
         let gate: Gate<TestUser> = Gate::new();
 
         let user = TestUser {
+            id: 2,
             is_admin: true,
             permissions: vec![],
         };
@@ -442,10 +449,12 @@ mod tests {
         );
 
         let user_with_all = TestUser {
+            id: 1,
             is_admin: false,
             permissions: vec!["read".to_string(), "write".to_string()],
         };
         let user_with_one = TestUser {
+            id: 2,
             is_admin: false,
             permissions: vec!["read".to_string()],
         };
@@ -467,10 +476,12 @@ mod tests {
         );
 
         let user_with_one = TestUser {
+            id: 2,
             is_admin: false,
             permissions: vec!["read".to_string()],
         };
         let user_with_none = TestUser {
+            id: 3,
             is_admin: false,
             permissions: vec![],
         };
@@ -482,10 +493,25 @@ mod tests {
     #[test]
     fn test_gate_clone() {
         let mut gate = Gate::new();
-        gate.define("test", Arc::new(|_: &TestUser, _| true));
+        let owner = TestUser {
+            id: 1,
+            is_admin: false,
+            permissions: vec![],
+        };
+        let other = TestUser {
+            id: 2,
+            ..owner.clone()
+        };
+        let owner_id = owner.id;
+        gate.define(
+            "edit",
+            Arc::new(move |user: &TestUser, _| user.id == owner_id),
+        );
 
         let cloned = gate.clone();
-        assert!(cloned.has("test"));
+        assert!(cloned.has("edit"));
+        assert!(cloned.allows(&owner, "edit"));
+        assert!(cloned.denies(&other, "edit"));
     }
 
     #[test]
@@ -499,6 +525,7 @@ mod tests {
         );
 
         let user = TestUser {
+            id: 2,
             is_admin: false,
             permissions: vec!["dynamic".to_string()],
         };

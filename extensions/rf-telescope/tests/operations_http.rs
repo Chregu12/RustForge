@@ -1,5 +1,5 @@
 use axum::{http::StatusCode, routing::get, Router};
-use chrono::Duration;
+use jiff::SignedDuration;
 use rf_telescope::{telescope_layer, Dashboard, Entry, EntryType, Telescope};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -61,7 +61,7 @@ async fn authorized_telescope_and_pulse_survive_restart_with_redaction_and_reten
     let telescope = open(3).await.unwrap();
     let store = telescope.storage();
     let mut expired = Entry::new(EntryType::Cache, json!({"operation":"hit"}));
-    expired.created_at -= Duration::hours(2);
+    expired.created_at -= SignedDuration::from_hours(2);
     store.try_store(expired.clone()).await.unwrap();
     assert!(store.try_get(&expired.id).await.unwrap().is_some());
     let job = Entry::new(

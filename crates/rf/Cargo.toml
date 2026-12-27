@@ -44,15 +44,15 @@ rf-request = { path = "../rf-request" }
 rf-response = { path = "../rf-response" }
 
 # Database & ORM
-rf-orm = { path = "../rf-orm" }
-rf-eloquent = { path = "../rf-eloquent" }
+rf-orm = { path = "../rf-orm", default-features = false }
+rf-eloquent = { path = "../rf-eloquent", default-features = false }
 rf-model-macro = { path = "../rf-model-macro" }
 # Backing store + trait for the Model!/create!/find!/update!/delete! macros.
 # The `rf_macros` model macros expand to code referencing `rf_db_facade::Model`,
-# `serde_json::`, `serde::` and `chrono::` by crate name, so the `rf` facade must
+# `serde_json::`, `serde::` and `jiff::` by crate name, so the `rf` facade must
 # bring those names into scope (see `prelude`) for an `rf`-only consumer to use
 # the macros it advertises.
-rf-db-facade = { path = "../rf-db-facade" }
+rf-db-facade = { path = "../rf-db-facade", default-features = false }
 # Facade crates that the rf_macros helper macros (event!/send_mail!/cache!/auth!/
 # storage!/redirect!/session!/view!/back!) expand to by crate name. The `rf`
 # umbrella re-exports these (see `prelude`) so an `rf`-only consumer using
@@ -61,16 +61,17 @@ rf-event-facade = { path = "../rf-event-facade" }
 rf-mail-facade = { path = "../rf-mail-facade" }
 rf-cache-facade = { path = "../rf-cache-facade" }
 rf-auth-facade = { path = "../rf-auth-facade" }
-rf-storage-facade = { path = "../rf-storage-facade" }
+rf-storage-facade = { path = "../rf-storage-facade", default-features = false }
 rf-route-facade = { path = "../rf-route-facade" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json.workspace = true
-chrono = { version = "0.4", features = ["serde", "clock"] }
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
+time.workspace = true
 
 # Auth & Security
 rf-auth = { path = "../rf-auth" }
 rf-sanctum = { path = "../rf-sanctum" }
-rf-validation = { path = "../rf-validation" }
+rf-validation = { path = "../rf-validation", default-features = false }
 rf-i18n = { path = "../rf-i18n", optional = true, features = ["axum"] }
 rf-validation-derive = { path = "../rf-validation-derive" }
 
@@ -88,7 +89,7 @@ rf-mail = { path = "../rf-mail" }
 rf-cache = { path = "../rf-cache" }
 
 # Views
-rf-view = { path = "../rf-view" }
+rf-view = { path = "../rf-view", optional = true }
 
 # Collections & Errors (moved to crates/ in cycle-24)
 rf-collections = { path = "../rf-collections" }
@@ -121,7 +122,16 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 [features]
 # Preserve the historical rf::services::storage S3 API for existing projects.
 # New local starters opt out of the AWS SDK until they need it.
-default = ["storage-s3"]
+default = ["storage-s3", "sqlite", "views"]
+redis-cache = ["cache-redis"]
+database-queue = ["queue-database"]
+sqs-queue = ["queue-sqs"]
+mysql = ["rf-orm/mysql"]
+# The AWS SDK used by the S3 driver enables SigV4a in its default feature set.
+s3-sigv4a = ["s3"]
+s3 = ["storage-s3"]
+views = ["dep:rf-view"]
+sqlite = ["rf-orm/sqlite", "rf-eloquent/sqlite", "rf-auth-scaffolding/sqlite", "rf-db-facade/sqlite", "rf-validation/sqlite"]
 full = ["helpers", "console", "packages", "octane", "providers", "http-client", "storage-s3", "storage-sftp", "feature-flags", "mail-queue", "localization"]
 localization = ["dep:rf-i18n", "rf-validation/localization", "rf-global-helpers/localization"]
 sqlserver = ["rf-orm/sqlserver", "rf-eloquent/sqlserver"]
@@ -137,7 +147,7 @@ storage-s3 = ["rf-storage/s3"]
 storage-sftp = ["rf-storage/sftp"]
 http-client = ["dep:rf-http-client"]
 providers = ["dep:rf-providers"]
-helpers = ["dep:rf-helpers"]
+helpers = ["dep:rf-helpers", "views"]
 cache-redis = ["rf-cache/redis-backend"]
 cache-redis-tls = ["cache-redis", "rf-cache/redis-tls"]
 queue-redis = ["rf-queue/redis-backend"]
@@ -147,8 +157,8 @@ queue-sqs = ["rf-queue/sqs"]
 session-sqlite = ["rf-web/session-sqlite"]
 session-postgres = ["rf-web/session-postgres"]
 session-redis = ["rf-web/session-redis"]
-reactive-sqlite = ["rf-view/reactive-sqlite"]
-reactive-postgres = ["rf-view/reactive-postgres"]
+reactive-sqlite = ["views", "rf-view/reactive-sqlite"]
+reactive-postgres = ["views", "rf-view/reactive-postgres"]
 cache-redis-cluster = ["cache-redis", "rf-cache/redis-cluster"]
 
 [package.metadata.rustforge]

@@ -10,7 +10,7 @@
 //! | `MAIL_DRIVER`         | `memory`         | `smtp`, `sendmail`, `log`, `memory`,      |
 //! |                       |                  | `mailgun`, `ses`, `sendgrid`, `postmark`  |
 //! | `SMTP_HOST`           | `127.0.0.1`      | SMTP server hostname                      |
-//! | `SMTP_PORT`           | `587`            | SMTP server port                          |
+//! | `SMTP_PORT`           | `465`            | Implicit TLS SMTP port                    |
 //! | `SMTP_USERNAME`       | `""`             | SMTP username                             |
 //! | `SMTP_PASSWORD`       | `""`             | SMTP password                             |
 //! | `SMTP_ENCRYPTION`     | Inferred by port | `tls`, `starttls`, or `none` on loopback   |
@@ -166,7 +166,7 @@ impl MailManager {
             "smtp" => {
                 let host = env::var("SMTP_HOST").unwrap_or_else(|_| "127.0.0.1".into());
                 let port = env::var("SMTP_PORT")
-                    .unwrap_or_else(|_| "587".into())
+                    .unwrap_or_else(|_| "465".into())
                     .parse::<u16>()
                     .map_err(|_| MailError::ConfigError("SMTP_PORT must be a number".into()))?;
                 let mut config = SmtpEnvConfig::new(host, port);

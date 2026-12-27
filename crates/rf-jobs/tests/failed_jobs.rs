@@ -25,7 +25,7 @@ async fn raw(url: &str) -> MultiplexedConnection {
 }
 
 fn failed(queue: &str) -> FailedJob {
-    let stamp = chrono::Utc::now();
+    let stamp = jiff::Timestamp::now();
     FailedJob::new(
         JobPayload {
             id: Uuid::new_v4(),
@@ -34,8 +34,8 @@ fn failed(queue: &str) -> FailedJob {
             data: json!({"invoice": 9_007_199_254_740_993_u64, "name": "Élodie"}),
             attempt: 4,
             max_attempts: 4,
-            dispatched_at: stamp - chrono::Duration::minutes(2),
-            available_at: stamp - chrono::Duration::minutes(1),
+            dispatched_at: stamp - jiff::SignedDuration::from_mins(2),
+            available_at: stamp - jiff::SignedDuration::from_mins(1),
             backoff_seconds: 60,
         },
         "isolated fixture failure".into(),
@@ -337,7 +337,7 @@ async fn failed_page_preserves_append_order_and_connection_scope_required() {
     let primary_record = store(&mut raw_primary, &primary_job).await;
     let first = failed(&queue);
     let mut second = failed(&queue);
-    second.failed_at = first.failed_at - chrono::Duration::minutes(30);
+    second.failed_at = first.failed_at - jiff::SignedDuration::from_mins(30);
     let encoded_first = store(&mut raw_secondary, &first).await;
     let encoded_second = store(&mut raw_secondary, &second).await;
 

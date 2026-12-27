@@ -245,6 +245,24 @@ class StagingTests(unittest.TestCase):
             info.size = 7
             tape.addfile(info, io.BytesIO(b"example"))
 
+    def test_upload_backup_distinguishes_pending_objects_and_required_bytes(self):
+        path = self.path / "files"
+        key = "uploads/1/bd6b040e-e087-4cfc-ac59-cbfedbe7e32e"
+        with tarfile.open(path, "w") as tape:
+            directory = tarfile.TarInfo("./uploads/.rf-health")
+            directory.type = tarfile.DIRTYPE
+            tape.addfile(directory)
+        missing = backups.upload_inventory(path, {key: "pending"})
+        with self.assertRaises(RuntimeError):
+            backups.upload_inventory(path, {key: "required"})
+        self.sample_archive(path, key)
+        digest = backups.upload_inventory(path, {key: "pending"})
+        self.assertNotEqual(missing, digest)
+        self.assertEqual(backups.upload_inventory(path, {key: "required"}), digest)
+        self.sample_archive(path, "uploads/.rf-health/stale")
+        with self.assertRaises(RuntimeError):
+            backups.upload_inventory(path, {key: "pending"})
+
     def test_restore_rejects_traversal_device_links_and_mismatched_file_tables(self):
         path = self.path / "files"
         example = "uploads/1/bd6b040e-e087-4cfc-ac59-cbfedbe7e32e"

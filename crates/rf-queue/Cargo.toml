@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+time.workspace = true
 rf-tls = { path = "../rf-tls", optional = true }
 async-trait.workspace = true
 serde.workspace = true
@@ -16,7 +17,6 @@ tokio = { workspace = true, features = ["sync", "time"] }
 # `FutureExt::catch_unwind` makes the worker panic-safe: a poison-pill job is
 # turned into a recoverable error instead of unwinding out of the drain loop.
 futures = { workspace = true }
-chrono.workspace = true
 uuid.workspace = true
 rf-core = { path = "../rf-core" }
 rf-cache = { path = "../rf-cache" }
@@ -35,8 +35,8 @@ deadpool-redis = { workspace = true, optional = true }
 
 # Database support (optional)
 sea-orm = { workspace = true, optional = true }
-rf-orm = { path = "../rf-orm", optional = true }
-rf-eloquent = { path = "../rf-eloquent", optional = true }
+rf-orm = { path = "../rf-orm", optional = true, default-features = false }
+rf-eloquent = { path = "../rf-eloquent", optional = true, default-features = false }
 
 # AWS SQS support (optional)
 aws-config = { version = "1.0", optional = true }
@@ -44,6 +44,9 @@ aws-sdk-sqs = { version = "1.125", optional = true }
 tokio-rustls = { version = "0.26.4", default-features = false, optional = true }
 
 [dev-dependencies]
+rf-orm = { path = "../rf-orm", default-features = false, features = ["sqlite"] }
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+axum.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 tracing-subscriber.workspace = true
 

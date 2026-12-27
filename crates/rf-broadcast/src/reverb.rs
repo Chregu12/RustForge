@@ -1432,7 +1432,7 @@ impl Registry {
             .get("auth_timestamp")
             .and_then(|value| value.parse::<i64>().ok())
             .ok_or(unauthorized)?;
-        if signed_at.abs_diff(chrono::Utc::now().timestamp()) > SIGNATURE_WINDOW
+        if signed_at.abs_diff(jiff::Timestamp::now().as_second()) > SIGNATURE_WINDOW
             || query.get("auth_key") != Some(&app.0.config.key)
             || query.get("auth_version").map(String::as_str) != Some("1.0")
         {

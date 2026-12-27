@@ -46,7 +46,7 @@ patches at the Cargo workspace root. `forge new` writes these paths automaticall
 
 ```toml
 [dependencies]
-rf = { path = "../RustForge/crates/rf", default-features = false, features = ["providers"] }
+rf = { path = "../RustForge/crates/rf", default-features = false, features = ["providers", "sqlite"] }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }

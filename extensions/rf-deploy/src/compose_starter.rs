@@ -26,8 +26,6 @@ pub(super) struct Starter {
 
 #[derive(Serialize)]
 struct Compose {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    version: Option<&'static str>,
     services: BTreeMap<String, Service>,
     volumes: BTreeMap<&'static str, EmptyMap>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -198,7 +196,6 @@ pub(super) fn build(
         },
     };
     let mut compose = Compose {
-        version: starter.is_none().then_some("3.8"),
         services: BTreeMap::new(),
         volumes: BTreeMap::new(),
         networks: BTreeMap::new(),

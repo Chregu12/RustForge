@@ -34,7 +34,21 @@ inference switch. `ModelReferences::restore` reloads authorized eager relations
 for a persisted collection, and `ScopedCondition` carries named scope exclusions
 through nested predicates. [Laravel 13 upgrade guide](https://laravel.com/docs/13.x/upgrade)
 
+### Timestamp types
+
+Use `time::OffsetDateTime` for SeaORM timestamp-with-offset columns, soft
+deletes, migration timestamps and model scope thresholds. Use
+`time::PrimitiveDateTime` for offset-free SQL timestamps. Attribute casts
+and model events use `jiff::Timestamp`, and validation uses the Jiff civil
+calendar. The database facade continues to serialize dates and time strings
+with the existing SQL and RFC 3339 shapes.
+
 ### Native MySQL and MariaDB tests
+
+Enable `rf-orm/mysql`, `rf-eloquent/mysql` or `rf/mysql` on the package
+you use. Each enables the native facade and SeaORM MySQL drivers. The
+PostgreSQL-only profile keeps these drivers out of the application graph.
+The native test runner enables the feature for you.
 
 Run the integration tests from the workspace root with a local engine
 distribution and cached Rust dependencies.
@@ -48,7 +62,9 @@ The runner initializes its own database, disables TCP and uses a private
 Unix socket. It exercises ordered, limited deletes with related predicates,
 keyset pagination, scoped queries, upsert, migration history and schema DDL,
 foreign-key-aware wipe, transactions and savepoints. It exercises MySQL's
-external-view dependency guard and MariaDB's native adapter separately.
+external-view dependency guard on both engines. When the engine lacks
+`VIEW_TABLE_USAGE`, view deletion fails before any schema changes. It also
+runs MariaDB-specific facade checks.
 The suites passed with MySQL Community 8.4.13 and MariaDB 11.8.10 on macOS
 ARM64. Both passed the schema and migration history cases, including errors
 after DDL. MySQL-compatible DDL can implicitly commit.
@@ -102,7 +118,8 @@ TDS 8 and TLS 1.3 version support alone cannot establish that capability.
 The [engine test](../crates/rf-orm/tests/sqlserver_facade.rs) requires a login
 with permission to create and drop its own schema and tables in the disposable
 database. It covers native DDL rollback, model facade CRUD, schema inspection,
-pagination, savepoints and scoped wipe. The runner uses an existing engine.
+pagination, savepoints, native date/time conversion and scoped wipe. The
+runner uses an existing engine.
 No compatible local engine was available for this parity check, so the test
 was compiled and engine behavior remains unverified.
 
@@ -214,3 +231,25 @@ with `#[serde(rename = "_id")]`. For generated identities the driver returns
 the inserted value. Applications choose which polymorphic branch to load. Cursor pages use
 ascending identity order. Nested loading supports the two declared levels.
 [Laravel MongoDB feature guide](https://www.mongodb.com/docs/drivers/php/laravel-mongodb/current/feature-compatibility/)
+
+
+### PostgreSQL vector search
+
+A native PostgreSQL 16 fixture also verified that abandoned facade and
+direct-manager transactions release row locks. The regression reuses the
+affected keys from an independent session. The fixture also verified paging,
+fresh column metadata after schema changes, and concurrent migration history.
+
+A native PostgreSQL 16 fixture with pgvector 0.8.1 passed scoped semantic
+search, cosine ordering across facade pages, and ANN index lifecycle tests.
+PostgreSQL accepted connections over a private Unix socket. The embedding
+and reranking fixtures listen on loopback and return synthetic data.
+
+Set `RF_SEARCH_TEST_POSTGRES_URL` to a disposable PostgreSQL database with
+pgvector installed. Use a loopback host in the URL and `host=/path/to/socket`
+to select a private socket. The data driver recognizes explicit
+`sslmode=disable` for this local fixture.
+
+```bash
+cargo test --locked -p rf-search --features semantic-orm --test vector_facade --test semantic_index --test semantic_postgres -- --include-ignored
+```

@@ -264,7 +264,7 @@ impl PusherBroadcaster {
         params.insert("auth_key".into(), self.config.key.clone());
         params.insert(
             "auth_timestamp".into(),
-            chrono::Utc::now().timestamp().to_string(),
+            jiff::Timestamp::now().as_second().to_string(),
         );
         params.insert("auth_version".into(), "1.0".into());
         if let Some(body) = &body {

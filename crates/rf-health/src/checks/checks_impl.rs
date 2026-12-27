@@ -65,7 +65,9 @@ impl HealthCheck for MemoryCheck {
     async fn check(&self) -> CheckResult {
         use sysinfo::System;
 
-        let mut sys = System::new_all();
+        // Readiness only needs memory. Enumerating processes and CPUs on
+        // every HTTP probe can block the executor on a busy host.
+        let mut sys = System::new();
         sys.refresh_memory();
 
         let total = sys.total_memory();

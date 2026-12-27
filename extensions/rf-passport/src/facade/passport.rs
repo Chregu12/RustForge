@@ -10,9 +10,9 @@ use crate::{
     ClientRepository, HasApiTokens, OAuthAccessToken, OAuthClient, PassportConfig, PassportError,
     PassportResult, Scope, TokenRepository,
 };
-use chrono::Duration;
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
+use time::Duration;
 
 /// The Passport facade providing a static-like API for OAuth2 server.
 ///
@@ -22,7 +22,7 @@ use std::sync::Arc;
 ///
 /// ```rust,no_run
 /// use rf_passport::Passport;
-/// use chrono::Duration;
+/// use time::Duration;
 ///
 /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// // Configure token lifetimes
@@ -71,7 +71,7 @@ impl Passport {
     ///
     /// ```rust,no_run
     /// use rf_passport::Passport;
-    /// use chrono::Duration;
+    /// use time::Duration;
     ///
     /// # fn example() {
     /// Passport::tokensExpireIn(Duration::seconds(3600 * 24 * 15));
@@ -87,7 +87,7 @@ impl Passport {
     ///
     /// ```rust,no_run
     /// use rf_passport::Passport;
-    /// use chrono::Duration;
+    /// use time::Duration;
     ///
     /// # fn example() {
     /// Passport::refreshTokensExpireIn(Duration::seconds(3600 * 24 * 30));
@@ -103,7 +103,7 @@ impl Passport {
     ///
     /// ```rust,no_run
     /// use rf_passport::Passport;
-    /// use chrono::Duration;
+    /// use time::Duration;
     ///
     /// # fn example() {
     /// Passport::personalAccessTokensExpireIn(Duration::seconds(3600 * 24 * 365));
@@ -119,7 +119,7 @@ impl Passport {
     ///
     /// ```rust,no_run
     /// use rf_passport::Passport;
-    /// use chrono::Duration;
+    /// use time::Duration;
     ///
     /// # fn example() {
     /// Passport::authCodesExpireIn(Duration::seconds(600));

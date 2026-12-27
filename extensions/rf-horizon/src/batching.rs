@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use futures::FutureExt;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
@@ -36,8 +36,8 @@ pub struct BatchProgress {
     pub pending_jobs: usize,
     pub failed_jobs: usize,
     pub status: BatchStatus,
-    pub created_at: DateTime<Utc>,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub finished_at: Option<Timestamp>,
 }
 
 impl BatchProgress {
@@ -67,7 +67,7 @@ pub struct Batch {
     id: String,
     name: String,
     jobs: Vec<Arc<dyn Job>>,
-    created_at: DateTime<Utc>,
+    created_at: Timestamp,
     then_callback: Option<ThenCallback>,
     catch_callback: Option<CatchCallback>,
 }
@@ -79,7 +79,7 @@ impl Batch {
             id: Uuid::new_v4().to_string(),
             name: name.into(),
             jobs: Vec::new(),
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             then_callback: None,
             catch_callback: None,
         }
@@ -160,7 +160,7 @@ impl Batch {
                 }
             }
             let mut final_state = publisher.0.borrow().clone();
-            final_state.finished_at = Some(Utc::now());
+            final_state.finished_at = Some(Timestamp::now());
             final_state.status = if final_state.failed_jobs > 0 {
                 BatchStatus::Failed
             } else {
@@ -204,7 +204,7 @@ impl Drop for Publisher {
                 return false;
             }
             progress.status = BatchStatus::Cancelled;
-            progress.finished_at = Some(Utc::now());
+            progress.finished_at = Some(Timestamp::now());
             true
         });
     }

@@ -1,6 +1,6 @@
 //! Process-global queue facade for ergonomic background dispatch.
 //!
-//! This is the sync-friendly, handle-free counterpart to
+//! This is the handle-free counterpart to
 //! [`Job::dispatch`](crate::Job::dispatch). It mirrors the other RustForge
 //! facades (`Mail`, `Cache`, `Storage`): a single process-global default
 //! [`Queue`] is configured once (usually at boot) and jobs are then dispatched
@@ -30,15 +30,12 @@
 //! Jobs::dispatch(SendInvoice { order_id: 43 }).unwrap();
 //! ```
 //!
-//! ## Why a bridge and not `block_on`
+//! In async code, call [`Jobs::dispatch_async`] or [`Jobs::dispatch_later_async`].
 //!
-//! [`Queue::push`](crate::Queue) is `async`, but the facade is **synchronous**
-//! so it is callable from ordinary code. Naively wrapping it in
-//! `Runtime::block_on` panics ("Cannot start a runtime from within a runtime")
-//! when a caller is already inside a Tokio runtime (an Axum handler, a spawned
-//! task, `#[tokio::main]`). The facade therefore drives the push on the
-//! deadlock-safe [`AsyncBridge`], which runs the future on its own dedicated
-//! runtime thread — safe to call **with or without** an ambient Tokio runtime.
+//! Synchronous dispatch runs the enqueue on a dedicated runtime thread via
+//! [`AsyncBridge`]. The caller waits for that enqueue to finish. An awaited
+//! dispatch keeps the caller's runtime free to run tasks such as database pool
+//! maintenance.
 
 use crate::error::QueueError;
 use crate::fake::JobsFake;
@@ -270,7 +267,7 @@ impl Jobs {
     /// Uses the default connection. Use [`Self::connection`] for other stores.
     pub async fn creation_time_of_oldest_pending_job(
         queue: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, QueueError> {
+    ) -> Result<Option<time::OffsetDateTime>, QueueError> {
         Self::queue()
             .creation_time_of_oldest_pending_job(queue)
             .await
@@ -447,6 +444,37 @@ impl Jobs {
             Some(queue),
             Some(delay),
         )
+    }
+
+    /// Dispatch asynchronously to an explicit connection and queue. With no
+    /// delay override the job's configured dispatch delay applies.
+    pub async fn enqueue_on<J: Job>(
+        job: J,
+        connection: &str,
+        queue: &str,
+        delay: Option<Duration>,
+    ) -> Result<String, QueueError> {
+        let mut metadata = match delay {
+            Some(delay) => JobMetadata::new_delayed(&job, delay)?,
+            None => JobMetadata::new(&job)?,
+        };
+        let target = prepare_dispatch(&mut metadata, &[], Some(connection), Some(queue))?;
+        target.push(metadata, delay).await
+    }
+
+    /// Enqueue a job without blocking the caller's async runtime.
+    pub async fn dispatch_async<J: Job>(job: J) -> Result<String, QueueError> {
+        Self::enqueue(job, None, Duration::ZERO).await
+    }
+
+    /// Schedule a job without blocking the caller's async runtime.
+    pub async fn dispatch_later_async<J: Job>(
+        job: J,
+        delay: Duration,
+    ) -> Result<String, QueueError> {
+        let mut metadata = JobMetadata::new_delayed(&job, delay)?;
+        let target = prepare_dispatch(&mut metadata, job.routing_groups(), job.connection(), None)?;
+        target.push(metadata, Some(delay)).await
     }
 }
 

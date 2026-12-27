@@ -250,7 +250,7 @@ cargo test --offline --locked -j 1 -p rf-breeze --test generated_browser -- \
 
 ## License
 
-MIT OR Apache-2.0
+[MIT](https://opensource.org/license/mit) OR [Apache-2.0](../../LICENSE-APACHE)
 
 Generated Inertia SSR servers bind to `127.0.0.1`. Set `RF_INERTIA_SSR_PORT`
 to select the local port. The Rust SSR client uses RustForge TLS for remote

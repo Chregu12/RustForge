@@ -331,7 +331,16 @@ cargo test --workspace --all-features
 cargo doc --workspace --all-features --no-deps
 ```
 
-Or use our production check script:
+For [PostgreSQL and local storage](../../examples/reference-app/README.md#build-profiles),
+run the following from the checkout root. The script starts disposable
+services and tests a release binary. The broader workspace check also
+requires `cargo-audit` and `cargo-deny`.
+
+```bash
+bash scripts/production_check.sh --postgres-local
+```
+
+To inspect the whole workspace, including optional extensions, run
 
 ```bash
 ./scripts/production_check.sh
@@ -476,7 +485,7 @@ fn test_email_validation() {
 
 ## Performance Testing
 
-See [BENCHMARKS.md](./BENCHMARKS.md) for detailed information about:
+The [benchmark guide](benchmarks.md) covers the following topics.
 - Running benchmarks
 - Interpreting results
 - Performance regression testing

@@ -368,9 +368,11 @@ mod tests {
         };
 
         let comment = Comment { user_id: 1 };
+        let other_comment = Comment { user_id: 2 };
 
         assert!(registry.check(&user, "update", &post).await);
         assert!(registry.check(&user, "update", &comment).await);
+        assert!(!registry.check(&user, "update", &other_comment).await);
     }
 
     #[tokio::test]

@@ -123,7 +123,7 @@ impl AlgoliaDriver {
                     _ => {
                         return Err(SearchError::IndexError(
                             "unknown Algolia task status".into(),
-                        ))
+                        ));
                     }
                 }
             }
@@ -231,6 +231,12 @@ fn document_data<T: Searchable>(item: &T) -> Result<Map<String, Value>> {
     }
 }
 
+fn batch_entry<T: Searchable>(item: &T) -> Result<Value> {
+    let mut document = document_data(item)?;
+    document.insert("objectID".into(), Value::String(item.search_id()));
+    Ok(json!({ "action": "addObject", "body": document }))
+}
+
 #[async_trait]
 impl SearchDriver for AlgoliaDriver {
     async fn index<T: Searchable>(&self, item: &T) -> Result<()> {
@@ -252,11 +258,7 @@ impl SearchDriver for AlgoliaDriver {
 
         let requests = items
             .into_iter()
-            .map(|item| {
-                let mut document = document_data(item)?;
-                document.insert("objectID".into(), Value::String(item.search_id()));
-                Ok(json!({ "action": "addObject", "body": document }))
-            })
+            .map(batch_entry)
             .collect::<Result<Vec<_>>>()?;
         self.write(
             T::index_name(),
@@ -582,6 +584,44 @@ fn replica_name(index: &str, attribute: &str, ascending: bool) -> Result<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct TestDoc {
+        id: String,
+        title: String,
+        content: String,
+    }
+
+    impl Searchable for TestDoc {
+        type Model = Self;
+
+        fn searchable_fields() -> Vec<&'static str> {
+            vec!["title", "content"]
+        }
+        fn to_searchable(&self) -> Self::Model {
+            self.clone()
+        }
+        fn search_id(&self) -> String {
+            self.id.clone()
+        }
+        fn index_name() -> &'static str {
+            "test_docs"
+        }
+    }
+
+    #[test]
+    fn batch_entries_use_the_document_identity() {
+        let doc = TestDoc {
+            id: "10".into(),
+            title: "Post".into(),
+            content: "Body".into(),
+        };
+        let entry = batch_entry(&doc).unwrap();
+        assert_eq!(entry["action"], "addObject");
+        assert_eq!(entry["body"]["objectID"], doc.search_id());
+        assert_eq!(entry["body"]["content"], "Body");
+    }
 
     #[test]
     fn test_algolia_config() {

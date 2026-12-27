@@ -88,7 +88,7 @@ async fn webhook_flow(database: &DatabaseConnection, account: &str) {
     });
     let url = format!("http://{address}/hooks/mailgun");
     let client = reqwest::Client::new();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let hard = failure("event-a", "hard@Example.test", "permanent");
     let payload = signed_event("local-token-1", now, hard.clone());
 

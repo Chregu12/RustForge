@@ -6,8 +6,8 @@
 use crate::{Storage, StorageError, StorageResult};
 use async_trait::async_trait;
 use bytes::BytesMut;
-use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
+use jiff::Timestamp;
 use openssh_sftp_client::{error::SftpErrorKind, metadata::MetaData, Error, Sftp, SftpOptions};
 use rf_tls::rustls::{
     client::{ResolvesClientCert, Resumption},
@@ -412,12 +412,12 @@ impl Storage for SftpStorage {
             .ok_or_else(|| failure("SFTP server omitted file size"))
     }
 
-    async fn last_modified(&self, key: &str) -> StorageResult<Option<DateTime<Utc>>> {
+    async fn last_modified(&self, key: &str) -> StorageResult<Option<Timestamp>> {
         Ok(self
             .stat(key)
             .await?
             .modified()
-            .map(|time| time.as_system_time().into()))
+            .and_then(|time| Timestamp::try_from(time.as_system_time()).ok()))
     }
 
     async fn list(&self, prefix: &str) -> StorageResult<Vec<String>> {

@@ -185,7 +185,7 @@
 //! struct Post {
 //!     id: i64,
 //!     metadata: serde_json::Value,
-//!     published_at: chrono::DateTime<chrono::Utc>,
+//!     published_at: jiff::Timestamp,
 //! }
 //!
 //! impl HasCasts for Post {

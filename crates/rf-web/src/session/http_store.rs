@@ -246,7 +246,7 @@ impl HttpSessionStore {
 }
 
 pub(crate) fn unix_milliseconds() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 #[cfg(any(feature = "session-sqlite", feature = "session-postgres"))]

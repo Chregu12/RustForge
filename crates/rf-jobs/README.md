@@ -411,7 +411,7 @@ rate_limit:{key}       → Sorted set (sliding window)
 
 ## Documentation
 
-- [Advanced Features Guide](../../docs/QUEUE_ADVANCED_FEATURES.md)
+- [Advanced Features Guide](../../docs/PRODUCTION_BACKENDS.md#durable-job-delivery)
 - [API Documentation](https://docs.rs/rf-jobs)
 
 ## Requirements

@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{TimeZone, Utc};
+
 use rf_scheduler::{Scheduler, Task, TaskRunOutcome};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -36,12 +36,16 @@ async fn schedules_in_local_time_and_reconciles_the_dst_transition() {
 
     // Spring moves from 01:59 CET to 03:00 CEST. There is no local 02:30.
     for hour in 0..=2 {
-        let nonexistent = Utc.with_ymd_and_hms(2026, 3, 29, hour, 30, 0).unwrap();
+        let nonexistent = rf_scheduler::TimeZone::UTC
+            .to_timestamp(jiff::civil::DateTime::new(2026, 3, 29, hour, 30, 0, 0).unwrap())
+            .unwrap();
         assert!(scheduler.run_due_at(nonexistent).await.unwrap().is_empty());
     }
     // October's repeated local 02:30 owns two distinct UTC occurrences.
     for hour in 0..=1 {
-        let repeated = Utc.with_ymd_and_hms(2026, 10, 25, hour, 30, 0).unwrap();
+        let repeated = rf_scheduler::TimeZone::UTC
+            .to_timestamp(jiff::civil::DateTime::new(2026, 10, 25, hour, 30, 0, 0).unwrap())
+            .unwrap();
         let runs = scheduler.run_due_at(repeated).await.unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].scheduled_for, repeated);
@@ -62,11 +66,17 @@ async fn direct_schedule_uses_zone_rules() {
         .unwrap();
 
     assert!(scheduler
-        .run_due_at(Utc.with_ymd_and_hms(2026, 12, 1, 9, 0, 0).unwrap())
+        .run_due_at(
+            rf_scheduler::TimeZone::UTC
+                .to_timestamp(jiff::civil::DateTime::new(2026, 12, 1, 9, 0, 0, 0).unwrap())
+                .unwrap()
+        )
         .await
         .unwrap()
         .is_empty());
-    let winter = Utc.with_ymd_and_hms(2026, 12, 1, 17, 0, 34).unwrap();
+    let winter = rf_scheduler::TimeZone::UTC
+        .to_timestamp(jiff::civil::DateTime::new(2026, 12, 1, 17, 0, 34, 0).unwrap())
+        .unwrap();
     let runs = scheduler.run_due_at(winter).await.unwrap();
     assert_eq!(runs.len(), 1);
     assert!(matches!(runs[0].outcome, TaskRunOutcome::Completed));

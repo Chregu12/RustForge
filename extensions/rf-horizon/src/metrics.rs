@@ -1,6 +1,6 @@
 //! Queue metrics and worker status tracking
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Queue performance metrics
@@ -15,7 +15,7 @@ pub struct QueueMetrics {
     pub average_wait_time_ms: f64,
     pub average_processing_time_ms: f64,
     pub throughput_per_minute: f64,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 impl QueueMetrics {
@@ -30,7 +30,7 @@ impl QueueMetrics {
             average_wait_time_ms: 0.0,
             average_processing_time_ms: 0.0,
             throughput_per_minute: 0.0,
-            updated_at: Utc::now(),
+            updated_at: Timestamp::now(),
         }
     }
 
@@ -38,19 +38,19 @@ impl QueueMetrics {
     pub fn record_success(&mut self, processing_time_ms: f64) {
         self.jobs_processed += 1;
         self.update_processing_time(processing_time_ms);
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
     }
 
     /// Record a failed job
     pub fn record_failure(&mut self) {
         self.jobs_failed += 1;
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
     }
 
     /// Update pending jobs count
     pub fn set_pending(&mut self, count: u64) {
         self.jobs_pending = count;
-        self.updated_at = Utc::now();
+        self.updated_at = Timestamp::now();
     }
 
     /// Calculate success rate (0.0 to 1.0)
@@ -86,8 +86,8 @@ pub struct WorkerInfo {
     pub queue: String,
     pub status: WorkerStatus,
     pub jobs_processed: u64,
-    pub started_at: DateTime<Utc>,
-    pub last_activity: DateTime<Utc>,
+    pub started_at: Timestamp,
+    pub last_activity: Timestamp,
 }
 
 impl WorkerInfo {
@@ -98,8 +98,8 @@ impl WorkerInfo {
             queue: queue.into(),
             status: WorkerStatus::Idle,
             jobs_processed: 0,
-            started_at: Utc::now(),
-            last_activity: Utc::now(),
+            started_at: Timestamp::now(),
+            last_activity: Timestamp::now(),
         }
     }
 
@@ -108,14 +108,14 @@ impl WorkerInfo {
         self.status = WorkerStatus::Processing {
             job_name: job_name.into(),
         };
-        self.last_activity = Utc::now();
+        self.last_activity = Timestamp::now();
     }
 
     /// Mark worker as idle
     pub fn finish_processing(&mut self) {
         self.status = WorkerStatus::Idle;
         self.jobs_processed += 1;
-        self.last_activity = Utc::now();
+        self.last_activity = Timestamp::now();
     }
 
     /// Check if worker is active
@@ -134,8 +134,8 @@ pub struct JobHistoryEntry {
     pub queue: String,
     pub job_name: String,
     pub status: JobHistoryStatus,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub duration_ms: Option<u64>,
     pub error: Option<String>,
 }
@@ -161,7 +161,7 @@ impl JobHistoryEntry {
             queue: queue.into(),
             job_name: job_name.into(),
             status: JobHistoryStatus::Pending,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             completed_at: None,
             duration_ms: None,
             error: None,
@@ -171,17 +171,25 @@ impl JobHistoryEntry {
     /// Mark job as completed
     pub fn complete(&mut self) {
         self.status = JobHistoryStatus::Completed;
-        self.completed_at = Some(Utc::now());
-        self.duration_ms =
-            Some((self.completed_at.unwrap() - self.started_at).num_milliseconds() as u64);
+        self.completed_at = Some(Timestamp::now());
+        self.duration_ms = Some(
+            self.completed_at
+                .unwrap()
+                .duration_since(self.started_at)
+                .as_millis() as u64,
+        );
     }
 
     /// Mark job as failed
     pub fn fail(&mut self, error: impl Into<String>) {
         self.status = JobHistoryStatus::Failed;
-        self.completed_at = Some(Utc::now());
+        self.completed_at = Some(Timestamp::now());
         self.error = Some(error.into());
-        self.duration_ms =
-            Some((self.completed_at.unwrap() - self.started_at).num_milliseconds() as u64);
+        self.duration_ms = Some(
+            self.completed_at
+                .unwrap()
+                .duration_since(self.started_at)
+                .as_millis() as u64,
+        );
     }
 }

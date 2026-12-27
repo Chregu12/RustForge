@@ -7,7 +7,6 @@ use crate::{
     scope::ScopeRepository,
     token::TokenRepository,
 };
-use chrono::Utc;
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 
@@ -79,7 +78,7 @@ impl<'a> ImplicitGrant<'a> {
 
         // Create access token
         let token_repo = TokenRepository::new(self.db);
-        let access_expires_at = Utc::now() + self.config.access_token_duration();
+        let access_expires_at = crate::credential::expires_at(self.config.access_token_lifetime)?;
 
         let access_token = token_repo
             .create_access_token(Some(user_id), client.id, scopes, access_expires_at, None)

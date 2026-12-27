@@ -20,7 +20,7 @@ hex = "0.4"
 rand = "0.8"
 
 # Database
-sea-orm = { version = "2.0.4", features = ["sqlx-postgres", "runtime-tokio-rustls", "macros"] }
+sea-orm = { workspace = true, features = ["with-json", "with-uuid"] }
 
 # HTTP
 rf-web = { path = "../rf-web", optional = true }
@@ -29,7 +29,7 @@ axum-extra = { version = "0.10", features = ["cookie"] }
 http = "1.0"
 
 # Time
-chrono = { version = "0.4", features = ["serde"] }
+time.workspace = true
 
 # Error handling
 thiserror = "1.0"

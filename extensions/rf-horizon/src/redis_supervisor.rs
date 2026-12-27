@@ -7,8 +7,8 @@ use crate::{
 };
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use futures::FutureExt;
+use jiff::Timestamp;
 use rf_queue::{JobMetadata, JobOutcome, JobReservation, Queue, QueueResult, RedisQueue, Worker};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -83,7 +83,7 @@ pub struct RedisSupervisorSnapshot {
     pub name: String,
     pub queue: String,
     pub phase: RedisSupervisorPhase,
-    pub started_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
     pub workers: Vec<WorkerProcess>,
     pub min_processes: u32,
     pub max_processes: u32,
@@ -99,16 +99,16 @@ pub struct RedisSupervisorSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct QueueWaitAlert {
     pub queue: String,
-    pub oldest_created_at: DateTime<Utc>,
+    pub oldest_created_at: Timestamp,
     pub wait_ms: u64,
     pub threshold_ms: u64,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Timestamp,
 }
 
 #[derive(Default)]
 struct RuntimeState {
     phase: RedisSupervisorPhase,
-    started_at: Option<DateTime<Utc>>,
+    started_at: Option<Timestamp>,
     stop: Option<watch::Sender<bool>>,
     paused: Arc<AtomicBool>,
     registry: Option<WorkerRegistry>,
@@ -326,9 +326,11 @@ impl RedisSupervisor {
         else {
             return Ok(None);
         };
-        let observed_at = Utc::now();
+        let oldest_created_at =
+            Timestamp::from_nanosecond(oldest_created_at.unix_timestamp_nanos())?;
+        let observed_at = Timestamp::now();
         let wait_ms =
-            u64::try_from((observed_at - oldest_created_at).num_milliseconds()).unwrap_or(0);
+            u64::try_from(observed_at.duration_since(oldest_created_at).as_millis()).unwrap_or(0);
         if wait_ms < threshold_ms || !self.history.claim_wait_alert(queue, cooldown_ms).await? {
             return Ok(None);
         }
@@ -346,7 +348,7 @@ impl RedisSupervisor {
     pub async fn queue_metrics(&self) -> Result<HashMap<String, QueueMetrics>> {
         let attempts = self.history().await?;
         let status = self.status().await;
-        let minute_ago = Utc::now() - chrono::Duration::minutes(1);
+        let minute_ago = Timestamp::now() - jiff::SignedDuration::from_mins(1);
         let mut result = HashMap::new();
 
         for queue in self.queue_names() {
@@ -415,8 +417,8 @@ impl RedisSupervisor {
     pub async fn job_metrics(&self) -> Result<JobMetricsSnapshot> {
         let attempts = self.history().await?;
         let status = self.status().await;
-        let timestamp = Utc::now();
-        let minute_ago = timestamp - chrono::Duration::minutes(1);
+        let timestamp = Timestamp::now();
+        let minute_ago = timestamp - jiff::SignedDuration::from_mins(1);
         let mut jobs = BTreeMap::<String, JobTypeMetrics>::new();
         for worker in status.workers {
             if let Some(job) = worker.current_job {
@@ -520,7 +522,7 @@ impl RedisSupervisor {
             }
             let registry = WorkerRegistry::new();
             state.phase = RedisSupervisorPhase::Running;
-            state.started_at = Some(Utc::now());
+            state.started_at = Some(Timestamp::now());
             state.stop = Some(stop.clone());
             state.registry = Some(registry.clone());
             state.paused = Arc::new(AtomicBool::new(false));
@@ -936,8 +938,13 @@ impl Queue for ObservedQueue {
         if let Some(reservation) = &result {
             let metadata = reservation.metadata();
             let available_at = metadata.execute_at.unwrap_or(metadata.created_at);
-            let wait_ms = (reservation.attempt_number() == 1)
-                .then(|| (Utc::now() - available_at).num_milliseconds().max(0) as u64);
+            let wait_ms = if reservation.attempt_number() == 1 {
+                Timestamp::from_nanosecond(available_at.unix_timestamp_nanos())
+                    .ok()
+                    .map(|at| Timestamp::now().duration_since(at).as_millis().max(0) as u64)
+            } else {
+                None
+            };
             *self.started.lock().unwrap() = Some((Instant::now(), wait_ms));
             let mut job = CurrentJob::new(&metadata.id, &metadata.job_type);
             job.queue = Some(queue.to_owned());

@@ -93,7 +93,7 @@ pub use rf_model_macro::model;
 /// ```
 ///
 /// Note: shown as `text` because `laravel!` expands to code requiring
-/// `chrono`, which is not a dependency of this crate.
+/// `jiff`, which is not a dependency of this crate.
 pub use rf_macros::laravel;
 
 /// Ultra-simple model macro - the cleanest syntax!
@@ -113,7 +113,7 @@ pub use rf_macros::laravel;
 /// ```
 ///
 /// Note: shown as `text` because `Model!` expands to code requiring
-/// `chrono`, which is not a dependency of this crate.
+/// `jiff`, which is not a dependency of this crate.
 pub use rf_macros::Model;
 
 /// Query macro - use `where` like Laravel!

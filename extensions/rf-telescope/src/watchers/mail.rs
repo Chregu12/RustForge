@@ -1,7 +1,7 @@
 //! Mail watcher for email preview and monitoring
 
 use crate::{Entry, EntryType, Storage};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ pub struct MailInfo {
     pub text: Option<String>,
     pub attachments: Vec<AttachmentInfo>,
     pub headers: HashMap<String, String>,
-    pub sent_at: DateTime<Utc>,
+    pub sent_at: Timestamp,
 }
 
 /// Attachment information
@@ -42,7 +42,7 @@ impl MailInfo {
             text: None,
             attachments: Vec::new(),
             headers: HashMap::new(),
-            sent_at: Utc::now(),
+            sent_at: Timestamp::now(),
         }
     }
 

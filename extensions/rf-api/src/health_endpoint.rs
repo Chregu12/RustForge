@@ -74,7 +74,7 @@ fn build_detailed_response(probes: &[ProbeOutcome]) -> Response {
         "status": if healthy { "healthy" } else { "unhealthy" },
         "checks": checks,
         "version": env!("CARGO_PKG_VERSION"),
-        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "timestamp": jiff::Timestamp::now().to_string(),
     });
 
     (code, Json(body)).into_response()
@@ -139,7 +139,7 @@ fn build_readiness_response(probes: &[ProbeOutcome]) -> Response {
         .map(|p| p.name)
         .collect();
 
-    let timestamp = chrono::Utc::now().to_rfc3339();
+    let timestamp = jiff::Timestamp::now().to_string();
 
     if failing.is_empty() {
         (
@@ -195,7 +195,7 @@ pub async fn liveness_check() -> Response {
         StatusCode::OK,
         Json(json!({
             "status": "alive",
-            "timestamp": chrono::Utc::now().to_rfc3339(),
+            "timestamp": jiff::Timestamp::now().to_string(),
         })),
     )
         .into_response()

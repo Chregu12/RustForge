@@ -4,9 +4,9 @@
 
 use crate::models::User;
 use async_trait::async_trait;
-use chrono::Utc;
 use sqlx::{PgPool, Row};
 use thiserror::Error;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Repository Error
@@ -189,7 +189,7 @@ impl UserRepository for PostgresUserRepository {
     }
 
     async fn update(&self, mut user: User) -> RepositoryResult<User> {
-        user.updated_at = Utc::now();
+        user.updated_at = OffsetDateTime::now_utc();
         let two_factor_recovery_codes_json = if let Some(codes) = &user.two_factor_recovery_codes {
             Some(
                 serde_json::to_string(codes)
@@ -338,7 +338,7 @@ impl UserRepository for InMemoryUserRepository {
             state.emails.remove(&old_email);
             state.emails.insert(user.email.clone(), user.id);
         }
-        user.updated_at = Utc::now();
+        user.updated_at = OffsetDateTime::now_utc();
         state.users.insert(user.id, user.clone());
         Ok(user)
     }

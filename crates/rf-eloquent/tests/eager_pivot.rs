@@ -66,6 +66,7 @@ async fn postgres_eager_pivot_required() {
     exercise(&url).await;
 }
 
+#[cfg(feature = "mysql")]
 #[tokio::test]
 #[ignore = "requires the disposable MySQL service from scripts/test-mysql-orm.sh"]
 async fn mysql_eager_pivot_required() {

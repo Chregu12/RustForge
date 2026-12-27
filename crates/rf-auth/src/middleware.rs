@@ -6,8 +6,9 @@ use crate::auth_manager::{in_auth_scope, with_auth_scope, with_verified_auth_use
 use crate::jwt::JwtManager;
 use crate::Claims;
 use axum::{
+    body::HttpBody,
     extract::{Extension, Request},
-    http::{header, HeaderMap, HeaderValue},
+    http::{header, HeaderMap, HeaderValue, Version},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -73,15 +74,19 @@ fn bearer_token(headers: &HeaderMap) -> Result<&str, AppError> {
     Ok(token)
 }
 
-fn bearer_unauthorized() -> Response {
+fn bearer_unauthorized(req: &Request) -> Response {
     let mut result = AppError::Unauthorized.into_response();
     result
         .headers_mut()
         .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    // An HTTP/1 client must not reuse a connection after an early body rejection.
+    if matches!(req.version(), Version::HTTP_10 | Version::HTTP_11) && !req.body().is_end_stream() {
+        result
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     result
 }
-
-// ── Shared JWT validation + scope setup ───────────────────────────────────────
 
 /// Core JWT validation + auth-scope setup shared by [`require_auth`] and
 /// [`require_auth_with`].
@@ -92,10 +97,10 @@ fn bearer_unauthorized() -> Response {
 /// [`Auth`](crate::Auth) APIs (`check()` / `user()` / `id()`) resolve correctly.
 async fn jwt_require_auth_inner(jwt: Arc<JwtManager>, mut req: Request, next: Next) -> Response {
     let Ok(token) = bearer_token(req.headers()) else {
-        return bearer_unauthorized();
+        return bearer_unauthorized(&req);
     };
     let Ok(claims) = jwt.validate_token(token) else {
-        return bearer_unauthorized();
+        return bearer_unauthorized(&req);
     };
 
     // Insert validated Claims into request extensions so that handlers using
@@ -152,7 +157,7 @@ pub async fn require_auth(req: Request, next: Next) -> Response {
     let jwt = req.extensions().get::<Arc<JwtManager>>().cloned();
     match jwt {
         Some(jwt) => jwt_require_auth_inner(jwt, req, next).await,
-        None => bearer_unauthorized(),
+        None => bearer_unauthorized(&req),
     }
 }
 
@@ -299,6 +304,44 @@ mod tests {
     use crate::{Claims, JwtManager};
 
     const TEST_SECRET: &str = "test-secret-key-min-32-characters-long";
+
+    #[tokio::test]
+    async fn early_rejection_closes_only_http1_connections_with_unread_bodies() {
+        use axum::{body::Body, http::StatusCode, middleware, routing::post, Router};
+        use tower::ServiceExt;
+
+        let jwt = Arc::new(JwtManager::new(TEST_SECRET).unwrap());
+        let app = Router::new()
+            .route("/upload", post(|| async { "unexpected" }))
+            .route_layer(middleware::from_fn(require_auth_with(jwt)));
+        for (version, data, close) in [
+            (Version::HTTP_10, "data", true),
+            (Version::HTTP_11, "data", true),
+            (Version::HTTP_11, "", false),
+            (Version::HTTP_2, "data", false),
+        ] {
+            for token in [None, Some("Bearer invalid")] {
+                let mut request = Request::post("/upload").version(version);
+                if let Some(token) = token {
+                    request = request.header("authorization", token);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::from(data)).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::CONNECTION)
+                        .map(HeaderValue::as_bytes),
+                    close.then_some(b"close".as_slice())
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_require_role_success() {
@@ -470,14 +513,14 @@ mod tests {
     #[tokio::test]
     async fn test_require_auth_expired_jwt_returns_401() {
         use axum::{body::Body, http::Request as HttpRequest};
-        use chrono::{Duration, Utc};
+        use jiff::{SignedDuration, Timestamp};
         use tower::ServiceExt;
 
         let jwt = Arc::new(JwtManager::new(TEST_SECRET).unwrap());
 
         // Forge an already-expired claims by backdating exp
         let mut claims = Claims::new(1, "bob@example.com".into(), vec![], 1);
-        claims.exp = (Utc::now() - Duration::hours(2)).timestamp();
+        claims.exp = (Timestamp::now() - SignedDuration::from_hours(2)).as_second();
         let token = jwt.generate_token(&claims).unwrap();
 
         let app = jwt_guarded_app(jwt);

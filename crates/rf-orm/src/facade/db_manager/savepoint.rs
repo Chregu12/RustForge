@@ -41,6 +41,7 @@ pub(in crate::facade) fn level() -> usize {
 
 fn control(sql: String) -> Result<(), String> {
     let mysql = with_transaction(|txn| match &mut *txn.borrow_mut() {
+        #[cfg(feature = "mysql")]
         TxnState::MySql(session) => Some(session.savepoint_statement(sql.clone())),
         TxnState::None => Some(Err("missing savepoint connection".into())),
         _ => None,

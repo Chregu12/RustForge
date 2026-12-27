@@ -126,9 +126,7 @@ async fn native_rule_probes_cover_the_remaining_scalar_and_composite_rules() {
         .await,
         "multiple_of"
     );
-    let date = chrono::DateTime::parse_from_rfc3339("2026-12-27T03:00:00Z")
-        .unwrap()
-        .to_utc();
+    let date = "2026-12-27T03:00:00Z".parse::<jiff::Timestamp>().unwrap();
     for (order, yes, no) in [
         (DateOrder::After, "2026-12-29", "2026-12-28"),
         (DateOrder::AfterOrEqual, "2026-12-28", "2026-12-27"),

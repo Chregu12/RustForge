@@ -144,7 +144,10 @@ fn expand(input: DeriveInput) -> Result<Tokens> {
                 "expected a queue runtime module path",
             ))
         }
-        None => syn::parse_quote!(::rf_queue),
+        None => match crate::helpers::facade_path() {
+            Some(root) => syn::parse_quote!(#root::__macro_support::rf_queue),
+            None => syn::parse_quote!(::rf_queue),
+        },
     };
 
     // `job_type()` defaults to the struct name; overridable via `#[job(job_type = ..)]`.

@@ -236,6 +236,7 @@ where
 /// BOTH the global helpers AND a second body extractor (axum `Json`,
 /// `ValidatedJson`) reading the same body. (Multipart bodies are drained
 /// field-by-field and not re-inserted; multipart handlers use the globals/context.)
+/// Bodies of other content types pass through without buffering or parsing.
 ///
 /// ```ignore
 /// use axum::{Router, routing::post, middleware};

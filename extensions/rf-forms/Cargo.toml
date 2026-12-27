@@ -18,7 +18,7 @@ regex.workspace = true
 
 # CSRF protection
 uuid.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 
 rf-plugins = { path = "../rf-plugins" }
 

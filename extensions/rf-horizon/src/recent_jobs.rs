@@ -1,6 +1,6 @@
 //! Recent jobs store for tracking job history
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -26,8 +26,8 @@ pub struct RecentJob {
     pub status: JobStatus,
     pub tags: Vec<String>,
     pub payload: serde_json::Value,
-    pub started_at: DateTime<Utc>,
-    pub completed_at: Option<DateTime<Utc>>,
+    pub started_at: Timestamp,
+    pub completed_at: Option<Timestamp>,
     pub runtime: Option<f64>, // Seconds
     pub attempt: u32,
     pub max_attempts: u32,
@@ -44,7 +44,7 @@ impl RecentJob {
             status: JobStatus::Pending,
             tags: Vec::new(),
             payload: serde_json::Value::Null,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             completed_at: None,
             runtime: None,
             attempt: 0,
@@ -86,7 +86,7 @@ impl RecentJob {
     /// Mark as completed
     pub fn complete(&mut self) {
         self.status = JobStatus::Completed;
-        self.completed_at = Some(Utc::now());
+        self.completed_at = Some(Timestamp::now());
         self.calculate_runtime();
     }
 
@@ -94,7 +94,7 @@ impl RecentJob {
     pub fn fail(&mut self, error: impl Into<String>) {
         self.status = JobStatus::Failed;
         self.error = Some(error.into());
-        self.completed_at = Some(Utc::now());
+        self.completed_at = Some(Timestamp::now());
         self.calculate_runtime();
     }
 
@@ -107,7 +107,8 @@ impl RecentJob {
     /// Calculate runtime
     fn calculate_runtime(&mut self) {
         if let Some(completed) = self.completed_at {
-            self.runtime = Some((completed - self.started_at).num_milliseconds() as f64 / 1000.0);
+            self.runtime =
+                Some(completed.duration_since(self.started_at).as_millis() as f64 / 1000.0);
         }
     }
 
@@ -268,7 +269,7 @@ impl RecentJobsStore {
     }
 
     /// Get jobs within time range
-    pub async fn range(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<RecentJob> {
+    pub async fn range(&self, from: Timestamp, to: Timestamp) -> Vec<RecentJob> {
         self.jobs
             .read()
             .await
@@ -280,15 +281,15 @@ impl RecentJobsStore {
 
     /// Get jobs from last N minutes
     pub async fn last_minutes(&self, minutes: i64) -> Vec<RecentJob> {
-        let from = Utc::now() - chrono::Duration::minutes(minutes);
-        let to = Utc::now();
+        let from = Timestamp::now() - jiff::SignedDuration::from_mins(minutes);
+        let to = Timestamp::now();
         self.range(from, to).await
     }
 
     /// Get jobs from last N hours
     pub async fn last_hours(&self, hours: i64) -> Vec<RecentJob> {
-        let from = Utc::now() - chrono::Duration::hours(hours);
-        let to = Utc::now();
+        let from = Timestamp::now() - jiff::SignedDuration::from_hours(hours);
+        let to = Timestamp::now();
         self.range(from, to).await
     }
 

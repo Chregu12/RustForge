@@ -24,7 +24,7 @@ impl ChatMessage {
         Self {
             username: username.into(),
             message: message.into(),
-            timestamp: chrono::Utc::now().timestamp(),
+            timestamp: jiff::Timestamp::now().as_second(),
             room: None,
         }
     }

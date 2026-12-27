@@ -34,4 +34,3 @@ export default function AccountPage({ section, user }) {
     <form action="/logout" method="post"><button type="submit">Sign out</button></form>
   </main>;
 }
-

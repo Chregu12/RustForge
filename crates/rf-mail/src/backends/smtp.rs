@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 /// Backend-level SMTP transport configuration — the struct to pass to
 /// [`crate::facade::Mail::smtp`] and [`crate::SmtpMailer::new`].
 ///
-/// All credential fields (`username`, `password`, `from_address`) are
-/// **required** and non-optional here, because the SMTP transport needs them
-/// before the first connection attempt.
+/// Supply both `username` and `password` for authenticated SMTP. Leave both
+/// strings empty for a relay without authentication. Port 465 uses implicit
+/// TLS. Ports 25, 587 and 2587 require STARTTLS.
+/// Each mailable still sets its own sender address.
 ///
 /// **Do not confuse this with [`crate::SmtpEnvConfig`]** (from
 /// `rf_mail::config`), which is the application-level, environment-variable
@@ -35,7 +36,7 @@ use serde::{Deserialize, Serialize};
 /// # fn example() -> rf_mail::MailResult<()> {
 /// Mail::smtp(SmtpConfig {
 ///     host: "smtp.example.com".into(),
-///     port: 587,
+///     port: 465,
 ///     username: "user@example.com".into(),
 ///     password: "secret".into(),
 ///     from_address: "noreply@example.com".into(),
@@ -84,7 +85,7 @@ impl std::fmt::Debug for SmtpConfig {
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// let config = SmtpConfig {
 ///     host: "smtp.gmail.com".into(),
-///     port: 587,
+///     port: 465,
 ///     username: "user@gmail.com".into(),
 ///     password: "app_password".into(),
 ///     from_address: "noreply@example.com".into(),
@@ -202,12 +203,22 @@ impl SmtpMailer {
         encryption: Encryption,
         roots: Option<Certificate>,
     ) -> Result<Self, MailError> {
+        config.from_address.parse::<lettre::Address>()?;
+        let credentials = match (config.username.is_empty(), config.password.is_empty()) {
+            (true, true) => None,
+            (false, false) => Some(Credentials::new(config.username, config.password)),
+            _ => {
+                return Err(MailError::ConfigError(
+                    "SMTP credentials require a username and password".into(),
+                ))
+            }
+        };
         Self::transport(
             config.host,
             config.port,
             encryption,
             roots,
-            Some(Credentials::new(config.username, config.password)),
+            credentials,
             None,
         )
     }
@@ -285,6 +296,32 @@ impl Mailer for SmtpMailer {
 mod tests {
     use super::*;
     use crate::{Address, Mail, MessageBuilder};
+
+    #[test]
+    fn smtp_rejects_partial_authentication_bad_senders_and_invalid_roots() {
+        let mut config = SmtpConfig {
+            host: "localhost".into(),
+            port: 465,
+            username: String::new(),
+            password: String::new(),
+            from_address: "sender@example.org".into(),
+            from_name: None,
+        };
+        assert!(SmtpMailer::with_encryption(config.clone(), Encryption::Tls).is_ok());
+        assert!(
+            SmtpMailer::with_private_roots(config.clone(), Encryption::Tls, b"invalid").is_err()
+        );
+        config.username = "private-login".into();
+        assert!(SmtpMailer::with_encryption(config.clone(), Encryption::Tls).is_err());
+        config.password = "private-password".into();
+        assert!(!format!("{config:?}").contains("private-"));
+        assert!(SmtpMailer::with_encryption(config.clone(), Encryption::Tls).is_ok());
+        config.username.clear();
+        assert!(SmtpMailer::with_encryption(config.clone(), Encryption::Tls).is_err());
+        config.password.clear();
+        config.from_address = "invalid".into();
+        assert!(SmtpMailer::with_encryption(config, Encryption::Tls).is_err());
+    }
 
     /// Prove that `SmtpConfig` (the backend-facing struct) is the correct type to
     /// construct for `Mail::smtp()` / `SmtpMailer::new()`, and that it is distinct

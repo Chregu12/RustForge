@@ -575,7 +575,7 @@ mod factor_flow {
             post(&app, CONFIRM, "code=invalid", Some(&current)).await.0,
             StatusCode::UNAUTHORIZED
         );
-        let now = chrono::Utc::now().timestamp() as u64;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp() as u64;
         let first = totp.generate(now);
         let (status, _, body) = post(&app, CONFIRM, &format!("code={first}"), Some(&current)).await;
         assert_eq!(status, StatusCode::OK);

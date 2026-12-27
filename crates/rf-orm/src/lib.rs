@@ -182,7 +182,7 @@ pub mod sharding;
 pub mod pool_optimizer;
 pub mod query_cache;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sqlite"))]
 pub mod testing;
 
 // Re-exports
@@ -199,7 +199,7 @@ pub use facade::{
     query_builder::{
         escape_like, Creation, LazyCollection, PaginatedResult, QueryBuilder as QueryBuilderFacade,
     },
-    ReplicaFallback,
+    LookupError, ReplicaFallback,
 };
 pub use joined_delete::DeleteBuilder;
 pub use manager::DatabaseManager;
@@ -281,6 +281,7 @@ mod test_entities;
 // Cargo only honors patches from the root manifest. Require the policy-marked
 // drivers even when rf-orm itself is consumed by a different Cargo workspace.
 const _: () = sqlx::postgres::RUSTFORGE_MLKEM_POLICY;
+#[cfg(feature = "mysql")]
 const _: () = sqlx::mysql::RUSTFORGE_MLKEM_POLICY;
 #[cfg(feature = "mongodb")]
 const _: () = mongodb::RUSTFORGE_MLKEM_POLICY;
