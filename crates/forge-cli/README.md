@@ -32,8 +32,9 @@ For compatibility tests only, `--legacy` selects the older Git tag
 ## Create a small example app
 
 Use `--minimal` to generate the blog example with one `rf` dependency. The
-framework dependency and transport overrides use paths relative to the app.
-Create the app on the same volume as the RustForge checkout.
+framework dependency and transport overrides use paths relative to the app
+on the same volume. Across Windows drives or network shares, Forge warns
+and writes absolute paths. Update those paths if you move the checkout.
 
 ```sh
 forge new ../my-blog --minimal --framework-path "$PWD"

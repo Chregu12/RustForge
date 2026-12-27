@@ -28,7 +28,7 @@ const POSTGRES_SETUP: &str = r#"    let url = std::env::var("DATABASE_URL").map_
     )
     .map_err(|_| "Cannot create the posts table in PostgreSQL")?;"#;
 
-/// Generate the facade blog API with a portable local framework dependency.
+/// Generate the facade blog API with a local framework dependency.
 pub fn minimal(destination: &Path, framework: Option<&Path>, postgres: bool) -> Result<()> {
     let name = destination
         .file_name()
@@ -102,7 +102,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {{
         .canonicalize()
         .context("Parent directory must exist")?;
     let project = parent.join(name);
-    let dependency_path = relative_dependency(&package, &project)?;
+    let dependency_path = starter_dependency(&package, &project)?;
+    if dependency_path
+        .as_str()
+        .is_some_and(|value| Path::new(value).is_absolute())
+    {
+        eprintln!(
+            "RustForge and the app are on different volumes. Cargo.toml will use absolute paths."
+        );
+    }
     let patches = transport_patches_from(&package, Some(&project))?;
     let manifest = format!(
         r#"[package]
@@ -145,19 +153,41 @@ strip = "none"
     Ok(())
 }
 
-fn relative_dependency(path: &Path, project: &Path) -> Result<toml::Value> {
+fn starter_dependency(path: &Path, project: &Path) -> Result<toml::Value> {
     use std::path::Component;
-    let first = path.components().next();
-    anyhow::ensure!(
-        !matches!(first, Some(Component::Prefix(_))) || first == project.components().next(),
-        "Create the application on the same volume as RustForge"
-    );
+    // Relative paths cannot cross Windows drive letters or UNC shares.
+    // Both inputs are based on canonical directories at this point.
+    if let (Some(Component::Prefix(dependency)), Some(Component::Prefix(app))) =
+        (path.components().next(), project.components().next())
+    {
+        if dependency != app {
+            return Ok(toml::Value::String(
+                path.to_str().context("Expected a UTF-8 path")?.to_owned(),
+            ));
+        }
+    }
     let path = pathdiff::diff_paths(path, project)
         .filter(|path| path.is_relative())
         .context("Cannot make the RustForge dependency path relative")?;
     Ok(toml::Value::String(
         path.to_str().context("Expected a UTF-8 path")?.to_owned(),
     ))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn manifest_paths_cross_windows_volumes_without_losing_the_drive() {
+    let project = Path::new(r"C:\work\my app");
+    for package in [
+        r"D:\framework\crates\rf",
+        r"\\server\share\vendor\sqlx-core",
+    ] {
+        let literal = starter_dependency(Path::new(package), project).unwrap();
+        let manifest: toml::Value = toml::from_str(&format!("path = {literal}")).unwrap();
+        assert_eq!(manifest["path"].as_str(), Some(package));
+    }
+    let sibling = starter_dependency(Path::new(r"C:\work\framework\crates\rf"), project).unwrap();
+    assert_eq!(sibling.as_str(), Some(r"..\framework\crates\rf"));
 }
 
 pub fn run_with_template(
@@ -253,7 +283,7 @@ fn transport_patches_from(package: &Path, project: Option<&Path>) -> Result<Stri
         anyhow::ensure!(path.join("Cargo.toml").is_file(),
             "Missing ML-KEM transport in {}. Point --framework-path at a complete RustForge checkout.", path.display());
         let path = match project {
-            Some(project) => relative_dependency(&path, project)?.to_string(),
+            Some(project) => starter_dependency(&path, project)?.to_string(),
             None => serde_json::to_string(&path)?,
         };
         writeln!(section, "{name} = {{ path = {path} }}")?;

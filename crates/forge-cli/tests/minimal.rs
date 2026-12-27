@@ -13,6 +13,11 @@ fn forge(cwd: &Path) -> Command {
 
 #[test]
 fn minimal_uses_the_blog_example_and_relative_transport_dependencies() {
+    // On Windows the system temporary directory can be on another drive.
+    // Use the checkout volume for the explicitly relative-path case.
+    #[cfg(windows)]
+    let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    #[cfg(not(windows))]
     let temp = tempdir().unwrap();
     let parent = temp.path().join("work space");
     fs::create_dir(&parent).unwrap();
@@ -90,6 +95,7 @@ fn minimal_uses_the_blog_example_and_relative_transport_dependencies() {
     }
     assert!(source.contains("rf::run((\"127.0.0.1\", port))"));
     assert!(!source.contains("#[cfg(test)]"));
+    assert!(!source.contains("fn listen_port("));
     assert_eq!(
         fs::read(project.join("Cargo.lock")).unwrap(),
         fs::read(root.join("Cargo.lock")).unwrap()
@@ -123,6 +129,26 @@ fn postgres_uses_the_same_handlers_without_the_default_drivers() {
         Some(false)
     );
     assert!(manifest["dependencies"]["rf"].get("features").is_none());
+    // The system temporary directory exercises cross-volume paths on hosted Windows.
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let from_manifest =
+        |path: &toml::Value| project.join(path.as_str().unwrap()).canonicalize().unwrap();
+    assert_eq!(
+        from_manifest(&manifest["dependencies"]["rf"]["path"]),
+        checkout.join("crates/rf").canonicalize().unwrap()
+    );
+    let patches = manifest["patch"]["crates-io"].as_table().unwrap();
+    assert_eq!(patches.len(), 5);
+    for (package, pin) in patches {
+        assert_eq!(
+            from_manifest(&pin["path"]),
+            checkout
+                .join("vendor")
+                .join(package)
+                .canonicalize()
+                .unwrap()
+        );
+    }
     let source = fs::read_to_string(project.join("src/main.rs")).unwrap();
     assert!(source.contains("DATABASE_URL"));
     assert!(source.contains("id BIGSERIAL PRIMARY KEY"));

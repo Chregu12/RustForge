@@ -169,12 +169,16 @@ tower = {{ version = "0.5", features = ["util"] }}
         ]
     };
     for test in expected_tests {
+        let success = format!("test tests::{test} ... ok");
         assert!(
-            stdout.contains(test),
-            "missing fixture test {test}:\n{stdout}"
+            stdout.lines().any(|line| line == success),
+            "fixture test {test} did not pass:\n{stdout}"
         );
     }
-    println!("{stdout}");
+    // Nested cargo output must not count as another required outer test.
+    for line in stdout.lines() {
+        println!("foundry | {line}");
+    }
 }
 
 #[path = "../../../tests/transport_patches.rs"]

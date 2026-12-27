@@ -64,7 +64,7 @@ jobs:
 
       - name: Test framework and CLI on Windows
         run: >-
-          cargo test --release --locked -p rf -p rustforge -p rf-web -p rf-orm -p reference-app
+          cargo test --release --locked --no-fail-fast -p rf -p rustforge -p rf-web -p rf-orm -p reference-app
           -p rf-storage -p rf-mail -p rf-queue -p rf-api-resources -p rf-validation -p rf-request
           -p rf-signal-handler -p forge-cli -p foundry-cli -p blog-slice -p rf-routing
           -p rf-route-facade -p rf-view -p probe-sweep -p rf-macros -p rf-auth-scaffolding

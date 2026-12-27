@@ -66,14 +66,6 @@ fn build_app() -> Application {
     Application::from_routes(rf::global_router())
 }
 
-fn listen_port(args: &[std::ffi::OsString]) -> Option<u16> {
-    match args {
-        [] => Some(3000),
-        [flag, value] if flag == "--port" => value.to_str()?.parse().ok(),
-        _ => None,
-    }
-}
-
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let Some(port) = listen_port(&std::env::args_os().skip(1).collect::<Vec<_>>()) else {
@@ -93,6 +85,14 @@ async fn main() -> std::io::Result<()> {
     let app = build_app();
     println!("blog-slice listening on http://{}", listener.local_addr()?);
     app.serve(listener).await
+}
+
+fn listen_port(args: &[std::ffi::OsString]) -> Option<u16> {
+    match args {
+        [] => Some(3000),
+        [flag, value] if flag == "--port" => value.to_str()?.parse().ok(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
