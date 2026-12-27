@@ -8,7 +8,7 @@ import tempfile
 from contextlib import closing, ExitStack
 from pathlib import Path
 
-from reference_app import check_mail, databases, running_app
+from reference_app import check_mail, databases, running_app, wait_for_mail
 
 
 def probe(request, root, database):
@@ -188,6 +188,8 @@ def main():
                 db.execute("INSERT INTO files (path,filename) VALUES (?,?)", (legacy, "legacy"))
         with running_app(args.binary, work, database, secrets.token_hex(32), verbose=True) as client:
             recipients = probe(client.request, work / "storage", None if postgres else database)
+            wait_for_mail(work, len(recipients))
+        # Validate the final count and addresses after the worker has stopped.
         check_mail(work, recipients)
         if not postgres:
             rollback_uploads(args.binary, work / "rollback")

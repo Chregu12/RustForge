@@ -9,6 +9,16 @@ compatibility guarantee.
 
 ## Release candidate status, 27 December
 
+At `ad7844de`, GitHub Actions passed the PostgreSQL deployment tests on
+[Linux x86-64](https://github.com/Chregu12/RustForge/actions/runs/52163080681/job/161300342286)
+and [Linux ARM64](https://github.com/Chregu12/RustForge/actions/runs/52163080681/job/161300342302).
+Both runs replaced the application and database containers, restored a
+backup, verified rows and upload contents, and tested graceful shutdown.
+Each TLS probe verified the ingress, PostgreSQL and SMTP endpoints with
+ML-KEM-768 and ML-DSA-65 and rejected X25519 and X25519MLKEM768.
+The [generated Forge application](https://github.com/Chregu12/RustForge/actions/runs/52163080681/job/161300342518)
+also passed its Compose test. These results cover individual jobs.
+
 The integrated reference application passed the following checks on macOS
 ARM64 with Rust 1.96. These results cover the integration checkout.
 
@@ -20,6 +30,7 @@ ARM64 with Rust 1.96. These results cover the integration checkout.
 | [S3-compatible storage](../scripts/reference-app-storage.py) | Two instances with SQLite, then PostgreSQL 16, shared a private SeaweedFS 4.57 bucket. Reads and writes recovered after the storage service restarted. An interrupted upload remained private. |
 | [SMTP](../scripts/reference-app-smtp.py) | The client rejected an untrusted relay. A worker killed before the SMTP acknowledgement redelivered after its lease expired. SMTP delivery can occur more than once. |
 | [TLS](../scripts/reference-app-e2e.py) | Implicit TLS and required STARTTLS delivered mail. Unknown roots, mismatched identities and a relay omitting STARTTLS failed closed. |
+| [Database backup](../scripts/staging_backup.py) | A PostgreSQL 16 dump and restore preserved all seven table digests. The legacy six-table inventory passed. A missing private upload with the wrong owner failed verification. |
 | [Staging checks](../scripts/test-staging.py) | 24 Compose tests and 14 [VM tests](../scripts/test-staging-vm.py) passed. They exercise the control scripts separately from a live deployment. |
 
 An optimized [Debian 12 ARM64 deployment](LINUX_VM_STAGING.md) ran in a

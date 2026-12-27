@@ -13,11 +13,35 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from reference_app import check_mail, wait_for_mail
+
 api = run_path(str(Path(__file__).with_name("release-e2e.py")))
 runner = api["verify"].__globals__
 
 
 class ReleaseChecks(unittest.TestCase):
+    def test_delayed_mail_still_requires_exactly_one_delivery_per_account(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            mailbox = work / "mailbox"
+            mailbox.mkdir()
+            addresses = ["first@example.test", "second@example.test"]
+            first = mailbox / "1.eml"
+            first.write_text(addresses[0], encoding="ascii")
+            second = mailbox / "2.eml"
+            with patch("reference_app.time.sleep",
+                       side_effect=lambda _: second.write_text(addresses[1], encoding="ascii")) as poll:
+                wait_for_mail(work, len(addresses))
+                poll.assert_called_once()
+            check_mail(work, addresses)
+            second.write_text(addresses[0], encoding="ascii")
+            with self.assertRaises(AssertionError):
+                check_mail(work, addresses)
+            second.unlink()
+            with patch("reference_app.time.monotonic", side_effect=[0, 16]):
+                with self.assertRaisesRegex(AssertionError, "Timed out"):
+                    wait_for_mail(work, len(addresses))
+
     def test_environment_excludes_existing_database_and_transport_settings(self):
         dangerous = (
             "DATABASE_URL", "SMOKE_DATABASE_URL", "RF_FORGE_TEST_POSTGRES_URL",

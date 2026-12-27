@@ -31,22 +31,45 @@ impl Job for Receipt {
     }
 }
 
-fn fixture() -> String {
-    let url = std::env::var("RF_ORM_TEST_MYSQL_URL").expect("Run scripts/test-mysql-orm.sh");
-    let (secret, port) = url
+fn is_disposable_fixture(url: &str) -> bool {
+    let Some((secret, port)) = url
         .strip_prefix("mysql://rf_test:")
-        .and_then(|s| s.strip_suffix("/rustforge_test"))
+        .and_then(|s| s.strip_suffix("/rustforge_test?ssl-mode=disabled"))
         .and_then(|s| s.split_once("@127.0.0.1:"))
-        .expect("Expected the disposable loopback MySQL instance");
-    assert!(!secret.is_empty() && secret.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert!(port.parse::<u16>().is_ok_and(|p| p > 0));
-    url
+    else {
+        return false;
+    };
+    !secret.is_empty()
+        && secret.bytes().all(|b| b.is_ascii_hexdigit())
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+#[test]
+fn only_accepts_the_disposable_mysql_endpoint() {
+    let password = "ab".repeat(24);
+    let url =
+        format!("mysql://rf_test:{password}@127.0.0.1:31245/rustforge_test?ssl-mode=disabled");
+    assert!(is_disposable_fixture(&url));
+    for invalid in [
+        url.replace("127.0.0.1", "192.0.2.1"),
+        url.replace("31245", "0"),
+        url.replace("rustforge_test", "production"),
+        url.replace("?ssl-mode=disabled", ""),
+        format!("{url}&socket=/tmp/mysql.sock"),
+    ] {
+        assert!(!is_disposable_fixture(&invalid));
+    }
 }
 
 #[tokio::test]
 #[ignore = "uses scripts/test-mysql-orm.sh's isolated MySQL database"]
 async fn mysql_transactional_jobs_required() {
-    let url = fixture();
+    let url = std::env::var("RF_ORM_TEST_MYSQL_URL").expect("Run scripts/test-mysql-orm.sh");
+    assert!(
+        is_disposable_fixture(&url),
+        "Expected the disposable loopback MySQL instance"
+    );
     let writer = Database::connect(&url).await.unwrap();
     let reader = Database::connect(&url).await.unwrap();
     for sql in [

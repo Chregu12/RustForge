@@ -4,27 +4,51 @@
 [![Windows](https://github.com/Chregu12/RustForge/actions/workflows/windows.yml/badge.svg)](https://github.com/Chregu12/RustForge/actions/workflows/windows.yml)
 [![Rust 1.96](https://img.shields.io/badge/Rust-1.96.0-934a25)](rust-toolchain.toml)
 
-Build web apps and JSON APIs in Rust with Laravel-style facades, Axum and Tokio.
-Use `rf::prelude::*` for routes, validation, models and responses. Add queues,
-mail, storage and authentication as your app grows.
+RustForge is a Rust web framework with Laravel-style facades, built on Axum
+and Tokio. Use `rf` for routing, validation and database models. Add
+authentication, queues, mail and storage as needed.
 
 **1.0.0-rc.3** · [Release checks](docs/RELEASE_VERIFICATION.md) · [Laravel 13 coverage](docs/LARAVEL_13_PARITY.md) · [Changelog](CHANGELOG.md)
 
 ## Try it
 
-Install [Rust](https://rustup.rs/) and run the [SQLite blog API](examples/blog-slice/src/main.rs).
+The [SQLite blog API](examples/blog-slice/src/main.rs) connects three handlers
+to a `Post` model.
+
+```rust
+use rf::prelude::*;
+
+Model!(Post: title, body);
+
+fn build_app() -> Application {
+    post("/posts", create_post);
+    get("/posts", list_posts);
+    get("/posts/{id}", show_post);
+    Application::from_routes(rf::global_router())
+}
+```
+
+Install [Rust](https://rustup.rs/) and run the example.
 
 ```sh
-git clone https://github.com/Chregu12/RustForge.git
+git clone --depth 1 https://github.com/Chregu12/RustForge.git
 cd RustForge
 cargo run --locked -p blog-slice
 ```
 
-In a second terminal, create a post and read it back.
+In a second terminal, create a post and read it back with curl.
 
 ```sh
 curl -H "Content-Type: application/json" -d '{"title":"Hello","body":"From RustForge"}' http://127.0.0.1:3000/posts
 curl http://127.0.0.1:3000/posts
+```
+
+In PowerShell, use `Invoke-RestMethod` to send JSON.
+
+```powershell
+$posts = 'http://127.0.0.1:3000/posts'
+Invoke-RestMethod $posts -Method Post -ContentType 'application/json' -Body '{"title":"Hello","body":"From RustForge"}'
+Invoke-RestMethod $posts
 ```
 
 The example keeps data in memory. Stop it with Ctrl+C to free port 3000.
@@ -55,4 +79,4 @@ RustForge TLS defaults to TLS 1.3 with pure ML-KEM-768. Check [peer compatibilit
 
 ## License
 
-MIT OR Apache-2.0.
+[MIT](https://spdx.org/licenses/MIT.html) OR [Apache-2.0](LICENSE).

@@ -105,34 +105,41 @@ an exact git revision and test upgrades themselves.
 
 ## Downstream consumption
 
-Because RustForge is **not published to crates.io**, downstreams consume it
-via git or path dependencies.
+Use a local checkout or a pinned Git revision. RustForge distributes this
+candidate through GitHub.
 
 ### Path dependency for this checkout
 
-The new server and controller examples use local changes. Point Cargo at
-the checkout containing those changes. For a sibling directory named
-`RustForge`, use the following entry.
-
-```toml
-[dependencies]
-rf = { path = "../RustForge/crates/rf" }
-```
-
-The [minimal generator](../crates/forge-cli/src/commands/new.rs) computes
-the path for you. A build that uses this path needs the framework source
-at build time. Commit the consuming application's lockfile.
+[Forge](../crates/forge-cli/README.md) writes the dependencies and database
+driver patches for new applications. For a sibling project, copy the
+[manifest example](BUILD_AN_API.md#create-an-application) to the consuming
+workspace root and adjust the relative paths. Keep the checkout and its
+`vendor/` directory available at build time.
 
 ### Git dependencies
 
-For a published revision, select a tested tag or full commit and use the same
-revision for each RF dependency. The following example targets the older
-release candidate. It predates the APIs in the current README.
+Select a published [release](https://github.com/Chregu12/RustForge/releases).
+The manifest below targets the `v1.0.0-rc.3` tag. Before the tag is available,
+replace each `tag` with `rev` and set its value to the same full commit hash.
+Cargo applies patches at the root of the consuming workspace. Include all
+five entries there to keep database transports on the same revision as `rf`.
 
 ```toml
 [dependencies]
-rf = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2" }
+rf = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3", default-features = false, features = ["sqlite"] }
+
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
+sqlx-postgres = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
+sqlx-mysql = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
+mongodb = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
+tiberius = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
 ```
+
+For a new project, start with a copy of the release lockfile. Run
+`cargo check`, review the resolved sources with `cargo tree`, and commit
+the application's `Cargo.lock`. Use `cargo build --locked` in CI. Cargo
+can report unused patches for drivers disabled in your feature set.
 
 ### Version scheme
 

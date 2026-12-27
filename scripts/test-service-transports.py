@@ -20,7 +20,7 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 GROUPS = ("MLKEM768", "X25519", "X25519MLKEM768")
-SUITES = ("redis", "redis-cluster", "cloud", "s3", "sqs", "beanstalkd", "memcached", "echo", "sns", "smtp")
+SUITES = ("redis", "redis-cluster", "redis-failover", "cloud", "s3", "sqs", "beanstalkd", "memcached", "echo", "sns", "smtp")
 
 
 def binary(value):
@@ -176,7 +176,7 @@ class Runner:
         self.env["NO_PROXY"] = self.env["no_proxy"] = "127.0.0.1,localhost,::1"
         if args.tls_fixture:
             self.tls_fixture = binary(args.tls_fixture)
-        elif any(suite != "redis-cluster" for suite in args.suite):
+        elif any(suite not in {"redis-cluster", "redis-failover"} for suite in args.suite):
             self.tls_fixture = self.build_tls_fixture()
 
     def run(self, suite):
@@ -303,6 +303,24 @@ class Runner:
             env=settings | {"RF_RATELIMIT_TEST_REDIS_URL": redis_url},
         )
         self.negotiated("Redis", log)
+
+    def redis_failover(self):
+        fixtures = [
+            ("rf-cache", "failover", "RF_CACHE_FAILOVER_TEST_ADDR"),
+            ("rf-queue", "redis_failover", "RF_QUEUE_FAILOVER_TEST_ADDR"),
+        ]
+        for package, target, variable in fixtures:
+            # The cache case changes eviction settings, so the queue test gets
+            # its own Redis instance and no shared CI service is reconfigured.
+            port = loopback_port()
+            child, _ = self.start(f"{package}-failover", [
+                binary(self.args.redis_server), "--bind", "127.0.0.1",
+                "--port", str(port), "--protected-mode", "yes", "--save", "",
+                "--appendonly", "no", "--dir", str(self.work),
+            ])
+            wait_until(lambda: can_connect(port), child, f"{package} failover Redis")
+            self.test("-p", package, "--features", "redis-backend", "--test", target,
+                      "--", "--include-ignored", env={variable: f"127.0.0.1:{port}"})
 
     def redis_cluster(self):
         # Deliberately exercise the explicitly local plaintext fixture mode.

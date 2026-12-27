@@ -170,9 +170,16 @@ def running_app(binary, work, database, jwt_key, verbose=False, *,
             raise RuntimeError(f"reference-app exited with {server.returncode}")
 
 
+def wait_for_mail(work, count):
+    """Keep the asynchronous worker alive until it publishes the expected mail."""
+    wait_until(lambda: len(list((work / "mailbox").glob("*.eml"))) >= count,
+               f"Timed out waiting for {count} welcome messages")
+
+
 def check_mail(work, recipients):
     messages = [path.read_bytes() for path in (work / "mailbox").glob("*.eml")]
-    assert len(messages) == len(recipients), "unexpected number of welcome messages"
+    assert len(messages) == len(recipients), (
+        f"Expected {len(recipients)} welcome messages, found {len(messages)}")
     for address in recipients:
         assert sum(address.encode() in message for message in messages) == 1
 

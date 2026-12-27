@@ -1,23 +1,13 @@
 # Quick Start
 
-Build a small blog-post API end-to-end using only the stable DX surface.
-After completing this guide you will have a running HTTP server that persists
-posts in SQLite, validates input, and returns JSON — written in a handful of
-lines that mirror the `examples/blog-slice` reference in the repository
-(that example ships an integration test and runs in CI).
-
-Estimated time: ~15 minutes.
-
----
+Run the [blog API](../../examples/blog-slice/src/main.rs) from a RustForge
+checkout. The example validates requests and stores posts in memory.
 
 ## Prerequisites
 
-- Rust >= 1.96.0 (see [Installation](Installation.md))
-- The `rf` crate added to your project (see [Installation → Adding RustForge](Installation.md#add-rf-to-an-existing-project))
+Install [Rust 1.96](Installation.md) and open a terminal in the RustForge directory.
 
----
-
-## Step 1 — Create a new Rust project
+## Run the API
 
 ```sh
 cargo run --locked -p blog-slice

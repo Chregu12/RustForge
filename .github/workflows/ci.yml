@@ -369,6 +369,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
 
       - name: Verify Cargo workflow aliases
@@ -510,7 +512,7 @@ jobs:
   # Full Workspace Test Suite (enforced — no || true, no continue-on-error)
   # ===========================================
   #
-  # Include Rustdoc examples in the default-feature test suite.
+  # Include Rustdoc examples and run independently of the package jobs.
   tests:
     name: "Full Workspace Test Suite"
     runs-on: ubuntu-24.04
@@ -519,10 +521,11 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
       CARGO_BUILD_JOBS: "2"
-    needs: [core, web, database, auth, validation, queue, storage, notifications, admin, facades, macros, views, laravel-parity, phase22, cli, additional]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
 
       - name: cargo test --workspace (full deterministic suite)
@@ -797,15 +800,20 @@ jobs:
           echo "The disposable SeaweedFS bucket did not become writable." >&2
           exit 1
 
-      - name: Scheduled jobs, queue and broadcasting on Redis
-        env:
-          RF_JOBS_SCHEDULER_TEST_REDIS_URL: redis://127.0.0.1:6379/
-          RF_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:6379/
-          RF_BROADCAST_TEST_REDIS_URL: redis://127.0.0.1:6379/
+      - name: Supply native clients for isolated Redis and Beanstalkd fixtures
         run: |
-          cargo test --locked -p rf-jobs --lib scheduler_enqueues_a_job_once_at_a_due_poll -- --ignored
-          cargo test --locked -p rf-queue --features redis-backend --lib -- --ignored
-          cargo test --locked -p rf-broadcast --features redis-backend --lib test_redis_ -- --ignored
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-tools
+          work="$(mktemp -d "$RUNNER_TEMP/backend-tools.XXXXXX")"
+          (
+            cd "$work"
+            # The server launcher can be a relative symlink into redis-tools.
+            apt-get download redis-server redis-tools beanstalkd
+            for package in ./*.deb; do dpkg-deb -x "$package" "$work"; done
+          )
+          "$work/usr/bin/redis-server" --version
+          test -x "$work/usr/bin/beanstalkd"
+          echo "$work/usr/bin" >> "$GITHUB_PATH"
 
       - name: rf-cache Redis Pub/Sub round-trip (live)
         env:
@@ -840,7 +848,9 @@ jobs:
           RF_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379
           REDIS_URL: redis://127.0.0.1:6379
           RF_MEMCACHED_TEST_URL: memcache://127.0.0.1:11211
-        run: python3 scripts/run-backend-suite.py rf-cache -p rf-cache --all-features -- --include-ignored
+        run: >-
+          python3 scripts/run-backend-suite.py rf-cache -p rf-cache --all-features
+          --lib --test named_redis_stores --test memo_cache --test redis_shared_process -- --include-ignored
 
       - name: PostgreSQL model search, embeddings and scoped pgvector queries
         env:
@@ -858,6 +868,11 @@ jobs:
 
       - name: Build an isolated OpenSSL CLI for pure ML-KEM interoperability
         run: bash scripts/setup-staging-openssl.sh
+
+      - name: Test Redis failover and cluster promotion and Beanstalkd over pure ML-KEM
+        run: |
+          CARGO_NET_OFFLINE=false python3 -B scripts/test-service-transports.py \
+            --suite redis-failover --suite redis-cluster --suite beanstalkd
 
       - name: Staging backup and pinned deployment client checks
         run: |
@@ -1137,7 +1152,13 @@ jobs:
             exec -T postgres createdb -U rustforge rustforge_queue_test
           docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
             exec -T postgres createdb -U rustforge rf_queue_backoff_test
-          python3 scripts/run-backend-suite.py rf-queue -p rf-queue --all-features -- --include-ignored
+          python3 scripts/run-backend-suite.py rf-queue -p rf-queue --all-features --lib \
+            --test after_commit_jobs --test class_routing --test database_failed_ops \
+            --test database_reservations --test database_retry --test declared_routing \
+            --test enqueue_policy --test exception_budget --test jobs_fake --test model_jobs \
+            --test null_queue --test queue_inspection --test redis_class_routing --test retry_backoff \
+            --test worker_depth --test worker_events --test worker_lifecycle --test worker_privacy \
+            -- --include-ignored
 
       - name: PostgreSQL CRUD and type mapping through the DB facade
         env:
