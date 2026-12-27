@@ -300,7 +300,7 @@ mod tests {
         }
 
         let app = Router::new().route("/user", get(handler));
-        let client = HttpTester::new(app);
+        let _client = HttpTester::new(app);
 
         // Note: This is a simplified test. Real path navigation would need more work
         // For now we test single-level paths

@@ -1,12 +1,7 @@
 //! Remember Me middleware for automatic authentication
 
 use crate::remember_me::RememberMe;
-use axum::{
-    extract::Request,
-    http::header,
-    middleware::Next,
-    response::Response,
-};
+use axum::{extract::Request, http::header, middleware::Next, response::Response};
 
 /// Middleware for Remember Me authentication
 ///
@@ -312,12 +307,7 @@ mod tests {
 
         // No cookie at all – request must proceed unauthenticated.
         let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
 

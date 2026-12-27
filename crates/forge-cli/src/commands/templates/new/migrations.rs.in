@@ -1,0 +1,391 @@
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{bail, Context, Result};
+use rf::data::sea_orm::{
+    self, ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, FromQueryResult,
+    Statement, TransactionTrait,
+};
+
+#[derive(FromQueryResult)]
+struct Applied {
+    name: String,
+    batch: i64,
+}
+
+struct Migration {
+    name: String,
+    directory: PathBuf,
+}
+
+enum Action {
+    Apply,
+    Status,
+    Rollback(usize),
+    RollbackBatch(i64),
+    Reset,
+    Refresh(Option<String>),
+    Fresh(Option<String>),
+    Seed(String),
+}
+
+impl Action {
+    fn parse(args: &[String]) -> Result<Self> {
+        fn positive<T>(raw: &str) -> Result<T>
+        where
+            T: std::str::FromStr + Default + PartialOrd,
+            T::Err: std::error::Error + Send + Sync + 'static,
+        {
+            let value: T = raw.parse()?;
+            anyhow::ensure!(
+                value > T::default(),
+                "migration batch and step must be positive"
+            );
+            Ok(value)
+        }
+
+        let (args, force) = match args.split_last() {
+            Some((flag, rest)) if flag == "--force" => (rest, true),
+            _ => (args, false),
+        };
+        if args.first().is_some_and(|cmd| cmd != "status") && crate::settings::production()? {
+            anyhow::ensure!(force, "data changes in production require --force");
+        }
+        match args {
+            [command] if command == "run" => Ok(Self::Apply),
+            [command] if command == "status" => Ok(Self::Status),
+            [command] if command == "reset" => Ok(Self::Reset),
+            [command] if command == "fresh" => Ok(Self::Fresh(None)),
+            [command] if command == "refresh" => Ok(Self::Refresh(None)),
+            [command, class] if command == "fresh" => Ok(Self::Fresh(Some(class.clone()))),
+            [command, class] if command == "refresh" => Ok(Self::Refresh(Some(class.clone()))),
+            [command, class] if command == "seed" => Ok(Self::Seed(class.clone())),
+            [command, steps] if command == "rollback" => Ok(Self::Rollback(positive(steps)?)),
+            [command, batch] if command == "rollback-batch" => {
+                Ok(Self::RollbackBatch(positive(batch)?))
+            }
+            _ => bail!(
+                "expected run, status, rollback, rollback-batch, seed, reset, refresh or fresh"
+            ),
+        }
+    }
+}
+
+/// Serialize schema installation and seeding across PostgreSQL processes.
+/// Release the advisory lock with the transaction, including on rollback.
+pub async fn lock_schema(db: &DatabaseTransaction) -> Result<()> {
+    if db.get_database_backend() == DbBackend::Postgres {
+        db.execute_unprepared(
+            "SELECT pg_advisory_xact_lock(1146322821, hashtext(current_schema()));
+             SELECT set_config('search_path', quote_ident(current_schema()), true)",
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(FromQueryResult)]
+struct TableCount {
+    present: i64,
+}
+
+async fn has_ledger(db: &DatabaseTransaction) -> Result<bool> {
+    let backend = db.get_database_backend();
+    let query = match backend {
+        DbBackend::Sqlite => {
+            "SELECT count(*) AS present FROM main.sqlite_master
+             WHERE type = 'table' AND name = '_forge_migrations'"
+        }
+        DbBackend::Postgres => {
+            "SELECT count(*) AS present FROM information_schema.tables
+             WHERE table_schema = current_schema() AND table_name = '_forge_migrations'"
+        }
+        _ => bail!("unsupported migration backend"),
+    };
+    let count = TableCount::find_by_statement(Statement::from_string(backend, query))
+        .one(db)
+        .await?
+        .context("reading migration ledger")?;
+    Ok(count.present > 0)
+}
+
+pub async fn run(database: &DatabaseConnection, directory: &Path, args: &[String]) -> Result<()> {
+    let action = Action::parse(args)?;
+    if let Action::Seed(class) = &action {
+        let transaction = database.begin().await?;
+        lock_schema(&transaction).await?;
+        crate::seeders::run(&transaction, class).await?;
+        transaction.commit().await?;
+        println!("Seeded {class}");
+        return Ok(());
+    }
+    let migrations = discover(directory)?;
+    let transaction = database.begin().await?;
+    let mut messages = Vec::new();
+    if !matches!(action, Action::Status) {
+        lock_schema(&transaction).await?;
+    }
+    if matches!(action, Action::Fresh(_)) {
+        drop_schema(&transaction).await?;
+        messages.push("Dropped application tables and views in the current schema".to_string());
+    }
+    if !matches!(action, Action::Status) {
+        transaction
+            .execute_unprepared(
+                "CREATE TABLE IF NOT EXISTS _forge_migrations (
+                name TEXT PRIMARY KEY NOT NULL,
+                batch BIGINT NOT NULL
+             )",
+            )
+            .await?;
+    }
+    let applied = if matches!(action, Action::Status) && !has_ledger(&transaction).await? {
+        Vec::new()
+    } else {
+        Applied::find_by_statement(Statement::from_string(
+            transaction.get_database_backend(),
+            "SELECT name, batch FROM _forge_migrations ORDER BY batch DESC, name DESC",
+        ))
+        .all(&transaction)
+        .await?
+    };
+
+    let changes: Vec<String> = match &action {
+        Action::Apply | Action::Fresh(_) => apply(&transaction, &migrations, &applied).await?,
+        Action::Status => migrations
+            .iter()
+            .map(
+                |migration| match applied.iter().find(|row| row.name == migration.name) {
+                    Some(row) => format!("Applied (batch {}) {}", row.batch, row.name),
+                    None => format!("Pending {}", migration.name),
+                },
+            )
+            .collect(),
+        Action::Rollback(steps) => {
+            let batches = applied.iter().map(|row| row.batch).collect::<BTreeSet<_>>();
+            let selected = batches.into_iter().rev().take(*steps).collect();
+            rollback(&transaction, &migrations, &applied, &selected).await?
+        }
+        Action::RollbackBatch(batch) => {
+            rollback(
+                &transaction,
+                &migrations,
+                &applied,
+                &BTreeSet::from([*batch]),
+            )
+            .await?
+        }
+        Action::Refresh(_) | Action::Reset => {
+            let batches = applied.iter().map(|row| row.batch).collect();
+            let mut changes = rollback(&transaction, &migrations, &applied, &batches).await?;
+            if matches!(action, Action::Refresh(_)) {
+                changes.extend(apply(&transaction, &migrations, &[]).await?);
+            }
+            changes
+        }
+        Action::Seed(_) => unreachable!(),
+    };
+
+    messages.extend(changes);
+    if let Action::Refresh(Some(class)) | Action::Fresh(Some(class)) = action {
+        crate::seeders::run(&transaction, &class).await?;
+        messages.push(format!("Seeded {class}"));
+    }
+    transaction.commit().await?;
+    if messages.is_empty() {
+        println!("No migrations to report or change.");
+    }
+    for message in messages {
+        println!("{message}");
+    }
+    Ok(())
+}
+
+#[derive(FromQueryResult)]
+struct SchemaObject {
+    name: String,
+    kind: String,
+}
+
+// SQLite schema changes are transactional. Exclude shadow tables owned by
+// virtual tables, the temp schema, attached databases, and SQLite internals.
+async fn drop_schema(db: &DatabaseTransaction) -> Result<()> {
+    if db.get_database_backend() == DbBackend::Postgres {
+        return drop_postgres_objects(db).await;
+    }
+    let objects = SchemaObject::find_by_statement(Statement::from_string(
+        DbBackend::Sqlite,
+        "SELECT name, type AS kind FROM pragma_table_list
+         WHERE schema = 'main' AND type IN ('table', 'view', 'virtual')
+           AND lower(substr(name, 1, 7)) <> 'sqlite_'
+         ORDER BY type = 'view' DESC, name",
+    ))
+    .all(db)
+    .await?;
+    db.execute_unprepared("PRAGMA defer_foreign_keys = ON")
+        .await?;
+    for object in objects {
+        let kind = if object.kind == "view" {
+            "VIEW"
+        } else {
+            "TABLE"
+        };
+        let name = object.name.replace('"', "\"\"");
+        db.execute_unprepared(&format!("DROP {kind} main.\"{name}\""))
+            .await?;
+    }
+    Ok(())
+}
+
+// Drop related objects in a single statement per kind. RESTRICT keeps a
+// dependency from another schema from disappearing as a side effect.
+async fn drop_postgres_objects(db: &DatabaseTransaction) -> Result<()> {
+    // PostgreSQL removes a table's partitions, even those in other schemas,
+    // as part of DROP TABLE RESTRICT. Leave partition trees to their owner.
+    let partitions = TableCount::find_by_statement(Statement::from_string(
+        DbBackend::Postgres,
+        "SELECT count(*) AS present FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() AND (c.relkind = 'p' OR c.relispartition)",
+    ))
+    .one(db)
+    .await?
+    .context("inspecting the PostgreSQL schema")?;
+    anyhow::ensure!(
+        partitions.present == 0,
+        "fresh cannot operate on a schema with partitioned tables or partitions"
+    );
+    let objects = SchemaObject::find_by_statement(Statement::from_string(
+        DbBackend::Postgres,
+        "SELECT format('%I.%I', n.nspname, c.relname) AS name, c.relkind::text AS kind
+         FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = current_schema() AND n.nspname !~ '^pg_'
+           AND n.nspname <> 'information_schema' AND c.relkind IN ('v', 'm', 'r')
+           AND NOT c.relispartition
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d
+             WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e')
+         ORDER BY c.relname",
+    ))
+    .all(db)
+    .await?;
+    for (kind, code) in [("VIEW", "v"), ("MATERIALIZED VIEW", "m"), ("TABLE", "r")] {
+        let names: Vec<_> = objects
+            .iter()
+            .filter(|object| object.kind == code)
+            .map(|object| object.name.as_str())
+            .collect();
+        if !names.is_empty() {
+            db.execute_unprepared(&format!("DROP {kind} {} RESTRICT", names.join(", ")))
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+fn discover(directory: &Path) -> Result<Vec<Migration>> {
+    let mut migrations = Vec::new();
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(migrations),
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", directory.display()))
+        }
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let directory = entry.path();
+            anyhow::ensure!(
+                directory.join("up.sql").is_file() && directory.join("down.sql").is_file(),
+                "{} must contain up.sql and down.sql",
+                directory.display(),
+            );
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("migration names must be UTF-8"))?;
+            migrations.push(Migration { name, directory });
+        }
+    }
+    migrations.sort_by(|left, right| left.name.cmp(&right.name));
+    Ok(migrations)
+}
+
+async fn execute_sql(db: &DatabaseTransaction, path: &Path) -> Result<()> {
+    let postgres = path.with_extension("postgres.sql");
+    let path = if db.get_database_backend() == DbBackend::Postgres && postgres.try_exists()? {
+        &postgres
+    } else {
+        path
+    };
+    let sql = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    anyhow::ensure!(
+        sql.lines()
+            .map(str::trim)
+            .any(|line| !line.is_empty() && !line.starts_with("--")),
+        "{} contains no executable SQL",
+        path.display(),
+    );
+    db.execute_unprepared(&sql)
+        .await
+        .with_context(|| format!("applying {}", path.display()))?;
+    Ok(())
+}
+
+async fn apply(
+    db: &DatabaseTransaction,
+    migrations: &[Migration],
+    applied: &[Applied],
+) -> Result<Vec<String>> {
+    let batch = applied
+        .first()
+        .map_or(0, |row| row.batch)
+        .checked_add(1)
+        .context("migration batch overflow")?;
+    let mut messages = Vec::new();
+    for migration in migrations {
+        if applied.iter().any(|row| row.name == migration.name) {
+            continue;
+        }
+        execute_sql(db, &migration.directory.join("up.sql")).await?;
+        Applied::find_by_statement(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "INSERT INTO _forge_migrations (name, batch) VALUES ($1, $2) RETURNING name, batch",
+            [migration.name.as_str().into(), batch.into()],
+        ))
+        .one(db)
+        .await?
+        .context("recording the migration")?;
+        messages.push(format!("Migrated {}", migration.name));
+    }
+    Ok(messages)
+}
+
+async fn rollback(
+    db: &DatabaseTransaction,
+    migrations: &[Migration],
+    applied: &[Applied],
+    selected: &BTreeSet<i64>,
+) -> Result<Vec<String>> {
+    let mut messages = Vec::new();
+    for row in applied.iter().filter(|row| selected.contains(&row.batch)) {
+        let migration = migrations
+            .iter()
+            .find(|migration| migration.name == row.name)
+            .with_context(|| format!("missing migration directory for {}", row.name))?;
+        execute_sql(db, &migration.directory.join("down.sql")).await?;
+        Applied::find_by_statement(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "DELETE FROM _forge_migrations WHERE name = $1 RETURNING name, batch",
+            [row.name.as_str().into()],
+        ))
+        .one(db)
+        .await?
+        .context("removing the migration record")?;
+        messages.push(format!("Rolled back {}", row.name));
+    }
+    Ok(messages)
+}

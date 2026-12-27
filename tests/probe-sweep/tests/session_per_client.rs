@@ -62,7 +62,9 @@ async fn call(method: &str, uri: &str, cookie: Option<&str>) -> (String, String)
         })
         .expect("server must set an rf_session cookie");
 
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     (String::from_utf8_lossy(&bytes).to_string(), set_cookie)
 }
 
@@ -77,7 +79,10 @@ async fn test_session_per_client() {
         b_read, "none",
         "LEAK: client B saw client A's session value"
     );
-    assert_ne!(cookie_a, cookie_b, "each client must get its OWN session id");
+    assert_ne!(
+        cookie_a, cookie_b,
+        "each client must get its OWN session id"
+    );
 
     let (a_read, _) = call("GET", "/get/secret", Some(&cookie_a)).await;
     assert_eq!(a_read, "AAA", "client A must still see its own value");
@@ -93,7 +98,10 @@ async fn test_session_per_client() {
     let (r2, _) = call("GET", "/get/msg", Some(&cookie_c)).await;
     assert_eq!(r2, "hello", "flash must be readable on the NEXT request");
     let (r3, _) = call("GET", "/get/msg", Some(&cookie_c)).await;
-    assert_eq!(r3, "none", "flash must be cleared after exactly one request");
+    assert_eq!(
+        r3, "none",
+        "flash must be cleared after exactly one request"
+    );
 
     // 3. A flash for one client never leaks to another client.
     let (_, cookie_d) = call("POST", "/flash/note/for-D", None).await;

@@ -51,6 +51,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Redis Backend (Production)
 
+Enable the `redis-tls` feature for a server reached over TLS. Pass a
+`rediss://` URL to `RedisCache::new` and `RedisPubSub::new`. Both the
+connection pool and the separate subscription connections verify the
+certificate and hostname. Install private roots in the platform trust
+store. RustForge rejects the `#insecure` mode. The `redis://` examples
+below use an isolated local server.
+
 ```rust
 use rf_cache::{RedisCache, Cache};
 use std::time::Duration;
@@ -72,6 +79,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Named Redis stores from the Cache facade
+
+Enable `redis-backend` to use Redis. The `redis-tls` feature remains a compatible alias. Register each store once during application boot. Registration checks connectivity before making the store available. Static calls on `CacheFacade` continue to use the in-memory cache.
+
+```rust,no_run
+use rf_cache::{CacheError, CacheFacade as Cache};
+use std::time::Duration;
+
+fn configure_cache(redis_url: &str) -> Result<(), CacheError> {
+    Cache::register_redis_store("sessions", redis_url, "myapp-production")?;
+    Cache::register_redis_store("reports", redis_url, "myapp-production")?;
+    let sessions = Cache::store("sessions")?;
+    sessions.put("user:123", vec!["editor"], 60)?;
+    sessions.touch("user:123", Duration::from_secs(120))?;
+    let roles = sessions.get::<Vec<String>>("user:123")?;
+    assert_eq!(roles, Some(vec!["editor".into()]));
+    Ok(())
+}
+```
+
+Store names use ASCII letters, numbers, hyphens or underscores. Use the same name, namespace, and Redis database on every application replica that should share a store. Names are case-sensitive. Different names produce separate Redis prefixes even when they share a namespace and database. `store.redis_prefix()` gives an independent async `RedisCache` client the prefix it needs to access the same data.
+
+The named handle supports typed `get` and `put`, `has`, `forget`, `touch`, scoped `flush`, and atomic `add` and `pull`. `pull` consumes the Redis value before decoding it. Flush scans and deletes keys under the selected prefix. Allow Redis ACL access to `SCAN` and `DEL` for flush, and script commands for atomic pull. Unknown or duplicate store names and Redis failures return errors. Connections and operations have a five-second deadline, and the synchronous calls block the calling thread.
+
+## Memoize reads for a request or job
+
+`rf::Application` opens a scope for each HTTP handler. The queue worker
+opens a new scope for each attempt, including retries. Each job dispatched
+after a response also gets a fresh scope. Read through `rf::Cache::memo()`
+or use `rf::Cache::memo_async()` with the `rf::CacheBackend` trait in scope.
+Subsequent reads share the result, including a missing key.
+
+With a custom server or worker, use `with_memo_scope` around the work.
+
+```rust
+use rf_cache::{with_memo_scope, Cache, CacheError, CacheFacade};
+
+async fn feature_flags() -> Result<Option<Vec<String>>, CacheError> {
+    with_memo_scope(async {
+        let memo = CacheFacade::memo_async()?;
+        memo.get("feature-flags").await
+    }).await
+}
+```
+
+For a standalone Axum router, wrap `next.run(request)` in the middleware.
+The handler scope ends when the handler returns its response. A streaming
+body polled later needs to carry its data or open its own scope.
+For synchronous work use
+`with_memo_scope_sync(|| ...)` and the blocking `CacheFacade::memo()` handle.
+The async and blocking handles share the same memo in that scope. With named
+Redis stores, use `CacheFacade::store("reports")?.memo_async()` or
+`CacheFacade::store("reports")?.memo()` to memoize the selected store.
+
+Writes through a memo handle discard the affected memo entry and delegate to
+the store. This includes operations such as `remember`, `touch`, and
+`increment`. Flushing a memo handle discards that store's entire memo and
+flushes the underlying store. The next read loads from the backend. Direct
+store writes, external writes, or backend TTL expiry do not change a value
+already memoized during the same execution. Backend read errors are
+propagated. Concurrent cold reads may overlap. An older read cannot refill an
+entry invalidated by a memo mutation.
+
+Scopes start empty, including nested scopes. Tokio tasks created with
+`spawn` do not inherit the scope. Await concurrent work in the current task
+when it should share the memo. A handle used outside its originating scope
+returns an error. The async adapter does not block a Tokio executor worker.
+Its backend work runs through the existing blocking facade on Tokio's
+blocking pool.
+
+See [Laravel 13 cache memoization](https://laravel.com/docs/13.x/cache#cache-memoization).
 
 ## Configuration
 
@@ -466,13 +545,11 @@ async fn test_distributed_cache() {
 }
 ```
 
-Run Redis tests:
-```bash
-# Start Redis
-docker run -d -p 6379:6379 redis:7
+Run the Redis tests using a disposable backend and set `RF_CACHE_TEST_REDIS_URL` to its URL.
 
-# Run tests
-cargo test --features redis-backend -- --ignored
+```bash
+cargo test --locked -p rf-cache --features redis-backend --lib -- --include-ignored
+cargo test --locked -p rf-cache --features redis-backend --test named_redis_stores -- --ignored
 ```
 
 ## Comparison: Memory vs Redis
@@ -565,3 +642,64 @@ let value = match cache.get("key").await {
 ## License
 
 MIT OR Apache-2.0
+
+## Failover and bounded local caches
+
+Use `FailoverCache::new(("redis", primary), ("memory", fallback), timeout)`
+with cache handles that implement the `Cache` trait. `RedisCache::connect_lazy`
+lets the application start with its primary unavailable. Each attempt has a
+deadline and `subscribe` reports which operation failed over. A primary cache
+miss is authoritative. Values placed on the fallback during an outage remain
+there after failback, and a timed-out write can have taken effect on both
+backends. Use rebuildable data with independent stores. Distributed locks and
+security limits require a shared authoritative backend.
+
+`MemoryCache::with_capacity` applies a maximum entry count. A new entry evicts
+expired values first, then the least recently used value. The cache cleans its
+associated tags as entries are removed. The default constructor preserves an
+unbounded entry count and ordinary expiration.
+
+## Redis Cluster
+
+Enable `redis-cluster` and use `RedisCache::connect_cluster(&seeds, namespace)`.
+All keys for one namespace share a slot so its tags and locks remain colocated.
+Different namespaces may be routed to different shards. The client reads from
+the current primary. It re-routes when the cluster promotes a replica. The
+namespace flush scans the current primary. Avoid running flushes during an
+active slot migration, and keep Redis replication, persistence and eviction
+policies under deployment control.
+
+```sh
+bash crates/rf-cache/tests/fixtures/redis-cluster.sh cargo test --locked \
+  -p rf-cache -p rf-ratelimit --features redis-cluster \
+  --test cluster --test redis_cluster -- --ignored
+```
+
+The fixture runs six disposable Redis processes on loopback. It verifies
+replica lag, a primary promotion, and shared rate limits over the actual Redis
+Cluster protocol. The standalone failover/eviction check accepts the address
+of a separate disposable Redis instance using `RF_CACHE_FAILOVER_TEST_ADDR`.
+
+
+Redis TLS uses a verified TLS 1.3 connection with pure ML-KEM768. Supply
+`rediss://` and a CA from the platform trust store or `SSL_CERT_FILE`. An
+explicit `redis://` URL is reserved for loopback services. Cluster seeds use
+one transport mode throughout the deployment.
+
+## Memcached transport
+
+The `memcached` feature accepts explicit loopback endpoints such as
+`memcache://127.0.0.1:11211`, or `memcache+unix:///run/memcached.sock` on Unix.
+The upstream Memcached driver's TLS connector cannot restrict key agreement to
+pure ML-KEM, so RustForge rejects `memcache+tls://` and remote plaintext URLs
+before opening a connection.
+
+For remote Memcached, point the driver at a local TCP sidecar that verifies the
+upstream certificate and hostname and connects using TLS 1.3 with only pure
+ML-KEM768 enabled. Bind its downstream listener to loopback and connect its
+upstream to a server or TLS terminator that supports that same group. Configure
+each Memcached server as a distinct sidecar listener when using client-side
+sharding. The application-to-sidecar leg is explicitly local plaintext. For an
+OpenSSL 3.5 or newer deployment, the TLS policy can be verified independently
+with `openssl s_client -tls1_3 -groups MLKEM768 -verify_return_error
+-verify_hostname <upstream-host> -CAfile <ca.pem> -connect <upstream-host>:11211`.

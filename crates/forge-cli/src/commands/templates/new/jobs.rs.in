@@ -1,0 +1,491 @@
+//! Generated queue operations. Register application jobs in `src/jobs/mod.rs`.
+use crate::{
+    control::{self, Control},
+    project_commands::QueueCommands,
+};
+use anyhow::{ensure, Context, Result};
+use rf::{
+    background::queue::{
+        async_trait::async_trait,
+        drivers::database::{get_migration_sql, get_reservation_migration_sql},
+        ControlAction, ControlState, DatabaseQueue, Job, Jobs, Queue, QueueBusy, QueueError,
+        QueuePoll, QueueResult, Worker, WorkerControl, WorkerDirective,
+    },
+    data::sea_orm::{
+        self, ConnectionTrait, DatabaseConnection, DbBackend, FromQueryResult, Statement,
+        TransactionTrait,
+    },
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, io::Write, sync::Arc, time::Duration};
+
+#[derive(FromQueryResult)]
+struct ColumnCount {
+    present: i64,
+}
+
+async fn install(db: &DatabaseConnection) -> Result<()> {
+    let transaction = db.begin().await?;
+    app::migrations::lock_schema(&transaction).await?;
+    let backend = db.get_database_backend();
+    let (name, query) = match backend {
+        DbBackend::Sqlite => (
+            "sqlite",
+            "SELECT count(*) AS present FROM pragma_table_info('jobs')
+          WHERE name IN ('reservation_token', 'reservation_expires_at_ms')",
+        ),
+        DbBackend::Postgres => (
+            "postgres",
+            "SELECT count(*) AS present FROM information_schema.columns
+          WHERE table_schema = current_schema() AND table_name = 'jobs'
+          AND column_name IN ('reservation_token', 'reservation_expires_at_ms')",
+        ),
+        _ => anyhow::bail!("unsupported queue database"),
+    };
+    transaction
+        .execute_unprepared(get_migration_sql(name))
+        .await?;
+    let columns = ColumnCount::find_by_statement(Statement::from_string(backend, query))
+        .one(&transaction)
+        .await?
+        .expect("count returns one row");
+    match columns.present {
+        0 => {
+            transaction
+                .execute_unprepared(get_reservation_migration_sql())
+                .await?;
+        }
+        2 => {}
+        _ => anyhow::bail!("incomplete jobs reservation schema"),
+    }
+    transaction.commit().await?;
+    println!("{name} queue schema installed");
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Report {
+    report_id: u64,
+}
+
+#[async_trait]
+impl Job for Report {
+    fn job_type(&self) -> &'static str {
+        "report"
+    }
+
+    async fn handle(&self) -> QueueResult<()> {
+        let id = self.report_id;
+        // Replaying a report atomically replaces the same output.
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let directory = "storage/reports";
+            app::settings::ensure_directory(directory)?;
+            let mut output = tempfile::NamedTempFile::new_in(directory)?;
+            writeln!(output, "Report {id}")?;
+            output.as_file().sync_all()?;
+            output.persist(format!("{directory}/{id}.txt"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| QueueError::WorkerError(e.to_string()))?
+        .map_err(|e| QueueError::JobFailed(e.to_string()))
+    }
+}
+
+fn queue_name(name: Option<&str>) -> Result<&str> {
+    let name = name.unwrap_or("default");
+    ensure!(
+        !name.trim().is_empty() && !name.chars().any(char::is_control),
+        "invalid queue name"
+    );
+    Ok(name)
+}
+
+fn worker(driver: Arc<dyn Queue>, name: &str) -> Worker {
+    app::jobs::register(
+        Worker::new(driver)
+            .queues(vec![name.to_owned()])
+            .register::<Report>(),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Connections {
+    default: String,
+    connections: BTreeMap<String, DriverConfig>,
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self {
+            default: "database".into(),
+            connections: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "driver", rename_all = "lowercase", deny_unknown_fields)]
+enum DriverConfig {
+    Database { url_env: String },
+    Redis { url_env: String, prefix: String },
+}
+
+enum Driver {
+    Database(Arc<DatabaseQueue>),
+    #[cfg(feature = "queue-redis")]
+    Redis(Arc<rf::background::queue::RedisQueue>),
+}
+
+impl Driver {
+    fn queue(&self) -> Arc<dyn Queue> {
+        match self {
+            Self::Database(queue) => queue.clone(),
+            #[cfg(feature = "queue-redis")]
+            Self::Redis(queue) => queue.clone(),
+        }
+    }
+
+    fn database(&self) -> Result<&DatabaseQueue> {
+        match self {
+            Self::Database(queue) => Ok(queue),
+            #[cfg(feature = "queue-redis")]
+            Self::Redis(_) => anyhow::bail!("This operation requires a database queue connection"),
+        }
+    }
+}
+
+fn connection_url(env: &str) -> Result<String> {
+    ensure!(
+        !env.is_empty()
+            && env
+                .bytes()
+                .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b'_'),
+        "Queue URL environment variable names must use uppercase letters, digits and underscores"
+    );
+    std::env::var(env).with_context(|| format!("Set {env} for the selected queue connection"))
+}
+
+async fn database_for(config: Option<&DriverConfig>) -> Result<DatabaseConnection> {
+    match config {
+        None => app::configured_database().await,
+        Some(DriverConfig::Database { url_env }) => app::database(&connection_url(url_env)?).await,
+        Some(DriverConfig::Redis { .. }) => {
+            anyhow::bail!("This operation requires a database queue connection")
+        }
+    }
+}
+
+async fn prepare_driver(name: &str, config: Option<&DriverConfig>) -> Result<Driver> {
+    let timeout = Duration::from_secs(90);
+    if let Some(DriverConfig::Redis { url_env, prefix }) = config {
+        ensure!(control::valid_name(prefix), "invalid Redis queue prefix");
+        let url = connection_url(url_env)?;
+        #[cfg(feature = "queue-redis")]
+        return Ok(Driver::Redis(Arc::new(
+            rf::background::queue::RedisQueue::new(&url, prefix)
+                .await?
+                .with_reservation_timeout(timeout)?,
+        )));
+        #[cfg(not(feature = "queue-redis"))]
+        {
+            let _ = url;
+            anyhow::bail!("Enable the queue-redis Cargo feature to use a Redis queue");
+        }
+    }
+    let db = database_for(config).await?;
+    let connection = if config.is_some() {
+        name
+    } else if db.get_database_backend() == DbBackend::Postgres {
+        "postgres"
+    } else {
+        "sqlite"
+    };
+    Ok(Driver::Database(Arc::new(
+        DatabaseQueue::new(db, connection.into()).with_reservation_timeout(timeout)?,
+    )))
+}
+
+const GLOBAL_QUEUES: &str = "all-queues";
+
+fn queue_scope(connection: &str, queue: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(connection.as_bytes());
+    hash.update([0]);
+    hash.update(queue.as_bytes());
+    format!("logical-{:x}", hash.finalize())
+}
+
+struct Operator {
+    namespace: String,
+    control: Control,
+    connection: ControlState,
+    global: ControlState,
+}
+
+impl Operator {
+    async fn open(namespace: &str, control: Control) -> Result<Self> {
+        let connection = control.read().await?;
+        let global = control.scoped(GLOBAL_QUEUES.into()).read().await?;
+        Ok(Self {
+            namespace: namespace.to_owned(),
+            control,
+            connection,
+            global,
+        })
+    }
+}
+
+#[async_trait]
+impl WorkerControl for Operator {
+    async fn directive(&self, queue: &str) -> QueueResult<WorkerDirective> {
+        let read = |handle: Control| async move {
+            handle
+                .read()
+                .await
+                .map_err(|error| QueueError::WorkerError(error.to_string()))
+        };
+        let (global, connection) = tokio::try_join!(
+            read(self.control.scoped(GLOBAL_QUEUES.into())),
+            read(self.control.clone()),
+        )?;
+        if global.generation != self.global.generation
+            || connection.generation != self.connection.generation
+        {
+            println!("Worker restart requested");
+            return Ok(WorkerDirective::Stop);
+        }
+        if global.paused || connection.paused {
+            return Ok(WorkerDirective::Pause);
+        }
+        let queue = read(self.control.scoped(queue_scope(&self.namespace, queue))).await?;
+        Ok(if queue.paused {
+            WorkerDirective::Pause
+        } else {
+            WorkerDirective::Run
+        })
+    }
+}
+
+async fn work(
+    worker: Worker,
+    operator: Operator,
+    once: bool,
+    stop_when_empty: bool,
+    limit: Option<u32>,
+) -> Result<()> {
+    let shutdown = rf::shutdown_signal()?;
+    if !once && !stop_when_empty && limit.is_none() {
+        worker
+            .start_controlled_until(shutdown, Arc::new(operator))
+            .await?;
+        return Ok(());
+    }
+    let mut stop = std::pin::pin!(shutdown);
+    let mut processed = 0_u64;
+    loop {
+        // Never cancel an in-flight reservation or its acknowledgement.
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            _ = tokio::task::yield_now() => {}
+        }
+        match worker.poll_controlled(&operator).await? {
+            QueuePoll::Attempt(_) => {
+                processed += 1;
+                if once || limit.is_some_and(|max| processed >= u64::from(max)) {
+                    break;
+                }
+                continue;
+            }
+            QueuePoll::Stopped => break,
+            QueuePoll::Paused if once => {
+                println!("Queue connection is paused for the requested queue");
+                break;
+            }
+            QueuePoll::Empty if once || stop_when_empty => break,
+            QueuePoll::Paused | QueuePoll::Empty => {}
+        }
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+        }
+    }
+    println!("Processed {processed} reservations");
+    Ok(())
+}
+
+pub async fn run(command: QueueCommands, connection: Option<String>) -> Result<()> {
+    let operation = match &command {
+        QueueCommands::Pause(scope) => Some((
+            Some(ControlAction::Pause),
+            scope.queue.as_deref(),
+            scope.all,
+        )),
+        QueueCommands::Continue(scope) => Some((
+            Some(ControlAction::Resume),
+            scope.queue.as_deref(),
+            scope.all,
+        )),
+        QueueCommands::Restart { all } => Some((Some(ControlAction::Restart), None, *all)),
+        QueueCommands::Status(scope) => Some((None, scope.queue.as_deref(), scope.all)),
+        _ => None,
+    };
+    if let Some((action, _, true)) = operation {
+        ensure!(
+            connection.is_none(),
+            "--all cannot be combined with --connection"
+        );
+        let global = Control::open(GLOBAL_QUEUES.into()).await?;
+        let state = match action {
+            Some(action) => global.change(action).await?,
+            None => global.read().await?,
+        };
+        control::print_state(state);
+        return Ok(());
+    }
+
+    let connections: Connections = app::settings::read("config/queues.json")?.unwrap_or_default();
+    let name = connection.as_deref().unwrap_or(&connections.default);
+    ensure!(control::valid_name(name), "invalid queue connection name");
+    let config = connections.connections.get(name);
+    ensure!(
+        config.is_some() || name == "database",
+        "Unknown queue connection {name}"
+    );
+    if let Some((action, queue, false)) = operation {
+        let connection = Control::open(format!("queue-{name}")).await?;
+        let queue = queue.map(|queue| queue_name(Some(queue))).transpose()?;
+        let selected = queue.map_or_else(
+            || connection.clone(),
+            |queue| connection.scoped(queue_scope(name, queue)),
+        );
+        let state = match action {
+            Some(action) => selected.change(action).await?,
+            None => {
+                let mut state = connection.read().await?;
+                state.paused |= connection.scoped(GLOBAL_QUEUES.into()).read().await?.paused;
+                if queue.is_some() {
+                    state.paused |= selected.read().await?.paused;
+                }
+                state
+            }
+        };
+        control::print_state(state);
+        return Ok(());
+    }
+    if matches!(command, QueueCommands::Install) {
+        return install(&database_for(config).await?).await;
+    }
+
+    let driver = prepare_driver(name, config).await?;
+    match command {
+        QueueCommands::Install
+        | QueueCommands::Pause(_)
+        | QueueCommands::Continue(_)
+        | QueueCommands::Restart { .. }
+        | QueueCommands::Status(_) => unreachable!(),
+        QueueCommands::Dispatch { report_id, queue } => {
+            let name = queue_name(queue.as_deref())?;
+            Jobs::set_queue(driver.queue());
+            let id = Jobs::enqueue(Report { report_id }, Some(name), Duration::ZERO).await?;
+            println!("Queued report {report_id} as job {id} on {name}");
+        }
+        QueueCommands::Listen { queue } => {
+            let control = Control::open(format!("queue-{name}")).await?;
+            let operator = Operator::open(name, control).await?;
+            work(
+                worker(driver.queue(), queue_name(queue.as_deref())?),
+                operator,
+                false,
+                false,
+                None,
+            )
+            .await?;
+        }
+        QueueCommands::Work {
+            once,
+            stop_when_empty,
+            queue,
+            tries,
+            timeout,
+            max_jobs,
+            memory,
+        } => {
+            ensure!(
+                memory.is_none(),
+                "set the memory limit in the process supervisor"
+            );
+            ensure!(
+                tries != Some(0) && timeout != Some(0) && max_jobs != Some(0),
+                "worker limits must be positive"
+            );
+            let mut consumer = worker(driver.queue(), queue_name(queue.as_deref())?);
+            if let Some(attempts) = tries {
+                consumer = consumer.attempt_limit(attempts);
+            }
+            if let Some(seconds) = timeout {
+                consumer = consumer.timeout_limit(seconds);
+            }
+            let control = Control::open(format!("queue-{name}")).await?;
+            let operator = Operator::open(name, control).await?;
+            work(consumer, operator, once, stop_when_empty, max_jobs).await?;
+        }
+        QueueCommands::Monitor { queue, max } => {
+            let queue = queue_name(queue.as_deref())?;
+            let size = driver.queue().size(queue).await?;
+            println!("{name}/{queue} has {size} queued jobs");
+            if size > max {
+                let event = QueueBusy {
+                    connection: name.into(),
+                    queue: queue.into(),
+                    size,
+                    maximum: max,
+                };
+                app::jobs::queue_busy(&event).await?;
+                println!("{}", serde_json::to_string(&event)?);
+            }
+        }
+        QueueCommands::Failed { queue } => {
+            let failures = driver.database()?.list_failed(queue.as_deref()).await?;
+            for job in &failures {
+                // Payloads and exception messages may contain private data.
+                println!("{}\t{}\t{}", job.id, job.queue, job.failed_at);
+            }
+            println!("{} failed jobs", failures.len());
+        }
+        QueueCommands::Retry { id, queue } => {
+            let selected = if id == "all" {
+                None
+            } else {
+                let id = id.parse::<i64>()?;
+                ensure!(id > 0, "expected a positive job ID or all");
+                Some(id)
+            };
+            let count = driver
+                .database()?
+                .retry_failed(selected, queue.as_deref())
+                .await?;
+            ensure!(selected.is_none() || count == 1, "no matching failed job");
+            println!("Requeued {count} failed jobs");
+        }
+        QueueCommands::Flush {
+            queue,
+            hours,
+            force,
+        } => {
+            ensure!(
+                force || !app::settings::production()?,
+                "removing failed jobs in production requires --force"
+            );
+            let count = driver
+                .database()?
+                .flush_failed(queue.as_deref(), hours)
+                .await?;
+            println!("Removed {count} failed jobs");
+        }
+    }
+    Ok(())
+}

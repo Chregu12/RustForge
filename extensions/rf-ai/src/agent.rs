@@ -1,18 +1,41 @@
 //! A tool-calling agent loop over any [`ChatProvider`].
 
-use std::collections::HashMap;
+use std::{collections::HashMap, future::Future, pin::Pin};
+
+use async_trait::async_trait;
+use futures::TryStreamExt;
 
 use crate::error::{AiError, AiResult};
 use crate::message::{ContentBlock, Message, Role};
-use crate::provider::ChatProvider;
+use crate::provider::{ChatEvent, ChatProvider};
 use crate::request::{ChatRequest, DEFAULT_MODEL};
+use crate::response::ChatResponse;
 use crate::tool::Tool;
 
 /// A function that executes a tool, given its JSON input, returning a string.
 pub type ToolHandler = Box<dyn Fn(serde_json::Value) -> AiResult<String> + Send + Sync>;
 
+type ToolFuture = Pin<Box<dyn Future<Output = AiResult<String>> + Send>>;
+type AsyncToolHandler = Box<dyn Fn(serde_json::Value) -> ToolFuture + Send + Sync>;
+
 /// Default maximum number of provider round-trips per [`Agent::run`].
 const DEFAULT_MAX_TURNS: usize = 8;
+
+/// The final reply and full message sequence, including tool calls and results.
+/// Handle the transcript as confidential application data.
+pub struct AgentResult {
+    pub response: ChatResponse,
+    pub messages: Vec<Message>,
+}
+
+/// Progress emitted as the agent executes provider turns and tools.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    ToolStarted { id: String, name: String },
+    ToolFinished { id: String, failed: bool },
+    Text { delta: String },
+}
 
 /// An agent that drives a tool-calling loop against a [`ChatProvider`].
 ///
@@ -26,7 +49,7 @@ pub struct Agent<P: ChatProvider> {
     model: String,
     system: Option<String>,
     tools: Vec<Tool>,
-    handlers: HashMap<String, ToolHandler>,
+    handlers: HashMap<String, AsyncToolHandler>,
     max_turns: usize,
 }
 
@@ -61,9 +84,35 @@ impl<P: ChatProvider> Agent<P> {
     where
         F: Fn(serde_json::Value) -> AiResult<String> + Send + Sync + 'static,
     {
-        self.handlers.insert(tool.name.clone(), Box::new(handler));
-        self.tools.push(tool);
+        self.insert_tool(
+            tool,
+            Box::new(move |input| Box::pin(std::future::ready(handler(input)))),
+        );
         self
+    }
+
+    /// Register a tool that performs asynchronous I/O. The handler must validate
+    /// model-supplied arguments and enforce the application's permissions.
+    pub fn async_tool<F, Fut>(mut self, tool: Tool, handler: F) -> Self
+    where
+        F: Fn(serde_json::Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = AiResult<String>> + Send + 'static,
+    {
+        self.insert_tool(tool, Box::new(move |input| Box::pin(handler(input))));
+        self
+    }
+
+    fn insert_tool(&mut self, tool: Tool, handler: AsyncToolHandler) {
+        if let Some(existing) = self
+            .tools
+            .iter_mut()
+            .find(|existing| existing.name == tool.name)
+        {
+            *existing = tool.clone();
+        } else {
+            self.tools.push(tool.clone());
+        }
+        self.handlers.insert(tool.name, handler);
     }
 
     /// Set the maximum number of provider round-trips.
@@ -104,44 +153,174 @@ impl<P: ChatProvider> Agent<P> {
     /// [`PromptRun::run`]. `first_message` is the initial user turn (which may
     /// carry attachment blocks) and `system` is the effective system prompt.
     async fn run_inner(&self, first_message: Message, system: Option<String>) -> AiResult<String> {
-        let mut messages = vec![first_message];
+        let mut request = ChatRequest::new(&self.model).message(first_message);
+        request.system = system;
+        Ok(self.respond(&request).await?.text())
+    }
 
+    /// Run the tool loop against a supplied conversation history and return the
+    /// final provider message with cumulative token usage. This is the basis
+    /// for using a configured agent inside a durable chat service.
+    pub async fn respond(&self, request: &ChatRequest) -> AiResult<ChatResponse> {
+        Ok(self.execute(request).await?.response)
+    }
+
+    /// Run the tool loop and return a transcript for an explicit follow-up.
+    /// A caller can reuse the returned messages with `ChatRequest::messages`.
+    pub async fn execute(&self, request: &ChatRequest) -> AiResult<AgentResult> {
+        self.execute_inner(request, false, |_| std::future::ready(Ok(())))
+            .await
+    }
+
+    /// Forward progress to an asynchronous sink while running the registered
+    /// tools. A sink error stops the run. The sink receives tool identifiers and
+    /// outcome classes without seeing tool arguments or results.
+    pub async fn execute_with_events<F, Emit>(
+        &self,
+        request: &ChatRequest,
+        emit: F,
+    ) -> AiResult<AgentResult>
+    where
+        F: FnMut(AgentEvent) -> Emit + Send,
+        Emit: Future<Output = AiResult<()>> + Send,
+    {
+        self.execute_inner(request, true, emit).await
+    }
+
+    async fn execute_inner<F, Emit>(
+        &self,
+        request: &ChatRequest,
+        streaming: bool,
+        mut emit: F,
+    ) -> AiResult<AgentResult>
+    where
+        F: FnMut(AgentEvent) -> Emit + Send,
+        Emit: Future<Output = AiResult<()>> + Send,
+    {
+        if !request.tools.is_empty() || request.tool_choice.is_some() {
+            return Err(AiError::Serialization(
+                "an agent request cannot supply additional tools or a tool choice".to_owned(),
+            ));
+        }
+        let mut request = request.clone();
+        if request.system.is_none() {
+            request.system.clone_from(&self.system);
+        }
+        request.tools.clone_from(&self.tools);
+        let mut usage = crate::response::Usage::default();
         for _ in 0..self.max_turns {
-            let mut request = ChatRequest::new(&self.model)
-                .messages(messages.clone())
-                .tools(self.tools.clone());
-            if let Some(system) = &system {
-                request = request.system(system.clone());
-            }
-
-            let response = self.provider.chat(&request).await?;
-
+            let stream = if streaming {
+                self.provider.stream_chat(&request).await?
+            } else {
+                None
+            };
+            let native = stream.is_some();
+            let mut response = if let Some(mut stream) = stream {
+                loop {
+                    match stream.try_next().await? {
+                        Some(ChatEvent::Text(delta)) => emit(AgentEvent::Text { delta }).await?,
+                        Some(ChatEvent::Complete(response)) => break response,
+                        Some(ChatEvent::FinalText { delta, response }) => {
+                            emit(AgentEvent::Text { delta }).await?;
+                            break response;
+                        }
+                        None => {
+                            return Err(AiError::Http(
+                                "provider stream omitted the completed turn".into(),
+                            ))
+                        }
+                    }
+                }
+            } else {
+                self.provider.chat(&request).await?
+            };
+            usage.input_tokens = usage
+                .input_tokens
+                .saturating_add(response.usage.input_tokens);
+            usage.output_tokens = usage
+                .output_tokens
+                .saturating_add(response.usage.output_tokens);
             if !response.stopped_for_tools() {
-                return Ok(response.text());
+                let delta = response.text();
+                if !native && !delta.is_empty() {
+                    emit(AgentEvent::Text { delta }).await?;
+                }
+                response.usage = usage;
+                request.messages.push(Message::with_blocks(
+                    response.role,
+                    response.content.clone(),
+                ));
+                return Ok(AgentResult {
+                    response,
+                    messages: request.messages,
+                });
             }
 
-            // Append the assistant turn verbatim so tool_use ids round-trip.
-            messages.push(Message::with_blocks(Role::Assistant, response.content.clone()));
-
-            // Execute each requested tool and collect results.
-            let mut results = Vec::new();
-            for block in &response.content {
-                if let ContentBlock::ToolUse { id, name, input } = block {
+            let calls = response.tool_uses();
+            if calls.is_empty() || response.role != Role::Assistant {
+                return Err(AiError::Serialization(
+                    "provider returned an invalid tool turn".into(),
+                ));
+            }
+            let mut ids = std::collections::HashSet::new();
+            for call in &calls {
+                if let ContentBlock::ToolUse { id, name, .. } = call {
+                    if id.is_empty() || !ids.insert(id) {
+                        return Err(AiError::Serialization(
+                            "duplicate or empty tool call ID".into(),
+                        ));
+                    }
+                    if !self.handlers.contains_key(name) {
+                        return Err(AiError::MissingTool(name.clone()));
+                    }
+                }
+            }
+            let mut results = Vec::with_capacity(calls.len());
+            for call in calls {
+                if let ContentBlock::ToolUse { id, name, input } = call {
                     let handler = self
                         .handlers
                         .get(name)
                         .ok_or_else(|| AiError::MissingTool(name.clone()))?;
-                    match handler(input.clone()) {
+                    emit(AgentEvent::ToolStarted {
+                        id: id.clone(),
+                        name: name.clone(),
+                    })
+                    .await?;
+                    let outcome = handler(input.clone()).await;
+                    let failed = outcome.is_err();
+                    match outcome {
                         Ok(output) => results.push(ContentBlock::tool_result(id, output)),
-                        Err(e) => results.push(ContentBlock::tool_error(id, e.to_string())),
+                        Err(_) => results.push(ContentBlock::tool_error(
+                            id,
+                            "The tool could not complete the request.",
+                        )),
                     }
+                    emit(AgentEvent::ToolFinished {
+                        id: id.clone(),
+                        failed,
+                    })
+                    .await?;
                 }
             }
-
-            messages.push(Message::with_blocks(Role::User, results));
+            request
+                .messages
+                .push(Message::with_blocks(Role::Assistant, response.content));
+            request
+                .messages
+                .push(Message::with_blocks(Role::User, results));
         }
 
         Err(AiError::MaxTurns(self.max_turns))
+    }
+}
+
+/// Allows a configured tool-calling agent to handle text turns in
+/// `Conversations`. A supplied request retains its model and system overrides.
+#[async_trait]
+impl<P: ChatProvider> ChatProvider for Agent<P> {
+    async fn chat(&self, request: &ChatRequest) -> AiResult<ChatResponse> {
+        self.respond(request).await
     }
 }
 

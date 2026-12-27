@@ -80,8 +80,8 @@ pub mod worker;
 
 // Re-export main types
 pub use api::{
-    clear_failed_jobs, clear_queue, dispatch, dispatch_later, dispatch_on, dispatch_to,
-    dispatch_with_priority, queue_size, retry_failed, SyncQueueManager,
+    clear_failed_jobs, clear_queue, dispatch, dispatch_later, dispatch_later_to, dispatch_on,
+    dispatch_to, dispatch_with_priority, queue_size, retry_failed, SyncQueueManager,
 };
 pub use batch::{BatchState, BatchStatus, JobBatch};
 pub use chain::{ChainState, ChainStatus, JobChain};
@@ -92,14 +92,25 @@ pub use queue::{QueueManager, QueuePriority};
 pub use rate_limit::{RateLimitExt, RateLimiter};
 pub use registry::{BackoffStrategy, JobRegistry, JobWithRegistry};
 pub use routing::{JobRouter, QueueRoute};
-pub use scheduler::Scheduler;
+pub use scheduler::{Scheduler, TimeZone};
 pub use serialization::{serialize_job, serialize_job_delayed, SerializedJob};
 pub use worker::{Worker, WorkerConfig, WorkerPool};
+
+#[cfg(test)]
+fn live_redis_url() -> Option<String> {
+    let url = std::env::var("RF_JOBS_TEST_REDIS_URL").ok();
+    if url.is_none() {
+        eprintln!(
+            "Skipping live Redis test: set RF_JOBS_TEST_REDIS_URL to a disposable Redis instance"
+        );
+    }
+    url
+}
 
 /// Prelude module for convenient imports
 pub mod prelude {
     pub use crate::{
-        api::{dispatch, dispatch_later, SyncQueueManager},
+        api::{dispatch, dispatch_later, dispatch_later_to, SyncQueueManager},
         batch::{BatchState, BatchStatus, JobBatch},
         chain::{ChainState, ChainStatus, JobChain},
         context::JobContext,
@@ -108,6 +119,7 @@ pub mod prelude {
         queue::{QueueManager, QueuePriority},
         rate_limit::{RateLimitExt, RateLimiter},
         registry::{BackoffStrategy, JobRegistry, JobWithRegistry},
+        routing::{JobRouter, QueueRoute},
         serialization::{serialize_job, serialize_job_delayed, SerializedJob},
         worker::{WorkerConfig, WorkerPool},
     };

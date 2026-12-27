@@ -32,8 +32,9 @@
 
 use async_trait::async_trait;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, QueryFilter, QueryOrder,
-    QuerySelect, Select, Value,
+    sea_query::{Asterisk, Expr, ExprTrait, Func, Query},
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait,
+    FromQueryResult, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::marker::PhantomData;
@@ -483,6 +484,41 @@ where
     query: Select<E>,
 }
 
+// Count the filtered result, including any LIMIT. Projecting an aggregate
+// outside the query avoids fetching and decoding every related model.
+async fn count_related<E: EntityTrait>(
+    db: &DatabaseConnection,
+    select: Select<E>,
+) -> Result<u64, DbErr> {
+    let count = Expr::from(Func::count(Expr::col(Asterisk)));
+    let mut query = Query::select();
+    query
+        .expr(if db.get_database_backend() == DbBackend::MySql {
+            count.cast_as("SIGNED")
+        } else {
+            count
+        })
+        .from_subquery(select.into_query(), "rf_related");
+    let row = db
+        .query_one(&query)
+        .await?
+        .ok_or_else(|| DbErr::Custom("Missing relationship count".into()))?;
+    u64::try_from(row.try_get_by_index::<i64>(0)?)
+        .map_err(|_| DbErr::Custom("Negative relationship count".into()))
+}
+
+async fn related_exists<E: EntityTrait>(
+    db: &DatabaseConnection,
+    select: Select<E>,
+) -> Result<bool, DbErr> {
+    let mut query = Query::select();
+    query
+        .expr(Expr::cust("1"))
+        .from_subquery(select.into_query(), "rf_related")
+        .limit(1);
+    Ok(db.query_one(&query).await?.is_some())
+}
+
 impl<E> HasManyBuilder<E>
 where
     E: EntityTrait,
@@ -497,7 +533,7 @@ where
     where
         K: Into<Value> + Clone,
     {
-        let query = E::find().filter(foreign_key.eq(parent_id));
+        let query = crate::scopes::scoped_select::<E>().filter(foreign_key.eq(parent_id));
         Self { db, query }
     }
 
@@ -534,8 +570,7 @@ where
 
     /// Return the number of matching rows without loading them.
     pub async fn count(self) -> Result<u64, DbErr> {
-        let results = self.query.all(&self.db).await?;
-        Ok(results.len() as u64)
+        count_related(&self.db, self.query).await
     }
 }
 
@@ -561,7 +596,7 @@ where
     where
         K: Into<Value> + Clone,
     {
-        let query = E::find().filter(foreign_key.eq(parent_id));
+        let query = crate::scopes::scoped_select::<E>().filter(foreign_key.eq(parent_id));
         Self { db, query }
     }
 
@@ -586,7 +621,7 @@ where
 
     /// Return whether a related record exists.
     pub async fn exists(self) -> Result<bool, DbErr> {
-        Ok(self.query.one(&self.db).await?.is_some())
+        related_exists(&self.db, self.query).await
     }
 }
 
@@ -616,7 +651,7 @@ where
     where
         K: Into<Value> + Clone,
     {
-        let query = E::find().filter(primary_key.eq(foreign_key_value));
+        let query = crate::scopes::scoped_select::<E>().filter(primary_key.eq(foreign_key_value));
         Self { db, query }
     }
 
@@ -741,7 +776,7 @@ where
         K: Into<Value> + Clone,
     {
         Self {
-            query: E::find().filter(foreign_key.eq(parent_id)),
+            query: crate::scopes::scoped_select::<E>().filter(foreign_key.eq(parent_id)),
         }
     }
 
@@ -778,7 +813,7 @@ where
 
     /// Count the related rows.
     pub async fn count(self, db: &DatabaseConnection) -> Result<u64, DbErr> {
-        Ok(self.query.all(db).await?.len() as u64)
+        count_related(db, self.query).await
     }
 }
 
@@ -803,7 +838,7 @@ where
         K: Into<Value> + Clone,
     {
         Self {
-            query: E::find().filter(foreign_key.eq(parent_id)),
+            query: crate::scopes::scoped_select::<E>().filter(foreign_key.eq(parent_id)),
         }
     }
 
@@ -828,7 +863,7 @@ where
 
     /// Whether a related row exists.
     pub async fn exists(self, db: &DatabaseConnection) -> Result<bool, DbErr> {
-        Ok(self.query.one(db).await?.is_some())
+        related_exists(db, self.query).await
     }
 }
 
@@ -854,7 +889,7 @@ where
         K: Into<Value> + Clone,
     {
         Self {
-            query: E::find().filter(primary_key.eq(foreign_key_value)),
+            query: crate::scopes::scoped_select::<E>().filter(primary_key.eq(foreign_key_value)),
         }
     }
 
@@ -997,9 +1032,10 @@ macro_rules! define_relationships {
     // has_many arm: define_relationships!(Model; has_many method, Entity, col_expr, id_expr)
     ($model:ty; has_many $method:ident, $entity:ty, $col:expr, $id:expr) => {
         impl $model {
-            pub fn $method(&self, db: ::sea_orm::DatabaseConnection)
-                -> $crate::relationships::HasManyBuilder<$entity>
-            {
+            pub fn $method(
+                &self,
+                db: ::sea_orm::DatabaseConnection,
+            ) -> $crate::relationships::HasManyBuilder<$entity> {
                 $crate::relationships::HasManyBuilder::new(db, $col, $id)
             }
         }
@@ -1007,9 +1043,10 @@ macro_rules! define_relationships {
     // has_one arm
     ($model:ty; has_one $method:ident, $entity:ty, $col:expr, $id:expr) => {
         impl $model {
-            pub fn $method(&self, db: ::sea_orm::DatabaseConnection)
-                -> $crate::relationships::HasOneBuilder<$entity>
-            {
+            pub fn $method(
+                &self,
+                db: ::sea_orm::DatabaseConnection,
+            ) -> $crate::relationships::HasOneBuilder<$entity> {
                 $crate::relationships::HasOneBuilder::new(db, $col, $id)
             }
         }
@@ -1017,9 +1054,10 @@ macro_rules! define_relationships {
     // belongs_to arm
     ($model:ty; belongs_to $method:ident, $entity:ty, $col:expr, $fk:expr) => {
         impl $model {
-            pub fn $method(&self, db: ::sea_orm::DatabaseConnection)
-                -> $crate::relationships::BelongsToBuilder<$entity>
-            {
+            pub fn $method(
+                &self,
+                db: ::sea_orm::DatabaseConnection,
+            ) -> $crate::relationships::BelongsToBuilder<$entity> {
                 $crate::relationships::BelongsToBuilder::new(db, $col, $fk)
             }
         }
@@ -1164,10 +1202,17 @@ mod tests {
         // The accessor methods exist, take no db argument, and yield the
         // deferred-connection Ref builders. (Terminal `.get(&db)` is exercised
         // against a real DB in the `eloquent_relationship_accessors` sandbox probe.)
-        let u = user::Model { id: 7, name: "Alice".into() };
+        let u = user::Model {
+            id: 7,
+            name: "Alice".into(),
+        };
         let _posts: HasManyRef<post::Entity> = u.posts();
 
-        let p = post::Model { id: 1, user_id: 7, title: "T".into() };
+        let p = post::Model {
+            id: 1,
+            user_id: 7,
+            title: "T".into(),
+        };
         let _author: BelongsToRef<user::Entity> = p.user();
     }
 

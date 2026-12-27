@@ -1,9 +1,7 @@
-version: '3.8'
-
 # Docker Compose configuration for automated testing
 #
 # This file defines the services required for comprehensive integration testing:
-# - Redis: For queue and cache testing
+# - Redis and Memcached for queue and cache testing
 # - PostgreSQL: For database testing
 # - MailHog: For email testing
 #
@@ -18,7 +16,7 @@ services:
     image: redis:7-alpine
     container_name: rustforge_redis_test
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     environment:
       - REDIS_PASSWORD=testpass
     healthcheck:
@@ -28,6 +26,14 @@ services:
       retries: 5
     volumes:
       - redis_test_data:/data
+    networks:
+      - rustforge_test
+
+  memcached:
+    image: memcached:1.6-alpine
+    command: ["memcached", "-m", "32", "-U", "0"]
+    ports:
+      - "127.0.0.1:11211:11211"
     networks:
       - rustforge_test
 
@@ -41,7 +47,7 @@ services:
       POSTGRES_DB: rustforge_test
       POSTGRES_INITDB_ARGS: "--encoding=UTF8"
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U rustforge"]
       interval: 5s
@@ -57,8 +63,8 @@ services:
     image: mailhog/mailhog:latest
     container_name: rustforge_mailhog_test
     ports:
-      - "1025:1025"  # SMTP server
-      - "8025:8025"  # Web UI
+      - "127.0.0.1:1025:1025"  # SMTP server
+      - "127.0.0.1:8025:8025"  # Web UI
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "1025"]
       interval: 5s
@@ -76,8 +82,8 @@ services:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin123
     ports:
-      - "9000:9000"   # S3 API
-      - "9001:9001"   # Console
+      - "127.0.0.1:9000:9000"   # S3 API
+      - "127.0.0.1:9001:9001"   # Console
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 5s

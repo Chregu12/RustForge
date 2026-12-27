@@ -25,6 +25,10 @@ pub struct Request {
     pub extensions: Extensions,
 }
 
+// A model and the authenticated principal can have the same Rust type.
+// Keep their extension keys distinct.
+struct PolicyModel<T>(T);
+
 impl Request {
     pub fn new() -> Self {
         Self {
@@ -39,6 +43,18 @@ impl Request {
 
     pub fn user<U: 'static>(&self) -> Option<&U> {
         self.extensions.get::<U>()
+    }
+
+    /// Attach a model loaded by the application for a resource policy.
+    pub fn with_model<M: 'static + Send + Sync>(mut self, model: M) -> Self {
+        self.extensions.insert(PolicyModel(model));
+        self
+    }
+
+    pub fn model<M: 'static>(&self) -> Option<&M> {
+        self.extensions
+            .get::<PolicyModel<M>>()
+            .map(|model| &model.0)
     }
 }
 
@@ -214,10 +230,8 @@ impl<U: 'static + Send + Sync, T: 'static + Send + Sync> Middleware
             .user::<U>()
             .ok_or_else(|| AuthorizationError::Unauthorized("No user in request".to_string()))?;
 
-        // In a real application, you would extract the model from the request
-        // For now, we just check if the user has the ability (without a specific model)
-        // This would typically be used with viewAny, create, etc.
-        self.registry.authorize::<T, U>(user, &self.ability, None)?;
+        self.registry
+            .authorize::<T, U>(user, &self.ability, request.model::<T>())?;
 
         Ok(Response::ok())
     }
@@ -370,6 +384,54 @@ mod tests {
         fn create(&self, _user: &TestUser) -> bool {
             true
         }
+
+        fn update(&self, user: &TestUser, post: &TestPost) -> bool {
+            post.id > 0 && post.author_id == user.id
+        }
+    }
+
+    #[tokio::test]
+    async fn update_requires_the_correct_resource_and_principal() {
+        let mut policies = PolicyRegistry::new();
+        policies.register::<TestPost, TestPostPolicy>(TestPostPolicy);
+        let update =
+            AuthorizePolicyMiddleware::<TestUser, TestPost>::new(Arc::new(policies), "update");
+        let user = TestUser {
+            id: 42,
+            is_admin: false,
+            permissions: vec![],
+        };
+        let request = || Request::new().with_user(user.clone());
+        assert!(update
+            .handle(request().with_model(TestPost {
+                id: 7,
+                author_id: 42
+            }))
+            .await
+            .is_ok());
+        for denied in [
+            request(),
+            request().with_model(TestPost {
+                id: 7,
+                author_id: 18,
+            }),
+            request().with_model(TestPost {
+                id: 0,
+                author_id: 42,
+            }),
+            request().with_model(42_u64),
+        ] {
+            assert!(matches!(
+                update.handle(denied).await,
+                Err(AuthorizationError::Forbidden(_))
+            ));
+        }
+        let account = request().with_model(TestUser {
+            id: 9,
+            ..user.clone()
+        });
+        assert_eq!(account.user::<TestUser>().unwrap().id, 42);
+        assert_eq!(account.model::<TestUser>().unwrap().id, 9);
     }
 
     #[tokio::test]

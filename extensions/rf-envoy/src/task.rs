@@ -56,7 +56,9 @@ impl TaskBuilder {
 
     /// Add multiple servers
     pub fn on_servers(mut self, servers: Vec<&str>) -> Self {
-        self.task.servers.extend(servers.into_iter().map(|s| s.to_string()));
+        self.task
+            .servers
+            .extend(servers.into_iter().map(|s| s.to_string()));
         self
     }
 
@@ -68,13 +70,18 @@ impl TaskBuilder {
 
     /// Add multiple commands
     pub fn run_all(mut self, commands: Vec<&str>) -> Self {
-        self.task.commands.extend(commands.into_iter().map(|s| s.to_string()));
+        self.task
+            .commands
+            .extend(commands.into_iter().map(|s| s.to_string()));
         self
     }
 
     /// Run a script file
     pub fn script(mut self, path: impl Into<String>) -> Self {
-        self.task.commands.push(format!("bash {}", path.into()));
+        self.task.commands.push(format!(
+            "bash -- {} \"$@\"",
+            crate::runner::shell_quote(&path.into())
+        ));
         self
     }
 
@@ -141,8 +148,7 @@ pub mod presets {
 
     /// Git pull task
     pub fn git_pull(branch: &str) -> TaskBuilder {
-        TaskBuilder::new("pull")
-            .run(format!("git pull origin {}", branch))
+        TaskBuilder::new("pull").run(format!("git pull origin {}", branch))
     }
 
     /// Cargo build task
@@ -157,32 +163,37 @@ pub mod presets {
 
     /// Run migrations
     pub fn migrate() -> TaskBuilder {
-        TaskBuilder::new("migrate")
-            .run("cargo run --release -- migrate")
+        TaskBuilder::new("migrate").run("cargo run --release -- migrate")
     }
 
     /// Clear caches
     pub fn clear_cache() -> TaskBuilder {
-        TaskBuilder::new("clear-cache")
-            .run("cargo run --release -- cache:clear")
+        TaskBuilder::new("clear-cache").run("cargo run --release -- cache:clear")
     }
 
     /// Restart application (systemd)
     pub fn restart_systemd(service: &str) -> TaskBuilder {
-        TaskBuilder::new("restart")
-            .run(format!("sudo systemctl restart '{}'", service.replace('\'', "'\\''")))
+        TaskBuilder::new("restart").run(format!(
+            "sudo systemctl restart '{}'",
+            service.replace('\'', "'\\''")
+        ))
     }
 
     /// Check application status
     pub fn status_systemd(service: &str) -> TaskBuilder {
-        TaskBuilder::new("status")
-            .run(format!("sudo systemctl status '{}'", service.replace('\'', "'\\''")))
+        TaskBuilder::new("status").run(format!(
+            "sudo systemctl status '{}'",
+            service.replace('\'', "'\\''")
+        ))
     }
 
     /// View logs
     pub fn logs_systemd(service: &str, lines: u32) -> TaskBuilder {
-        TaskBuilder::new("logs")
-            .run(format!("sudo journalctl -u '{}' -n {} --no-pager", service.replace('\'', "'\\''"), lines))
+        TaskBuilder::new("logs").run(format!(
+            "sudo journalctl -u '{}' -n {} --no-pager",
+            service.replace('\'', "'\\''"),
+            lines
+        ))
     }
 
     /// Zero-downtime deploy

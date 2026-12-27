@@ -12,7 +12,7 @@ Estimated time: ~15 minutes.
 
 ## Prerequisites
 
-- Rust >= 1.79.0 (see [Installation](Installation))
+- Rust >= 1.96.0 (see [Installation](Installation))
 - The `rf` crate added to your project (see [Installation → Adding RustForge](Installation#adding-rustforge-to-your-project))
 
 ---

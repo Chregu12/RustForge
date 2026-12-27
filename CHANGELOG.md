@@ -7,6 +7,230 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## Unreleased
+
+- Model and facade macros resolve renamed `rf` and `rf-full` dependencies.
+  [One standalone application](scripts/fixtures/public_facades.rs) exercises
+  the public API without a prelude or extra direct dependencies.
+- [Event](crates/rf-events/README.md), [job](crates/rf-queue/README.md) and
+  [storage](crates/rf-storage/README.md) fakes capture work within a scope.
+  The event facade and macros share listeners. Named event history retains
+  the latest 256 payloads by default. Use `Event::set_history_limit(0)`
+  to clear history and disable retention.
+- [Mail drafts](crates/rf-mail/README.md) support rendered HTML, text
+  alternatives and multiple attachments. Enable `rf/mail-queue` for
+  worker delivery and await `send_mail!(..., queue)`.
+- [Vite](extensions/rf-vite/README.md) supports an explicit loopback
+  development server. Local startup requires an installed project copy of Vite.
+  The default mode loads the production manifest.
+
+- [Multipart previews](crates/rf-validation/README.md) validate selected
+  file fields against the submitted bytes without running the write handler.
+  Apply authorization before the preview layer and validate again on submit.
+
+- [Package discovery](extensions/rf-providers/README.md) generates a typed
+  registration list from direct Cargo dependencies with
+  `forge package:discover`. Add `--check` to detect a stale list.
+- The reference app accepts `SMTP_ENCRYPTION` and a private `SMTP_CA_FILE`.
+  If you set `SMTP_HOST`, supply `SMTP_USER`, `SMTP_PASS` and `MAIL_FROM`
+  before upgrading. Invalid relay settings fail at startup. Run
+  `cargo e2e-check --smtp` with OpenSSL to exercise local encrypted delivery.
+- `ViteManifest` encodes script and stylesheet URLs consistently across
+  platforms. For an absolute build path set `.with_public_base("/build")?`.
+
+- [Feature flags](extensions/rf-feature-flags/README.md) store scoped JSON
+  values in memory, SQLite and PostgreSQL. The first writer selects the
+  value on concurrent `resolve_value` calls. Upgrade all application writers
+  before enabling variants. The optional `rf::Feature` facade binds the
+  store per application and can resolve selected flags for Tera views.
+  Older versions do not remove variant records
+  when they delete flags.
+- [Breeze](extensions/rf-breeze/README.md#optional-production-assets) can
+  install an optional Vite build for dashboard and profile pages. The Rust
+  server loads assets from the production manifest at startup. The default
+  HTML starter still works without Node.
+- `cargo e2e-check` exercises the reference API and a generated project
+  with release binaries. `--postgres` adds temporary PostgreSQL clusters
+  and database recovery. `--compose` adds Linux containers and restoration
+  of a backup. Use `--list` to preview the selected checks.
+- [Transactional jobs](crates/rf-queue/README.md#store-jobs-with-business-data)
+  support `Jobs::dispatch_in_transaction` and `DatabaseQueue::push_in`.
+  Enable `rf/queue-database` and migrate the jobs tables before using them.
+  A worker on the same database can claim a job once the transaction commits.
+- The [reference service](examples/reference-app/README.md) saves welcome
+  jobs with registrations in PostgreSQL and file-backed SQLite. It resolves
+  the current recipient at delivery. Back up the queue alongside user data.
+- `create_or_first_with_status` distinguishes a new row from an existing
+  one when callers race to insert the same unique identity.
+- `Mail::send_async`, `Mail::to(...).send_async` and async drafts share
+  the configured [mail transport](crates/rf-mail/README.md). Queued SMTP
+  delivery now runs inside the handler future. A timed-out delivery may
+  already have reached the relay.
+- [Post-commit jobs](crates/rf-queue/README.md#dispatch-after-a-database-commit)
+  and `DB::after_commit` discard pending work on rollback. The SQL facade
+  now reports a failed commit when PostgreSQL has aborted the transaction
+  or MySQL has lost the original transaction.
+- [AI reranking](extensions/rf-ai/README.md) accepts a custom scoring
+  provider or a loopback endpoint and keeps document identities and metadata
+  local. Concurrent workers opening legacy conversations retry a busy SQLite
+  journal mode change for up to five seconds.
+- [Cache memoization](crates/rf-cache/README.md) reuses hits and misses within
+  an HTTP handler, a deferred job or one queue attempt. Use `Cache::memo()`
+  or `Cache::memo_async()` with the `CacheBackend` trait.
+- [Nested savepoints](crates/rf-orm/README.md) isolate a recoverable part of
+  a transaction on SQLite, PostgreSQL and MySQL. `create_or_first` and
+  `first_or_create` can recover the winning row after a unique-key race.
+  Add a database uniqueness constraint for the complete lookup identity.
+- New projects generated with `--framework-path` omit the AWS SDK by default.
+  Enable `rf/storage-s3` to use S3. The default features of `rf` and
+  `rf-storage` retain their existing S3 APIs.
+- The [HTTP facade](extensions/rf-http-client/README.md) is available with
+  `rf/http-client` and `rf/full`. Client body readers now enforce an 8 MiB
+  decoded limit by default. Configure `max_response_bytes` per client or
+  request for larger responses.
+- [Responses](crates/rf-response/README.md) support server-sent events, streamed
+  downloads and Unicode attachment names. Existing file responses stream on
+  Tokio. Redirect flash data now passes through server-side session middleware.
+  Applications that read `X-Flash-*` response headers must switch to sessions.
+- [Queue inspection](crates/rf-queue/README.md) separates ready, delayed
+  and reserved deliveries. `Jobs::dispatch_after_response` is a bounded,
+  in-process option for work that may be lost on shutdown.
+- [Horizon](extensions/rf-horizon/README.md) now requires explicit operator
+  authorization for its legacy HTTP and WebSocket routes. Configure a gate
+  and supply `X-RustForge-Horizon-Intent: write` on mutations. Missing live
+  metrics return HTTP 503.
+- Database migration history and batch rollback support SQLite, PostgreSQL
+  and MySQL. MySQL schema changes may commit independently. Rehearse recovery
+  for partially executed migrations before deployment.
+- Browser accounts and compatible SQL verification stores can revoke an
+  email verification and invalidate prior links. The generated browser
+  workflow now checks registration, sign-in and session revocation in Chrome.
+- Added `rf::Application` to boot facade or Axum routes with request context,
+  request IDs, security headers, timeouts, and graceful shutdown.
+- `forge new` generates a standalone application. Use `--framework-path` to
+  generate against a local RustForge checkout.
+- [Forge](crates/forge-cli/README.md) now generates SQLite and PostgreSQL
+  migrations, CRUD methods, cursor pagination, health probes and a protected
+  posts API. The current checkout also provides a database worker, persistent
+  file cache, route inventory, settings cache, seeders and Tinker.
+- [Deployment generation](extensions/rf-deploy/README.md) uses the project
+  binary and preserves existing files. The starter includes a Compose migration
+  service and Kubernetes probes. Provide database credentials at runtime.
+- Added request-scoped browser authentication, session and CSRF wiring to
+  `Application`. Bearer credentials reject duplicate authorization headers.
+- Added [HTTP client fakes](extensions/rf-http-client/README.md), task-local
+  mail fakes, private SMTP trust roots and [queued notifications](crates/rf-notifications/README.md)
+  with database delivery receipts. Mailables preserve attachments, additional
+  recipients and reply addresses through facade delivery.
+- Typed [joined deletes](crates/rf-orm/README.md) support bounded operations
+  and composite keys. PostgreSQL vector queries accept explicit query vectors.
+- Added Paddle webhook receipts, durable Socialite state, read-only Horizon
+  status routes and recovered database queue reservations.
+- The reference app checks database readiness, enforces post ownership,
+  persists uploads, and requires PostgreSQL and an explicit JWT key in
+  production. The E2E driver is shared by the native Linux and Windows
+  workflows. The Linux deployment check also exercises database recovery
+  and restores the database and uploads into separate destinations.
+- Added origin-aware CSRF checks with per-session tokens, and
+  `precognitive_json` for validating HTTP requests without writing data.
+- The `Jobs` facade routes jobs by concrete type and routing group, forwards
+  queues to named connections, and supports explicit per-dispatch overrides.
+  Fixed Redis dispatch from synchronous code inside Tokio.
+- JSON:API resources support request-scoped fieldsets, allowed includes,
+  media type negotiation, and JSON:API error responses.
+- Email verification and password reset use distinct JWT audiences. Reissue
+  links generated before this change.
+- Added SQLite-backed password reset with atomic credential updates and
+  one-time redemption through `rf-auth/password-reset-sqlite`.
+- Upgraded the optional Swagger integration to Axum 0.8 with vendored assets.
+- The SQS backend preserves receipt handles after a failed acknowledgement,
+  acknowledges the original after scheduling a retry, and rejects unsupported
+  delays.
+- The production container links checksum-verified SQLite 3.55.0 and verifies
+  the linked source ID. Direct Cargo builds still use the bundled dependency.
+  [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
+- `DB::connection` returns connection failures and retains the active
+  connection on error. HTTP tracing uses route patterns and request IDs.
+- The supported workspace toolchain is Rust 1.96.0. Updated the release
+  lockfile for the affected HTTP, mail, AWS, TLS, and JSON dependencies.
+
+### Before upgrading
+
+- Review the generated application files when upgrading the CLI. The current
+  console runner and database worker require matching project code. Existing
+  projects keep their own migrations, settings, handlers and authorization.
+  Use a dedicated database and export `APP_ENV=production` in all production
+  processes. Destructive resets and purging failed jobs require `--force`.
+- Review the [notification storage schema](crates/rf-notifications/README.md)
+  before enabling PostgreSQL or queued delivery. Install the delivery receipts
+  and the [job reservation columns](docs/PRODUCTION_BACKENDS.md) before
+  starting recovery-enabled workers.
+- Generate distinct keys for JWT signing and application encryption. Use
+  `JwtService::try_new` to handle startup validation. The encryption driver
+  rejects all-zero keys. `Encrypted<T>` serializes ciphertext. Use `KeyRing`
+  to retain access to values written with previous keys.
+- Foundry HTTP starts with a health endpoint. Privileged CLI endpoints need
+  a loopback listener and a `FOUNDRY_HTTP_TOKEN` of at least 32 printable
+  ASCII bytes without spaces. Review [deployment controls](SECURITY.md).
+  `foundry make:auth` leaves unimplemented handlers at HTTP 501. Use
+  `foundry make:auth --sqlite` and connect the generated backend for an
+  SQLite example.
+- Browser authentication supports durable sessions, TOTP, account changes
+  and retryable notifications. Configure a dedicated key ring for TOTP.
+  Applications using the separate PostgreSQL repositories need unique
+  token columns of at least 64 characters. Invalidate old plaintext links.
+  Review exhaustive matches for new authentication and repository errors.
+  See [account migration and token consumption](extensions/rf-auth-scaffolding/README.md).
+- Passport installations must review the
+  [token family migration](extensions/rf-passport/migrations/upgrade_token_families.sql).
+  It invalidates previously issued credentials while preserving clients.
+  The authorization endpoint requires application-approved consent.
+  Socialite browser helpers now require a validated session through
+  `for_session`. The serialized user profile omits provider credentials.
+  The optional [PostgreSQL store](extensions/rf-socialite/README.md)
+  needs a migration and an encryption key ring shared by all replicas.
+- [Authorization](extensions/rf-authorization/README.md) now denies
+  unimplemented legacy policy methods. Register each account and model pair
+  explicitly. The optional Axum layer expects an authenticated principal
+  supplied by trusted middleware.
+- Drain older Redis workers before enabling `with_reservation_timeout`.
+  Manual consumers using leases need reservation receipts. A backend error
+  during acknowledgement now reaches the worker's caller. Use `start_until`
+  for graceful shutdown. Add `trace_id: None` to old `JobMetadata` literals
+  or use its constructor. Serialized jobs without the field still decode.
+- Upgrade [broadcast presence readers](crates/rf-broadcast/README.md) before
+  WebSocket routers so readers see lease-backed presence records. Retire
+  stale entries from the old permanent subscription hashes.
+- HTTP clients apply middleware and defaults, restrict automatic retries and
+  avoid automatic redirects of unsafe requests. Review the
+  [retry policy](extensions/rf-http-client/README.md). Feature flags now
+  use stable SHA-256 cohorts. Previously assigned percentage cohorts may
+  change. Review rollout rules before enabling persistent flag storage.
+- Import GraphQL loaders and caches from `rf_graphql::dataloader`. Schema
+  injection and context lookup must use the same Rust type. The local
+  `Loader` uses native async methods. Zero-sized batches and LRU caches are
+  rejected. Review matches on the AI extension's new `ToolChoice::AutoSingle`
+  and `ToolChoice::None` variants.
+
+### Framework and drivers
+
+- Added named Redis stores with scoped invalidation, cross-process TTL
+  updates and verified TLS for cache and queue connections. The HTTP
+  request UUID now follows queued jobs through retries.
+- Added scoped transactions, nested conditions and batch writes to the
+  [DB facade](crates/rf-orm/README.md). The SQLite, PostgreSQL and MySQL
+  drivers validate typed values and reject unsupported writes. Use
+  `DB::transaction` for asynchronous work across await points.
+- Added distributed scheduler leases and occurrence election, persistent
+  feature flags, bounded multipart image processing and webhook receipts
+  for [Cashier](extensions/rf-cashier/README.md). Verify database migrations
+  and repeated signed deliveries before switching the provider endpoint.
+- Readiness can return HTTP 503 when an asynchronous dependency check
+  fails. Configure probes separately from liveness. See the
+  [release verification record](docs/RELEASE_VERIFICATION.md).
+
+---
+
 ## [1.0.0-rc.3] - 2026-07-19
 
 ### Phase 3 umbrella split — the stable core is now a closed dep set (BREAKING)
@@ -2580,7 +2804,7 @@ All Phase 2 features are production-ready with comprehensive testing and documen
 
 ## Migration Guide
 
-See [docs/MIGRATION_GUIDE.md](docs/MIGRATION_GUIDE.md) for comprehensive migration instructions from v0.2.0 to v1.0.0.
+The following summary covers migration from v0.2.0 to v1.0.0.
 
 ### Quick Migration Summary
 
@@ -2846,7 +3070,7 @@ Special thanks to everyone who contributed to this historic release!
 
 ## Upgrade Instructions
 
-See [docs/MIGRATION_GUIDE.md](docs/MIGRATION_GUIDE.md) for detailed upgrade instructions.
+See the migration summary above for the v1.0.0 transition.
 
 ### Quick Start for v1.0.0
 
@@ -2884,9 +3108,8 @@ See [docs/MIGRATION_GUIDE.md](docs/MIGRATION_GUIDE.md) for detailed upgrade inst
 
 ## Release Notes
 
-For a high-level executive summary and highlights, see:
-- [docs/RELEASE_NOTES_v1.0.0.md](docs/RELEASE_NOTES_v1.0.0.md) - Executive summary
-- [docs/RELEASE_BLOG_POST.md](docs/RELEASE_BLOG_POST.md) - Release announcement
+The original v1.0.0 release notes and announcement are no longer included
+in this checkout. See the version entries above for historical changes.
 
 ---
 

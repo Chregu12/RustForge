@@ -23,8 +23,8 @@
 //! # }
 //! ```
 
-use std::process::Command;
 use std::time::Duration;
+use tokio::process::Command;
 use tokio::time::sleep;
 
 /// Available services in docker-compose.test.yml
@@ -106,7 +106,8 @@ impl DockerCompose {
 
     /// Start all services
     pub async fn up(&self) -> Result<(), String> {
-        let output = Command::new("docker-compose")
+        let output = local_docker()?
+            .arg("compose")
             .arg("-f")
             .arg(&self.compose_file)
             .arg("-p")
@@ -114,6 +115,7 @@ impl DockerCompose {
             .arg("up")
             .arg("-d")
             .output()
+            .await
             .map_err(|e| format!("Failed to run docker-compose up: {}", e))?;
 
         if !output.status.success() {
@@ -129,13 +131,15 @@ impl DockerCompose {
 
     /// Stop all services
     pub async fn down(&self) -> Result<(), String> {
-        let output = Command::new("docker-compose")
+        let output = local_docker()?
+            .arg("compose")
             .arg("-f")
             .arg(&self.compose_file)
             .arg("-p")
             .arg(&self.project_name)
             .arg("down")
             .output()
+            .await
             .map_err(|e| format!("Failed to run docker-compose down: {}", e))?;
 
         if !output.status.success() {
@@ -149,13 +153,13 @@ impl DockerCompose {
     /// Get the connection URL for a service
     pub fn service_url(&self, service: Service) -> Option<String> {
         match service {
-            Service::Redis => Some(format!("redis://localhost:{}", Service::Redis.port())),
+            Service::Redis => Some(format!("redis://127.0.0.1:{}", Service::Redis.port())),
             Service::Postgres => Some(format!(
-                "postgresql://rustforge:testpass@localhost:{}/rustforge_test",
+                "postgresql://rustforge:testpass@127.0.0.1:{}/rustforge_test?sslmode=disable",
                 Service::Postgres.port()
             )),
-            Service::MailHog => Some("http://localhost:8025".to_string()),
-            Service::MinIO => Some(format!("http://localhost:{}", Service::MinIO.port())),
+            Service::MailHog => Some("http://127.0.0.1:8025".to_string()),
+            Service::MinIO => Some(format!("http://127.0.0.1:{}", Service::MinIO.port())),
         }
     }
 
@@ -184,16 +188,17 @@ impl DockerCompose {
         loop {
             attempts += 1;
 
-            let output = Command::new("docker")
+            let output = local_docker()?
                 .arg("inspect")
-                .arg("--format='{{.State.Health.Status}}'")
+                .arg("--format={{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}")
                 .arg(container_name)
-                .output();
+                .output()
+                .await;
 
             match output {
                 Ok(output) if output.status.success() => {
                     let status = String::from_utf8_lossy(&output.stdout);
-                    if status.contains("healthy") || status.contains("running") {
+                    if matches!(status.trim(), "healthy" | "running") {
                         return Ok(());
                     }
                 }
@@ -207,6 +212,39 @@ impl DockerCompose {
             sleep(Duration::from_millis(500)).await;
         }
     }
+}
+
+fn local_docker() -> Result<Command, String> {
+    #[cfg(windows)]
+    let default = "npipe:////./pipe/docker_engine";
+    #[cfg(not(windows))]
+    let default = "unix:///var/run/docker.sock";
+    let host = match std::env::var("DOCKER_HOST") {
+        Ok(host) => host,
+        Err(std::env::VarError::NotPresent) => default.to_owned(),
+        Err(_) => return Err("Invalid Docker endpoint".into()),
+    };
+    #[cfg(windows)]
+    let local = host.strip_prefix("npipe:////./pipe/").is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    });
+    #[cfg(not(windows))]
+    let local = host.strip_prefix("unix://").is_some_and(|path| {
+        path.starts_with('/') && !path.starts_with("//") && !path.as_bytes().contains(&0)
+    });
+    if !local {
+        return Err("Docker test services require a local socket or named pipe".into());
+    }
+    let mut command = Command::new("docker");
+    command
+        .env_remove("DOCKER_CONTEXT")
+        .arg("--host")
+        .arg(host)
+        .kill_on_drop(true);
+    Ok(command)
 }
 
 impl Default for DockerCompose {
@@ -234,7 +272,7 @@ impl Default for DockerCompose {
 /// # }
 /// ```
 pub async fn redis_available() -> bool {
-    let client = match redis::Client::open("redis://localhost:6379") {
+    let client = match redis::Client::open("redis://127.0.0.1:6379") {
         Ok(c) => c,
         Err(_) => return false,
     };
@@ -378,15 +416,16 @@ mod tests {
         let compose = DockerCompose::new();
 
         let redis_url = compose.service_url(Service::Redis).unwrap();
-        assert!(redis_url.contains("redis://localhost"));
+        assert!(redis_url.contains("redis://127.0.0.1"));
 
         let postgres_url = compose.service_url(Service::Postgres).unwrap();
-        assert!(postgres_url.contains("postgresql://"));
+        assert!(postgres_url.starts_with("postgresql://"));
+        assert!(postgres_url.ends_with("/rustforge_test?sslmode=disable"));
 
         let mailhog_url = compose.service_url(Service::MailHog).unwrap();
-        assert!(mailhog_url.contains("http://localhost:8025"));
+        assert!(mailhog_url.contains("http://127.0.0.1:8025"));
 
         let minio_url = compose.service_url(Service::MinIO).unwrap();
-        assert!(minio_url.contains("http://localhost:9000"));
+        assert_eq!(minio_url, "http://127.0.0.1:9000");
     }
 }

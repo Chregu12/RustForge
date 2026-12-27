@@ -109,30 +109,84 @@ mod tests {
             self.id.clone()
         }
 
-        fn search_fields(&self) -> Vec<(String, String)> {
-            vec![("title".to_string(), self.title.clone())]
+        fn searchable_fields() -> Vec<&'static str> {
+            vec!["title"]
         }
-
-        fn from_search_result(_fields: Vec<(String, String)>) -> Self::Model {
-            Self {
-                id: "test".to_string(),
-                title: "Test".to_string(),
-            }
+        fn to_searchable(&self) -> Self {
+            self.clone()
+        }
+        fn index_name() -> &'static str {
+            "docs"
+        }
+        fn filterable_fields() -> Vec<&'static str> {
+            vec!["id"]
+        }
+        fn sortable_fields() -> Vec<&'static str> {
+            vec!["title"]
         }
     }
 
     #[tokio::test]
     async fn test_metrics_wrapper() {
-        let driver = InMemoryDriver::new();
-        let wrapped = MetricsWrapper::new(driver);
-
+        let wrapped = MetricsWrapper::new(InMemoryDriver::new());
         let doc = TestDoc {
-            id: "1".to_string(),
-            title: "Test Document".to_string(),
+            id: "1".into(),
+            title: "Test Document".into(),
         };
+        let next = TestDoc {
+            id: "2".into(),
+            title: "Test Answer".into(),
+        };
+        wrapped.index_many(vec![&doc, &next]).await.unwrap();
+        let initial_queries = rf_metrics::SEARCH_QUERIES.get();
+        let initial_errors = rf_metrics::SEARCH_ERRORS.get();
+        let initial_durations = rf_metrics::SEARCH_DURATION.get_sample_count();
+        let result = wrapped
+            .search::<TestDoc>(
+                "Test",
+                Some(SearchOptions::new().sort_by("title", true).limit(1)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].document.id, "2");
+        assert!(wrapped
+            .search::<TestDoc>("Test", Some(SearchOptions::new().filter("private", "x")))
+            .await
+            .is_err());
+        assert_eq!(rf_metrics::SEARCH_QUERIES.get(), initial_queries + 2.0);
+        assert_eq!(rf_metrics::SEARCH_ERRORS.get(), initial_errors + 1.0);
+        assert_eq!(
+            rf_metrics::SEARCH_DURATION.get_sample_count(),
+            initial_durations + 2
+        );
 
-        // These operations should record metrics
-        wrapped.index(&doc).await.unwrap();
-        let _result = wrapped.search::<TestDoc>("Test", None).await.unwrap();
+        wrapped
+            .update(&TestDoc {
+                id: "1".into(),
+                title: "Changed".into(),
+            })
+            .await
+            .unwrap();
+        let filtered = wrapped
+            .search::<TestDoc>("Test", Some(SearchOptions::new().filter("id", "1")))
+            .await
+            .unwrap();
+        assert_eq!(filtered.total, 0);
+        assert_eq!(
+            wrapped
+                .search::<TestDoc>("Changed", None)
+                .await
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(wrapped.count::<TestDoc>().await.unwrap(), 2);
+        wrapped.delete::<TestDoc>("2").await.unwrap();
+        assert_eq!(wrapped.count::<TestDoc>().await.unwrap(), 1);
+        wrapped.clear_index::<TestDoc>().await.unwrap();
+        assert_eq!(wrapped.count::<TestDoc>().await.unwrap(), 0);
     }
 }

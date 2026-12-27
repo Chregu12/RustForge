@@ -3,12 +3,11 @@
 //! This module provides a Laravel-style Hash facade for password hashing
 //! and verification.
 
-use bcrypt::{hash as bcrypt_hash, verify as bcrypt_verify, DEFAULT_COST};
 use argon2::{
-    Argon2,
-    PasswordHash, PasswordHasher, PasswordVerifier,
     password_hash::{rand_core::OsRng, SaltString},
+    Argon2, PasswordHash, PasswordHasher, PasswordVerifier,
 };
+use bcrypt::{hash as bcrypt_hash, verify as bcrypt_verify, DEFAULT_COST};
 
 /// Hash algorithm to use
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -172,18 +171,27 @@ impl Hash {
     /// assert!(!Hash::needs_rehash(&hash));
     /// ```
     pub fn needs_rehash(hash: &str) -> bool {
-        // For BCrypt, check if the cost is less than the current default
         if Self::is_bcrypt(hash) {
-            if let Some(cost_str) = hash.split('$').nth(2) {
-                if let Ok(cost) = cost_str.parse::<u32>() {
-                    return cost < DEFAULT_COST;
-                }
-            }
+            return hash
+                .parse::<bcrypt::HashParts>()
+                .map_or(true, |parts| parts.get_cost() < DEFAULT_COST);
         }
-
-        // For Argon2, could check parameters here
-        // For now, assume no rehash needed
-        false
+        let Ok(parsed) = PasswordHash::new(hash) else {
+            return true;
+        };
+        let defaults = argon2::Params::default();
+        let Ok(params) = argon2::Params::try_from(&parsed) else {
+            return true;
+        };
+        parsed.algorithm.as_str() != "argon2id"
+            || parsed.version != Some(argon2::Version::V0x13.into())
+            || parsed.salt.is_none()
+            || parsed
+                .hash
+                .is_none_or(|output| output.len() < argon2::Params::DEFAULT_OUTPUT_LEN)
+            || params.m_cost() < defaults.m_cost()
+            || params.t_cost() < defaults.t_cost()
+            || params.p_cost() < defaults.p_cost()
     }
 
     /// Get information about a hash.
@@ -287,6 +295,20 @@ mod tests {
         let hash = Hash::make_argon2("test");
         assert!(Hash::is_argon2(&hash));
         assert!(!Hash::is_bcrypt(&hash));
+    }
+
+    #[test]
+    fn argon2_rehash_checks_the_stored_policy_and_format() {
+        let hash = Hash::make_argon2("fixture");
+        assert!(!Hash::needs_rehash(&hash));
+        assert!(Hash::needs_rehash(&hash.replace("argon2id", "argon2i")));
+        assert!(Hash::needs_rehash(&hash.replace("v=19", "v=16")));
+        assert!(Hash::needs_rehash(&hash.replace(
+            &format!("m={}", argon2::Params::default().m_cost()),
+            "m=2048"
+        )));
+        assert!(Hash::needs_rehash("invalid"));
+        assert!(Hash::needs_rehash("$2b$12$not-a-hash"));
     }
 
     #[test]

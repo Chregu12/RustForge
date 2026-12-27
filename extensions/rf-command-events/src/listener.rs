@@ -1,21 +1,16 @@
+use crate::error::Result;
 use async_trait::async_trait;
 use std::fmt;
-use crate::error::Result;
 
 /// Priority for listener execution
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum ListenerPriority {
     Highest = 1000,
     High = 750,
+    #[default]
     Normal = 500,
     Low = 250,
     Lowest = 0,
-}
-
-impl Default for ListenerPriority {
-    fn default() -> Self {
-        Self::Normal
-    }
 }
 
 /// Trait for event listeners
@@ -41,7 +36,9 @@ pub trait EventListener<E>: Send + Sync {
 #[allow(dead_code)]
 pub struct FunctionListener<E, F>
 where
-    F: Fn(&E) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + Send + Sync,
+    F: Fn(&E) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
 {
     handler: F,
     priority: ListenerPriority,
@@ -53,7 +50,9 @@ where
 #[allow(dead_code)]
 impl<E, F> FunctionListener<E, F>
 where
-    F: Fn(&E) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + Send + Sync,
+    F: Fn(&E) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
 {
     pub fn new(handler: F) -> Self {
         Self {
@@ -79,7 +78,9 @@ where
 impl<E, F> EventListener<E> for FunctionListener<E, F>
 where
     E: Send + Sync + 'static,
-    F: Fn(&E) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + Send + Sync,
+    F: Fn(&E) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
 {
     async fn handle(&self, event: &E) -> Result<()> {
         (self.handler)(event).await
@@ -96,7 +97,9 @@ where
 
 impl<E, F> fmt::Debug for FunctionListener<E, F>
 where
-    F: Fn(&E) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> + Send + Sync,
+    F: Fn(&E) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FunctionListener")

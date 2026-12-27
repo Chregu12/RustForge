@@ -152,9 +152,7 @@ impl IntoResponse for TenantError {
             TenantError::NotFound => (StatusCode::NOT_FOUND, self.to_string()),
             TenantError::InvalidIdentifier(_) => (StatusCode::BAD_REQUEST, self.to_string()),
             TenantError::CrossTenantAccess => (StatusCode::FORBIDDEN, self.to_string()),
-            TenantError::IdentificationFailed(_) => {
-                (StatusCode::BAD_REQUEST, self.to_string())
-            }
+            TenantError::IdentificationFailed(_) => (StatusCode::BAD_REQUEST, self.to_string()),
         };
 
         (status, message).into_response()
@@ -246,10 +244,7 @@ pub trait TenantScoped {
 /// no tenant means no rows, never everyone's rows).
 pub fn scope_to_current<T: TenantScoped>(rows: impl IntoIterator<Item = T>) -> Vec<T> {
     match Tenant::current_id() {
-        Some(id) => rows
-            .into_iter()
-            .filter(|r| r.tenant_id() == id)
-            .collect(),
+        Some(id) => rows.into_iter().filter(|r| r.tenant_id() == id).collect(),
         None => Vec::new(),
     }
 }
@@ -727,9 +722,18 @@ mod tests {
     async fn test_scope_to_current_filters_rows() {
         let rows = || {
             vec![
-                Row { tenant_id: "a".into(), val: 1 },
-                Row { tenant_id: "b".into(), val: 2 },
-                Row { tenant_id: "a".into(), val: 3 },
+                Row {
+                    tenant_id: "a".into(),
+                    val: 1,
+                },
+                Row {
+                    tenant_id: "b".into(),
+                    val: 2,
+                },
+                Row {
+                    tenant_id: "a".into(),
+                    val: 3,
+                },
             ]
         };
 
@@ -749,10 +753,16 @@ mod tests {
     #[tokio::test]
     async fn test_guard_tenant_constructs_cross_tenant_access() {
         with_current_tenant(Tenant::new("a", "A"), async {
-            let own = Row { tenant_id: "a".into(), val: 1 };
+            let own = Row {
+                tenant_id: "a".into(),
+                val: 1,
+            };
             assert!(guard_tenant(&own).is_ok());
 
-            let foreign = Row { tenant_id: "b".into(), val: 2 };
+            let foreign = Row {
+                tenant_id: "b".into(),
+                val: 2,
+            };
             assert!(matches!(
                 guard_tenant(&foreign),
                 Err(TenantError::CrossTenantAccess)
@@ -761,7 +771,10 @@ mod tests {
         .await;
 
         // Outside any scope the guard fails closed (never silently allows).
-        let row = Row { tenant_id: "a".into(), val: 1 };
+        let row = Row {
+            tenant_id: "a".into(),
+            val: 1,
+        };
         assert!(matches!(
             guard_tenant(&row),
             Err(TenantError::IdentificationFailed(_))
@@ -796,12 +809,7 @@ mod tests {
 
         // Request with NO X-Tenant-Id header → 400 (IdentificationFailed), NOT 500.
         let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
 
@@ -896,11 +904,15 @@ mod tests {
 
         // Each request resolves its OWN current tenant.
         let r1 = call(&app, "t1").await;
-        let b1 = axum::body::to_bytes(r1.into_body(), usize::MAX).await.unwrap();
+        let b1 = axum::body::to_bytes(r1.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(&b1[..], b"t1");
 
         let r2 = call(&app, "t2").await;
-        let b2 = axum::body::to_bytes(r2.into_body(), usize::MAX).await.unwrap();
+        let b2 = axum::body::to_bytes(r2.into_body(), usize::MAX)
+            .await
+            .unwrap();
         assert_eq!(&b2[..], b"t2");
 
         // Unknown tenant is rejected (404) before the handler runs.

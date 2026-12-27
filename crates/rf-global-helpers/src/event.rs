@@ -2,10 +2,10 @@
 //!
 //! This module provides a simple event() function for dispatching events.
 
-use std::any::Any;
-use std::sync::Arc;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
+use std::any::Any;
+use std::sync::Arc;
 
 /// Event trait that all events must implement
 pub trait Event: Any + Send + Sync {
@@ -145,7 +145,9 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_clone = counter.clone();
 
-        dispatcher.listen("test.event", move |_event| {
+        dispatcher.listen("test.event", move |event| {
+            let typed = event.as_any().downcast_ref::<TestEvent>().unwrap();
+            assert_eq!(typed.message, "Hello");
             counter_clone.fetch_add(1, Ordering::SeqCst);
         });
 

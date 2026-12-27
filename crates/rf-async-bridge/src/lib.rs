@@ -150,6 +150,28 @@ impl AsyncBridge {
             .recv()
             .expect("rf-async-bridge worker dropped the reply (job panicked?)")
     }
+
+    /// Run an operation on the bridge's executor while the caller awaits its result.
+    ///
+    /// Use this for resources whose internal tasks must stay on the bridge
+    /// when they are shared between synchronous and asynchronous callers.
+    pub async fn run<F>(&self, fut: F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let job: BridgeJob = Box::pin(async move {
+            let _ = reply_tx.send(fut.await);
+        });
+
+        self.sender
+            .send(job)
+            .expect("rf-async-bridge worker is not running");
+        reply_rx
+            .await
+            .expect("rf-async-bridge worker dropped the reply (job panicked?)")
+    }
 }
 
 impl Default for AsyncBridge {

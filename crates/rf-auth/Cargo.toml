@@ -42,10 +42,16 @@ futures = "0.3"
 
 # Auth features (email verification, password reset, remember me)
 rf-mail = { path = "../rf-mail", optional = true }
+sha2 = { version = "0.10", optional = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio"], optional = true }
 
 [features]
 default = []
-mail = ["rf-mail"]
+mail = ["rf-mail", "dep:sha2"]
+email-verification-sqlite = ["mail", "dep:sqlx", "sqlx/sqlite"]
+email-verification-postgres = ["mail", "dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls"]
+password-reset-sqlite = ["mail", "dep:sqlx", "sqlx/sqlite"]
+password-reset-postgres = ["mail", "dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls"]
 
 [dev-dependencies]
 tokio-test = "0.4"

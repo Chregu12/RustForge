@@ -36,6 +36,7 @@ http = "1.1"
 
 # RustForge dependencies
 rf-core = { path = "../rf-core" }
+rf-tls = { path = "../rf-tls", features = ["reqwest"], optional = true }
 
 # Template rendering (optional for error pages)
 rf-blade = { path = "../../extensions/rf-blade", optional = true }
@@ -51,7 +52,7 @@ tempfile = "3.14"
 [features]
 default = ["sentry-integration"]
 error-pages = ["rf-blade"]
-sentry-integration = ["sentry"]
+sentry-integration = ["sentry", "dep:rf-tls"]
 
 [package.metadata.rustforge]
 tier = "beta"

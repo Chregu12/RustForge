@@ -98,10 +98,9 @@ mod tests {
 
     /// Assert that no frame arrives within a short window.
     async fn expect_silence(ws: &mut Ws) -> bool {
-        matches!(
-            tokio::time::timeout(Duration::from_millis(400), ws.next()).await,
-            Err(_) // timed out => nothing arrived => good
-        )
+        tokio::time::timeout(Duration::from_millis(400), ws.next())
+            .await
+            .is_err()
     }
 
     /// Poll the broadcaster until `channel` has `want` subscribers (or time out).
@@ -187,8 +186,7 @@ mod tests {
         let payload_ok = |t: &Option<String>| {
             t.as_ref()
                 .map(|s| {
-                    let v: serde_json::Value =
-                        serde_json::from_str(s).unwrap_or(json!(null));
+                    let v: serde_json::Value = serde_json::from_str(s).unwrap_or(json!(null));
                     v["type"] == "event"
                         && v["channel"] == "room-1"
                         && v["event"] == "message.posted"
@@ -198,8 +196,14 @@ mod tests {
                 .unwrap_or(false)
         };
 
-        assert!(payload_ok(&r1), "c1 must receive the event frame, got {r1:?}");
-        assert!(payload_ok(&r2), "c2 must receive the same broadcast, got {r2:?}");
+        assert!(
+            payload_ok(&r1),
+            "c1 must receive the event frame, got {r1:?}"
+        );
+        assert!(
+            payload_ok(&r2),
+            "c2 must receive the same broadcast, got {r2:?}"
+        );
 
         // c3 (different channel) must receive NOTHING.
         assert!(
@@ -233,7 +237,9 @@ mod tests {
 
         let r2b = recv_text(&mut c2).await;
         assert!(
-            r2b.as_ref().map(|s| s.contains("second round")).unwrap_or(false),
+            r2b.as_ref()
+                .map(|s| s.contains("second round"))
+                .unwrap_or(false),
             "remaining subscriber c2 must still receive after the other disconnected, got {r2b:?}"
         );
     }

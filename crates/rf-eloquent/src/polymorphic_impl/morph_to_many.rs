@@ -43,11 +43,9 @@
 //! assert_eq!(rel.morph_id_column(), "taggable_id");
 //! ```
 
-use super::polymorphic::{PolymorphicError, PolymorphicResult};
-use sea_orm::{
-    sea_query::{Alias, Asterisk, Expr, Func, JoinType, Query},
-    ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult,
-};
+use super::pivot_mutation::{FixedSide, Mutation, Pivot};
+use super::polymorphic::PolymorphicResult;
+use sea_orm::{DatabaseConnection, EntityTrait, FromQueryResult};
 use std::marker::PhantomData;
 
 /// MorphToMany relationship - many-to-many polymorphic
@@ -133,7 +131,7 @@ where
     ///
     /// This performs a join query:
     /// SELECT related.* FROM related
-    /// INNER JOIN pivot ON related.id = pivot.related_id
+    /// INNER JOIN pivot ON related.primary_key = pivot.related_id
     /// WHERE pivot.{name}_type = parent_type AND pivot.{name}_id = parent_id
     ///
     /// # Example
@@ -166,35 +164,7 @@ where
         E: EntityTrait,
         T: FromQueryResult,
     {
-        // SELECT related.* FROM related
-        // INNER JOIN pivot ON related.id = pivot.{related_pivot_key}
-        // WHERE pivot.{name}_type = parent_type AND pivot.{name}_id = parent_id
-        let table = Alias::new(entity.table_name());
-        let pivot = Alias::new(self.pivot_table.as_str());
-        let related_key = Alias::new(related_pivot_key);
-        let type_col = Alias::new(self.morph_type_column());
-        let id_col = Alias::new(self.morph_id_column());
-
-        let mut select = Query::select();
-        select
-            .expr(Expr::col((table.clone(), Asterisk)))
-            .from(table.clone())
-            .join(
-                JoinType::InnerJoin,
-                pivot.clone(),
-                Expr::col((table.clone(), Alias::new("id")))
-                    .equals((pivot.clone(), related_key)),
-            )
-            .and_where(Expr::col((pivot.clone(), type_col)).eq(self.parent_type.clone()))
-            .and_where(Expr::col((pivot.clone(), id_col)).eq(self.parent_id));
-
-        let statement = db.get_database_backend().build(&select);
-        let results = T::find_by_statement(statement)
-            .all(db)
-            .await
-            .map_err(PolymorphicError::DatabaseError)?;
-
-        Ok(results)
+        self.pivot(related_pivot_key)?.get(db, entity).await
     }
 
     /// Count related models
@@ -207,38 +177,7 @@ where
     where
         E: EntityTrait,
     {
-        let table = Alias::new(entity.table_name());
-        let pivot = Alias::new(self.pivot_table.as_str());
-        let related_key = Alias::new(related_pivot_key);
-        let type_col = Alias::new(self.morph_type_column());
-        let id_col = Alias::new(self.morph_id_column());
-
-        let mut select = Query::select();
-        select
-            .expr(Func::count(Expr::col(Asterisk)))
-            .from(table.clone())
-            .join(
-                JoinType::InnerJoin,
-                pivot.clone(),
-                Expr::col((table.clone(), Alias::new("id")))
-                    .equals((pivot.clone(), related_key)),
-            )
-            .and_where(Expr::col((pivot.clone(), type_col)).eq(self.parent_type.clone()))
-            .and_where(Expr::col((pivot.clone(), id_col)).eq(self.parent_id));
-
-        let statement = db.get_database_backend().build(&select);
-        let count = match db
-            .query_one(statement)
-            .await
-            .map_err(PolymorphicError::DatabaseError)?
-        {
-            Some(row) => row
-                .try_get_by_index::<i64>(0)
-                .map_err(PolymorphicError::DatabaseError)?,
-            None => 0,
-        };
-
-        Ok(count as u64)
+        self.pivot(related_pivot_key)?.count(db, entity).await
     }
 
     /// Check if any related models exist
@@ -251,12 +190,17 @@ where
     where
         E: EntityTrait,
     {
-        let count = self.count(db, entity, related_pivot_key).await?;
-        Ok(count > 0)
+        self.pivot(related_pivot_key)?.exists(db, entity).await
     }
 }
 
-/// Pivot operations for MorphToMany
+/// Pivot mutations for MorphToMany on SQLite and PostgreSQL.
+///
+/// Each operation is atomic and scoped to the relation's morph type and fixed
+/// ID. Use integer ID columns and a unique index covering type, morph ID, and
+/// related ID. PostgreSQL serializes writes on the pivot table and requires
+/// the mutation role to be allowed to lock it. SQLite acquires its writer
+/// transaction before checking membership.
 impl<T> MorphToMany<T> {
     /// Attach related models to this relationship
     ///
@@ -275,21 +219,18 @@ impl<T> MorphToMany<T> {
     /// ```
     pub async fn attach(
         &self,
-        _db: &DatabaseConnection,
-        _related_ids: Vec<i64>,
-        _related_pivot_key: &str,
+        db: &DatabaseConnection,
+        related_ids: Vec<i64>,
+        related_pivot_key: &str,
     ) -> PolymorphicResult<()> {
-        // TODO: Implement polymorphic attach
-        // This requires building dynamic INSERT queries through SeaORM
-        // For now, return a placeholder error
-        Err(PolymorphicError::NotImplemented(
-            "MorphToMany::attach not yet implemented".to_string(),
-        ))
+        self.pivot(related_pivot_key)?
+            .apply(db, related_ids, Mutation::Attach)
+            .await
     }
 
     /// Detach related models from this relationship
     ///
-    /// Removes records from the pivot table.
+    /// Removes records for the listed IDs. An empty list changes no links.
     ///
     /// # Example
     ///
@@ -304,19 +245,19 @@ impl<T> MorphToMany<T> {
     /// ```
     pub async fn detach(
         &self,
-        _db: &DatabaseConnection,
-        _related_ids: Vec<i64>,
-        _related_pivot_key: &str,
+        db: &DatabaseConnection,
+        related_ids: Vec<i64>,
+        related_pivot_key: &str,
     ) -> PolymorphicResult<()> {
-        // TODO: Implement polymorphic detach
-        Err(PolymorphicError::NotImplemented(
-            "MorphToMany::detach not yet implemented".to_string(),
-        ))
+        self.pivot(related_pivot_key)?
+            .apply(db, related_ids, Mutation::Detach)
+            .await
     }
 
     /// Sync related models
     ///
-    /// Ensures only the specified IDs are attached. Adds missing and removes extras.
+    /// Replaces this relation with the supplied ID set and preserves retained rows.
+    /// An empty list clears this relation.
     ///
     /// # Example
     ///
@@ -331,14 +272,13 @@ impl<T> MorphToMany<T> {
     /// ```
     pub async fn sync(
         &self,
-        _db: &DatabaseConnection,
-        _related_ids: Vec<i64>,
-        _related_pivot_key: &str,
+        db: &DatabaseConnection,
+        related_ids: Vec<i64>,
+        related_pivot_key: &str,
     ) -> PolymorphicResult<()> {
-        // TODO: Implement polymorphic sync
-        Err(PolymorphicError::NotImplemented(
-            "MorphToMany::sync not yet implemented".to_string(),
-        ))
+        self.pivot(related_pivot_key)?
+            .apply(db, related_ids, Mutation::Sync)
+            .await
     }
 
     /// Toggle related models
@@ -346,14 +286,23 @@ impl<T> MorphToMany<T> {
     /// Attach if not attached, detach if already attached.
     pub async fn toggle(
         &self,
-        _db: &DatabaseConnection,
-        _related_ids: Vec<i64>,
-        _related_pivot_key: &str,
+        db: &DatabaseConnection,
+        related_ids: Vec<i64>,
+        related_pivot_key: &str,
     ) -> PolymorphicResult<()> {
-        // TODO: Implement polymorphic toggle
-        Err(PolymorphicError::NotImplemented(
-            "MorphToMany::toggle not yet implemented".to_string(),
-        ))
+        self.pivot(related_pivot_key)?
+            .apply(db, related_ids, Mutation::Toggle)
+            .await
+    }
+
+    fn pivot(&self, related_pivot_key: &str) -> PolymorphicResult<Pivot<'_>> {
+        Pivot::new(
+            &self.pivot_table,
+            &self.relation_name,
+            related_pivot_key,
+            &self.parent_type,
+            FixedSide::Parent(self.parent_id),
+        )
     }
 }
 

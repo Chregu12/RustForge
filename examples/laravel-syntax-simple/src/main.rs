@@ -8,7 +8,7 @@
 //!
 //! Run with: cargo run --bin simple
 
-use rf::{rules, Route, Hash, csrf_token};
+use rf::{csrf_token, rules, Hash, Route};
 
 #[tokio::main]
 async fn main() {
@@ -50,7 +50,10 @@ fn test_hash() {
     println!("   ✅ Correct password verified");
 
     // Check wrong password
-    assert!(!Hash::check("wrong_password", &hash), "Wrong password should fail!");
+    assert!(
+        !Hash::check("wrong_password", &hash),
+        "Wrong password should fail!"
+    );
     println!("   ✅ Wrong password rejected");
 }
 
@@ -111,13 +114,11 @@ fn test_routes() {
     println!("   ✅ DELETE /users/{{id}} registered");
 
     // Named routes
-    Route::get("/dashboard", "DashboardController@index")
-        .name("dashboard");
+    Route::get("/dashboard", "DashboardController@index").name("dashboard");
     println!("   ✅ Named route registered");
 
     // Routes with middleware
-    Route::get("/admin", "AdminController@index")
-        .middleware("auth");
+    Route::get("/admin", "AdminController@index").middleware("auth");
     println!("   ✅ Route with middleware registered");
 
     // Route groups

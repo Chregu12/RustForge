@@ -32,7 +32,11 @@ pub type AiResult<T> = Result<T, AiError>;
 
 impl From<reqwest::Error> for AiError {
     fn from(e: reqwest::Error) -> Self {
-        AiError::Http(e.to_string())
+        if e.is_decode() || e.is_builder() {
+            AiError::Serialization(e.without_url().to_string())
+        } else {
+            AiError::Http(e.without_url().to_string())
+        }
     }
 }
 

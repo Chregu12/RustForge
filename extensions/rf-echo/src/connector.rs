@@ -6,10 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Connector {
     /// Pusher channels
-    Pusher {
-        key: String,
-        cluster: String,
-    },
+    Pusher { key: String, cluster: String },
     /// Pusher with custom host (for Soketi, etc.)
     PusherCustom {
         key: String,
@@ -18,13 +15,9 @@ pub enum Connector {
         use_tls: bool,
     },
     /// Ably
-    Ably {
-        key: String,
-    },
+    Ably { key: String },
     /// Custom WebSocket server
-    WebSocket {
-        url: String,
-    },
+    WebSocket { url: String },
     /// Laravel WebSockets / Soketi
     Soketi {
         key: String,
@@ -50,7 +43,8 @@ impl Connector {
             Connector::Pusher { key, cluster } => {
                 format!(
                     "wss://ws-{}.pusher.com/app/{}?protocol=7&client=rf-echo&version=1.0",
-                    cluster, key
+                    cluster,
+                    urlencoding::encode(key)
                 )
             }
             Connector::PusherCustom {
@@ -58,13 +52,7 @@ impl Connector {
                 host,
                 port,
                 use_tls,
-            } => {
-                let protocol = if *use_tls { "wss" } else { "ws" };
-                format!(
-                    "{}://{}:{}/app/{}?protocol=7&client=rf-echo&version=1.0",
-                    protocol, host, port, key
-                )
-            }
+            } => custom_url(key, host, *port, *use_tls),
             Connector::Ably { key } => {
                 format!(
                     "wss://realtime.ably.io/?key={}&format=json&heartbeats=true",
@@ -77,13 +65,7 @@ impl Connector {
                 host,
                 port,
                 use_tls,
-            } => {
-                let protocol = if *use_tls { "wss" } else { "ws" };
-                format!(
-                    "{}://{}:{}/app/{}?protocol=7&client=rf-echo&version=1.0",
-                    protocol, host, port, key
-                )
-            }
+            } => custom_url(key, host, *port, *use_tls),
         }
     }
 
@@ -110,6 +92,16 @@ impl Connector {
         }
     }
 
+    /// Connect to a self-hosted Laravel Reverb-compatible server.
+    pub fn reverb(
+        key: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        use_tls: bool,
+    ) -> Self {
+        Self::pusher_custom(key, host, port, use_tls)
+    }
+
     /// Create an Ably connector
     pub fn ably(key: impl Into<String>) -> Self {
         Self::Ably { key: key.into() }
@@ -134,6 +126,17 @@ impl Connector {
             use_tls,
         }
     }
+}
+
+fn custom_url(key: &str, host: &str, port: u16, tls: bool) -> String {
+    let protocol = if tls { "wss" } else { "ws" };
+    let host = if let Ok(ipv6) = host.parse::<std::net::Ipv6Addr>() {
+        format!("[{ipv6}]")
+    } else {
+        host.to_owned()
+    };
+    let key = urlencoding::encode(key);
+    format!("{protocol}://{host}:{port}/app/{key}?protocol=7&client=rf-echo&version=1.0")
 }
 
 /// Connector configuration options

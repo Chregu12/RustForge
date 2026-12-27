@@ -1,6 +1,6 @@
 //! # Laravel-Style Collections
 //!
-//! A powerful collection wrapper around Vec<T> providing Laravel Collection-like methods.
+//! A powerful collection wrapper around `Vec<T>` providing Laravel Collection-like methods.
 //!
 //! ## Overview
 //!
@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
-/// Laravel-style Collection wrapper around Vec<T>
+/// Laravel-style Collection wrapper around `Vec<T>`
 ///
 /// Provides fluent methods for data transformation and manipulation.
 ///

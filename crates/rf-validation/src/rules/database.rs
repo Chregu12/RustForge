@@ -283,10 +283,7 @@ fn validate_sql_identifier(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("SQL identifier cannot be empty".to_string());
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(format!(
             "SQL identifier '{}' contains invalid characters",
             name
@@ -353,6 +350,7 @@ impl Rule for SimpleExistsRule {
             DbBackend::Postgres => "$1",
             DbBackend::MySql => "?",
             DbBackend::Sqlite => "?",
+            _ => return Err("Unsupported database backend".to_owned()),
         };
 
         let (query, value_param) = match value {
@@ -390,7 +388,7 @@ impl Rule for SimpleExistsRule {
         // Execute query
         let stmt = Statement::from_sql_and_values(backend, &query, vec![value_param]);
 
-        match self.db.query_one(stmt).await {
+        match self.db.query_one_raw(stmt).await {
             Ok(Some(result)) => {
                 let count: i64 = result
                     .try_get("", "count")
@@ -488,6 +486,7 @@ impl Rule for SimpleUniqueRule {
             DbBackend::Postgres => ("$1", "$2"),
             DbBackend::MySql => ("?", "?"),
             DbBackend::Sqlite => ("?", "?"),
+            _ => return Err("Unsupported database backend".to_owned()),
         };
 
         let (query, values) = match value {
@@ -536,7 +535,7 @@ impl Rule for SimpleUniqueRule {
         // Execute query
         let stmt = Statement::from_sql_and_values(backend, &query, values);
 
-        match self.db.query_one(stmt).await {
+        match self.db.query_one_raw(stmt).await {
             Ok(Some(result)) => {
                 let count: i64 = result
                     .try_get("", "count")
@@ -691,7 +690,10 @@ impl Rule for DbUniqueRule {
     }
 
     fn message(&self) -> String {
-        format!("The {} has already been taken", self.column.replace('_', " "))
+        format!(
+            "The {} has already been taken",
+            self.column.replace('_', " ")
+        )
     }
 }
 

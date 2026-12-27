@@ -6,19 +6,20 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+rf-tls = { path = "../rf-tls" }
 rf-async-bridge = { path = "../rf-async-bridge" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["fs", "rt"] }
+tokio = { workspace = true, features = ["fs", "rt", "time"] }
 uuid.workspace = true
 chrono.workspace = true
 once_cell.workspace = true
 
 # Email
-lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "sendmail-transport", "builder", "hostname"] }
+lettre = { version = "0.11.26", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "sendmail-transport", "builder", "hostname"] }
 handlebars = "5.1"
 
 # Markdown support
@@ -31,7 +32,8 @@ regex = "1.10"
 rf-queue = { path = "../rf-queue", optional = true }
 rf-view = { path = "../rf-view", optional = true }
 
-# For testing
+# Local mailbox staging and in-memory backends
+tempfile = "3.12"
 parking_lot = "0.12"
 
 # Phase 19: Production mail drivers
@@ -40,11 +42,17 @@ base64 = { version = "0.21", optional = true }
 hex = { version = "0.4", optional = true }
 sha2 = { version = "0.10", optional = true }
 hmac = { version = "0.12", optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"], optional = true }
 urlencoding = { version = "2.1", optional = true }
+sea-orm = { workspace = true, optional = true }
+sns-webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"], optional = true }
+aws-sigv4 = { version = "1.7", optional = true }
+aws-credential-types = { version = "1.3", optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "macros"] }
-tempfile = "3.12"
+axum.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["test-util", "macros", "net", "io-util"] }
 
 [features]
 default = []
@@ -52,10 +60,14 @@ queue = ["rf-queue"]
 view = ["rf-view"]
 
 # Phase 19: Production mail drivers
-postmark = ["reqwest", "base64"]
-mailgun = ["reqwest", "base64"]
-sendgrid = ["reqwest", "base64"]
-ses = ["reqwest", "base64", "hex", "sha2", "dep:hmac", "urlencoding"]
+postmark = ["reqwest", "base64", "rf-tls/reqwest"]
+mailgun = ["reqwest", "base64", "rf-tls/reqwest"]
+bounce = ["dep:hmac", "dep:sha2", "dep:hex"]
+bounce-sql = ["bounce", "dep:sea-orm"]
+sendgrid = ["reqwest", "base64", "rf-tls/reqwest"]
+sendgrid-bounce = ["bounce", "sendgrid", "dep:p256"]
+ses = ["reqwest", "base64", "urlencoding", "rf-tls/reqwest", "dep:aws-sigv4", "dep:aws-credential-types"]
+ses-bounce = ["bounce", "reqwest", "base64", "rf-tls/reqwest", "dep:sns-webpki", "tokio/sync"]
 
 # Enable all production drivers
 all-drivers = ["postmark", "mailgun", "sendgrid", "ses"]

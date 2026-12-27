@@ -14,36 +14,42 @@
 pub struct Log;
 
 impl Log {
+    fn write(level: crate::Severity, message: &str) {
+        if Self::log(level, message).is_err() {
+            tracing::error!("could not write to the application log channel");
+        }
+    }
+
     pub fn info(message: &str) {
-        tracing::info!("{}", message);
+        Self::write(crate::Severity::Info, message);
     }
 
     pub fn error(message: &str) {
-        tracing::error!("{}", message);
+        Self::write(crate::Severity::Error, message);
     }
 
     pub fn warning(message: &str) {
-        tracing::warn!("{}", message);
+        Self::write(crate::Severity::Warning, message);
     }
 
     pub fn debug(message: &str) {
-        tracing::debug!("{}", message);
+        Self::write(crate::Severity::Debug, message);
     }
 
     pub fn emergency(message: &str) {
-        tracing::error!("[EMERGENCY] {}", message);
+        Self::write(crate::Severity::Emergency, message);
     }
 
     pub fn alert(message: &str) {
-        tracing::error!("[ALERT] {}", message);
+        Self::write(crate::Severity::Alert, message);
     }
 
     pub fn critical(message: &str) {
-        tracing::error!("[CRITICAL] {}", message);
+        Self::write(crate::Severity::Critical, message);
     }
 
     pub fn notice(message: &str) {
-        tracing::info!("[NOTICE] {}", message);
+        Self::write(crate::Severity::Notice, message);
     }
 }
 

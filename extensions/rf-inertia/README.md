@@ -6,11 +6,13 @@ Inertia.js adapter for RustForge - Build modern single-page applications using s
 
 Inertia.js allows you to create fully client-side rendered, single-page apps, without much of the complexity that comes with modern SPAs. It does this by leveraging existing server-side patterns that you already love.
 
-This crate provides a complete Rust implementation compatible with Laravel's Inertia.js integration.
+The Axum adapter renders an HTML shell for initial visits and an Inertia page
+object for subsequent requests. It has a JSON script bootstrap for Inertia 3
+and retains the earlier data-attribute bootstrap by default.
 
 ## Features
 
-- **Automatic page components** - No need to manually wire up routes to components
+- **Page responses** - Match server component names to browser components
 - **Shared data** - Share data across all pages (e.g., authenticated user, flash messages)
 - **Lazy props** - Defer heavy computations until they're actually needed
 - **Partial reloads** - Only reload the data you need
@@ -107,6 +109,27 @@ export default function Index({ user, title }) {
 }
 ```
 
+## Inertia 3 and Vite
+
+Enable Inertia 3's JSON script bootstrap and pass trusted, manifest-generated
+tags to the HTML shell.
+
+```rust
+let assets = rf_vite::ProductionAssets::load("public/build", "resources/js/app.js").await?;
+let config = rf_inertia::InertiaConfig::new().version(assets.version());
+let (tags, asset_routes) = assets.into_parts();
+let layer = rf_inertia::InertiaMiddlewareLayer::new(config)
+    .with_json_bootstrap()
+    .with_head_html(tags);
+let app = pages.layer(layer).merge(asset_routes);
+```
+
+Use page names that the client resolves through `createInertiaApp`. Asset
+version negotiation and partial reloads run on the same router. Generated
+React, Vue, and Svelte apps exercise the protocol in Chrome.
+[Inertia protocol](https://inertiajs.com/docs/v3/core-concepts/the-protocol) ·
+[Breeze browser starters](../rf-breeze/README.md#react-vue-and-svelte-starters)
+
 ## Advanced Usage
 
 ### Shared Props
@@ -122,7 +145,7 @@ let layer = InertiaMiddlewareLayer::new(config);
 
 // Populate shared props before starting the server
 layer.shared_props().add("app_name", "RustForge").await;
-layer.shared_props().add("user", current_user()).await;
+// Put authenticated user data in the current handler's page props.
 
 let app = Router::new()
     .route("/", get(index))
@@ -220,3 +243,7 @@ See the [examples](../../examples/inertia-demo) directory for complete working e
 ## License
 
 MIT
+
+The SSR transport uses RustForge TLS for remote `https://` renderers and
+accepts direct `http://` only for loopback hosts. It bypasses proxies and
+refuses redirects and URLs containing credentials.

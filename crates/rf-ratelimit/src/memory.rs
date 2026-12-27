@@ -1,143 +1,139 @@
-//! In-memory rate limiter for development and testing
+//! Sliding-window rate limiting for a single application process.
 
 use crate::{LimitInfo, LimitResult, RateLimitConfig, RateLimitError, RateLimiter};
 use async_trait::async_trait;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex, MutexGuard},
+    time::Duration,
+};
+use tokio::time::Instant;
 
-/// In-memory rate limiter
-///
-/// Uses sliding window algorithm with timestamps stored in memory.
-/// Not suitable for distributed systems - use RedisRateLimiter for production.
+#[derive(Default)]
+struct State {
+    buckets: HashMap<String, VecDeque<Instant>>,
+    last_cleanup: Option<Instant>,
+}
+
+/// In-memory rate limiter. Clones share their quota in one process.
+/// Use the Redis driver to share a quota across replicas.
 #[derive(Clone)]
 pub struct MemoryRateLimiter {
-    state: Arc<Mutex<HashMap<String, Vec<i64>>>>,
+    state: Arc<Mutex<State>>,
     config: RateLimitConfig,
 }
 
 impl MemoryRateLimiter {
-    /// Create new memory rate limiter
     pub fn new(config: RateLimitConfig) -> Self {
         Self {
-            state: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(State::default())),
             config,
         }
     }
 
-    /// Clear all state (for testing)
-    pub fn clear(&self) {
-        self.state.lock().unwrap().clear();
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Get number of tracked keys
+    /// Clear the entire local quota.
+    pub fn clear(&self) {
+        *self.state() = State::default();
+    }
+
+    /// Number of clients tracked since the most recent expired-key sweep.
     pub fn key_count(&self) -> usize {
-        self.state.lock().unwrap().len()
+        self.state().buckets.len()
+    }
+
+    fn inspect(&self, key: &str, consume: bool) -> Result<LimitResult, RateLimitError> {
+        let window = self.config.window;
+        let wall_clock = chrono::Utc::now();
+        let invalid_window = || RateLimitError::InvalidConfig("invalid rate limit window".into());
+        let duration = chrono::Duration::from_std(window).map_err(|_| invalid_window())?;
+        if window.is_zero() || wall_clock.checked_add_signed(duration).is_none() {
+            return Err(invalid_window());
+        }
+
+        // Sample the monotonic clock inside the lock so insertions stay ordered.
+        let mut state = self.state();
+        let now = Instant::now();
+        let sweep_interval = window.clamp(Duration::from_secs(1), Duration::from_secs(60));
+        if state
+            .last_cleanup
+            .is_none_or(|last| now.duration_since(last) >= sweep_interval)
+        {
+            state.buckets.retain(|_, stamps| {
+                stamps
+                    .back()
+                    .is_some_and(|&last| now.duration_since(last) < window)
+            });
+            state.last_cleanup = Some(now);
+        }
+
+        let mut count = 0;
+        let mut oldest = None;
+        if let Some(stamps) = state.buckets.get_mut(key) {
+            while stamps
+                .front()
+                .is_some_and(|&first| now.duration_since(first) >= window)
+            {
+                stamps.pop_front();
+            }
+            count = stamps.len() as u64;
+            oldest = stamps.front().copied();
+            if stamps.is_empty() {
+                state.buckets.remove(key);
+            }
+        }
+        let allowed = count < self.config.max_requests;
+        if consume && allowed {
+            if let Some(stamps) = state.buckets.get_mut(key) {
+                stamps.push_back(now);
+            } else {
+                state.buckets.insert(key.to_owned(), VecDeque::from([now]));
+            }
+            count += 1;
+        }
+        drop(state);
+
+        let wait = oldest.map_or(window, |first| {
+            window.saturating_sub(now.duration_since(first))
+        });
+        let reset_after = wait.as_secs() + u64::from(wait.subsec_nanos() != 0);
+        let reset_at = wall_clock
+            .checked_add_signed(chrono::Duration::from_std(wait).map_err(|_| invalid_window())?)
+            .ok_or_else(invalid_window)?;
+        Ok(LimitResult {
+            allowed,
+            limit: self.config.max_requests,
+            remaining: self.config.max_requests.saturating_sub(count),
+            reset_after,
+            reset_at,
+            retry_after: (!allowed).then_some(reset_after),
+        })
     }
 }
 
 #[async_trait]
 impl RateLimiter for MemoryRateLimiter {
     async fn check(&self, key: &str) -> Result<LimitResult, RateLimitError> {
-        let full_key = format!("{}:{}", self.config.key_prefix, key);
-        let now = chrono::Utc::now();
-        let window_start = now
-            - chrono::Duration::from_std(self.config.window)
-                .map_err(|_| RateLimitError::InvalidConfig("Invalid window duration".into()))?;
-
-        let mut state = self.state.lock().unwrap();
-        let timestamps = state.entry(full_key.clone()).or_insert_with(Vec::new);
-
-        // Remove old timestamps outside window
-        timestamps.retain(|&ts| ts > window_start.timestamp_millis());
-
-        let count = timestamps.len() as u64;
-        let allowed = count < self.config.max_requests;
-
-        if allowed {
-            // Add current timestamp
-            timestamps.push(now.timestamp_millis());
-        }
-
-        let remaining = if count >= self.config.max_requests {
-            0
-        } else {
-            self.config.max_requests - count - (if allowed { 1 } else { 0 })
-        };
-
-        let reset_at = now
-            + chrono::Duration::from_std(self.config.window)
-                .map_err(|_| RateLimitError::InvalidConfig("Invalid window duration".into()))?;
-
-        let retry_after = if !allowed {
-            Some(self.config.window.as_secs())
-        } else {
-            None
-        };
-
-        tracing::debug!(
-            key = %key,
-            allowed = %allowed,
-            remaining = %remaining,
-            count = %count,
-            "Rate limit check"
-        );
-
-        Ok(LimitResult {
-            allowed,
-            limit: self.config.max_requests,
-            remaining,
-            reset_after: self.config.window.as_secs(),
-            reset_at,
-            retry_after,
-        })
+        self.inspect(key, true)
     }
 
     async fn reset(&self, key: &str) -> Result<(), RateLimitError> {
-        let full_key = format!("{}:{}", self.config.key_prefix, key);
-        self.state.lock().unwrap().remove(&full_key);
-
-        tracing::debug!(key = %key, "Rate limit reset");
-
+        self.state().buckets.remove(key);
         Ok(())
     }
 
-    /// Peek at the current rate-limit state **without** consuming quota.
-    ///
-    /// Unlike `check`, `info` does NOT add a timestamp entry.  It only prunes
-    /// expired timestamps (harmless housekeeping) and returns the current
-    /// remaining capacity.  Calling `info` any number of times does not affect
-    /// how many real requests the client can make.
+    /// Inspect an existing quota without recording a request or creating a bucket.
     async fn info(&self, key: &str) -> Result<LimitInfo, RateLimitError> {
-        let full_key = format!("{}:{}", self.config.key_prefix, key);
-        let now = chrono::Utc::now();
-        let window_start = now
-            - chrono::Duration::from_std(self.config.window)
-                .map_err(|_| RateLimitError::InvalidConfig("Invalid window duration".into()))?;
-
-        let mut state = self.state.lock().unwrap();
-        let timestamps = state.entry(full_key).or_insert_with(Vec::new);
-
-        // Prune expired entries (housekeeping — no new timestamp is recorded).
-        timestamps.retain(|&ts| ts > window_start.timestamp_millis());
-
-        let count = timestamps.len() as u64;
-        let remaining = self.config.max_requests.saturating_sub(count);
-
-        let reset_at = now
-            + chrono::Duration::from_std(self.config.window)
-                .map_err(|_| RateLimitError::InvalidConfig("Invalid window duration".into()))?;
-
-        tracing::debug!(
-            key = %key,
-            remaining = %remaining,
-            count = %count,
-            "Rate limit info (peek, non-mutating)"
-        );
-
+        let result = self.inspect(key, false)?;
         Ok(LimitInfo {
-            limit: self.config.max_requests,
-            remaining,
-            reset_at,
+            limit: result.limit,
+            remaining: result.remaining,
+            reset_at: result.reset_at,
         })
     }
 }
@@ -258,5 +254,42 @@ mod tests {
         let result = limiter.check("test").await.unwrap();
         assert!(result.allowed, "quota was not consumed by info() calls");
         assert_eq!(result.remaining, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_after_tracks_the_oldest_request_and_idle_keys_are_pruned() {
+        let limiter =
+            MemoryRateLimiter::new(RateLimitConfig::custom(2, Duration::from_millis(1500)));
+        limiter.info("not-yet-a-client").await.unwrap();
+        assert_eq!(limiter.key_count(), 0);
+        for id in 0..100 {
+            limiter.check(&id.to_string()).await.unwrap();
+        }
+        limiter.check("active").await.unwrap();
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let second = limiter.check("active").await.unwrap();
+        assert!(second.allowed);
+        assert_eq!(second.reset_after, 1);
+        assert_eq!(limiter.check("active").await.unwrap().retry_after, Some(1));
+        tokio::time::advance(Duration::from_millis(700)).await;
+        assert!(limiter.check("active").await.unwrap().allowed);
+        assert_eq!(limiter.key_count(), 1);
+        assert_eq!(limiter.info("active").await.unwrap().remaining, 0);
+        tokio::time::advance(Duration::from_millis(800)).await;
+        assert_eq!(limiter.info("active").await.unwrap().remaining, 1);
+    }
+
+    #[tokio::test]
+    async fn invalid_windows_are_errors_and_never_panic_or_consume_quota() {
+        for window in [
+            Duration::ZERO,
+            Duration::MAX,
+            Duration::from_secs(u64::from(u32::MAX) * 10_000),
+        ] {
+            let limiter = MemoryRateLimiter::new(RateLimitConfig::custom(1, window));
+            assert!(limiter.check("request").await.is_err());
+            assert!(limiter.info("request").await.is_err());
+            assert_eq!(limiter.key_count(), 0);
+        }
     }
 }

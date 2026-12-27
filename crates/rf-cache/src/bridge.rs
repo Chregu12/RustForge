@@ -42,6 +42,7 @@
 pub use rf_async_bridge::AsyncBridge;
 
 use serde::{de::DeserializeOwned, Serialize};
+use std::{future::Future, time::Duration};
 
 use crate::{Cache, CacheResult};
 
@@ -68,6 +69,7 @@ use crate::{Cache, CacheResult};
 pub struct BridgedCache<C: Cache + Clone + Send + Sync + 'static> {
     cache: C,
     bridge: AsyncBridge,
+    timeout: Option<Duration>,
 }
 
 impl<C: Cache + Clone + Send + Sync + 'static> BridgedCache<C> {
@@ -76,13 +78,41 @@ impl<C: Cache + Clone + Send + Sync + 'static> BridgedCache<C> {
         Self {
             cache,
             bridge: AsyncBridge::new(),
+            timeout: None,
         }
     }
 
     /// Wrap a driver, reusing an existing [`AsyncBridge`] (share one worker
     /// thread across several bridged caches).
     pub fn with_bridge(cache: C, bridge: AsyncBridge) -> Self {
-        Self { cache, bridge }
+        Self {
+            cache,
+            bridge,
+            timeout: None,
+        }
+    }
+
+    #[cfg(feature = "redis-backend")]
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    pub(crate) fn run<F, T>(&self, operation: F) -> CacheResult<T>
+    where
+        F: Future<Output = CacheResult<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        let timeout = self.timeout;
+        self.bridge.block_on(async move {
+            if let Some(timeout) = timeout {
+                tokio::time::timeout(timeout, operation)
+                    .await
+                    .map_err(|_| crate::CacheError::Backend("Cache request timed out".into()))?
+            } else {
+                operation.await
+            }
+        })
     }
 
     /// The underlying async driver (for direct `async` use).
@@ -99,7 +129,7 @@ impl<C: Cache + Clone + Send + Sync + 'static> BridgedCache<C> {
     pub fn get<T: DeserializeOwned + Send + 'static>(&self, key: &str) -> CacheResult<Option<T>> {
         let cache = self.cache.clone();
         let key = key.to_string();
-        self.bridge.block_on(async move { cache.get::<T>(&key).await })
+        self.run(async move { cache.get::<T>(&key).await })
     }
 
     /// Synchronously set a value with a TTL in seconds (or a `Duration`).
@@ -118,22 +148,21 @@ impl<C: Cache + Clone + Send + Sync + 'static> BridgedCache<C> {
         let ttl = ttl.into_duration();
         let json = serde_json::to_value(value)
             .map_err(|e| crate::CacheError::Serialization(e.to_string()))?;
-        self.bridge
-            .block_on(async move { cache.set(&key, &json, ttl).await })
+        self.run(async move { cache.set(&key, &json, ttl).await })
     }
 
     /// Synchronously delete a key.
     pub fn forget(&self, key: &str) -> CacheResult<()> {
         let cache = self.cache.clone();
         let key = key.to_string();
-        self.bridge.block_on(async move { cache.delete(&key).await })
+        self.run(async move { cache.delete(&key).await })
     }
 
     /// Synchronously check whether a key exists.
     pub fn has(&self, key: &str) -> CacheResult<bool> {
         let cache = self.cache.clone();
         let key = key.to_string();
-        self.bridge.block_on(async move { cache.exists(&key).await })
+        self.run(async move { cache.exists(&key).await })
     }
 
     /// Synchronously extend a key's expiry to `now + ttl` without rewriting it.
@@ -141,13 +170,13 @@ impl<C: Cache + Clone + Send + Sync + 'static> BridgedCache<C> {
         let cache = self.cache.clone();
         let key = key.to_string();
         let ttl = ttl.into_duration();
-        self.bridge.block_on(async move { cache.touch(&key, ttl).await })
+        self.run(async move { cache.touch(&key, ttl).await })
     }
 
     /// Synchronously clear the whole backend.
     pub fn flush(&self) -> CacheResult<()> {
         let cache = self.cache.clone();
-        self.bridge.block_on(async move { cache.flush().await })
+        self.run(async move { cache.flush().await })
     }
 }
 
@@ -175,7 +204,7 @@ impl BridgedCache<crate::RedisCache> {
         let url = url.to_string();
         let prefix = prefix.to_string();
         let cache = bridge.block_on(async move { crate::RedisCache::new(&url, &prefix).await })?;
-        Ok(Self { cache, bridge })
+        Ok(Self::with_bridge(cache, bridge))
     }
 }
 
@@ -274,9 +303,14 @@ mod tests {
     #[test]
     fn bridged_memory_cache_touch_extends_ttl() {
         let cache = BridgedCache::new(crate::MemoryCache::new());
-        cache.put("k", &"v".to_string(), Duration::from_millis(60)).unwrap();
+        cache
+            .put("k", &"v".to_string(), Duration::from_millis(60))
+            .unwrap();
         assert!(cache.touch("k", 10u64).unwrap());
         std::thread::sleep(Duration::from_millis(150));
-        assert!(cache.has("k").unwrap(), "touch through bridge must extend lifetime");
+        assert!(
+            cache.has("k").unwrap(),
+            "touch through bridge must extend lifetime"
+        );
     }
 }

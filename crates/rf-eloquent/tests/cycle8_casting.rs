@@ -4,9 +4,11 @@
 //! (empty string, negative numbers, boundary values) and custom casters.
 //! Every test must be capable of failing; trivially-passing stubs are rejected.
 
+#[cfg(feature = "encryption")]
+use rf_eloquent::casting::set_encryption_key;
 use rf_eloquent::casting::{
-    cast_value, register_caster, set_encryption_key, uncast_value, Castable, CastedValue,
-    CastError, CastRegistry, CastType,
+    cast_value, register_caster, uncast_value, CastError, CastRegistry, CastType, Castable,
+    CastedValue,
 };
 
 // ── helper ────────────────────────────────────────────────────────────────────
@@ -75,9 +77,12 @@ fn test_cast_integer_invalid_returns_err() {
 
 #[test]
 fn test_cast_integer_float_string_returns_err() {
-    // "3.14" is not a valid integer even though it is a valid float
-    let e = cast_value("3.14", CastType::Integer).unwrap_err();
-    assert!(is_cast_err(&e), "float string should fail integer cast: {e:?}");
+    // "3.25" is not a valid integer even though it is a valid float
+    let e = cast_value("3.25", CastType::Integer).unwrap_err();
+    assert!(
+        is_cast_err(&e),
+        "float string should fail integer cast: {e:?}"
+    );
 }
 
 #[test]
@@ -89,8 +94,8 @@ fn test_cast_integer_empty_returns_err() {
 
 #[test]
 fn test_cast_float_positive() {
-    let v = cast_value("3.14", CastType::Float).unwrap();
-    assert!((v.as_f64().unwrap() - 3.14).abs() < 1e-9);
+    let v = cast_value("3.25", CastType::Float).unwrap();
+    assert!((v.as_f64().unwrap() - 3.25).abs() < 1e-9);
 }
 
 #[test]
@@ -101,8 +106,8 @@ fn test_cast_float_zero() {
 
 #[test]
 fn test_cast_float_negative() {
-    let v = cast_value("-2.71828", CastType::Float).unwrap();
-    assert!((v.as_f64().unwrap() - (-2.71828)).abs() < 1e-9);
+    let v = cast_value("-2.8125", CastType::Float).unwrap();
+    assert!((v.as_f64().unwrap() - (-2.8125)).abs() < 1e-9);
 }
 
 #[test]
@@ -139,10 +144,7 @@ fn test_cast_bool_true_variants() {
     for s in &["true", "1", "yes", "on"] {
         let v = cast_value(s, CastType::Boolean)
             .unwrap_or_else(|_| panic!("'{s}' should cast to bool"));
-        assert!(
-            v.as_bool().unwrap(),
-            "'{s}' should map to true"
-        );
+        assert!(v.as_bool().unwrap(), "'{s}' should map to true");
     }
 }
 
@@ -151,10 +153,7 @@ fn test_cast_bool_false_variants() {
     for s in &["false", "0", "no", "off"] {
         let v = cast_value(s, CastType::Boolean)
             .unwrap_or_else(|_| panic!("'{s}' should cast to bool"));
-        assert!(
-            !v.as_bool().unwrap(),
-            "'{s}' should map to false"
-        );
+        assert!(!v.as_bool().unwrap(), "'{s}' should map to false");
     }
 }
 

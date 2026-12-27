@@ -3,7 +3,9 @@
 //!
 //! These are **pure string helpers** — this crate pulls in no database driver.
 //! They are designed to be dropped into rf-orm query builders via `where_raw`
-//! and `order_by_raw`:
+//! and `order_by_raw` with trusted identifiers. For bound queries, use
+//! [`to_bind_text`].
+//!
 //!
 //! ```rust
 //! use rf_vector::{Vector, DistanceMetric};
@@ -17,19 +19,65 @@
 
 use crate::vector::{DistanceMetric, Vector};
 
+/// Maximum dimensions of the pgvector vector type.
+pub const MAX_DIMENSIONS: usize = 16_000;
+
+/// A vector that cannot be represented by pgvector's vector type.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BindVectorError {
+    /// pgvector requires at least one component.
+    #[error("pgvector requires at least one dimension")]
+    Empty,
+    /// The vector exceeds pgvector's dimension limit.
+    #[error("pgvector supports at most {MAX_DIMENSIONS} dimensions, received {0}")]
+    TooManyDimensions(usize),
+    /// A component is NaN or infinite. The index is zero-based.
+    #[error("pgvector component at index {0} is not finite")]
+    NonFinite(usize),
+}
+
+/// Encode a vector as text for a bound SQL parameter, e.g. `[0.1,0.2,0.3]`.
+///
+/// With SQLx, bind the returned `String` to `$1::text::vector`.
+pub fn to_bind_text(vector: &Vector) -> Result<String, BindVectorError> {
+    validate_vector(vector)?;
+    Ok(vector_text(vector))
+}
+
+/// Check component finiteness and pgvector's supported dimension range.
+pub fn validate_vector(vector: &Vector) -> Result<(), BindVectorError> {
+    if vector.is_empty() {
+        return Err(BindVectorError::Empty);
+    }
+    if vector.dimension() > MAX_DIMENSIONS {
+        return Err(BindVectorError::TooManyDimensions(vector.dimension()));
+    }
+    if let Some(index) = vector
+        .as_slice()
+        .iter()
+        .position(|value| !value.is_finite())
+    {
+        return Err(BindVectorError::NonFinite(index));
+    }
+    Ok(())
+}
+
 /// Format a vector as a pgvector literal, e.g. `'[0.1,0.2,0.3]'`.
 ///
-/// Floats are printed compactly (no padding / trailing-zero bloat) using their
-/// shortest round-trippable representation.
+/// This helper preserves the unchecked formatting used by legacy raw queries.
 pub fn to_literal(v: &Vector) -> String {
-    let mut out = String::from("'[");
+    format!("'{}'", vector_text(v))
+}
+
+fn vector_text(v: &Vector) -> String {
+    let mut out = String::from("[");
     for (i, x) in v.as_slice().iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         out.push_str(&format_float(*x));
     }
-    out.push_str("]'");
+    out.push(']');
     out
 }
 
@@ -57,7 +105,7 @@ pub fn operator(metric: DistanceMetric) -> &'static str {
 /// Suitable for rf-orm's `order_by_raw`, e.g.
 /// `order_by_raw(&order_by_nearest("embedding", &q, DistanceMetric::Cosine))`.
 ///
-/// Produces, for cosine: `embedding <=> '[...]'`.
+/// Produces, for cosine: `embedding <=> '[...]'`. The column name must be trusted.
 pub fn order_by_nearest(column: &str, query: &Vector, metric: DistanceMetric) -> String {
     format!("{column} {} {}", operator(metric), to_literal(query))
 }
@@ -65,6 +113,7 @@ pub fn order_by_nearest(column: &str, query: &Vector, metric: DistanceMetric) ->
 /// Build a complete illustrative nearest-neighbour query.
 ///
 /// `SELECT * FROM {table} ORDER BY {column} <op> '[...]' LIMIT {limit}`.
+/// Supply only trusted table and column names.
 pub fn nearest_neighbor_sql(
     table: &str,
     column: &str,
@@ -81,6 +130,28 @@ pub fn nearest_neighbor_sql(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_text_validates_pgvector_input() {
+        assert_eq!(
+            to_bind_text(&Vector::new(vec![0.1, -2.0, 3.0])).unwrap(),
+            "[0.1,-2,3]"
+        );
+        assert_eq!(
+            to_bind_text(&Vector::new(vec![])),
+            Err(BindVectorError::Empty)
+        );
+        assert_eq!(
+            to_bind_text(&Vector::new(vec![0.0; MAX_DIMENSIONS + 1])),
+            Err(BindVectorError::TooManyDimensions(MAX_DIMENSIONS + 1))
+        );
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                to_bind_text(&Vector::new(vec![1.0, value])),
+                Err(BindVectorError::NonFinite(1))
+            );
+        }
+    }
 
     #[test]
     fn to_literal_exact() {
@@ -143,9 +214,7 @@ mod adversarial {
         let vals = vec![0.1f32, 0.2, -0.333_333, 1e-7, 12345.678, -0.0, 100.0];
         let v = Vector::new(vals.clone());
         let lit = to_literal(&v);
-        let inner = lit
-            .trim_start_matches("'[")
-            .trim_end_matches("]'");
+        let inner = lit.trim_start_matches("'[").trim_end_matches("]'");
         let parsed: Vec<f32> = inner.split(',').map(|s| s.parse().unwrap()).collect();
         for (orig, got) in vals.iter().zip(parsed.iter()) {
             assert_eq!(orig.to_bits(), got.to_bits(), "{orig} != {got}");

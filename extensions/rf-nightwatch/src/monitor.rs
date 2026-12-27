@@ -81,9 +81,7 @@ impl Monitor {
 
     /// Get the global monitor
     pub fn global() -> Arc<Self> {
-        MONITOR
-            .get_or_init(|| Arc::new(Self::new(10000)))
-            .clone()
+        MONITOR.get_or_init(|| Arc::new(Self::new(10000))).clone()
     }
 
     /// Record an event

@@ -47,9 +47,11 @@ impl MemoryCheck {
             critical_threshold,
         }
     }
+}
 
+impl Default for MemoryCheck {
     /// Default thresholds (80% warning, 95% critical)
-    pub fn default() -> Self {
+    fn default() -> Self {
         Self::new(0.8, 0.95)
     }
 }
@@ -124,9 +126,11 @@ impl DiskCheck {
             critical_threshold,
         }
     }
+}
 
+impl Default for DiskCheck {
     /// Default check for root (80% warning, 95% critical)
-    pub fn default() -> Self {
+    fn default() -> Self {
         Self::new("/", 0.8, 0.95)
     }
 }
@@ -200,7 +204,7 @@ impl PingCheck {
     /// Create a new ping check
     ///
     /// * `name` - Check name (e.g., "api_gateway")
-    /// * `url` - URL to check (e.g., "https://api.example.com/health")
+    /// * `url` - URL to check (e.g., `https://api.example.com/health`)
     pub fn new(name: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -225,22 +229,22 @@ impl HealthCheck for PingCheck {
     async fn check(&self) -> CheckResult {
         let start = std::time::Instant::now();
 
-        match tokio::time::timeout(
-            self.timeout,
-            async {
-                // Use a simple TCP connection check
-                let is_https = self.url.starts_with("https://");
-                let url = self.url.trim_start_matches("http://").trim_start_matches("https://");
-                let host = url.split('/').next().unwrap_or(url);
-                let addr = if host.contains(':') {
-                    host.to_string()
-                } else {
-                    let default_port = if is_https { 443 } else { 80 };
-                    format!("{}:{}", host, default_port)
-                };
-                tokio::net::TcpStream::connect(&addr).await
-            },
-        )
+        match tokio::time::timeout(self.timeout, async {
+            // Use a simple TCP connection check
+            let is_https = self.url.starts_with("https://");
+            let url = self
+                .url
+                .trim_start_matches("http://")
+                .trim_start_matches("https://");
+            let host = url.split('/').next().unwrap_or(url);
+            let addr = if host.contains(':') {
+                host.to_string()
+            } else {
+                let default_port = if is_https { 443 } else { 80 };
+                format!("{}:{}", host, default_port)
+            };
+            tokio::net::TcpStream::connect(&addr).await
+        })
         .await
         {
             Ok(Ok(_)) => {
@@ -249,11 +253,8 @@ impl HealthCheck for PingCheck {
                     .with_metadata("url", json!(&self.url))
                     .with_metadata("response_time_ms", json!(duration.as_millis()))
             }
-            Ok(Err(e)) => CheckResult::unhealthy(
-                &self.name,
-                format!("Connection failed: {}", e),
-            )
-            .with_metadata("url", json!(&self.url)),
+            Ok(Err(e)) => CheckResult::unhealthy(&self.name, format!("Connection failed: {}", e))
+                .with_metadata("url", json!(&self.url)),
             Err(_) => CheckResult::unhealthy(
                 &self.name,
                 format!("Timeout after {}ms", self.timeout.as_millis()),
@@ -366,6 +367,7 @@ pub struct RedisCheck {
 
 #[cfg(feature = "redis-check")]
 impl RedisCheck {
+    /// Use a caller-provided pool with its own transport configuration.
     pub fn new(pool: deadpool_redis::Pool) -> Self {
         Self { pool }
     }
@@ -373,7 +375,12 @@ impl RedisCheck {
     pub async fn from_url(redis_url: &str) -> Result<Self, crate::error::HealthError> {
         use deadpool_redis::{Config, Runtime};
 
-        let cfg = Config::from_url(redis_url);
+        let info = rf_tls::redis::connection_info(redis_url).map_err(|_| {
+            crate::error::HealthError::RedisError(
+                "Invalid Redis URL or pure ML-KEM TLS policy".into(),
+            )
+        })?;
+        let cfg = Config::from_connection_info(info);
         let pool = cfg
             .create_pool(Some(Runtime::Tokio1))
             .map_err(|e| crate::error::HealthError::RedisError(e.to_string()))?;
@@ -390,7 +397,6 @@ impl HealthCheck for RedisCheck {
     }
 
     async fn check(&self) -> CheckResult {
-
         match self.pool.get().await {
             Ok(mut conn) => match redis::cmd("PING").query_async::<String>(&mut conn).await {
                 Ok(_) => CheckResult::healthy(self.name()),
@@ -453,6 +459,30 @@ mod tests {
         assert!(result.status.is_healthy());
         assert!(result.metadata.contains_key("uptime_seconds"));
         assert!(result.metadata.contains_key("uptime_human"));
+    }
+
+    #[cfg(feature = "redis-check")]
+    #[tokio::test]
+    async fn redis_readiness_rejects_unsecured_remote_urls() {
+        assert!(RedisCheck::from_url("redis://example.test:6379")
+            .await
+            .is_err());
+        assert!(RedisCheck::from_url("rediss://example.test:6379/#insecure")
+            .await
+            .is_err());
+    }
+
+    #[cfg(feature = "redis-check")]
+    #[tokio::test]
+    #[ignore = "requires a disposable TLS Redis endpoint and SSL_CERT_FILE"]
+    async fn redis_readiness_requires_pure_ml_kem() {
+        let address = std::env::var("RF_HEALTH_TEST_TLS_REDIS_ADDR").unwrap();
+        let address: std::net::SocketAddr = address.parse().unwrap();
+        assert!(address.ip().is_loopback());
+        let url = format!("rediss://{address}");
+        let expected = std::env::var("RF_HEALTH_TEST_TLS_REDIS_ACCEPTED").unwrap() == "true";
+        let result = RedisCheck::from_url(&url).await.unwrap().check().await;
+        assert_eq!(result.status.is_healthy(), expected);
     }
 
     #[test]

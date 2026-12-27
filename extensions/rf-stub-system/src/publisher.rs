@@ -54,7 +54,12 @@ impl StubPublisher {
             StubType::Service => DefaultStubs::service(),
             StubType::Migration => DefaultStubs::migration(),
             StubType::Test => DefaultStubs::test(),
-            _ => return Err(StubError::PublishError(format!("No default stub for {}", stub_name))),
+            _ => {
+                return Err(StubError::PublishError(format!(
+                    "No default stub for {}",
+                    stub_name
+                )))
+            }
         };
 
         let file_path = self.target_dir.join(format!("{}.stub", stub_name));
@@ -111,11 +116,7 @@ impl StubPublisher {
     }
 
     /// Create a new custom stub
-    pub async fn create_custom(
-        &self,
-        name: &str,
-        content: impl AsRef<str>,
-    ) -> Result<()> {
+    pub async fn create_custom(&self, name: &str, content: impl AsRef<str>) -> Result<()> {
         self.ensure_target_dir().await?;
 
         let file_path = self.target_dir.join(format!("{}.stub", name));

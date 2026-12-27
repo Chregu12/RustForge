@@ -1,27 +1,14 @@
-# RustForge Feature-Tier Taxonomy
+# RustForge support tiers
 
-**Single source of truth** for every workspace crate's maturity classification.
-The README maturity matrix and `docs/README.md` reference this file; any
-discrepancy between those files and this one is a bug — fix it here and
-propagate the change.
+The manifests in `crates/` and `extensions/` define the support tiers. All
+125 packages in these two directories are workspace members. The examples,
+benchmarks and test harnesses are counted separately.
 
----
-
-## At a glance: small stable core + optional extensions
-
-RustForge ships **34 stable crates** that form the v1.0 supported surface.
-Everything else — 70 beta crates and 8 experimental crates — is an **optional
-extension**. You pick only the extensions your project needs; the core stands
-alone. Beta extensions are real implementations but their APIs may shift in
-minor versions and they carry no SemVer promise. Experimental crates have no
-guarantees and may be removed without notice.
-
-The perception of "121 crates" is misleading: 9 of those are unmaintained stub
-directories (non-members), and the remaining 112 break down as 34 core +
-78 optional extensions. Most applications need only the 34 stable crates via
-`use rf::prelude::*`.
-
----
+Choose the [stable surface](STABLE_CORE.md) through `rf` for application code.
+Optional features and additional dependencies keep the tiers of their own
+packages, including when re-exported through `rf` or `rf-full`. See the
+[release verification record](RELEASE_VERIFICATION.md) for the combinations
+that have actually run.
 
 ## Tier Definitions
 
@@ -30,25 +17,13 @@ directories (non-members), and the remaining 112 break down as 34 core +
 | `stable` | Real engine, CI-tested or probe-verified, used in a shipped example. v1 compat promise. | Covered from v1.0 |
 | `beta` | Real core implementation, documented minor gaps or not exhaustively integration-tested. API may shift in minor versions. | Best-effort; no guarantee |
 | `experimental` | Exists and compiles but is excluded from `default-members` and the 1.0 supported surface. API may change or be removed without a version bump. | None |
-| `stub` | Placeholder crate with no real implementation beyond type definitions or forwarding. | None |
+| `stub` | Historical facade or placeholder package without an independent support commitment | None |
 
-> **Machine-check convention (COMPLETE — CI-enforced):** Every `crates/*/Cargo.toml`
-> and `extensions/*/Cargo.toml` carries `[package.metadata.rustforge] tier = "<tier>"`.
-> Coverage is 121/121 (100%). A CI gate (`scripts/check-tiers.sh`, wired into the
-> `workspace-gate` job) asserts a valid tier on every crate directory (scanning both
-> `crates/` and `extensions/`) on every push; a missing or invalid tier value fails
-> the build immediately.
-> Run `bash scripts/check-tiers.sh` locally to verify coverage.
+Each manifest declares a `tier` in `[package.metadata.rustforge]`.
+Run `bash scripts/check-tiers.sh` to check the metadata. The
+[workspace gate](../.github/workflows/ci.yml) also checks the inventory.
 
----
-
-## Stable Crates (34) — the v1.0 supported surface
-
-These 34 crates form the **v1.0 supported surface**. APIs here will not break
-without a major-version bump. All are re-exported by the `rf` umbrella crate;
-`use rf::prelude::*` gives access to everything below without listing crates
-individually. If you only need the stable core, your dependency list is one
-line.
+## Stable crates (34)
 
 | Crate | Tier | Justification |
 |-------|------|---------------|
@@ -63,7 +38,7 @@ line.
 | `rf-orm` | stable | Real SeaORM ORM — create!/find!/update!/delete!, relations, scopes, paginate (35 files, 18.7k lines) |
 | `rf-eloquent` | stable | Eloquent-style ORM macros layered on rf-orm; used in examples/phase12-blog. `CastType::Encrypted` (AES-256-GCM) is available behind the opt-in `encryption` Cargo feature (`features = ["encryption"]`) which pulls in rf-encryption (beta); the default build has **zero** beta dependencies. |
 | `rf-auth` | stable | Auth facade + require_auth middleware; per-request state (no cross-request bleed), bearer-before-body ordering |
-| `rf-sanctum` | stable | Transient API token auth (DB-free); real JSON error envelope on 401 |
+| `rf-sanctum` | stable | Transient and stored bearer tokens plus optional stateful SPA sessions |
 | `rf-cache` | stable | Cache facade — Memory + optional Redis via AsyncBridge; no block_on panic in async runtime |
 | `rf-queue` | stable | MemoryQueue + Worker; priority FIFO, retry, dead-letter (Queue::failed()), panic-isolation |
 | `rf-jobs` | stable | Redis-backed WorkerPool; requires live Redis (examples/jobs-demo) |
@@ -89,7 +64,7 @@ line.
 
 ---
 
-## Beta Crates (70) — optional extensions, no 1.0 SemVer promise
+## Beta crates (74)
 
 Real implementations with gaps, not fully integration-tested, or API not yet
 frozen. These are **optional extensions** to the stable core — include only
@@ -132,21 +107,25 @@ by `rf-container`). They remain in the workspace until dependents are migrated.
 | `rf-socialite` | beta | OAuth2 social login — GitHub/Google/Facebook/Twitter (15 files/1.8k lines); real |
 | `rf-errors` | beta | RFC 7807 + dev/prod error display + Sentry integration (9 files/3.3k lines) |
 | `rf-forms` | beta | Form validation/rendering (8 files/2.7k lines); real Tera-based forms |
-| `rf-http-client` | beta | Reqwest-based HTTP client (6 files/828 lines); real impl |
+| `rf-http-client` | beta | Middleware, method-aware retry rules and bounded batches |
 | `rf-helpers` | beta | String/array/number helpers (5 files/1.2k lines); real |
 | `rf-scaffold` | beta | Code scaffolding generator (5 files/2.3k lines); real but separate from forge-cli |
 | `rf-cli-gen` | beta | CLI code gen (550 lines); real but contains a few TODO stubs for edge cases |
 | `rf-feature-flags` | beta | Feature flag management (497 lines); real in-memory + env-based flags |
-| `rf-cashier` | beta | Stripe billing (14 files/1.4k lines); real stripe crate usage; requires live Stripe account |
+| `rf-full` | beta | Umbrella package for the stable core and selected additional packages |
+| `rf-stripe-webhooks` | beta | Shared signature and timestamp checks for Stripe snapshot events |
+| `rf-cashier` | beta | Stripe subscription store and signed event reconciliation with a local provider fixture |
 | `rf-ai` | beta | AI/LLM integration — Anthropic Messages API over reqwest; MockChatProvider for tests |
 | `rf-vector` | beta | Vector search (5 files/1.2k lines); real but backend-dependent |
 | `rf-soft-deletes` | beta | Soft-delete support (4 files/241 lines); real SeaORM integration |
 | `rf-resources` | beta | Resource transformer layer (8 files/1.3k lines); real |
-| `rf-auth-scaffolding` | beta | Auth scaffolding generator (14 files/2.7k lines); real code gen |
+| `rf-auth-scaffolding` | beta | Persistent browser accounts, verification, credential management and optional TOTP |
 | `rf-maintenance` | beta | Maintenance mode (5 files/776 lines); real axum middleware |
 | `rf-assets` | beta | Asset publishing with content-hash and manifest (5 files/633 lines) |
-| `rf-package-dev` | beta | Package development tools (4 files/814 lines); real |
-| `rf-providers` | beta | Service provider pattern (3 files/453 lines); real |
+| `rf-package-dev` | beta | [Package discovery, publication and lifecycle hooks](../extensions/rf-package-dev/README.md) |
+| `rf-tls` | beta | [Pure ML-KEM and TLS 1.3](../crates/rf-tls/README.md) |
+| `rf-octane` | beta | [HTTP worker lifecycle and local control](../extensions/rf-octane/README.md) |
+| `rf-providers` | beta | Scoped and singleton services, provider lifecycle and lazy resolution |
 | `rf-plugins` | beta | Plugin system (2 files/463 lines); real but undocumented |
 | `rf-application` | beta | DDD application layer (50 files/16.3k lines); real RustForge Core architecture layer |
 | `rf-domain` | beta | DDD domain value objects/descriptors (2 files/369 lines); real but minimal |
@@ -169,12 +148,12 @@ by `rf-container`). They remain in the workspace until dependents are migrated.
 | `rf-echo` | beta | WebSocket channels a la Laravel Echo (6 files/1.6k lines); real but untested in CI |
 | `rf-envoy` | beta | Deployment task runner (7 files/1.8k lines); real SSH-based deployment |
 | `rf-sail` | beta | Docker local dev environment (5 files/1.5k lines); real Docker Compose generation |
-| `rf-spark` | beta | App platform scaffolding (6 files/2k lines); real but not integration-tested |
+| `rf-spark` | beta | Stripe API bindings, metered billing, webhook dispatch and application billing configuration |
 | `rf-mcp` | beta | Model Context Protocol server (8 files/1.5k lines); real MCP wire protocol |
 
 ---
 
-## Experimental Crates (8)
+## Experimental crates (8)
 
 Excluded from `default-members`; not part of the 1.0 supported surface; no SemVer guarantees.
 Plain `cargo check` skips them; `cargo check --workspace` compiles them to prevent bitrot.
@@ -191,60 +170,30 @@ See `docs/EXTENSIONS_EXTRACTION_PLAN.md` for the full plan.
 | `rf-swagger` | experimental | OpenAPI/utoipa integration — route-annotation-only (no auto-scan); not load-tested |
 | `rf-telescope` | experimental | Debugging dashboard — stub implementation; not stress-tested against real traffic |
 | `rf-cms` | experimental | CMS features — media processing/versioning unfinished |
-| `rf-breeze` | experimental | Auth scaffolding generator — depends on rf-blade; not integration-tested |
+| `rf-breeze` | experimental | Generated auth routes, templates and dashboard with a standalone SQLite and PostgreSQL HTTP test |
 | `rf-vite` | experimental | Vite asset pipeline — dev-tool only; not verified against axum 0.8 handler model |
 | `rf-livereload` | experimental | Live reload/HMR — WebSocket watcher not integration-tested |
 
 ---
 
-## Stub Crates (9)
+## Compatibility packages marked stub (9)
 
-Nine facade crates exist under `extensions/` but are **not workspace members**.
-They were superseded in Phase 20 when facades were merged into their main crates.
-They were moved from `crates/` to `extensions/` in cycle 21 as part of Phase 2
-of the extension extraction. They are unmaintained dead-code directories classified
-`stub`. The recommendation is to delete them in a future cleanup pass, but they are
-kept here to avoid breaking any downstream Cargo.toml `path = ...` references.
+These packages participate in the workspace build. Their existing manifests
+retain the historical `stub` designation. Some still contain executable code,
+including the controller registry in `rf-route-facade`. Prefer the supported
+entry points and consult the implementation before migrating a direct import.
 
-| Crate | Tier | Justification |
-|-------|------|---------------|
-| `rf-auth-facade` | stub | Superseded by rf-auth (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-cache-facade` | stub | Superseded by rf-cache (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-db-facade` | stub | Superseded by rf-orm facade module (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-event-facade` | stub | Superseded by rf-events (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-mail-facade` | stub | Superseded by rf-mail (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-passport-facade` | stub | Superseded by rf-passport facade module (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-route-facade` | stub | Superseded by rf-routing facade module (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-sanctum-facade` | stub | Superseded by rf-sanctum facade module (Phase 20 merge); not a workspace member; unmaintained |
-| `rf-storage-facade` | stub | Superseded by rf-storage (Phase 20 merge); not a workspace member; unmaintained |
-
-Note: the smallest *workspace* crates (rf-domain: 369 lines, rf-async-bridge: 222 lines)
-have real implementations behind their lib.rs and are classified `beta`/`stable` respectively —
-not stub.
-
----
-
-## Tier Counts
-
-| Tier | Count |
-|------|-------|
-| stable | 34 |
-| beta | 70 |
-| experimental | 8 |
-| stub | 9 |
-| **Total (crates/* + extensions/* directories)** | **121** |
-
-Note: the 9 stub crates are non-workspace facade directories. The 112 workspace
-members (34 stable + 70 beta + 8 experimental) are the crates that `cargo check
---workspace` compiles. As of cycle 21 (Phase 2 complete): **all 87 non-stable
-crates** (70 beta + 8 experimental + 9 stub) now live under `extensions/`;
-`crates/` contains only the 34 stable-core crates.
-
-Cycle-13 removals: rf-oauth, rf-oauth-server, rf-oauth2-server (redundant OAuth servers → canonical rf-passport),
-rf-broadcasting (redundant → canonical rf-broadcast), rf-scheduling (redundant → canonical rf-scheduler),
-rf-tinker (redundant → canonical rf-tinker-enhanced). All had zero workspace dependents before removal.
-
----
+| Crate | Tier | Recommended entry point |
+| --- | --- | --- |
+| `rf-auth-facade` | stub | `rf-auth` |
+| `rf-cache-facade` | stub | `rf-cache` |
+| `rf-db-facade` | stub | `rf-orm` |
+| `rf-event-facade` | stub | `rf-events` |
+| `rf-mail-facade` | stub | `rf-mail` |
+| `rf-passport-facade` | stub | `rf-passport` |
+| `rf-route-facade` | stub | `rf::Route` or `rustforge::Route` |
+| `rf-sanctum-facade` | stub | `rf-sanctum` |
+| `rf-storage-facade` | stub | `rf-storage` |
 
 ## Deprecation Queue (cycle 18)
 
@@ -276,22 +225,3 @@ Use their canonical replacement instead.
 - Building an OAuth2 **server** / authorization endpoint: use `rf-passport`.
 - Social login / OAuth2 **client** flow: use `rf-socialite`.
 - `rf-oauth`, `rf-oauth-server`, `rf-oauth2-server` — removed in cycle 13 (zero dependents, rf-passport is canonical).
-
----
-
-## Reconciliation Notes
-
-The README maturity matrix (top-level `README.md`, section "Feature-maturity
-matrix") uses four grades: **Stable**, **Usable**, **Experimental**, **Deferred**.
-Those map to this file's tiers as follows:
-
-| README grade | TIERS.md tier |
-|---|---|
-| Stable | stable |
-| Usable | beta |
-| Experimental | experimental |
-| Deferred | n/a (not a crate; a language/design ceiling) |
-
-If you add or modify a crate, update **both** this file and the README matrix
-section. The rule: this file is the authoritative list; the README matrix is a
-user-facing summary of the highlighted surfaces (not every crate).

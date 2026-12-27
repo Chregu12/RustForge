@@ -26,31 +26,23 @@ pub struct ViewResponse {
 
 impl IntoResponse for ViewResponse {
     fn into_response(self) -> Response {
-        // Render the view
-        let html = match tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.view.render())
-        }) {
-            Ok(html) => html,
-            Err(e) => {
-                tracing::error!("View rendering failed: {}", e);
-                return (
+        match self.view.render_now() {
+            Ok(html) => Html(html).into_response(),
+            Err(error) => {
+                tracing::error!(%error, "View rendering failed");
+                (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Html(format!(
-                        "<h1>500 Internal Server Error</h1><p>Template rendering failed: {}</p>",
-                        e
-                    )),
+                    Html("<h1>500 Internal Server Error</h1>"),
                 )
-                    .into_response();
+                    .into_response()
             }
-        };
-
-        Html(html).into_response()
+        }
     }
 }
 
 impl IntoResponse for View {
     fn into_response(self) -> Response {
-        self.into_response().into_response()
+        ViewResponse { view: self }.into_response()
     }
 }
 
@@ -59,8 +51,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_view_response_creation() {
-        // This test just checks that the API compiles
-        // Real tests would need Axum runtime and templates
+    fn responds_outside_of_a_tokio_runtime() {
+        crate::engine::init_test_views();
+        let data = serde_json::json!({"title": "test"});
+        let response = IntoResponse::into_response(View::make("pages.greeting", data));
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[http::header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn missing_view_returns_a_generic_html_error() {
+        crate::engine::init_test_views();
+        let response = IntoResponse::into_response(View::make("private.missing", ()));
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"<h1>500 Internal Server Error</h1>");
     }
 }

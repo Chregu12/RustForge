@@ -14,24 +14,36 @@
 //! rf-i18n = { path = "...", features = ["axum"] }
 //! ```
 //!
-//! ```ignore
+//! ```rust
+//! # #[cfg(feature = "axum")]
+//! # fn router() -> axum::Router {
 //! use std::sync::Arc;
-//! use axum::{routing::get, Router, Extension};
+//! use axum::{http::HeaderMap, routing::get, Router, Extension};
 //! use rf_i18n::{I18n, AcceptLanguage};
 //!
-//! async fn hello(AcceptLanguage(locale): AcceptLanguage, Extension(i18n): Extension<Arc<I18n>>) -> String {
-//!     let local = i18n.for_locale(&locale);
-//!     local.t("greeting", None).unwrap_or_default()
+//! async fn hello(language: AcceptLanguage, Extension(i18n): Extension<Arc<I18n>>) -> (HeaderMap, String) {
+//!     let local = i18n.for_locale(&language.0);
+//!     (language.response_headers(), local.trans("Hello!", None))
 //! }
 //!
-//! let i18n: Arc<I18n> = Arc::new(/* … */);
-//! let app = Router::new()
-//!     .route("/hello", get(hello))
-//!     .layer(Extension(i18n));
+//! let i18n = Arc::new(I18n::new("en"));
+//! Router::new().route("/hello", get(hello)).layer(Extension(i18n))
+//! # }
 //! ```
 
+mod catalog_files;
+pub use catalog_files::LanguagePackage;
+#[cfg(feature = "intl")]
+mod intl;
+#[cfg(feature = "intl")]
+pub use intl::NumberChoice;
+mod laravel;
+mod locale;
+mod plural;
+
 use handlebars::Handlebars;
-use serde_json::Value;
+use locale::{normalize, parents, primary};
+use serde_json::{Map, Value};
 use std::{collections::HashMap, sync::Arc};
 use thiserror::Error;
 
@@ -67,6 +79,7 @@ pub enum PluralRule {
 impl PluralRule {
     /// Get plural rule for English-family languages (en, es, it, pt, …)
     pub fn for_english(count: i64) -> Self {
+        let count = count.unsigned_abs();
         if count == 0 {
             PluralRule::Zero
         } else if count == 1 {
@@ -78,7 +91,7 @@ impl PluralRule {
 
     /// Get plural rule for German-family languages (de, nl, …)
     pub fn for_german(count: i64) -> Self {
-        if count == 1 {
+        if count.unsigned_abs() == 1 {
             PluralRule::One
         } else {
             PluralRule::Other
@@ -87,7 +100,7 @@ impl PluralRule {
 
     /// Get plural rule for French-family languages (fr, pt-BR, …)
     pub fn for_french(count: i64) -> Self {
-        if count == 0 || count == 1 {
+        if count.unsigned_abs() <= 1 {
             PluralRule::One
         } else {
             PluralRule::Other
@@ -147,6 +160,7 @@ impl PluralRule {
 pub struct TranslationCatalog {
     locale: String,
     translations: HashMap<String, Value>,
+    literal_translations: HashMap<String, Value>,
 }
 
 impl TranslationCatalog {
@@ -154,6 +168,7 @@ impl TranslationCatalog {
         Self {
             locale: locale.into(),
             translations: HashMap::new(),
+            literal_translations: HashMap::new(),
         }
     }
 
@@ -174,14 +189,23 @@ impl TranslationCatalog {
 
     /// Get a translation (supports dot-separated nested keys like `"messages.welcome"`)
     pub fn get(&self, key: &str) -> Option<&Value> {
-        let parts: Vec<&str> = key.split('.').collect();
-        let mut current = self.translations.get(parts[0])?;
-
-        for part in parts.iter().skip(1) {
-            current = current.get(part)?;
+        if let Some(exact) = self
+            .literal_translations
+            .get(key)
+            .or_else(|| self.translations.get(key))
+        {
+            return Some(exact);
         }
-
-        Some(current)
+        let (group, mut rest) = key.split_once('.')?;
+        let mut current = self.translations.get(group)?;
+        loop {
+            if let Some(exact) = current.get(rest) {
+                return Some(exact);
+            }
+            let (segment, tail) = rest.split_once('.')?;
+            current = current.get(segment)?;
+            rest = tail;
+        }
     }
 }
 
@@ -196,7 +220,7 @@ pub struct I18n {
     locale: String,
     fallback_locale: String,
     catalogs: Arc<HashMap<String, TranslationCatalog>>,
-    handlebars: Handlebars<'static>,
+    handlebars: Arc<Handlebars<'static>>,
 }
 
 impl I18n {
@@ -206,7 +230,7 @@ impl I18n {
             locale: locale.into(),
             fallback_locale: "en".to_string(),
             catalogs: Arc::new(HashMap::new()),
-            handlebars: Handlebars::new(),
+            handlebars: Arc::new(Handlebars::new()),
         }
     }
 
@@ -218,9 +242,7 @@ impl I18n {
 
     /// Add a translation catalog
     pub fn add_catalog(mut self, catalog: TranslationCatalog) -> Self {
-        let mut catalogs = (*self.catalogs).clone();
-        catalogs.insert(catalog.locale.clone(), catalog);
-        self.catalogs = Arc::new(catalogs);
+        Arc::make_mut(&mut self.catalogs).insert(normalize(&catalog.locale), catalog);
         self
     }
 
@@ -240,10 +262,12 @@ impl I18n {
     /// Typical use: obtain a per-request `I18n` from a shared `Arc<I18n>`
     /// based on the `Accept-Language` header.
     ///
-    /// ```ignore
-    /// let shared: Arc<I18n> = /* … */;
+    /// ```rust
+    /// use rf_i18n::I18n;
+    /// let shared = I18n::new("en");
     /// let local = shared.for_locale("de");
-    /// local.t("greeting", None)?;
+    /// assert_eq!(local.locale(), "de");
+    /// assert_eq!(shared.locale(), "en");
     /// ```
     pub fn for_locale(&self, locale: impl Into<String>) -> I18n {
         let mut i = self.clone();
@@ -257,37 +281,173 @@ impl I18n {
     /// in `data` (or when `data` is `None`) resolve to an empty string rather
     /// than leaking the raw `{{…}}` syntax into the output.
     pub fn t(&self, key: &str, data: Option<Value>) -> I18nResult<String> {
-        // Try current locale first
-        if let Some(catalog) = self.catalogs.get(&self.locale) {
-            if let Some(translation) = catalog.get(key) {
-                return self.render_translation(translation, data);
-            }
-        }
-
-        // Try fallback locale
-        if let Some(catalog) = self.catalogs.get(&self.fallback_locale) {
-            if let Some(translation) = catalog.get(key) {
-                return self.render_translation(translation, data);
-            }
-        }
-
-        Err(I18nError::TranslationNotFound(key.to_string()))
+        let translation = self
+            .lookup_catalogs()
+            .find_map(|(_, catalog)| catalog.get(key))
+            .ok_or_else(|| I18nError::TranslationNotFound(key.to_string()))?;
+        self.render_translation(translation, data)
     }
 
-    /// Translate with pluralization based on `count`.
+    /// Translate with pluralization based on the language of the matching catalog.
     pub fn t_plural(&self, key: &str, count: i64) -> I18nResult<String> {
-        let plural_rule = self.get_plural_rule(count);
-        let plural_key = format!("{}.{}", key, plural_rule.key());
+        let translation = self
+            .lookup_catalogs()
+            .find_map(|(locale, catalog)| {
+                Self::plural_value(catalog, key, plural::category(locale, count))
+            })
+            .ok_or_else(|| I18nError::TranslationNotFound(key.to_string()))?;
+        self.render_translation(translation, Some(serde_json::json!({ "count": count })))
+    }
 
-        // Try to get plural-specific translation
-        match self.t(&plural_key, Some(serde_json::json!({ "count": count }))) {
-            Ok(translation) => Ok(translation),
-            Err(_) => {
-                // Fallback to "other" if specific rule not found
-                let other_key = format!("{}.other", key);
-                self.t(&other_key, Some(serde_json::json!({ "count": count })))
+    /// Translate Laravel-style `:name`, `:Name`, and `:NAME` placeholders.
+    ///
+    /// Missing translations return the key. Missing replacements are preserved.
+    /// The result is plain text; escape it at the point where it is inserted into HTML.
+    pub fn trans(&self, key: &str, data: Option<Value>) -> String {
+        let params = Self::parameters(data);
+        let value = self
+            .lookup_catalogs()
+            .find_map(|(_, catalog)| catalog.get(key));
+        match value {
+            Some(Value::String(text)) => laravel::replace(text, &params),
+            Some(value) => value.to_string(),
+            None => laravel::replace(key, &params),
+        }
+    }
+
+    /// Read a string translation, skipping non-string entries across fallback catalogs.
+    pub fn translation_text(&self, key: &str) -> Option<&str> {
+        self.lookup_catalogs()
+            .find_map(|(_, catalog)| catalog.get(key).and_then(Value::as_str))
+    }
+
+    /// Apply Laravel placeholder casing and interpolation to a literal message.
+    pub fn replace_placeholders(template: &str, data: &serde_json::Map<String, Value>) -> String {
+        laravel::replace(template, data)
+    }
+
+    /// Test whether a key exists in the active locale or its fallback chain.
+    pub fn has(&self, key: &str) -> bool {
+        self.lookup_catalogs()
+            .any(|(_, catalog)| catalog.get(key).is_some_and(|value| !value.is_null()))
+    }
+
+    /// Test the exact requested locale, without parent or fallback catalogs.
+    pub fn has_for_locale(&self, key: &str, locale: &str) -> bool {
+        self.catalogs
+            .get(&normalize(locale))
+            .and_then(|catalog| catalog.get(key))
+            .is_some_and(|value| !value.is_null())
+    }
+
+    /// Select an integer plural or interval variant and interpolate `:count`.
+    ///
+    /// Catalogs may contain named plural categories or a pipe-separated string
+    /// with exact `{0}`, inclusive `[2,4]`, or unbounded `[5,*]` cases.
+    pub fn trans_choice(&self, key: &str, count: i64, data: Option<Value>) -> String {
+        self.select_choice(
+            key,
+            laravel::Count::Integer(count),
+            count.into(),
+            data,
+            Some(count),
+        )
+    }
+
+    /// Select a numeric interval or a positional plural from a fractional count.
+    /// The `intl` feature selects named categories using Unicode CLDR.
+    /// Non-finite values return a parse error.
+    pub fn trans_choice_decimal(
+        &self,
+        key: &str,
+        count: f64,
+        data: Option<Value>,
+    ) -> I18nResult<String> {
+        let value = serde_json::Number::from_f64(count)
+            .ok_or_else(|| I18nError::ParseError("Plural count must be finite".into()))?;
+        let integer = (count.fract() == 0.0 && count >= i64::MIN as f64 && count < i64::MAX as f64)
+            .then_some(count as i64);
+        Ok(self.select_choice(
+            key,
+            laravel::Count::Decimal(count),
+            Value::Number(value),
+            data,
+            integer,
+        ))
+    }
+
+    fn select_choice(
+        &self,
+        key: &str,
+        count: laravel::Count,
+        count_value: Value,
+        data: Option<Value>,
+        integer: Option<i64>,
+    ) -> String {
+        let mut params = Self::parameters(data);
+        params.insert("count".into(), count_value);
+        for (locale, catalog) in self.lookup_catalogs() {
+            match catalog.get(key) {
+                Some(Value::String(text)) => {
+                    if let Some(choice) = laravel::choice(text, count, locale) {
+                        return laravel::replace(choice, &params);
+                    }
+                }
+                _ => {
+                    let rule = integer
+                        .map(|count| plural::category(locale, count))
+                        .unwrap_or_else(|| {
+                            #[cfg(feature = "intl")]
+                            return intl::fractional_category(locale, &params["count"]);
+                            #[cfg(not(feature = "intl"))]
+                            PluralRule::Other
+                        });
+                    if let Some(variant) = Self::plural_value(catalog, key, rule) {
+                        return match variant {
+                            Value::String(text) => laravel::replace(text, &params),
+                            value => value.to_string(),
+                        };
+                    }
+                }
             }
         }
+        laravel::replace(
+            laravel::choice(key, count, &normalize(&self.locale)).unwrap_or(key),
+            &params,
+        )
+    }
+
+    fn parameters(data: Option<Value>) -> Map<String, Value> {
+        match data {
+            Some(Value::Object(values)) => values,
+            _ => Map::new(),
+        }
+    }
+
+    fn lookup_catalogs(&self) -> impl Iterator<Item = (&str, &TranslationCatalog)> {
+        let current = normalize(&self.locale);
+        let fallback = normalize(&self.fallback_locale);
+        let mut tags: Vec<String> = parents(&current).map(str::to_owned).collect();
+        for parent in parents(&fallback) {
+            if !tags.iter().any(|tag| tag == parent) {
+                tags.push(parent.to_owned());
+            }
+        }
+        tags.into_iter()
+            .filter_map(|tag| self.catalogs.get_key_value(&tag))
+            .map(|(tag, catalog)| (tag.as_str(), catalog))
+    }
+
+    fn plural_value<'a>(
+        catalog: &'a TranslationCatalog,
+        key: &str,
+        rule: PluralRule,
+    ) -> Option<&'a Value> {
+        catalog.get(&format!("{key}.{}", rule.key())).or_else(|| {
+            (rule != PluralRule::Other)
+                .then(|| catalog.get(&format!("{key}.other")))
+                .flatten()
+        })
     }
 
     /// Format a date (simplified; for production use chrono with locale formatting)
@@ -301,7 +461,7 @@ impl I18n {
 
     /// Format a number with locale-specific formatting (simplified)
     pub fn format_number(&self, number: f64) -> String {
-        match self.locale.as_str() {
+        match primary(&normalize(&self.locale)) {
             "de" => format!("{:.2}", number).replace('.', ","),
             _ => format!("{:.2}", number),
         }
@@ -311,46 +471,10 @@ impl I18n {
     pub fn format_currency(&self, amount: f64, currency: &str) -> String {
         let formatted = self.format_number(amount);
 
-        match (self.locale.as_str(), currency) {
+        match (primary(&normalize(&self.locale)), currency) {
             ("en", "USD") => format!("${}", formatted),
             ("de", "EUR") => format!("{} €", formatted),
             (_, _) => format!("{} {}", formatted, currency),
-        }
-    }
-
-    /// Get plural rule for the current locale.
-    ///
-    /// Locales not explicitly listed fall back to English rules and emit a
-    /// `tracing::warn` so callers can add the missing rule or supply a catalog
-    /// that sidesteps the issue.
-    fn get_plural_rule(&self, count: i64) -> PluralRule {
-        match self.locale.as_str() {
-            // German family: one / other
-            "de" | "nl" | "af" | "sq" | "az" | "hy" | "ka" | "lb" | "mk" | "sw" => {
-                PluralRule::for_german(count)
-            }
-            // French family: one (0 or 1) / other
-            "fr" | "pt-br" | "pt-BR" | "am" | "ff" | "gu" | "hi" | "ln" | "mg" | "mr"
-            | "ti" | "wa" => PluralRule::for_french(count),
-            // Slavic family: one / few / many
-            "ru" | "uk" | "be" | "bs" | "hr" | "sr" | "sh" => PluralRule::for_slavic(count),
-            // Arabic: zero / one / two / few / many / other
-            "ar" => PluralRule::for_arabic(count),
-            // English family: zero / one / other
-            "en" | "es" | "it" | "pt" | "da" | "fi" | "nb" | "sv" | "el" | "he" | "hu"
-            | "id" | "ja" | "ko" | "ms" | "th" | "tr" | "vi" | "zh" => {
-                PluralRule::for_english(count)
-            }
-            other => {
-                tracing::warn!(
-                    locale = other,
-                    "rf-i18n: no plural rules for locale '{}'; \
-                     falling back to English rules (one/other). \
-                     Add a PluralRule::for_<locale> impl or use a two-form catalog.",
-                    other
-                );
-                PluralRule::for_english(count)
-            }
         }
     }
 
@@ -380,125 +504,7 @@ impl I18n {
 pub use axum_integration::AcceptLanguage;
 
 #[cfg(feature = "axum")]
-mod axum_integration {
-    use axum::{
-        extract::FromRequestParts,
-        http::{header, request::Parts},
-    };
-
-    /// Parse an `Accept-Language` header value into a best-match BCP-47 primary
-    /// language tag (e.g. `"de-DE,de;q=0.9,en;q=0.8"` → `"de"`).
-    ///
-    /// The string is lowercased and only the primary subtag before the first `-`
-    /// is returned (`"zh-Hant"` → `"zh"`). If parsing fails or the header is
-    /// empty, returns `"en"`.
-    pub(super) fn parse_accept_language(header: &str) -> String {
-        let mut locales: Vec<(f32, &str)> = header
-            .split(',')
-            .filter_map(|entry| {
-                let entry = entry.trim();
-                if entry.is_empty() {
-                    return None;
-                }
-                if let Some(semi) = entry.find(';') {
-                    let lang = entry[..semi].trim();
-                    let q = entry[semi + 1..]
-                        .split(';')
-                        .find_map(|p| {
-                            p.trim()
-                                .strip_prefix("q=")
-                                .and_then(|v| v.parse::<f32>().ok())
-                        })
-                        .unwrap_or(1.0);
-                    if lang.is_empty() {
-                        None
-                    } else {
-                        Some((q, lang))
-                    }
-                } else {
-                    Some((1.0, entry))
-                }
-            })
-            .collect();
-
-        // Stable sort: highest q first; preserve order for equal q values.
-        locales.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        locales
-            .first()
-            .map(|(_, lang)| {
-                lang.split('-')
-                    .next()
-                    .unwrap_or("en")
-                    .to_ascii_lowercase()
-            })
-            .unwrap_or_else(|| "en".to_string())
-    }
-
-    /// Axum extractor that resolves the best-match locale for a request.
-    ///
-    /// Resolution order (first match wins):
-    /// 1. `?locale=<tag>` query parameter
-    /// 2. `Accept-Language` header (highest-weight tag)
-    /// 3. Falls back to `"en"`
-    ///
-    /// Only the primary subtag is returned: `"de-DE"` → `"de"`.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use std::sync::Arc;
-    /// use axum::{routing::get, Router, Extension};
-    /// use rf_i18n::{I18n, AcceptLanguage};
-    ///
-    /// async fn greet(
-    ///     AcceptLanguage(locale): AcceptLanguage,
-    ///     Extension(i18n): Extension<Arc<I18n>>,
-    /// ) -> String {
-    ///     i18n.for_locale(&locale).t("greeting", None).unwrap_or_default()
-    /// }
-    /// ```
-    #[derive(Debug, Clone)]
-    pub struct AcceptLanguage(pub String);
-
-    impl<S> FromRequestParts<S> for AcceptLanguage
-    where
-        S: Send + Sync,
-    {
-        type Rejection = std::convert::Infallible;
-
-        async fn from_request_parts(
-            parts: &mut Parts,
-            _state: &S,
-        ) -> Result<Self, Self::Rejection> {
-            // 1. ?locale= query param takes precedence (easy per-request override).
-            if let Some(query) = parts.uri.query() {
-                for pair in query.split('&') {
-                    if let Some(val) = pair.strip_prefix("locale=") {
-                        let lang = val
-                            .split('-')
-                            .next()
-                            .unwrap_or("en")
-                            .to_ascii_lowercase();
-                        if !lang.is_empty() {
-                            return Ok(AcceptLanguage(lang));
-                        }
-                    }
-                }
-            }
-
-            // 2. Accept-Language header.
-            if let Some(value) = parts.headers.get(header::ACCEPT_LANGUAGE) {
-                if let Ok(s) = value.to_str() {
-                    return Ok(AcceptLanguage(parse_accept_language(s)));
-                }
-            }
-
-            // 3. Default.
-            Ok(AcceptLanguage("en".to_string()))
-        }
-    }
-}
+mod axum_integration;
 
 #[cfg(test)]
 mod tests {
@@ -728,7 +734,7 @@ mod tests {
         assert_eq!(PluralRule::for_arabic(0), PluralRule::Zero);
         assert_eq!(PluralRule::for_arabic(1), PluralRule::One);
         assert_eq!(PluralRule::for_arabic(2), PluralRule::Two);
-        assert_eq!(PluralRule::for_arabic(5), PluralRule::Few);   // 5 % 100 = 5 ∈ 3..10
+        assert_eq!(PluralRule::for_arabic(5), PluralRule::Few); // 5 % 100 = 5 ∈ 3..10
         assert_eq!(PluralRule::for_arabic(11), PluralRule::Many); // 11 % 100 = 11 ∈ 11..99
         assert_eq!(PluralRule::for_arabic(100), PluralRule::Other);
     }
@@ -737,11 +743,12 @@ mod tests {
     #[test]
     fn test_i18n_slavic_plural_rule_wiring() {
         let mut i18n = create_test_i18n();
-        i18n.set_locale("ru");
-        // The "items" catalog only has "one"/"other" keys, but the plural rule
-        // for "ru"/count=21 is One → the "one" catalog key should resolve.
-        let result = i18n.t_plural("items", 21).unwrap();
-        assert_eq!(result, "1 item");
+        i18n = i18n.add_catalog(TranslationCatalog::new("ru").add(
+            "items",
+            serde_json::json!({ "one": "{{count}} предмет", "other": "{{count}} предметов" }),
+        ));
+        i18n.set_locale("ru-RU");
+        assert_eq!(i18n.t_plural("items", 21).unwrap(), "21 предмет");
     }
 
     /// Fix 3: unhandled locale falls back without panicking (warns via tracing).
@@ -749,9 +756,83 @@ mod tests {
     fn test_unhandled_locale_plural_no_panic() {
         let mut i18n = create_test_i18n();
         i18n.set_locale("xx"); // unknown locale
-        // Should not panic; falls back to English rules.
+                               // Should not panic; falls back to English rules.
         let result = i18n.t_plural("items", 5).unwrap();
         assert_eq!(result, "5 items");
+    }
+
+    #[test]
+    fn plural_fallback_uses_the_language_of_the_catalog_that_owns_each_message() {
+        let en = TranslationCatalog::new("en").add(
+            "items",
+            serde_json::json!({ "one": "{{count}} item", "other": "{{count}} items" }),
+        );
+        let fr = TranslationCatalog::new("fr").add(
+            "items",
+            serde_json::json!({ "other": "local generic ({{count}})" }),
+        );
+        let i18n = I18n::new("fr-CA").add_catalog(en).add_catalog(fr);
+        assert_eq!(i18n.t_plural("items", 1).unwrap(), "local generic (1)");
+        assert_eq!(
+            i18n.for_locale("ru").t_plural("items", 21).unwrap(),
+            "21 items"
+        );
+    }
+
+    #[test]
+    fn invalid_local_plural_template_reports_the_rendering_error() {
+        let en =
+            TranslationCatalog::new("en").add("items", serde_json::json!({ "other": "Items" }));
+        let de = TranslationCatalog::new("de")
+            .add("items", serde_json::json!({ "one": "{{#if unclosed}}" }));
+        let i18n = I18n::new("de").add_catalog(en).add_catalog(de);
+        assert!(matches!(
+            i18n.t_plural("items", 1),
+            Err(I18nError::TemplateError(_))
+        ));
+    }
+
+    #[test]
+    fn laravel_placeholders_are_single_pass_and_keep_missing_values() {
+        let catalog = TranslationCatalog::new("en").add(
+            "placeholder",
+            serde_json::json!(":Name, :NAME, :name, :nickname, :missing"),
+        );
+        let i18n = I18n::new("en").add_catalog(catalog);
+        assert_eq!(
+            i18n.trans(
+                "placeholder",
+                Some(serde_json::json!({"name": "élodie", "nickname": ":NAME"}))
+            ),
+            "Élodie, ÉLODIE, élodie, :NAME, :missing",
+        );
+        assert_eq!(i18n.trans("Missing, :name!", None), "Missing, :name!");
+    }
+
+    #[test]
+    fn laravel_choice_resolves_explicit_intervals_before_unqualified_forms() {
+        let catalog = TranslationCatalog::new("en").add(
+            "pick",
+            serde_json::json!("{0} Empty|[2,4] Group of :count|[5,*] Large group|One|Other"),
+        );
+        let i18n = I18n::new("en").add_catalog(catalog);
+        assert_eq!(i18n.trans_choice("pick", 0, None), "Empty");
+        assert_eq!(i18n.trans_choice("pick", 1, None), "One");
+        assert_eq!(
+            i18n.trans_choice("pick", 4, Some(serde_json::json!({"count": 999}))),
+            "Group of 4"
+        );
+        assert_eq!(i18n.trans_choice("pick", 5, None), "Large group");
+    }
+
+    #[test]
+    fn literal_json_keys_and_normalized_catalogs_take_part_in_fallback() {
+        let catalog = TranslationCatalog::new("pt_BR")
+            .load_json(r#"{"Stay.":"Fique.","messages":{"hello":"Olá!"}}"#)
+            .unwrap();
+        let i18n = I18n::new("PT-br").add_catalog(catalog);
+        assert_eq!(i18n.t("Stay.", None).unwrap(), "Fique.");
+        assert_eq!(i18n.t("messages.hello", None).unwrap(), "Olá!");
     }
 
     /// Fix 4: parse_accept_language helper (requires the `axum` feature).

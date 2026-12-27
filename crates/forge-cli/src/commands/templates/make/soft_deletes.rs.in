@@ -1,0 +1,23 @@
+pub async fn find_with_trashed(db: &DatabaseConnection, id:i64) -> Result<Option<Self>,DbErr> {
+        Self::find_by_statement(Statement::from_sql_and_values(
+            ConnectionTrait::get_database_backend(db),
+            r#"SELECT id, title@FIELDS@ FROM "@TABLE@" WHERE id = $1"#,
+            [id.into()],
+        )).one(db).await
+    }
+
+    pub async fn restore(db: &DatabaseConnection, id: i64) -> Result<Option<Self>, DbErr> {
+        Self::find_by_statement(Statement::from_sql_and_values(
+            ConnectionTrait::get_database_backend(db),
+            r#"UPDATE "@TABLE@" SET deleted_at = NULL@SET_UPDATED@ WHERE id = $1 AND deleted_at IS NOT NULL RETURNING id, title@FIELDS@"#,
+            [id.into()],
+        )).one(db).await
+    }
+
+    pub async fn force_delete(db: &DatabaseConnection, id: i64) -> Result<bool, DbErr> {
+        Self::find_by_statement(Statement::from_sql_and_values(
+            ConnectionTrait::get_database_backend(db),
+            r#"DELETE FROM "@TABLE@" WHERE id = $1 RETURNING id, title@FIELDS@"#,
+            [id.into()],
+        )).one(db).await.map(|record|record.is_some())
+    }

@@ -66,7 +66,7 @@ impl Model {
 
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
-        self.expires_at < Utc::now()
+        self.expires_at <= Utc::now()
     }
 
     /// Check if token has a specific scope
@@ -93,7 +93,7 @@ impl Model {
         scopes.iter().all(|&scope| self.has_scope(scope))
     }
 
-    /// Get scopes as Vec<String>
+    /// Get scopes as `Vec<String>`
     pub fn get_scopes(&self) -> Vec<String> {
         if let Some(arr) = self.scopes.as_array() {
             arr.iter()

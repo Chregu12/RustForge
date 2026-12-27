@@ -1,0 +1,19 @@
+{
+  "name": "breeze-svelte",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:ssr": "vite build --ssr resources/breeze/ssr.js",
+    "serve:ssr": "node bootstrap/ssr/ssr.js"
+  },
+  "dependencies": {
+    "@inertiajs/svelte": "3.12.0",
+    "svelte": "5.63.0"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "vite": "8.4.4"
+  }
+}

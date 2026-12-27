@@ -1,11 +1,7 @@
 //! Middleware for ability/scope checking
 
 use crate::{PersonalAccessToken, SanctumError};
-use axum::{
-    extract::Request,
-    middleware::Next,
-    response::Response,
-};
+use axum::{extract::Request, middleware::Next, response::Response};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -13,11 +9,14 @@ use std::pin::Pin;
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// The outer authentication layer must insert the verified token before this layer.
+///
+/// ```
+/// use axum::{routing::get, Router, http::StatusCode};
 /// use rf_sanctum::middleware::require_abilities;
 ///
-/// let app = Router::new()
-///     .route("/admin", get(admin_handler))
+/// let app: Router = Router::new()
+///     .route("/admin", get(|| async { StatusCode::NO_CONTENT }))
 ///     .layer(axum::middleware::from_fn(require_abilities(vec!["admin"])));
 /// ```
 pub fn require_abilities(
@@ -77,11 +76,12 @@ pub fn require_any_ability(
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```
+/// use axum::{routing::get, Router, http::StatusCode};
 /// use rf_sanctum::require_abilities;
 ///
-/// let app = Router::new()
-///     .route("/posts", get(posts))
+/// let app: Router = Router::new()
+///     .route("/posts", get(|| async { StatusCode::NO_CONTENT }))
 ///     .layer(require_abilities!["read:posts", "write:posts"]);
 /// ```
 #[macro_export]

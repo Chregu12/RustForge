@@ -1,309 +1,228 @@
 # rf-eloquent
 
-**Status:** ✅ **P0-1 COMPLETE** (November 15, 2025)
+RustForge provides typed relationships, query scopes, casts and model events on
+top of SeaORM. Import the crate directly or use `rf::data::eloquent` from the
+framework facade. `rf::data` also exposes the separate `rf-orm` API.
 
-Laravel Eloquent-style ORM for RustForge - Relationship system, eager loading, attribute transformations.
+## Read relationships
 
-## Implementation Status
+Pass a database connection and typed columns to the helpers. In this example
+`post` is an application entity whose `author_id` refers to a user.
 
-✅ **Complete Features** (11/11 tests passing for P0):
-
-- **Query Helpers** - HasMany, BelongsTo, BelongsToMany, HasManyThrough relationships
-- **Eager Loading** - N+1 query prevention with `with()` method
-- **Accessors & Mutators** - Attribute transformation when getting/setting
-- **Attribute Casting** - Automatic type casting (JSON, DateTime, etc.)
-- **Model Events** - Lifecycle hooks (creating, created, updating, etc.)
-
-📊 **P0 Metrics (Query Helpers):**
-- Lines of Code: 370 (query helpers only)
-- Tests: 11/11 passing (100%)
-- Relationships: HasMany ✅, BelongsTo ✅, BelongsToMany ✅, HasManyThrough ✅
-- Production Ready: ✅ Yes
-
-**Full Module Breakdown:**
-- `query_helpers.rs`: 370 LOC (11 tests) - P0 Complete
-- `eager_loading.rs`: 460 LOC (8 tests) - P0 Complete
-- `accessors.rs`: 427 LOC (5 tests) - Additional feature
-- `casting.rs`: 400 LOC (3 tests) - Additional feature
-- `events.rs`: 430 LOC (2 tests) - Additional feature
-- **Total:** 2,363 LOC, 35 tests passing
-
-## Overview
-
-`rf-eloquent` brings Laravel Eloquent's ORM features to Rust, built on top of SeaORM. The P0 critical features (relationships and eager loading) are production-ready and fully tested.
-
-## Features
-
-### 1. Relationship System (370 LOC, 11 tests ✅)
-
-**Status:** P0-1 COMPLETE - Production Ready
-
-Define relationships between models using helper functions. All relationship types are implemented and tested:
-
-- **HasMany** ✅ - One-to-Many relationships (3/3 tests)
-- **BelongsTo** ✅ - Inverse relationships (3/3 tests)
-- **BelongsToMany** ✅ - Many-to-Many with pivot tables (2/2 tests)
-- **HasOne** ✅ - One-to-One relationships (1/1 test)
-- **HasManyThrough** ✅ - Through intermediate models (2/2 tests)
-- **HasOneThrough** ⚠️ - Can be implemented with same pattern (0/0 tests)
-- **Polymorphic Relations** 📋 - MorphTo, MorphMany planned for future
-
-**Before (Broken):**
 ```rust
-// Old trait-based approach - always returned empty data
-let posts = user.load_has_many::<Post>(&db, "user_id").await?;
-assert_eq!(posts.len(), 0); // ❌ Always empty!
-```
+use rf::data::eloquent::{has_many, HasManyRef};
 
-**After (Working):**
-```rust
-use rf_eloquent::{has_many, belongs_to, belongs_to_many};
-
-// HasMany - Get all posts for a user
 let posts = has_many::<post::Entity, post::Model, _>(
-    &db,
-    user.id,
-    post::Column::UserId
+    &db, author_id, post::Column::AuthorId,
 ).await?;
 
-assert_eq!(posts.len(), 3); // ✅ Real data!
-
-// BelongsTo - Get author of a post
-let author = belongs_to::<user::Entity, user::Model, _>(
-    &db,
-    post.user_id,
-    user::Column::Id
-).await?;
-
-// BelongsToMany - Get user's roles (pivot table)
-let roles = belongs_to_many::<role::Entity, user_role::Entity, role::Model, _>(
-    &db,
-    user.id,
-    user_role::Column::UserId,
-    user_role::Column::RoleId,
-    role::Column::Id
-).await?;
-```
-
-### 2. Eager Loading (460 LOC, 8 tests ✅)
-
-**Status:** P0-3 COMPLETE - Production Ready
-
-Prevent N+1 queries by loading relationships in advance. Reduces 101 queries to 2 queries:
-
-```rust
-// Simple eager loading
-let users = User::query()
-    .with("posts")
-    .get()
-    .await?;
-
-// Nested relationships
-let users = User::query()
-    .with("posts.comments.author")
-    .get()
-    .await?;
-
-// Multiple relationships
-let users = User::query()
-    .with_all(&["posts", "profile", "roles"])
-    .get()
+let count = HasManyRef::<post::Entity>::new(post::Column::AuthorId, author_id)
+    .limit(10)
+    .count(&db)
     .await?;
 ```
 
-### 3. Accessors & Mutators (~427 LOC, 5 tests)
+`count` preserves the query's limit. `exists` and `count` run in the database.
+`has_one`, `belongs_to`, `belongs_to_many` and `has_many_through` support
+`FromQueryResult` projections. `ConcreteEagerLoader::load_belongs_to_many`
+returns a group for every requested parent, including an empty group if no
+row matches. See the [SQLite, PostgreSQL and MySQL cases](tests/eager_pivot.rs).
 
-Transform data when getting or setting attributes:
+## Batch related rows
 
-```rust
-impl HasAccessors for User {
-    fn get_attribute(&self, key: &str) -> Option<AttributeValue> {
-        match key {
-            "full_name" => Some(AttributeValue::String(
-                format!("{} {}", self.first_name, self.last_name)
-            )),
-            _ => None,
-        }
-    }
-}
-
-impl HasMutators for User {
-    fn set_attribute(&mut self, key: &str, value: AttributeValue) -> AttributeResult<()> {
-        match key {
-            "password" => {
-                self.password_hash = common_mutators::hash_password(&value.as_string()?);
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
-}
-
-// Usage
-let full_name = user.get_attribute("full_name");
-user.set_attribute("password", AttributeValue::String("secret".into()))?;
-```
-
-**Common Accessors:**
-- `uppercase()`
-- `lowercase()`
-- `title_case()`
-- `truncate()`
-- `strip_html()`
-
-**Common Mutators:**
-- `trim()`
-- `hash_password()`
-- `encrypt()` / `decrypt()`
-- `slugify()`
-
-### 4. Attribute Casting (~400 LOC, 3 tests)
-
-Automatically cast attributes to specific types:
+Implement `EagerLoadable` on the model to supply the primary key and store
+each returned `Vec<Related>`. Register relations on a loader with the
+connection for the current request. The [working tree example](tests/eager_pivot/registry.rs)
+uses the same model for both parent and child.
 
 ```rust
-impl HasCasts for Post {
-    fn casts() -> CastRegistry {
-        CastRegistry::new()
-            .cast("metadata", CastType::Json)
-            .cast("published_at", CastType::DateTime)
-            .cast("views", CastType::Integer)
-            .cast("encrypted_field", CastType::Encrypted)
-    }
-}
+use rf::data::eloquent::{EagerLoader, WithEagerLoad};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+
+let mut loader = EagerLoader::new(db.clone());
+loader.register_has_many::<node::Model, node::Entity>(
+    "children", node::Column::ParentId,
+)?;
+let roots = node::Entity::find()
+    .filter(node::Column::ParentId.eq(0))
+    .with("children.children")
+    .all(&loader)
+    .await?;
 ```
 
-**Supported Cast Types:**
-- `String`
-- `Integer`
-- `Float`
-- `Boolean`
-- `Json`
-- `DateTime`
-- `Date`
-- `Encrypted`
-- `Array`
-- `Collection`
+Use `register_has_many_where` to constrain a relation. Use `load` on rows
+already in memory. `load_query` keeps the caller's base query. The loader
+validates paths, merges shared prefixes and attaches results after all
+requested batches succeed. A custom `RelationshipLoader` supplies its own
+query and must enforce its own access rules.
 
-### 5. Model Events (~430 LOC, 2 tests)
+`eager_loading_optimized::OptimizedEagerLoader` supports `batch_size` and
+`with_parallel` with a configurable concurrency limit. Its query count
+includes base queries and loader invocations. Custom loaders can run
+additional SQL.
 
-Hook into model lifecycle with events:
+## Scope boundaries
+
+Register named filters once at startup. A captured fixed tenant ID in a
+process-wide registration would affect every request. Pass request-specific
+conditions through the base query and the registered relation conditions.
 
 ```rust
-#[async_trait]
-impl ModelEvents for User {
-    async fn creating(&mut self) -> EventResult {
-        // Called before insert
-        self.created_at = Utc::now();
-        Ok(())
-    }
+use rf::data::eloquent::{add_global_scope, ScopeBuilder, without_global_scopes_async};
+use sea_orm::{ColumnTrait, QueryFilter};
 
-    async fn created(&self) -> EventResult {
-        // Called after insert
-        send_welcome_email(&self.email).await?;
-        Ok(())
-    }
+add_global_scope::<post::Entity, _>("published", |q| {
+    q.filter(post::Column::Published.eq(true))
+});
+let public = ScopeBuilder::<post::Entity>::new().get(&db).await?;
 
-    async fn updating(&mut self) -> EventResult {
-        // Called before update
-        self.updated_at = Utc::now();
-        Ok(())
-    }
-
-    async fn updated(&self) -> EventResult {
-        // Called after update
-        invalidate_cache(&format!("user:{}", self.id)).await?;
-        Ok(())
-    }
-}
+// Perform the authorization check before this administrative read.
+let all = without_global_scopes_async::<post::Entity, _>(
+    vec!["published".into()],
+    async { ScopeBuilder::<post::Entity>::new().get(&db).await },
+).await?;
 ```
 
-**Supported Events:**
-- `creating` / `created`
-- `updating` / `updated`
-- `saving` / `saved`
-- `deleting` / `deleted`
-- `restoring` / `restored`
+Filters run in name order on scope builders, typed relationship reads, soft
+delete helpers and built-in eager loads. A typed pivot read applies filters to
+both entities. A polymorphic pivot supplied by table name applies the endpoint
+entity filters and its exact morph discriminator. `with_trashed` changes the
+helper's deletion predicate and leaves registered filters in place.
 
-## Installation
+Use `without_global_scopes` for synchronous construction. For async reads,
+construct the query inside `without_global_scopes_async`. Exclusions nest and
+expire on completion, panic or cancellation. Concurrent tasks and spawned
+children keep their filters. A previously constructed query keeps its
+predicates. Direct SeaORM queries require `apply_global_scopes`. Raw SQL,
+custom code and writes require explicit authorization.
+[Isolation tests](tests/global_scopes.rs) cover those execution boundaries.
 
-Add to your `Cargo.toml`:
+## Write links
 
-```toml
-[dependencies]
-rf-eloquent = { path = "../rf-eloquent" }
-sea-orm = "0.12"
-async-trait = "0.1"
-tokio = { version = "1", features = ["full"] }
+`attach` inserts a link. `detach` removes a single ID or all links for the
+parent when the related ID is `None`. `sync` replaces the complete link set
+for one parent in one transaction. Use two distinct, non-null ID columns, a
+unique constraint on the pair and defaults for extra columns on new rows.
+The pivot model must describe the table. Use matching key types and canonical
+strings for keys with a database-specific collation.
+
+Repeated IDs are collapsed. Existing links keep their additional attributes.
+An empty list removes the parent's links. A database error rolls back the
+change. Retry the entire operation on a serialization conflict. See the
+[multi-batch rollback tests](tests/eager_pivot/sync.rs).
+
+Polymorphic many-to-many mutations support SQLite and PostgreSQL. The
+[forward and inverse tests](tests/polymorphic_pivot_mutations.rs) exercise
+64-bit keys, exact type matching, failed writes and concurrent changes.
+[Cast tests](tests/cycle8_casting.rs) cover the optional `encryption` feature.
+
+## Run the checks
+
+From the workspace root, run `cargo test --locked -p rf-eloquent --all-features`.
+The service tests are opt-in. Use `scripts/test-mysql-orm.sh` with Docker for
+MySQL. For PostgreSQL use disposable loopback databases and the variables
+`RF_ELOQUENT_TEST_PG_URL` and `RF_ELOQUENT_MORPH_TEST_PG_URL` from the
+[backend workflow](../../.github/workflows/ci.yml).
+
+## Serialize models and loaded relationships
+
+`ModelSerialization` uses a Serde model object or a typed attribute source.
+Apply `only`, `make_hidden`, and `make_visible` to scalar fields and
+relationships. Appended attributes run only when visible. Register custom date
+formats and `HasCasts` attributes on the same projection.
+
+```rust,ignore
+use rf_eloquent::ModelSerialization;
+
+let posts = ModelSerialization::<post::Model>::new().only(["id", "title"]);
+let user_json = ModelSerialization::<User>::new()
+    .make_hidden(["password", "remember_token"])
+    .append("display_name", |user| user.name.to_uppercase())
+    .eager_many("posts", posts);
+let document = user_json.to_value(&user)?;
 ```
 
-## Usage Example
+Loaded relations use their own visibility rules and an empty loaded to-many
+relation serializes as an array. A relation absent from the model's eager cache
+is omitted. The projection never issues a query.
 
-See `examples/basic_usage.rs` for a comprehensive example covering all features:
+Import `ModelCollection` to find, merge, deduplicate, intersect or exclude
+records using SeaORM's primary key, including composite keys. Merges keep the
+first position of a key and the most recent model with that key.
 
 ```bash
-cargo run -p rf-eloquent --example basic_usage
+cargo test --locked -p rf-eloquent --test model_serialization
 ```
 
-## Statistics
+The integration test uses a real SQLite connection with no external service.
 
-- **Total LOC**: 2,363
-- **Module Breakdown**:
-  - `lib.rs`: 278 LOC
-  - `relationships.rs`: 368 LOC (12 tests)
-  - `eager_loading.rs`: 460 LOC (8 tests)
-  - `accessors.rs`: 427 LOC (5 tests)
-  - `casting.rs`: 400 LOC (3 tests)
-  - `events.rs`: 430 LOC (2 tests)
-- **Total Tests**: 35 (all passing)
-- **Test Coverage**: Unit tests for all major functionality
+## Restore model collections in workers
 
-## Integration with rf-orm
+`ModelReferences` is a Serde job payload that records primary keys and the
+eager relationship paths attached to each record. It reloads rows and
+relations from the worker's connection, preserving input order and duplicate
+references. Payloads that omit `version` and per-model `relations` are read
+as version 1 key-only references.
 
-`rf-eloquent` is designed to work seamlessly with `rf-orm`, RustForge's core ORM layer. While `rf-orm` provides the foundational SeaORM integration, query building, and basic relationships, `rf-eloquent` adds:
+```rust,ignore
+use rf_eloquent::ModelReferences;
 
-- Advanced relationship builders
-- Comprehensive eager loading system
-- Attribute transformation (accessors/mutators)
-- Type casting system
-- Model lifecycle events
+let references = ModelReferences::capture(
+    &orders, |order| order.id, |_| vec!["items".into()],
+);
+let bytes = serde_json::to_vec(&references)?;
 
-## Design Philosophy
+// In the worker, register the current tenant policy on its eager loader.
+let references: ModelReferences<i64> = serde_json::from_slice(&bytes)?;
+let orders = references.restore(authorized_orders, &worker_loader, &["items"], hydrate).await?;
+```
 
-`rf-eloquent` follows Laravel Eloquent's design philosophy:
+Report the requested paths including any nested paths known to have completed.
+Only paths with a loaded root enter the payload. The worker applies a relation
+allowlist and the current query scopes to every load. Use `without_relations`
+for key-only jobs. A deleted or inaccessible record fails restoration, and
+the caller decides whether to drop or retry the job.
 
-1. **Expressive API**: Readable, chainable methods that clearly express intent
-2. **Convention over Configuration**: Sensible defaults with full customization options
-3. **Type Safety**: Leverage Rust's type system for compile-time guarantees
-4. **Developer Experience**: Make common tasks easy, complex tasks possible
+```bash
+cargo test --locked -p rf-eloquent --test model_serialization
+```
 
-## Roadmap & Future Features
+The restart test persists a job and SQLite database, closes the connection,
+and restores the models and their authorized relations in another process.
 
-**Complete (P0):**
-- ✅ Query helper functions for relationships
-- ✅ Eager loading with N+1 prevention
-- ✅ Accessors & Mutators
-- ✅ Attribute casting
-- ✅ Model events
+### Scope exclusions in nested predicates
 
-**Planned (Post-v1.0):**
-- 📋 Polymorphic relationships (MorphTo, MorphOne, MorphMany, MorphToMany)
-- 📋 Query scopes (local and global)
-- 📋 Attribute observers
-- 📋 Custom casters beyond built-in types
-- 📋 Collection helper methods (map, filter, pluck)
-- 📋 Pagination helpers with cursor support
+`ScopedCondition` carries named exclusions from nested WHERE groups to the
+whole select. Build it against an unscoped SeaORM query. The builder preserves
+explicit predicates, including application-supplied tenant conditions.
 
-**Known Limitations:**
-- Relationships use helper functions, not fluent model methods (e.g., `user.posts()` not yet implemented)
-- Eager loading requires explicit `with()` calls (no automatic detection)
-- Polymorphic relationships not yet supported
-- Global scopes not implemented
+```rust,ignore
+use rf_eloquent::ScopedCondition;
+use sea_orm::{ColumnTrait, EntityTrait};
 
-## Contributing
+let items = ScopedCondition::all()
+    .predicate(item::Column::TenantId.eq(tenant_id))
+    .nested(
+        ScopedCondition::any()
+            .predicate(item::Column::Id.eq(first_id))
+            .predicate(item::Column::Id.eq(second_id))
+            .without_global_scope("visible"),
+    )
+    .apply(item::Entity::find());
+```
 
-This crate is part of the RustForge framework. Contributions are welcome!
+Run `cargo test --locked -p rf-eloquent --test global_scopes` for the
+nested-exclusion and isolation checks.
 
-## License
+## MongoDB document models
 
-MIT OR Apache-2.0
+Enable `mongodb` to use `rf_eloquent::mongo`. Implement `MongoModel` for
+the BSON collection and `MongoEntity` for the typed identity, default
+scope and optional write hooks. Open `MongoRepository::<YourModel>` from
+an existing `MongoDatabase` to query and write documents or resolve typed
+relationships. In applications using `rf`, enable `mongodb` and import
+the same types through `rf::eloquent_mongo`.
+
+The data compatibility guide documents the replica-set fixture, live test
+command and behavior around transactional and bulk writes.
+[MongoDB document models](../../docs/LARAVEL_13_DATA.md#mongodb-document-models)

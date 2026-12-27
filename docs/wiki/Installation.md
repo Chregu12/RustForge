@@ -12,13 +12,12 @@ dependency when working inside the repository itself.
 
 | Requirement | Value |
 |---|---|
-| Minimum Supported Rust Version (MSRV) | **1.79.0** |
+| Minimum Supported Rust Version (MSRV) | **1.96.0** |
 | Tested / pinned toolchain (CI and local dev) | **1.96.0** |
 
 The workspace ships a `rust-toolchain.toml` that pins the toolchain to 1.96.0.
-When you work inside the repository or use a path dependency, this pin is picked
-up automatically by `cargo`. When you consume RustForge as a git dependency from
-your own project, your own toolchain is used — you need Rust >= 1.79.0.
+Cargo uses your application's toolchain for git and path dependencies. Use
+Rust 1.96.0 or newer when consuming the current checkout.
 
 Install or update Rust via [rustup](https://rustup.rs/):
 
@@ -27,7 +26,7 @@ Install or update Rust via [rustup](https://rustup.rs/):
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 # Check your version
-rustc --version   # must be >= 1.79.0
+rustc --version   # must be >= 1.96.0
 
 # Update to the latest stable if needed
 rustup update stable

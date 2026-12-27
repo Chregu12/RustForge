@@ -4,16 +4,17 @@ use crate::{
     auth_code::{verify_code_challenge, AuthCodeRepository, CodeChallengeMethod},
     client::ClientRepository,
     config::PassportConfig,
+    credential::expires_at,
     errors::{PassportError, PassportResult},
     scope::ScopeRepository,
     token::TokenRepository,
 };
-use chrono::Utc;
-use sea_orm::DatabaseConnection;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde::{Deserialize, Serialize};
 
 /// Authorization request parameters
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct AuthorizationRequest {
     pub response_type: String,
     pub client_id: i64,
@@ -25,14 +26,14 @@ pub struct AuthorizationRequest {
 }
 
 /// Authorization response
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct AuthorizationResponse {
     pub code: String,
     pub state: Option<String>,
 }
 
 /// Token request for authorization code grant
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct AuthorizationCodeTokenRequest {
     pub grant_type: String,
     pub code: String,
@@ -43,7 +44,7 @@ pub struct AuthorizationCodeTokenRequest {
 }
 
 /// Token response
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct TokenResponse {
     pub token_type: String,
     pub expires_in: i64,
@@ -86,8 +87,20 @@ impl<'a> AuthorizationCodeGrant<'a> {
         // Find and validate client
         let client_repo = ClientRepository::new(self.db);
         let client = client_repo.find_active(request.client_id).await?;
+        if client.personal_access_client || client.password_client {
+            return Err(PassportError::UnauthorizedClient(
+                "Client is not registered for authorization codes".into(),
+            ));
+        }
 
-        // Validate redirect URI
+        crate::oauth::validate_redirect(&request.redirect_uri)?;
+        if request
+            .state
+            .as_ref()
+            .is_some_and(|state| state.len() > 1024)
+        {
+            return Err(PassportError::InvalidRequest("State is too long".into()));
+        }
         if !client.is_redirect_uri_valid(&request.redirect_uri) {
             return Err(PassportError::InvalidRedirectUri);
         }
@@ -95,43 +108,45 @@ impl<'a> AuthorizationCodeGrant<'a> {
         // Parse and validate scopes
         let scopes = self.parse_scopes(&request.scope)?;
 
-        // Validate PKCE if enforced
-        let (code_challenge, code_challenge_method) = if self.config.enforce_pkce {
-            let challenge = request.code_challenge.ok_or_else(|| {
-                PassportError::InvalidRequest("PKCE code_challenge is required".to_string())
-            })?;
-
-            let method_str = request
-                .code_challenge_method
-                .as_deref()
-                .unwrap_or("plain");
-
-            // Check if plain method is allowed
-            if method_str == "plain" && !self.config.allow_plain_pkce {
+        let (code_challenge, code_challenge_method) = match request.code_challenge {
+            Some(challenge) => {
+                let method = CodeChallengeMethod::from_str(
+                    request.code_challenge_method.as_deref().unwrap_or("plain"),
+                )?;
+                let valid = match method {
+                    CodeChallengeMethod::Plain => {
+                        !client.is_public()
+                            && self.config.allow_plain_pkce
+                            && crate::auth_code::generate_code_challenge(
+                                &challenge,
+                                &CodeChallengeMethod::Plain,
+                            )
+                            .is_ok()
+                    }
+                    CodeChallengeMethod::S256 => URL_SAFE_NO_PAD
+                        .decode(&challenge)
+                        .is_ok_and(|decoded| decoded.len() == 32),
+                };
+                if !valid {
+                    return Err(PassportError::InvalidRequest(
+                        "Invalid PKCE challenge".into(),
+                    ));
+                }
+                (Some(challenge), Some(method))
+            }
+            None if self.config.enforce_pkce
+                || client.is_public()
+                || request.code_challenge_method.is_some() =>
+            {
                 return Err(PassportError::InvalidRequest(
-                    "Plain PKCE method is not allowed".to_string(),
+                    "PKCE challenge is required".into(),
                 ));
             }
-
-            let method = CodeChallengeMethod::from_str(method_str)?;
-            (Some(challenge), Some(method))
-        } else {
-            // PKCE is optional
-            if let Some(challenge) = request.code_challenge {
-                let method_str = request
-                    .code_challenge_method
-                    .as_deref()
-                    .unwrap_or("plain");
-                let method = CodeChallengeMethod::from_str(method_str)?;
-                (Some(challenge), Some(method))
-            } else {
-                (None, None)
-            }
+            None => (None, None),
         };
 
-        // Create authorization code
         let auth_code_repo = AuthCodeRepository::new(self.db);
-        let expires_at = Utc::now() + self.config.auth_code_duration();
+        let expires_at = expires_at(self.config.auth_code_lifetime)?;
 
         let auth_code = auth_code_repo
             .create(
@@ -163,83 +178,75 @@ impl<'a> AuthorizationCodeGrant<'a> {
             ));
         }
 
-        // Find and validate client
-        let client_repo = ClientRepository::new(self.db);
-        let client = if let Some(secret) = &request.client_secret {
-            // Confidential client - verify credentials
-            client_repo
-                .verify_credentials(request.client_id, secret)
-                .await?
-        } else {
-            // Public client - just verify it exists and is active
-            client_repo.find_active(request.client_id).await?
-        };
+        let tx = self.db.begin().await?;
+        let client = ClientRepository::from_connection(&tx)
+            .authenticate_locked(request.client_id, request.client_secret.as_deref())
+            .await?;
+        let auth_code_repo = AuthCodeRepository::from_connection(&tx);
+        let auth_code = auth_code_repo
+            .find(&request.code)
+            .await?
+            .ok_or_else(invalid_code)?;
 
-        // Find and validate authorization code
-        let auth_code_repo = AuthCodeRepository::new(self.db);
-        let auth_code = auth_code_repo.find_valid(&request.code).await?;
-
-        // Verify client ID matches
-        if auth_code.client_id != client.id {
-            return Err(PassportError::InvalidGrant(
-                "Client ID mismatch".to_string(),
-            ));
+        if client.personal_access_client
+            || client.password_client
+            || auth_code.client_id != client.id
+            || auth_code.redirect_uri != request.redirect_uri
+            || !client.is_redirect_uri_valid(&request.redirect_uri)
+            || auth_code.is_expired()
+        {
+            return Err(invalid_code());
         }
 
-        // Verify redirect URI matches
-        if auth_code.redirect_uri != request.redirect_uri {
-            return Err(PassportError::InvalidGrant(
-                "Redirect URI mismatch".to_string(),
-            ));
-        }
-
-        // Verify PKCE if present
-        if let Some(code_challenge) = &auth_code.code_challenge {
-            let code_verifier = request.code_verifier.ok_or_else(|| {
-                PassportError::InvalidRequest("code_verifier is required".to_string())
-            })?;
-
-            let method_str = auth_code
-                .code_challenge_method
-                .as_deref()
-                .unwrap_or("plain");
-            let method = CodeChallengeMethod::from_str(method_str)?;
-
-            let valid = verify_code_challenge(&code_verifier, code_challenge, &method)?;
-            if !valid {
-                return Err(PassportError::PkceVerificationFailed(
-                    "Code verifier does not match challenge".to_string(),
-                ));
+        match (
+            &auth_code.code_challenge,
+            auth_code.code_challenge_method.as_deref(),
+            request.code_verifier,
+        ) {
+            (Some(challenge), Some(method), Some(verifier)) => {
+                let method = CodeChallengeMethod::from_str(method).map_err(|_| invalid_code())?;
+                if (method == CodeChallengeMethod::Plain
+                    && (client.is_public() || !self.config.allow_plain_pkce))
+                    || !verify_code_challenge(&verifier, challenge, &method).unwrap_or(false)
+                {
+                    return Err(invalid_code());
+                }
             }
+            (None, None, None) if client.is_confidential() && !self.config.enforce_pkce => {}
+            _ => return Err(invalid_code()),
         }
 
-        // Revoke the authorization code (single use)
-        auth_code_repo.revoke(&request.code).await?;
-
-        // Create access token
-        let token_repo = TokenRepository::new(self.db);
-        let access_expires_at = Utc::now() + self.config.access_token_duration();
+        let token_repo = TokenRepository::from_connection(&tx);
+        if auth_code.revoked || !auth_code_repo.consume(&auth_code.id).await? {
+            // Only a correctly bound, authenticated replay can revoke an issued family.
+            token_repo.revoke_family(&auth_code.id).await?;
+            tx.commit().await?;
+            return Err(invalid_code());
+        }
 
         let access_token = token_repo
             .create_access_token(
                 Some(auth_code.user_id),
                 client.id,
                 auth_code.get_scopes(),
-                access_expires_at,
+                expires_at(self.config.access_token_lifetime)?,
                 None,
             )
             .await?;
 
-        // Create refresh token if enabled
         let refresh_token = if self.config.enable_refresh_token_grant {
-            let refresh_expires_at = Utc::now() + self.config.refresh_token_duration();
             let refresh = token_repo
-                .create_refresh_token(access_token.id.clone(), refresh_expires_at)
+                .create_refresh_in_family(
+                    access_token.id.clone(),
+                    expires_at(self.config.refresh_token_lifetime)?,
+                    Some(auth_code.id),
+                )
                 .await?;
             Some(refresh.id)
         } else {
             None
         };
+        tx.commit().await?;
 
         let scopes = access_token.get_scopes().join(" ");
         let token_id = access_token.id;
@@ -261,14 +268,8 @@ impl<'a> AuthorizationCodeGrant<'a> {
             self.config.default_scopes.clone()
         };
 
-        // Validate scopes if scope repository is configured
-        if ScopeRepository::count() > 0 {
-            if let Err(invalid) = ScopeRepository::validate(&scopes) {
-                return Err(PassportError::InvalidScope(format!(
-                    "Invalid scopes: {}",
-                    invalid.join(", ")
-                )));
-            }
+        if ScopeRepository::validate(&scopes).is_err() {
+            return Err(PassportError::InvalidScope("Unknown scope".into()));
         }
 
         Ok(scopes)
@@ -276,3 +277,39 @@ impl<'a> AuthorizationCodeGrant<'a> {
 }
 
 // Grant logic requires a live token store; covered by integration tests.
+
+fn invalid_code() -> PassportError {
+    PassportError::InvalidGrant("Invalid authorization code".into())
+}
+
+impl std::fmt::Debug for AuthorizationResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizationResponse")
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for TokenResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenResponse")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AuthorizationRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizationRequest")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AuthorizationCodeTokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthorizationCodeTokenRequest")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}

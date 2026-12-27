@@ -105,7 +105,13 @@ pub struct SesMailer {
 impl SesMailer {
     /// Create a new SES mailer
     pub fn new(config: SesConfig) -> Self {
-        let client = reqwest::Client::new();
+        let client = rf_tls::http_client_builder()
+            .expect("initialize mail HTTPS policy")
+            .https_only(true)
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("initialize mail HTTPS transport");
         Self { config, client }
     }
 
@@ -119,7 +125,54 @@ impl SesMailer {
         let from = &mail.from;
 
         if from.email.is_empty() {
-            return Err(MailError::InvalidMessage("Missing 'from' address".to_string()));
+            return Err(MailError::InvalidMessage(
+                "Missing 'from' address".to_string(),
+            ));
+        }
+
+        let mut params = self.form_params(mail)?;
+        params.insert("Version".into(), "2010-12-01".into());
+        if let Some(config_set) = &self.config.configuration_set {
+            params.insert("ConfigurationSetName".into(), config_set.clone());
+        }
+        for (i, (key, value)) in self.config.tags.iter().enumerate() {
+            params.insert(format!("Tags.member.{}.Name", i + 1), key.clone());
+            params.insert(format!("Tags.member.{}.Value", i + 1), value.clone());
+        }
+        let body = params
+            .iter()
+            .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let request =
+            self.signed_request(&self.endpoint_url(), &body, std::time::SystemTime::now())?;
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| MailError::SendFailed("SES request failed".into()))?;
+        self.parse_response(&super::read_api_response("AWS SES", response).await?)
+    }
+
+    fn form_params(&self, mail: &Mail) -> MailResult<HashMap<String, String>> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let from = &mail.from;
+        if self.config.use_raw {
+            let message = crate::mime::render(mail, false)?;
+            let mut raw = HashMap::from([
+                ("Action".into(), "SendRawEmail".into()),
+                (
+                    "RawMessage.Data".into(),
+                    STANDARD.encode(message.formatted()),
+                ),
+            ]);
+            for (index, address) in mail.to.iter().chain(&mail.cc).chain(&mail.bcc).enumerate() {
+                raw.insert(
+                    format!("Destinations.member.{}", index + 1),
+                    address.email.clone(),
+                );
+            }
+            return Ok(raw);
         }
 
         // Build form data for AWS SES
@@ -161,7 +214,10 @@ impl SesMailer {
 
         // Reply-to
         if let Some(reply_to) = &mail.reply_to {
-            params.insert("ReplyToAddresses.member.1".to_string(), reply_to.email.clone());
+            params.insert(
+                "ReplyToAddresses.member.1".to_string(),
+                reply_to.email.clone(),
+            );
         }
 
         // Subject
@@ -186,119 +242,72 @@ impl SesMailer {
             }
         }
 
-        // Configuration set
-        if let Some(config_set) = &self.config.configuration_set {
-            params.insert("ConfigurationSetName".to_string(), config_set.clone());
-        }
-
-        // Tags
-        for (i, (key, value)) in self.config.tags.iter().enumerate() {
-            params.insert(format!("Tags.member.{}.Name", i + 1), key.clone());
-            params.insert(format!("Tags.member.{}.Value", i + 1), value.clone());
-        }
-
-        // Build request body
-        let body = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
-            .collect::<Vec<_>>()
-            .join("&");
-
-        // Sign request (AWS Signature Version 4)
-        let signature = self.sign_request(&body).await?;
-
-        // Send request
-        let response = self
-            .client
-            .post(&self.endpoint_url())
-            .header("Content-Type", "application/x-www-form-urlencoded")
-            .header("Authorization", signature)
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| MailError::SendFailed(e.to_string()))?;
-
-        let status = response.status();
-        let response_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Failed to read response".to_string());
-
-        if !status.is_success() {
-            return Err(MailError::SendFailed(format!(
-                "AWS SES API error ({}): {}",
-                status, response_text
-            )));
-        }
-
-        // Parse XML response
-        let ses_response = self.parse_response(&response_text)?;
-
-        Ok(ses_response)
+        Ok(params)
     }
 
-    /// Sign AWS request with Signature Version 4 (proper HMAC-SHA256)
-    async fn sign_request(&self, _body: &str) -> MailResult<String> {
-        use chrono::Utc;
-        use hmac::{Hmac, Mac};
-        use sha2::{Digest, Sha256};
+    fn signed_request(
+        &self,
+        endpoint: &str,
+        body: &str,
+        time: std::time::SystemTime,
+    ) -> MailResult<reqwest::Request> {
+        use aws_credential_types::Credentials;
+        use aws_sigv4::{
+            http_request::{sign, SignableBody, SignableRequest, SigningSettings},
+            sign::v4,
+        };
 
-        type HmacSha256 = Hmac<Sha256>;
-
-        let now = Utc::now();
-        let date_stamp = now.format("%Y%m%d").to_string();
-        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
-
-        // Create credential scope
-        let credential_scope = format!("{}/{}/ses/aws4_request", date_stamp, self.config.region);
-
-        // Create canonical request (simplified)
-        let canonical_request = format!("POST\n/\n\n\n\n{}", hex::encode(Sha256::digest(b"")));
-
-        // Create string to sign
-        let string_to_sign = format!(
-            "AWS4-HMAC-SHA256\n{}\n{}\n{}",
-            amz_date,
-            credential_scope,
-            hex::encode(Sha256::digest(canonical_request.as_bytes()))
-        );
-
-        // AWS SigV4 key derivation: HMAC(HMAC(HMAC(HMAC("AWS4"+secret, date), region), service), "aws4_request")
-        let signing_key_base = format!("AWS4{}", self.config.secret_access_key);
-
-        let mut mac = HmacSha256::new_from_slice(signing_key_base.as_bytes())
-            .map_err(|e| MailError::SendFailed(format!("HMAC key error: {}", e)))?;
-        mac.update(date_stamp.as_bytes());
-        let date_key = mac.finalize().into_bytes();
-
-        let mut mac = HmacSha256::new_from_slice(&date_key)
-            .map_err(|e| MailError::SendFailed(format!("HMAC key error: {}", e)))?;
-        mac.update(self.config.region.as_bytes());
-        let region_key = mac.finalize().into_bytes();
-
-        let mut mac = HmacSha256::new_from_slice(&region_key)
-            .map_err(|e| MailError::SendFailed(format!("HMAC key error: {}", e)))?;
-        mac.update(b"ses");
-        let service_key = mac.finalize().into_bytes();
-
-        let mut mac = HmacSha256::new_from_slice(&service_key)
-            .map_err(|e| MailError::SendFailed(format!("HMAC key error: {}", e)))?;
-        mac.update(b"aws4_request");
-        let signing_key = mac.finalize().into_bytes();
-
-        // Calculate signature using derived signing key
-        let mut mac = HmacSha256::new_from_slice(&signing_key)
-            .map_err(|e| MailError::SendFailed(format!("HMAC key error: {}", e)))?;
-        mac.update(string_to_sign.as_bytes());
-        let signature = hex::encode(mac.finalize().into_bytes());
-
-        // Build authorization header
-        let authorization = format!(
-            "AWS4-HMAC-SHA256 Credential={}/{}, SignedHeaders=host;x-amz-date, Signature={}",
-            self.config.access_key_id, credential_scope, signature
-        );
-
-        Ok(authorization)
+        let region = &self.config.region;
+        if region.is_empty()
+            || region.len() > 32
+            || !region
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+            || self.config.access_key_id.is_empty()
+            || self.config.secret_access_key.is_empty()
+        {
+            return Err(MailError::ConfigError(
+                "Invalid SES region or credentials".into(),
+            ));
+        }
+        let invalid = || MailError::SendFailed("Could not sign SES request".into());
+        let identity = Credentials::new(
+            &self.config.access_key_id,
+            &self.config.secret_access_key,
+            self.config.session_token.clone(),
+            None,
+            "rustforge-ses",
+        )
+        .into();
+        let params = v4::SigningParams::builder()
+            .identity(&identity)
+            .region(region)
+            .name("ses")
+            .time(time)
+            .settings(SigningSettings::default())
+            .build()
+            .map_err(|_| invalid())?
+            .into();
+        const CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
+        let input = SignableRequest::new(
+            "POST",
+            endpoint,
+            [("content-type", CONTENT_TYPE)].into_iter(),
+            SignableBody::Bytes(body.as_bytes()),
+        )
+        .map_err(|_| invalid())?;
+        let (instructions, _) = sign(input, &params).map_err(|_| invalid())?.into_parts();
+        let mut request = self
+            .client
+            .post(endpoint)
+            .header("content-type", CONTENT_TYPE)
+            .body(body.to_owned());
+        for (name, value) in instructions.headers() {
+            let mut value = reqwest::header::HeaderValue::from_str(value).map_err(|_| invalid())?;
+            value.set_sensitive(matches!(name, "authorization" | "x-amz-security-token"));
+            request = request.header(name, value);
+        }
+        request.build().map_err(|_| invalid())
     }
 
     /// Parse SES XML response
@@ -419,5 +428,54 @@ mod tests {
 
         assert_eq!(mail.subject, "Test");
         assert_eq!(mail.to.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod wire_contract {
+    use super::*;
+    use crate::{Address, MailBuilder};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn ses_signs_the_payload_and_session_token_and_keeps_bcc_in_the_envelope() {
+        let mailer = SesMailer::new(SesConfig {
+            access_key_id: "fixture-key".into(),
+            secret_access_key: "fixture-secret".into(),
+            session_token: Some("fixture-token".into()),
+            use_raw: true,
+            ..SesConfig::default()
+        });
+        let email = MailBuilder::new()
+            .from(Address::new("sender@example.test"))
+            .to("visible@example.test")
+            .bcc("hidden@example.test")
+            .subject("Fixture")
+            .text("mail")
+            .attach_data(vec![1, 2, 3], "part.bin", "application/octet-stream")
+            .build()
+            .unwrap();
+        let params = mailer.form_params(&email).unwrap();
+        assert_eq!(params["Action"], "SendRawEmail");
+        assert_eq!(params["Destinations.member.2"], "hidden@example.test");
+        let mime = String::from_utf8(STANDARD.decode(&params["RawMessage.Data"]).unwrap()).unwrap();
+        assert!(mime.contains("part.bin"));
+        assert!(!mime.contains("hidden@example.test"));
+
+        let endpoint = mailer.endpoint_url();
+        let time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let first = mailer
+            .signed_request(&endpoint, "Action=SendEmail&Source=first", time)
+            .unwrap();
+        let second = mailer
+            .signed_request(&endpoint, "Action=SendEmail&Source=second", time)
+            .unwrap();
+        let headers = first.headers();
+        assert_eq!(headers["x-amz-date"], "20231114T221320Z");
+        assert_eq!(headers["x-amz-security-token"], "fixture-token");
+        assert!(headers["authorization"].is_sensitive());
+        assert!(headers["x-amz-security-token"].is_sensitive());
+        assert_ne!(headers["authorization"], second.headers()["authorization"]);
     }
 }

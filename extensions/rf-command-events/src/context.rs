@@ -44,7 +44,8 @@ impl EventContext {
     }
 
     pub fn duration(&self) -> Option<i64> {
-        self.end_time.map(|end| (end - self.start_time).num_milliseconds())
+        self.end_time
+            .map(|end| (end - self.start_time).num_milliseconds())
     }
 }
 
@@ -65,8 +66,7 @@ mod tests {
 
     #[test]
     fn test_event_context_finish() {
-        let ctx = EventContext::new("test")
-            .finish(0, "Success");
+        let ctx = EventContext::new("test").finish(0, "Success");
 
         assert_eq!(ctx.exit_code, Some(0));
         assert_eq!(ctx.output, "Success");
@@ -75,8 +75,7 @@ mod tests {
 
     #[test]
     fn test_event_context_duration() {
-        let ctx = EventContext::new("test")
-            .finish(0, "Done");
+        let ctx = EventContext::new("test").finish(0, "Done");
 
         assert!(ctx.duration().is_some());
         assert!(ctx.duration().unwrap() >= 0);

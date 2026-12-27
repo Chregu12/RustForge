@@ -1,0 +1,133 @@
+pub mod commands;
+pub mod controllers;
+pub mod events;
+pub mod jobs;
+pub mod listeners;
+pub mod mail;
+pub mod middleware;
+pub mod migrations;
+pub mod models;
+pub mod notifications;
+pub mod policies;
+pub mod requests;
+pub mod resources;
+@SCHEDULE_MODULE@#[path = "../database/seeders/mod.rs"]
+pub mod seeders;
+pub mod settings;
+
+use axum::{
+    extract::{Request, State},
+    http::{Method, StatusCode},
+    middleware::{from_fn, Next},
+    response::{IntoResponse, Response},
+    routing::get, Json, Router,
+};
+use rf::{
+    data::sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseConnection},
+    services::auth::{require_auth_with, Claims, JwtManager},
+};
+use std::{sync::Arc, time::Duration};
+
+pub const DEFAULT_DATABASE_URL: &str = "sqlite://database/app.sqlite?mode=rwc";
+pub const HEALTH: &str = "ok";
+
+pub async fn configured_database() -> anyhow::Result<DatabaseConnection> {
+    let url = match std::env::var("DATABASE_URL") {
+        Ok(url) => url,
+        Err(std::env::VarError::NotPresent) if !settings::production()? => DEFAULT_DATABASE_URL.to_owned(),
+        _ => anyhow::bail!("An explicit UTF-8 DATABASE_URL is required"),
+    };
+    if url.starts_with("sqlite:") {
+        settings::ensure_directory("database")?;
+    }
+    database(&url).await
+}
+
+pub async fn database(url: &str) -> anyhow::Result<DatabaseConnection> {
+    let sqlite = url.starts_with("sqlite:");
+    anyhow::ensure!(
+        sqlite || url.starts_with("postgres://") || url.starts_with("postgresql://"),
+        "DATABASE_URL must use SQLite or PostgreSQL",
+    );
+    let mut options = ConnectOptions::new(url);
+    options.max_connections(if sqlite { 1 } else { 10 }).sqlx_logging(false);
+    // Driver errors for a malformed URL can contain credentials.
+    Database::connect(options).await.map_err(|_| {
+        anyhow::anyhow!("Database connection failed. Check DATABASE_URL and database availability.")
+    })
+}
+
+pub type Route = (&'static str, &'static str, axum::routing::MethodRouter<DatabaseConnection>);
+
+/// Controllers opt into registration with `forge make:controller --api --routes`.
+pub struct ControllerRoutes(pub &'static str, pub fn() -> Vec<Route>);
+inventory::collect!(ControllerRoutes);
+
+/// The HTTP router and the Forge console share one inventory.
+pub fn routes() -> Vec<Route> {
+    let routes: Vec<Route> = vec![
+        ("GET", "/", get(|| async { Json("Welcome to @NAME@!") })),
+        ("GET", "/health", get(|| async { Json(HEALTH) })),
+        ("GET", "/health/live", get(|| async { Json(HEALTH) })),
+        ("GET", "/health/ready", get(readiness)),
+    ];
+    let mut routes: Vec<Route> = @API_ROUTE@;
+    let mut extensions: Vec<_> = inventory::iter::<ControllerRoutes>.into_iter().collect();
+    extensions.sort_unstable_by_key(|controller|controller.0);
+    for controller in extensions {
+        routes.extend((controller.1)());
+    }
+    routes
+}
+
+async fn readiness(State(db): State<DatabaseConnection>) -> StatusCode {
+    match tokio::time::timeout(
+        Duration::from_secs(2),
+        db.execute_unprepared("@READY_SQL@"),
+    ).await {
+        Ok(Ok(_)) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+/// Public demo router for tests and local development.
+pub fn router(db: DatabaseConnection) -> Router {
+    build_router(db, None)
+}
+
+/// Require a verified account for API access. The starter is a shared
+/// collection where only editors may write.
+pub fn protected_router(db: DatabaseConnection, jwt: Arc<JwtManager>) -> Router {
+    build_router(db, Some(jwt))
+}
+
+async fn authorize(request: Request, next: Next) -> Response {
+    let Some(claims) = request.extensions().get::<Claims>() else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let read = matches!(request.method(), &Method::GET | &Method::HEAD);
+    if claims.user_id <= 0 || (!read && !claims.has_role("editor")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+fn build_router(db: DatabaseConnection, jwt: Option<Arc<JwtManager>>) -> Router {
+    let mut router = Router::new();
+    for (_, path, handler) in routes() {
+        let mut handler = handler.layer(from_fn(rf::web::capture_request));
+        if let Some(jwt) = jwt.as_ref().filter(|_| path.starts_with("/api/")) {
+            handler = handler
+                .layer(from_fn(authorize))
+                .layer(from_fn(require_auth_with(jwt.clone())));
+        }
+        router = router.route(path, handler);
+    }
+    router.with_state(db)
+}
+
+/// Shared by the application and `forge cache` across process restarts.
+pub fn file_cache() -> anyhow::Result<rf_cache::FileDriver> {
+    settings::ensure_directory("storage/framework/cache/data")?;
+    Ok(rf_cache::FileDriver::new("storage/framework/cache/data".into())?)
+}

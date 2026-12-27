@@ -100,11 +100,7 @@ mod tests {
 
         // Double-quoted value with spaces — naive split_once('=') would leave
         // the quotes in the value; dotenvy strips them correctly.
-        fs::write(
-            &env_path,
-            "GREETING=\"hello world\"\nEXPORT_KEY=exported\n",
-        )
-        .unwrap();
+        fs::write(&env_path, "GREETING=\"hello world\"\nEXPORT_KEY=exported\n").unwrap();
 
         let vars = load_env(&env_path).unwrap();
         assert_eq!(
@@ -112,10 +108,7 @@ mod tests {
             Some("hello world"),
             "dotenvy must strip surrounding quotes"
         );
-        assert_eq!(
-            vars.get("EXPORT_KEY").map(String::as_str),
-            Some("exported")
-        );
+        assert_eq!(vars.get("EXPORT_KEY").map(String::as_str), Some("exported"));
     }
 
     /// export-prefixed entries must be parsed correctly.

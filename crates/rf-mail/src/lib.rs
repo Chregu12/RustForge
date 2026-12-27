@@ -82,18 +82,22 @@
 mod address;
 mod attachment;
 mod backends;
+
+#[cfg(feature = "bounce")]
+pub mod bounce;
 pub mod bridge;
 mod builder;
 mod config;
 mod error;
 pub mod facade;
-pub mod manager;
 mod mail;
 mod mail_builder;
 pub mod mailables;
 mod mailer;
+pub mod manager;
 pub mod markdown;
 mod message;
+mod mime;
 pub mod queue;
 pub mod templates;
 pub mod testing;
@@ -106,6 +110,7 @@ pub use address::Address;
 pub use attachment::Attachment;
 pub use backends::{
     FileMailer, LogMailer, MemoryMailer, MockMailer, SendmailMailer, SmtpConfig, SmtpMailer,
+    TransportPool,
 };
 
 // Phase 19: Production mail drivers

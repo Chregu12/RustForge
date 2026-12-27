@@ -4,6 +4,23 @@
 
 use uuid::Uuid;
 
+tokio::task_local! {
+    static TRACE_ID: Option<Uuid>;
+}
+
+/// The current request or job's correlation ID, for diagnostics only.
+/// It is never proof of identity or authorization.
+pub fn current_trace_id() -> Option<Uuid> {
+    TRACE_ID.try_with(|id| *id).ok().flatten()
+}
+
+/// Poll a future with a correlation ID. A nested scope restores the prior
+/// value on completion or cancellation. Passing `None` masks any outer ID.
+/// A separately spawned task needs its own explicit scope.
+pub async fn scope_trace_id<F: std::future::Future>(id: Option<Uuid>, future: F) -> F::Output {
+    TRACE_ID.scope(id, future).await
+}
+
 /// Application environment
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Environment {
@@ -18,9 +35,13 @@ pub enum Environment {
 impl Environment {
     /// Detect environment from APP_ENV environment variable
     pub fn detect() -> Self {
-        match std::env::var("APP_ENV").as_deref() {
-            Ok("production") | Ok("prod") => Self::Production,
-            Ok("staging") | Ok("stage") => Self::Staging,
+        Self::from_app_env(std::env::var("APP_ENV").ok().as_deref())
+    }
+
+    fn from_app_env(value: Option<&str>) -> Self {
+        match value {
+            Some("production" | "prod") => Self::Production,
+            Some("staging" | "stage") => Self::Staging,
             _ => Self::Development,
         }
     }
@@ -38,7 +59,7 @@ impl Environment {
 ///
 /// let ctx = RequestContext::new("/api/users/123", "GET");
 /// println!("Trace ID: {}", ctx.trace_id());
-/// assert!(!ctx.is_production());
+/// assert_eq!(ctx.path(), "/api/users/123");
 /// ```
 #[derive(Clone, Debug)]
 pub struct RequestContext {
@@ -127,6 +148,14 @@ impl RequestContext {
         self.environment == Environment::Production
     }
 
+    #[cfg(feature = "axum")]
+    pub(crate) fn suppress_debug(mut self) -> Self {
+        if self.is_development() {
+            self.environment = Environment::Production;
+        }
+        self
+    }
+
     /// Create a context with a specific environment (useful for testing)
     pub fn with_environment(
         path: impl Into<String>,
@@ -173,28 +202,25 @@ mod tests {
         assert_ne!(ctx1.trace_id(), ctx2.trace_id());
     }
 
-    // Ignored: env vars can be affected by parallel tests from other crates
-    // Run with: cargo test -p rf-core -- --ignored
     #[test]
-    #[ignore = "env var race condition with parallel tests"]
     fn test_environment_detection_all() {
-        // Test production
-        std::env::set_var("APP_ENV", "production");
-        assert_eq!(Environment::detect(), Environment::Production);
-
-        // Test staging
-        std::env::set_var("APP_ENV", "staging");
-        assert_eq!(Environment::detect(), Environment::Staging);
-
-        // Test development
-        std::env::set_var("APP_ENV", "development");
-        assert_eq!(Environment::detect(), Environment::Development);
-
-        // Test default (remove env var)
-        std::env::remove_var("APP_ENV");
-        let ctx = RequestContext::new("/test", "GET");
-        assert!(ctx.is_development());
-        assert!(!ctx.is_production());
-        assert!(!ctx.is_staging());
+        for (name, expected) in [
+            (Some("production"), Environment::Production),
+            (Some("prod"), Environment::Production),
+            (Some("staging"), Environment::Staging),
+            (Some("stage"), Environment::Staging),
+            (Some("development"), Environment::Development),
+            (None, Environment::Development),
+        ] {
+            let environment = Environment::from_app_env(name);
+            assert_eq!(environment, expected);
+            let ctx = RequestContext {
+                environment,
+                ..RequestContext::new("/test", "GET")
+            };
+            assert_eq!(ctx.is_development(), expected == Environment::Development);
+            assert_eq!(ctx.is_staging(), expected == Environment::Staging);
+            assert_eq!(ctx.is_production(), expected == Environment::Production);
+        }
     }
 }

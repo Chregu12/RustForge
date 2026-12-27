@@ -133,8 +133,13 @@ impl Nova {
     }
 
     /// Register multiple resources
-    pub fn register_resources<R: Resource + 'static>(self, resources: Vec<Box<dyn Fn() -> R>>) -> Self {
-        resources.into_iter().fold(self, |nova, _| nova.register_resource::<R>())
+    pub fn register_resources<R: Resource + 'static>(
+        self,
+        resources: Vec<Box<dyn Fn() -> R>>,
+    ) -> Self {
+        resources
+            .into_iter()
+            .fold(self, |nova, _| nova.register_resource::<R>())
     }
 
     /// Register a dashboard
@@ -176,8 +181,11 @@ impl Nova {
         let mut groups: HashMap<String, Vec<&ResourceRegistration>> = HashMap::new();
 
         for resource in self.resources.values() {
-            let group_name = resource.group.clone().unwrap_or_else(|| "Resources".to_string());
-            groups.entry(group_name).or_insert_with(Vec::new).push(resource);
+            let group_name = resource
+                .group
+                .clone()
+                .unwrap_or_else(|| "Resources".to_string());
+            groups.entry(group_name).or_default().push(resource);
         }
 
         groups
@@ -197,9 +205,7 @@ pub struct NovaBuilder {
 
 impl NovaBuilder {
     pub fn new() -> Self {
-        Self {
-            nova: Nova::new(),
-        }
+        Self { nova: Nova::new() }
     }
 
     pub fn path(mut self, path: impl Into<String>) -> Self {

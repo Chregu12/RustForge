@@ -53,8 +53,13 @@ async fn run_offline_jobs() -> Result<usize, QueueError> {
     Jobs::set_queue(Arc::clone(&queue));
 
     // Dispatch from anywhere with no queue handle threaded through.
-    Jobs::dispatch(ProcessUpload { file: "avatar.png".into() })?;
-    ProcessUpload { file: "invoice.pdf".into() }.dispatch_now()?;
+    Jobs::dispatch(ProcessUpload {
+        file: "avatar.png".into(),
+    })?;
+    ProcessUpload {
+        file: "invoice.pdf".into(),
+    }
+    .dispatch_now()?;
 
     // Drain the queue in-process with a worker that runs each job's `handle()`
     // for real. `work_once` returns Ok(false) once the queue is empty.

@@ -1,6 +1,11 @@
 //! Global database manager backing the synchronous `DB` facade.
 //!
-//! Executes real SQL against either a SQLite or a Postgres database.
+//! Executes SQL against SQLite, PostgreSQL or MySQL.
+//!
+//! **MySQL 8.4** uses a SQLx pool with `mysql://` URLs, native positional
+//! parameters and one pinned connection per explicit transaction. Use the
+//! future-scoped `DB::transaction` for asynchronous request handlers.
+//! A dropped MySQL transaction is rolled back by SQLx.
 //!
 //! **Default backend (SQLite):** An in-memory SQLite database opened via the
 //! synchronous `rusqlite` driver. Fits the facade's blocking, `.await`-free
@@ -32,7 +37,7 @@
 //!
 //! ## Transaction atomicity (Postgres)
 //!
-//! `begin_transaction()` acquires **one dedicated `PoolConnection`** from the
+//! `begin_transaction()` acquires one SQLx transaction from the
 //! pool and runs `BEGIN` on it.  While the transaction is active every DML
 //! method (`select`, `insert`, `update`, `delete`, `statement`) executes on
 //! **that same connection** — so `BEGIN`, the DML, and `COMMIT`/`ROLLBACK` all
@@ -61,33 +66,65 @@
 //! - **SQLite (in-memory / default)**: pool size 1 — semantically equivalent to
 //!   a single connection; the global `RwLock` is still released before the query,
 //!   so other threads don't block on the lock.
-//! - **Transactions**: per-thread `thread_local!` state holds the dedicated
-//!   connection for the duration of a transaction.  One thread's transaction
-//!   never blocks other threads' non-transactional queries.
+//! - **Transactions**: the async scope follows the future across Tokio worker
+//!   threads and rolls back when dropped. Manual transactions remain thread-local
+//!   for synchronous code. Both forms retain one physical connection.
 //!
 //! The [`DBManager`] struct (used in integration tests and for direct use)
 //! is **unchanged** — it retains its `Mutex`-free `&mut self` API backed by a
 //! single connection.
 
+#[cfg(feature = "sqlserver")]
+use super::sqlserver;
+use super::{mysql, postgres_sql};
+mod insert_error;
+pub(super) use insert_error::InsertError;
+pub(super) mod savepoint;
 use once_cell::sync::Lazy;
 use rusqlite::{params_from_iter, types::ValueRef, Connection};
 use serde_json::{Map, Value};
 use std::sync::RwLock;
 
 use rf_async_bridge::AsyncBridge;
-use sqlx::postgres::{PgArguments, PgRow};
-use sqlx::{Arguments, Column, Row, TypeInfo};
+use sqlx::postgres::{types::Oid, PgArguments, PgRow, PgTypeInfo};
+use sqlx::ValueRef as _;
+use sqlx::{Arguments, AssertSqlSafe, Column, Row, TypeInfo};
+
+// The facade accepts application-supplied SQL templates. SQLx 0.9 requires an
+// explicit trust boundary for these owned strings. Only SQL syntax and rewritten
+// placeholders go into the template. User values must be passed as arguments.
+// The statement APIs run trusted migration scripts without parameter binding.
 
 // ── r2d2 SQLite pool imports ──────────────────────────────────────────────────
 
 use r2d2::Pool;
 use r2d2_sqlite::SqliteConnectionManager;
 use std::cell::RefCell;
+use std::future::Future;
+
+type PgTransaction = sqlx::Transaction<'static, sqlx::Postgres>;
+
+// PostgreSQL accepts COMMIT on an aborted transaction but rolls it back.
+// SQLx reports both command tags as success. A final savepoint requires a
+// live, non-aborted transaction and is released by the real COMMIT.
+async fn commit_postgres(mut txn: PgTransaction) -> Result<(), String> {
+    if let Err(error) = sqlx::query("SAVEPOINT rf_commit_check")
+        .execute(&mut *txn)
+        .await
+    {
+        let _ = txn.rollback().await;
+        return Err(format!("Postgres: transaction cannot commit: {error}"));
+    }
+    txn.commit().await.map_err(|e| e.to_string())
+}
 
 // ── Backend enum (for DBManager — unchanged) ──────────────────────────────────
 
 /// The active database backend for a [`DBManager`].
 enum Backend {
+    #[cfg(feature = "sqlserver")]
+    SqlServer(Box<sqlserver::Session>),
+    MySql(Box<mysql::Session>),
     /// Synchronous SQLite (default). Zero async overhead.
     Sqlite(Connection),
     /// Async Postgres pool bridged to the sync facade via a dedicated worker
@@ -101,31 +138,31 @@ enum Backend {
         /// pool then.  When `Some`, **every** DML method uses this single
         /// connection so that `BEGIN`, the DML, and `COMMIT`/`ROLLBACK` all
         /// execute on the same TCP session (ACID atomicity).
-        txn_conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+        txn_conn: Option<PgTransaction>,
     },
 }
 
 // ── SQLite helpers ────────────────────────────────────────────────────────────
 
 /// Convert a JSON binding value into a SQLite value for parameter binding.
-fn json_to_sqlite(value: &Value) -> rusqlite::types::Value {
+fn sqlite_args(bindings: &[Value]) -> Result<Vec<rusqlite::types::Value>, String> {
     use rusqlite::types::Value as Sql;
-    match value {
-        Value::Null => Sql::Null,
-        Value::Bool(b) => Sql::Integer(*b as i64),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Sql::Integer(i)
-            } else if let Some(u) = n.as_u64() {
-                Sql::Integer(u as i64)
-            } else {
-                Sql::Real(n.as_f64().unwrap_or(0.0))
-            }
-        }
-        Value::String(s) => Sql::Text(s.clone()),
-        // Arrays/objects are stored as their JSON text representation.
-        other => Sql::Text(other.to_string()),
-    }
+    bindings
+        .iter()
+        .map(|value| {
+            Ok(match value {
+                Value::Null => Sql::Null,
+                Value::Bool(b) => Sql::Integer(*b as i64),
+                Value::Number(n) if n.is_u64() || n.is_i64() => Sql::Integer(
+                    n.as_i64()
+                        .ok_or("unsigned integer is outside the SQLite INTEGER range")?,
+                ),
+                Value::Number(n) => Sql::Real(n.as_f64().ok_or("invalid floating point number")?),
+                Value::String(s) => Sql::Text(s.clone()),
+                other => Sql::Text(other.to_string()),
+            })
+        })
+        .collect()
 }
 
 /// Convert a SQLite column value into a JSON value for result rows.
@@ -144,10 +181,9 @@ fn sqlite_to_json(value: ValueRef<'_>) -> Value {
 /// Translate `?` positional placeholders (SQLite/MySQL style) to Postgres
 /// `$1`, `$2`, … placeholders, left-to-right.
 ///
-/// Only bare `?` characters are replaced; question marks inside single-quoted
-/// string literals (e.g. `WHERE col = '?'`) are **not** touched. This covers
-/// all queries produced by the RustForge query builder, which never embeds
-/// literal `?` inside quoted strings.
+/// Only bare `?` placeholders are converted. Literal text, comments, quoted
+/// identifiers and the operators `?|`, `?&`, `@?` are left intact. Write `??` for
+/// the bare JSON existence operator. Bind data separately from SQL templates.
 ///
 /// # Examples
 ///
@@ -161,37 +197,24 @@ fn sqlite_to_json(value: ValueRef<'_>) -> Value {
 ///            "SELECT 1");
 /// ```
 pub fn translate_placeholders(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut counter: u32 = 0;
-    let mut in_single_quote = false;
+    postgres_sql::prepare(sql, false)
+}
 
-    let chars: Vec<char> = sql.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '\'' => {
-                // Toggle quote state. Handle escaped `''` by peeking ahead.
-                if in_single_quote && i + 1 < chars.len() && chars[i + 1] == '\'' {
-                    // Escaped single quote inside string — consume both and stay in string.
-                    out.push('\'');
-                    out.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_single_quote = !in_single_quote;
-                out.push(c);
-            }
-            '?' if !in_single_quote => {
-                counter += 1;
-                out.push('$');
-                out.push_str(&counter.to_string());
-            }
-            other => out.push(other),
-        }
-        i += 1;
+// Leave the parameter type unspecified in PostgreSQL's Parse message.
+// A TEXT-typed NULL cannot be assigned to e.g. a BIGINT or DATE column.
+struct PgNull;
+impl sqlx::Type<sqlx::Postgres> for PgNull {
+    fn type_info() -> PgTypeInfo {
+        PgTypeInfo::with_oid(Oid(0))
     }
-    out
+}
+impl sqlx::Encode<'_, sqlx::Postgres> for PgNull {
+    fn encode_by_ref(
+        &self,
+        _: &mut sqlx::postgres::PgArgumentBuffer,
+    ) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+        Ok(sqlx::encode::IsNull::Yes)
+    }
 }
 
 /// Push a `serde_json::Value` binding into a `PgArguments` accumulator.
@@ -205,96 +228,125 @@ pub fn translate_placeholders(sql: &str) -> String {
 /// - arrays/objects → TEXT (their JSON serialisation)
 fn push_pg_arg(args: &mut PgArguments, value: &Value) -> Result<(), String> {
     match value {
-        Value::Null => args
-            .add(Option::<String>::None)
-            .map_err(|e| e.to_string())?,
+        Value::Null => args.add(PgNull).map_err(|e| e.to_string())?,
         Value::Bool(b) => args.add(*b).map_err(|e| e.to_string())?,
         Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 args.add(i).map_err(|e| e.to_string())?;
             } else if let Some(u) = n.as_u64() {
-                args.add(u as i64).map_err(|e| e.to_string())?;
+                let integer = i64::try_from(u)
+                    .map_err(|_| "unsigned integer is outside the PostgreSQL BIGINT range")?;
+                args.add(integer).map_err(|e| e.to_string())?;
             } else {
-                args.add(n.as_f64().unwrap_or(0.0)).map_err(|e| e.to_string())?;
+                args.add(n.as_f64().unwrap_or(0.0))
+                    .map_err(|e| e.to_string())?;
             }
         }
         Value::String(s) => args.add(s.as_str()).map_err(|e| e.to_string())?,
-        other => args
-            .add(other.to_string())
-            .map_err(|e| e.to_string())?,
+        other => args.add(other.to_string()).map_err(|e| e.to_string())?,
     }
     Ok(())
 }
 
-/// Decode one column of a Postgres row into a `serde_json::Value`.
-///
-/// Column type introspection uses `sqlx::TypeInfo::name()` which returns the
-/// Postgres type name in UPPER CASE (e.g. `"INT8"`, `"TEXT"`, `"BOOL"`).
-fn pg_col_to_json(row: &PgRow, idx: usize, type_name: &str) -> Value {
-    match type_name {
-        // Integer types — each wire type needs its matching Rust width.
-        // sqlx/postgres will reject a width mismatch (e.g. i64 for INT4),
-        // so we decode at the correct native width and widen to i64 for JSON.
-        "INT2" => match row.try_get::<Option<i16>, _>(idx) {
-            Ok(Some(v)) => Value::from(v as i64),
-            _ => Value::Null,
-        },
-        "INT4" => match row.try_get::<Option<i32>, _>(idx) {
-            Ok(Some(v)) => Value::from(v as i64),
-            _ => Value::Null,
-        },
-        "INT8" => match row.try_get::<Option<i64>, _>(idx) {
-            Ok(Some(v)) => Value::from(v),
-            _ => Value::Null,
-        },
-        // OID is a 32-bit unsigned type; sqlx exposes it as i32 on PG.
-        "OID" => match row.try_get::<Option<i32>, _>(idx) {
-            Ok(Some(v)) => Value::from(v as i64),
-            _ => Value::Null,
-        },
-        // Floating-point types — FLOAT4 is a 32-bit wire type; widen to f64 for JSON.
-        "FLOAT4" => match row.try_get::<Option<f32>, _>(idx) {
-            Ok(Some(v)) => {
-                serde_json::Number::from_f64(v as f64).map_or(Value::Null, Value::Number)
-            }
-            _ => Value::Null,
-        },
-        "FLOAT8" => match row.try_get::<Option<f64>, _>(idx) {
-            Ok(Some(v)) => {
-                serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number)
-            }
-            _ => Value::Null,
-        },
-        // Boolean
-        "BOOL" => match row.try_get::<Option<bool>, _>(idx) {
-            Ok(Some(v)) => Value::Bool(v),
-            _ => Value::Null,
-        },
-        // JSON / JSONB — decode as Value directly
-        "JSON" | "JSONB" => match row.try_get::<Option<Value>, _>(idx) {
-            Ok(Some(v)) => v,
-            _ => Value::Null,
-        },
-        // NUMERIC/DECIMAL — fetch as string to avoid losing precision
-        "NUMERIC" => match row.try_get::<Option<String>, _>(idx) {
-            Ok(Some(v)) => {
-                // Try to parse as a number; fall back to string if it fails.
-                if let Ok(n) = v.parse::<i64>() {
-                    Value::from(n)
-                } else if let Ok(f) = v.parse::<f64>() {
-                    serde_json::Number::from_f64(f).map_or(Value::String(v), Value::Number)
-                } else {
-                    Value::String(v)
-                }
-            }
-            _ => Value::Null,
-        },
-        // Everything else (TEXT, VARCHAR, TIMESTAMP, DATE, UUID, …) → string
-        _ => match row.try_get::<Option<String>, _>(idx) {
-            Ok(Some(v)) => Value::String(v),
-            _ => Value::Null,
-        },
+// SQLx returns extension values in binary format for prepared statements.
+// pgvector's vector_send writes two network-order int16s followed by dim
+// float4s. Decode only the dense vector type, with its reserved field zero.
+fn decode_pg_vector(bytes: &[u8], binary: bool) -> Result<Value, String> {
+    const INVALID: &str = "invalid PostgreSQL vector value";
+    const DIMENSIONS: std::ops::RangeInclusive<usize> = 1..=16_000;
+    let components: Vec<f32> = if binary {
+        let [high, low, 0, 0, data @ ..] = bytes else {
+            return Err(INVALID.into());
+        };
+        let dimensions = usize::from(u16::from_be_bytes([*high, *low]));
+        if !DIMENSIONS.contains(&dimensions) || data.len() != dimensions * 4 {
+            return Err(INVALID.into());
+        }
+        data.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(f32::from_be_bytes)
+            .collect()
+    } else {
+        serde_json::from_slice(bytes).map_err(|_| INVALID)?
+    };
+    if !DIMENSIONS.contains(&components.len()) || !components.iter().all(|x| x.is_finite()) {
+        return Err(INVALID.into());
     }
+    Ok(Value::from(components))
+}
+
+/// Preserve SQL NULL explicitly. A type mismatch must never masquerade as a
+/// missing value, especially for timestamps, UUIDs and exact money amounts.
+fn pg_col_to_json(row: &PgRow, idx: usize, type_name: &str) -> Result<Value, String> {
+    let decode_error = |_| format!("cannot decode PostgreSQL column {idx} ({type_name})");
+    let raw = row.try_get_raw(idx).map_err(decode_error)?;
+    if raw.is_null() {
+        return Ok(Value::Null);
+    }
+    macro_rules! get {
+        ($t:ty) => {
+            row.try_get::<$t, _>(idx).map_err(decode_error)?
+        };
+    }
+    Ok(match type_name {
+        "INT2" => Value::from(get!(i16)),
+        "INT4" => Value::from(get!(i32)),
+        "INT8" => Value::from(get!(i64)),
+        "OID" => Value::from(get!(Oid).0),
+        "FLOAT4" => Value::from(get!(f32)),
+        "FLOAT8" => Value::from(get!(f64)),
+        "BOOL" => Value::Bool(get!(bool)),
+        "JSON" | "JSONB" => get!(Value),
+        "VECTOR" | "vector" => decode_pg_vector(
+            raw.as_bytes()
+                .map_err(|_| "invalid PostgreSQL vector bytes")?,
+            raw.format() == sqlx::postgres::PgValueFormat::Binary,
+        )?,
+        "NUMERIC" => {
+            let mut value = get!(sqlx::types::BigDecimal);
+            if raw.format() == sqlx::postgres::PgValueFormat::Binary {
+                // SQLx infers scale from the base-10000 digit groups. Restore
+                // PostgreSQL numeric_send's fourth int16 (display scale) so
+                // 1.20 keeps both digits, even when a whole group is zero.
+                let header = raw
+                    .as_bytes()
+                    .map_err(|_| "invalid NUMERIC value")?
+                    .get(..8)
+                    .ok_or("missing NUMERIC header")?;
+                let scale = u16::from_be_bytes([header[6], header[7]]);
+                let scaled = value.with_scale(i64::from(scale));
+                if scaled != value {
+                    return Err("invalid NUMERIC display scale".into());
+                }
+                value = scaled;
+            }
+            Value::String(value.to_plain_string())
+        }
+        "DATE" => Value::String(get!(chrono::NaiveDate).to_string()),
+        "TIME" => Value::String(get!(chrono::NaiveTime).to_string()),
+        "TIMESTAMP" => Value::String(get!(chrono::NaiveDateTime).to_string()),
+        "TIMESTAMPTZ" => Value::String(get!(chrono::DateTime<chrono::Utc>).to_rfc3339()),
+        "UUID" => Value::String(get!(sqlx::types::Uuid).to_string()),
+        "BYTEA" => Value::from(get!(Vec<u8>)),
+        "INT2[]" => Value::from(get!(Vec<Option<i16>>)),
+        "INT4[]" => Value::from(get!(Vec<Option<i32>>)),
+        "INT8[]" => Value::from(get!(Vec<Option<i64>>)),
+        "BOOL[]" => Value::from(get!(Vec<Option<bool>>)),
+        "TEXT[]" | "VARCHAR[]" => Value::from(get!(Vec<Option<String>>)),
+        "VOID" => Value::Null,
+        _ => Value::String(get!(String)),
+    })
+}
+
+fn pg_insert_id(row: &PgRow) -> Result<u64, String> {
+    let id = row
+        .try_column("id")
+        .map_err(|_| "insert must return an id column")?;
+    pg_col_to_json(row, id.ordinal(), id.type_info().name())?
+        .as_u64()
+        .ok_or_else(|| "insert must return a non-negative integer id".to_string())
 }
 
 /// Build `PgArguments` from a slice of JSON values.
@@ -308,7 +360,7 @@ fn build_pg_args(bindings: &[Value]) -> Result<PgArguments, String> {
 
 /// Decode a `Vec<PgRow>` into `Vec<serde_json::Value>` objects keyed by column
 /// name.
-fn pg_rows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
+fn pg_rows_to_json(rows: Vec<PgRow>) -> Result<Vec<Value>, String> {
     rows.into_iter()
         .map(|row| {
             let cols = row.columns();
@@ -316,18 +368,17 @@ fn pg_rows_to_json(rows: Vec<PgRow>) -> Vec<Value> {
             for col in cols {
                 let name = col.name().to_string();
                 let type_name = col.type_info().name().to_uppercase();
-                let val = pg_col_to_json(&row, col.ordinal(), &type_name);
+                let val = pg_col_to_json(&row, col.ordinal(), &type_name)?;
                 obj.insert(name, val);
             }
-            Value::Object(obj)
+            Ok(Value::Object(obj))
         })
         .collect()
 }
 
-// ── DBManager implementation (UNCHANGED — direct/test use) ───────────────────
+// ── DBManager implementation ───────────────────
 
-/// Database manager that owns a real (synchronous) SQLite or (async-bridged)
-/// Postgres connection.
+/// A single SQLite connection or an async-bridged PostgreSQL/MySQL pool.
 ///
 /// Used directly in integration tests and for per-request use.  The global
 /// `DB` facade uses [`ConcurrentDB`] / [`GLOBAL_DB`] instead.
@@ -341,6 +392,12 @@ pub struct DBManager {
 impl std::fmt::Debug for DBManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let backend_name = match &self.backend {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) if session.active() => "SqlServer(in-transaction)",
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(_) => "SqlServer",
+            Backend::MySql(session) if session.active() => "MySQL(in-transaction)",
+            Backend::MySql(_) => "MySQL",
             Backend::Sqlite(_) => "SQLite",
             Backend::Postgres { txn_conn, .. } => {
                 if txn_conn.is_some() {
@@ -352,7 +409,7 @@ impl std::fmt::Debug for DBManager {
         };
         f.debug_struct("DBManager")
             .field("backend", &backend_name)
-            .field("connection", &self.connection)
+            .field("connection", &"[redacted]")
             .finish()
     }
 }
@@ -363,8 +420,7 @@ impl DBManager {
     pub fn new() -> Self {
         Self {
             backend: Backend::Sqlite(
-                Connection::open_in_memory()
-                    .expect("failed to open in-memory SQLite database"),
+                Connection::open_in_memory().expect("failed to open in-memory SQLite database"),
             ),
             connection: "default".to_string(),
         }
@@ -379,8 +435,15 @@ impl DBManager {
     /// the held transaction connection when a transaction is active.
     pub fn select(&mut self, query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
         match &mut self.backend {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session.select(query, bindings),
+            Backend::MySql(session) => session.select(query, bindings),
             Backend::Sqlite(conn) => sqlite_select(conn, query, bindings),
-            Backend::Postgres { pool, bridge, txn_conn } => {
+            Backend::Postgres {
+                pool,
+                bridge,
+                txn_conn,
+            } => {
                 let pg_sql = translate_placeholders(query);
                 let args = build_pg_args(bindings)?;
 
@@ -389,24 +452,24 @@ impl DBManager {
                     // this SELECT is part of the same atomic session.
                     let (rows_result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let rows = sqlx::query_with(&pg_sql, args)
+                        let rows = sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .fetch_all(&mut *c)
                             .await
                             .map_err(|e| e.to_string());
                         (rows, c)
                     });
                     *txn_conn = Some(c_back);
-                    Ok(pg_rows_to_json(rows_result?))
+                    pg_rows_to_json(rows_result?)
                 } else {
                     // No active transaction — use the pool (auto-commit).
                     let pool = pool.clone();
                     let rows: Vec<PgRow> = bridge.block_on(async move {
-                        sqlx::query_with(&pg_sql, args)
+                        sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .fetch_all(&pool)
                             .await
                             .map_err(|e| e.to_string())
                     })?;
-                    Ok(pg_rows_to_json(rows))
+                    pg_rows_to_json(rows)
                 }
             }
         }
@@ -421,32 +484,30 @@ impl DBManager {
     /// framework primary-key convention is a column named `id`.
     pub fn insert(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
         match &mut self.backend {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session
+                .insert_checked(query, bindings)
+                .map_err(InsertError::message),
+            Backend::MySql(session) => session.insert(query, bindings),
             Backend::Sqlite(conn) => {
-                let params: Vec<rusqlite::types::Value> =
-                    bindings.iter().map(json_to_sqlite).collect();
+                let params = sqlite_args(bindings)?;
                 conn.execute(query, params_from_iter(params.iter()))
                     .map_err(|e| e.to_string())?;
                 Ok(conn.last_insert_rowid() as u64)
             }
-            Backend::Postgres { pool, bridge, txn_conn } => {
-                let pg_sql = translate_placeholders(query);
-                // Append RETURNING id if needed.
-                let pg_sql_returning = if pg_sql
-                    .trim_end()
-                    .to_uppercase()
-                    .contains("RETURNING")
-                {
-                    pg_sql
-                } else {
-                    format!("{} RETURNING id", pg_sql.trim_end())
-                };
+            Backend::Postgres {
+                pool,
+                bridge,
+                txn_conn,
+            } => {
+                let pg_sql_returning = postgres_sql::prepare(query, true);
                 let args = build_pg_args(bindings)?;
 
                 if let Some(c) = txn_conn.take() {
                     // Transaction active — use the held connection.
                     let (row_result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let r = sqlx::query_with(&pg_sql_returning, args)
+                        let r = sqlx::query_with(AssertSqlSafe(pg_sql_returning), args)
                             .fetch_one(&mut *c)
                             .await
                             .map_err(|e| e.to_string());
@@ -454,18 +515,16 @@ impl DBManager {
                     });
                     *txn_conn = Some(c_back);
                     let row = row_result?;
-                    let id: i64 = row.try_get("id").map_err(|e| e.to_string())?;
-                    Ok(id as u64)
+                    pg_insert_id(&row)
                 } else {
                     let pool = pool.clone();
                     let row: PgRow = bridge.block_on(async move {
-                        sqlx::query_with(&pg_sql_returning, args)
+                        sqlx::query_with(AssertSqlSafe(pg_sql_returning), args)
                             .fetch_one(&pool)
                             .await
                             .map_err(|e| e.to_string())
                     })?;
-                    let id: i64 = row.try_get("id").map_err(|e| e.to_string())?;
-                    Ok(id as u64)
+                    pg_insert_id(&row)
                 }
             }
         }
@@ -476,22 +535,28 @@ impl DBManager {
     /// Execute an `UPDATE` query and return the number of affected rows.
     pub fn update(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
         match &mut self.backend {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session.update(query, bindings),
+            Backend::MySql(session) => session.update(query, bindings),
             Backend::Sqlite(conn) => {
-                let params: Vec<rusqlite::types::Value> =
-                    bindings.iter().map(json_to_sqlite).collect();
+                let params = sqlite_args(bindings)?;
                 let affected = conn
                     .execute(query, params_from_iter(params.iter()))
                     .map_err(|e| e.to_string())?;
                 Ok(affected as u64)
             }
-            Backend::Postgres { pool, bridge, txn_conn } => {
+            Backend::Postgres {
+                pool,
+                bridge,
+                txn_conn,
+            } => {
                 let pg_sql = translate_placeholders(query);
                 let args = build_pg_args(bindings)?;
 
                 if let Some(c) = txn_conn.take() {
                     let (result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let r = sqlx::query_with(&pg_sql, args)
+                        let r = sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .execute(&mut *c)
                             .await
                             .map(|r| r.rows_affected())
@@ -503,7 +568,7 @@ impl DBManager {
                 } else {
                     let pool = pool.clone();
                     let rows_affected: u64 = bridge.block_on(async move {
-                        sqlx::query_with(&pg_sql, args)
+                        sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .execute(&pool)
                             .await
                             .map(|r| r.rows_affected())
@@ -520,22 +585,28 @@ impl DBManager {
     /// Execute a `DELETE` query and return the number of affected rows.
     pub fn delete(&mut self, query: &str, bindings: &[Value]) -> Result<u64, String> {
         match &mut self.backend {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session.update(query, bindings),
+            Backend::MySql(session) => session.update(query, bindings),
             Backend::Sqlite(conn) => {
-                let params: Vec<rusqlite::types::Value> =
-                    bindings.iter().map(json_to_sqlite).collect();
+                let params = sqlite_args(bindings)?;
                 let affected = conn
                     .execute(query, params_from_iter(params.iter()))
                     .map_err(|e| e.to_string())?;
                 Ok(affected as u64)
             }
-            Backend::Postgres { pool, bridge, txn_conn } => {
+            Backend::Postgres {
+                pool,
+                bridge,
+                txn_conn,
+            } => {
                 let pg_sql = translate_placeholders(query);
                 let args = build_pg_args(bindings)?;
 
                 if let Some(c) = txn_conn.take() {
                     let (result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let r = sqlx::query_with(&pg_sql, args)
+                        let r = sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .execute(&mut *c)
                             .await
                             .map(|r| r.rows_affected())
@@ -547,7 +618,7 @@ impl DBManager {
                 } else {
                     let pool = pool.clone();
                     let rows_affected: u64 = bridge.block_on(async move {
-                        sqlx::query_with(&pg_sql, args)
+                        sqlx::query_with(AssertSqlSafe(pg_sql), args)
                             .execute(&pool)
                             .await
                             .map(|r| r.rows_affected())
@@ -564,38 +635,30 @@ impl DBManager {
     /// Execute one or more statements (e.g. DDL) that return no rows.
     pub fn statement(&mut self, query: &str) -> Result<bool, String> {
         match &mut self.backend {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session.statement(query),
+            Backend::MySql(session) => session.statement(query),
             Backend::Sqlite(conn) => {
                 conn.execute_batch(query).map_err(|e| e.to_string())?;
                 Ok(true)
             }
-            Backend::Postgres { pool, bridge, txn_conn } => {
+            Backend::Postgres {
+                pool,
+                bridge,
+                txn_conn,
+            } => {
                 let sql = query.to_string();
 
                 if let Some(c) = txn_conn.take() {
-                    // Transaction active — `sqlx::raw_sql` has HRTB lifetime
-                    // constraints that prevent use with `&mut PgConnection`.
-                    // Split on `;` and run each statement with `sqlx::query`
-                    // instead — this covers all DDL patterns (single or
-                    // separated) used within transactions.
-                    let stmts: Vec<String> = sql
-                        .split(';')
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty())
-                        .collect();
-
+                    // Let PostgreSQL parse the entire script, including semicolons
+                    // inside strings and function bodies, on the reserved connection.
                     let (result, c_back) = bridge.block_on(async move {
                         let mut c = c;
-                        let mut r: Result<bool, String> = Ok(true);
-                        for stmt in stmts {
-                            if let Err(e) = sqlx::query(&stmt)
-                                .execute(&mut *c)
-                                .await
-                                .map_err(|e| e.to_string())
-                            {
-                                r = Err(e);
-                                break;
-                            }
-                        }
+                        let r = sqlx::raw_sql(AssertSqlSafe(sql))
+                            .execute(&mut *c)
+                            .await
+                            .map(|_| true)
+                            .map_err(|e| e.to_string());
                         (r, c)
                     });
                     *txn_conn = Some(c_back);
@@ -603,7 +666,7 @@ impl DBManager {
                 } else {
                     let pool = pool.clone();
                     bridge.block_on(async move {
-                        sqlx::raw_sql(&sql)
+                        sqlx::raw_sql(AssertSqlSafe(sql))
                             .execute(&pool)
                             .await
                             .map(|_| true)
@@ -627,6 +690,11 @@ impl DBManager {
     /// `DROP TABLE … CASCADE` for each user table.
     pub fn refresh(&mut self) -> Result<(), String> {
         match &self.backend {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(_) => {
+                Err("use DB::wipe_sqlserver_schema to confirm the target".into())
+            }
+            Backend::MySql(session) => session.refresh(),
             Backend::Sqlite(conn) => {
                 // Collect table names first so the borrow from `prepare`/`query`
                 // is released before we execute the DROPs.
@@ -649,12 +717,11 @@ impl DBManager {
                 let pool2 = pool.clone();
                 // Collect public table names.
                 let names: Vec<String> = bridge.block_on(async move {
-                    let rows = sqlx::query(
-                        "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
-                    )
-                    .fetch_all(&pool2)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    let rows =
+                        sqlx::query("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                            .fetch_all(&pool2)
+                            .await
+                            .map_err(|e| e.to_string())?;
                     let names: Vec<String> = rows
                         .into_iter()
                         .filter_map(|r| r.try_get::<String, _>("tablename").ok())
@@ -669,12 +736,17 @@ impl DBManager {
                 let pool2 = pool.clone();
                 let drop_sql = names
                     .iter()
-                    .map(|n| format!("DROP TABLE IF EXISTS \"{}\" CASCADE;", n.replace('"', "\"\"")))
+                    .map(|n| {
+                        format!(
+                            "DROP TABLE IF EXISTS \"{}\" CASCADE;",
+                            n.replace('"', "\"\"")
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
 
                 bridge.block_on(async move {
-                    sqlx::raw_sql(&drop_sql)
+                    sqlx::raw_sql(AssertSqlSafe(drop_sql))
                         .execute(&pool2)
                         .await
                         .map(|_| ())
@@ -693,27 +765,26 @@ impl DBManager {
     /// that connection until `commit()` or `rollback()` is called.
     pub fn begin_transaction(&mut self) -> Result<(), String> {
         match &mut self.backend {
-            Backend::Sqlite(conn) => {
-                conn.execute_batch("BEGIN").map_err(|e| e.to_string())
-            }
-            Backend::Postgres { pool, bridge, txn_conn } => {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session.begin(),
+            Backend::MySql(session) => session.begin(),
+            Backend::Sqlite(conn) => conn.execute_batch("BEGIN").map_err(|e| e.to_string()),
+            Backend::Postgres {
+                pool,
+                bridge,
+                txn_conn,
+            } => {
                 if txn_conn.is_some() {
                     return Err(
-                        "Postgres: cannot begin a new transaction — one is already active".to_string(),
+                        "Postgres: cannot begin a new transaction — one is already active"
+                            .to_string(),
                     );
                 }
                 let pool = pool.clone();
-                // Acquire a dedicated connection and open the transaction on it.
-                let conn: Result<sqlx::pool::PoolConnection<sqlx::Postgres>, String> =
-                    bridge.block_on(async move {
-                        let mut c = pool.acquire().await.map_err(|e| e.to_string())?;
-                        sqlx::query("BEGIN")
-                            .execute(&mut *c)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(c)
-                    });
-                *txn_conn = Some(conn?);
+                *txn_conn = Some(
+                    bridge
+                        .block_on(async move { pool.begin().await.map_err(|e| e.to_string()) })?,
+                );
                 Ok(())
             }
         }
@@ -722,22 +793,17 @@ impl DBManager {
     /// Commit the current transaction.
     pub fn commit(&mut self) -> Result<(), String> {
         match &mut self.backend {
-            Backend::Sqlite(conn) => {
-                conn.execute_batch("COMMIT").map_err(|e| e.to_string())
-            }
-            Backend::Postgres { bridge, txn_conn, .. } => {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session.finish(true),
+            Backend::MySql(session) => session.finish(true),
+            Backend::Sqlite(conn) => conn.execute_batch("COMMIT").map_err(|e| e.to_string()),
+            Backend::Postgres {
+                bridge, txn_conn, ..
+            } => {
                 let c = txn_conn
                     .take()
                     .ok_or_else(|| "Postgres: no active transaction to commit".to_string())?;
-                bridge.block_on(async move {
-                    let mut c = c;
-                    sqlx::query("COMMIT")
-                        .execute(&mut *c)
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                    // `c` is dropped here, returning the connection to the pool.
-                })
+                bridge.block_on(commit_postgres(c))
             }
         }
     }
@@ -745,22 +811,17 @@ impl DBManager {
     /// Roll back the current transaction.
     pub fn rollback(&mut self) -> Result<(), String> {
         match &mut self.backend {
-            Backend::Sqlite(conn) => conn
-                .execute_batch("ROLLBACK")
-                .map_err(|e| e.to_string()),
-            Backend::Postgres { bridge, txn_conn, .. } => {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session.finish(false),
+            Backend::MySql(session) => session.finish(false),
+            Backend::Sqlite(conn) => conn.execute_batch("ROLLBACK").map_err(|e| e.to_string()),
+            Backend::Postgres {
+                bridge, txn_conn, ..
+            } => {
                 let c = txn_conn
                     .take()
                     .ok_or_else(|| "Postgres: no active transaction to rollback".to_string())?;
-                bridge.block_on(async move {
-                    let mut c = c;
-                    sqlx::query("ROLLBACK")
-                        .execute(&mut *c)
-                        .await
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                    // `c` is dropped here, returning the connection to the pool.
-                })
+                bridge.block_on(async move { c.rollback().await.map_err(|e| e.to_string()) })
             }
         }
     }
@@ -772,58 +833,84 @@ impl DBManager {
         &self.connection
     }
 
-    /// Point the manager at a different database.
-    ///
-    /// - `"default"` or `":memory:"` → fresh in-memory **SQLite**.
-    /// - A `postgres://…` or `postgresql://…` URL → **Postgres** backend via
-    ///   `sqlx::PgPool`. Connection errors are returned and the previous
-    ///   backend is kept.
-    /// - Any other string → **SQLite** file path.
-    ///
-    /// If opening fails the previous connection is kept unchanged.
+    /// Point the manager at another database, retaining the current connection
+    /// on failure. Use [`Self::try_set_connection`] to handle errors at startup.
     pub fn set_connection(&mut self, connection: String) {
-        if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
-            // Postgres path — create pool over the bridge.
+        let _ = self.try_set_connection(connection);
+    }
+
+    /// Open a SQLite file, a fresh in-memory database (`default` or `:memory:`)
+    /// or a PostgreSQL URL. On failure both the backend and its name are unchanged.
+    pub fn try_set_connection(&mut self, connection: String) -> Result<(), String> {
+        if connection.trim().is_empty() {
+            return Err("database connection must not be empty".into());
+        }
+        let active = match &self.backend {
+            #[cfg(feature = "sqlserver")]
+            Backend::SqlServer(session) => session.active(),
+            Backend::MySql(session) => session.active(),
+            Backend::Sqlite(conn) => !conn.is_autocommit(),
+            Backend::Postgres { txn_conn, .. } => txn_conn.is_some(),
+        };
+        if active {
+            return Err("cannot change connection during a transaction".into());
+        }
+        let backend = if let Some(source) = connection.strip_prefix("sqlserver:") {
+            #[cfg(feature = "sqlserver")]
+            {
+                Backend::SqlServer(Box::new(
+                    sqlserver::Database::connect(source, false)?.session(),
+                ))
+            }
+            #[cfg(not(feature = "sqlserver"))]
+            {
+                let _ = source;
+                return Err("SQL Server requires the rf-orm sqlserver feature".into());
+            }
+        } else if connection.starts_with("mysql://") {
+            Backend::MySql(Box::new(mysql::Database::connect(&connection)?.session()))
+        } else if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
             let bridge = AsyncBridge::new();
             let url = connection.clone();
-            let pool_result: Result<sqlx::PgPool, String> = bridge.block_on(async move {
+            let pool = bridge.block_on(async move {
                 sqlx::postgres::PgPoolOptions::new()
                     .max_connections(5)
+                    .acquire_timeout(std::time::Duration::from_secs(5))
                     .connect(&url)
                     .await
                     .map_err(|e| e.to_string())
-            });
-            if let Ok(pool) = pool_result {
-                self.backend = Backend::Postgres { pool, bridge, txn_conn: None };
-                self.connection = connection;
+            })?;
+            Backend::Postgres {
+                pool,
+                bridge,
+                txn_conn: None,
             }
-            // On error: keep the previous backend unchanged (matches SQLite behaviour).
         } else {
-            // SQLite path (unchanged behaviour).
-            let opened = if connection == "default" || connection == ":memory:" {
+            let conn = if connection == "default" || connection == ":memory:" {
                 Connection::open_in_memory()
             } else {
                 Connection::open(&connection)
-            };
-            if let Ok(conn) = opened {
-                self.backend = Backend::Sqlite(conn);
             }
-            self.connection = connection;
-        }
+            .map_err(|e| e.to_string())?;
+            Backend::Sqlite(conn)
+        };
+        self.backend = backend;
+        self.connection = if connection.starts_with("sqlserver:") {
+            "sqlserver".into()
+        } else {
+            connection
+        };
+        Ok(())
     }
 }
 
-// ── SQLite helpers (free functions to avoid borrow checker issues) ────────────
+// ── SQLite helpers ────────────
 
 fn sqlite_select(conn: &Connection, query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
     let mut stmt = conn.prepare(query).map_err(|e| e.to_string())?;
-    let column_names: Vec<String> = stmt
-        .column_names()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+    let column_names: Vec<String> = stmt.column_names().map(str::to_string).collect();
 
-    let params: Vec<rusqlite::types::Value> = bindings.iter().map(json_to_sqlite).collect();
+    let params = sqlite_args(bindings)?;
     let mut rows = stmt
         .query(params_from_iter(params.iter()))
         .map_err(|e| e.to_string())?;
@@ -842,9 +929,7 @@ fn sqlite_select(conn: &Connection, query: &str, bindings: &[Value]) -> Result<V
 
 fn sqlite_list_tables(conn: &Connection) -> Result<Vec<String>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
-        )
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
         .map_err(|e| e.to_string())?;
     let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
     let mut names = Vec::new();
@@ -882,6 +967,9 @@ impl Default for DBManager {
 
 #[derive(Clone)]
 enum ConcurrentBackend {
+    #[cfg(feature = "sqlserver")]
+    SqlServer(sqlserver::Database),
+    MySql(mysql::Database),
     /// r2d2 SQLite pool — WAL mode for file DBs, single-connection for
     /// in-memory.  `r2d2::Pool<M>` is internally Arc-based; clone is O(1).
     Sqlite(Pool<SqliteConnectionManager>),
@@ -893,28 +981,101 @@ enum ConcurrentBackend {
     },
 }
 
-// ── Per-thread transaction state ──────────────────────────────────────────────
-
-/// Per-thread state for an active `DB::begin_transaction()` ..
-/// `DB::commit()` / `DB::rollback()` session.
-///
-/// When `TxnState::None` all DB ops go straight to the pool.  When a variant
-/// is set for this thread, that dedicated connection is used for all ops so
-/// they share the same ACID session.  The connection is returned to the pool
-/// when `commit` / `rollback` consumes the state.
+// A scope owns exactly one active session. An async transaction follows the
+// future that started it. A separate task, even on the same thread, cannot
+// see its uncommitted changes through the facade.
 enum TxnState {
+    #[cfg(feature = "sqlserver")]
+    SqlServer(Box<sqlserver::Session>),
+    MySql(Box<mysql::Session>),
     None,
     /// Active SQLite transaction: checked-out pool connection with open BEGIN.
     Sqlite(r2d2::PooledConnection<SqliteConnectionManager>),
     /// Active Postgres transaction: dedicated pool connection with open BEGIN.
     Postgres {
-        conn: sqlx::pool::PoolConnection<sqlx::Postgres>,
+        conn: PgTransaction,
         bridge: AsyncBridge,
     },
 }
 
+type Callback = Box<dyn FnOnce() + Send + 'static>;
+
+struct TransactionSlot {
+    state: RefCell<TxnState>,
+    after_commit: RefCell<Vec<Callback>>,
+}
+
+impl TransactionSlot {
+    const fn new(state: TxnState) -> Self {
+        Self {
+            state: RefCell::new(state),
+            after_commit: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn finish(&self, commit: bool) -> Result<Vec<Callback>, String> {
+        // Detach even if COMMIT fails so a later manual transaction can
+        // never run callbacks registered by an earlier one.
+        let callbacks = self.after_commit.take();
+        finish_transaction(self.state.replace(TxnState::None), commit)?;
+        Ok(if commit { callbacks } else { Vec::new() })
+    }
+}
+
+fn run_callbacks(callbacks: Vec<Callback>) {
+    // The write is already committed. Give each independent listener a
+    // chance to run, then propagate the first panic to the caller.
+    let mut failure = None;
+    for callback in callbacks {
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+            failure.get_or_insert(payload);
+        }
+    }
+    if let Some(payload) = failure {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+pub(super) fn after_commit(callback: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    savepoint::check_access()?;
+    if !in_transaction() {
+        callback();
+    } else if in_async_scope() {
+        ASYNC_TXN.with(|slot| slot.after_commit.borrow_mut().push(Box::new(callback)));
+    } else {
+        THREAD_TXN.with(|slot| slot.after_commit.borrow_mut().push(Box::new(callback)));
+    }
+    Ok(())
+}
+
+impl Drop for TransactionSlot {
+    fn drop(&mut self) {
+        // Includes cancellation between awaits, unwinding and thread exit.
+        // In particular r2d2 must never reissue a SQLite connection in BEGIN.
+        if !matches!(self.state.get_mut(), TxnState::None) {
+            let _ = self.finish(false);
+        }
+    }
+}
+
 thread_local! {
-    static THREAD_TXN: RefCell<TxnState> = const { RefCell::new(TxnState::None) };
+    static THREAD_TXN: TransactionSlot = const { TransactionSlot::new(TxnState::None) };
+}
+
+tokio::task_local! {
+    static ASYNC_TXN: TransactionSlot;
+}
+
+pub(super) fn in_async_scope() -> bool {
+    ASYNC_TXN.try_with(|_| ()).is_ok()
+}
+
+fn with_transaction<T>(callback: impl FnOnce(&RefCell<TxnState>) -> T) -> T {
+    if in_async_scope() {
+        ASYNC_TXN.with(|slot| callback(&slot.state))
+    } else {
+        THREAD_TXN.with(|slot| callback(&slot.state))
+    }
 }
 
 // ── ConcurrentDB — holds only pool configuration ──────────────────────────────
@@ -930,6 +1091,18 @@ pub struct ConcurrentDB {
 }
 
 impl ConcurrentDB {
+    /// Keep the public label independent from the original connection string.
+    pub(super) fn named(name: &str, source: &str) -> Result<Self, String> {
+        Self::named_with_options(name, source, false)
+    }
+
+    pub(super) fn named_with_options(name: &str, source: &str, lazy: bool) -> Result<Self, String> {
+        let mut db = Self::connect_with_options(source.to_owned(), lazy)
+            .map_err(|_| format!("could not open named database connection '{name}'"))?;
+        db.connection = name.to_owned();
+        Ok(db)
+    }
+
     fn new() -> Self {
         let pool = Pool::builder()
             .max_size(1)
@@ -946,44 +1119,90 @@ impl ConcurrentDB {
     }
 
     pub fn set_connection(&mut self, connection: String) {
-        if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
+        if let Ok(configured) = Self::connect(connection) {
+            *self = configured;
+        }
+    }
+
+    fn connect(connection: String) -> Result<Self, String> {
+        Self::connect_with_options(connection, false)
+    }
+
+    fn connect_with_options(connection: String, lazy: bool) -> Result<Self, String> {
+        if connection.trim().is_empty() {
+            return Err("database connection must not be empty".to_string());
+        }
+
+        let timeout = std::time::Duration::from_secs(5);
+        if let Some(source) = connection.strip_prefix("sqlserver:") {
+            #[cfg(feature = "sqlserver")]
+            {
+                Ok(Self {
+                    backend: ConcurrentBackend::SqlServer(sqlserver::Database::connect(
+                        source, lazy,
+                    )?),
+                    connection: "sqlserver".into(),
+                })
+            }
+            #[cfg(not(feature = "sqlserver"))]
+            {
+                let _ = source;
+                Err("SQL Server requires the rf-orm sqlserver feature".into())
+            }
+        } else if connection.starts_with("mysql://") {
+            Ok(Self {
+                backend: ConcurrentBackend::MySql(mysql::Database::connect_with_options(
+                    &connection,
+                    lazy,
+                )?),
+                connection,
+            })
+        } else if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
             let bridge = AsyncBridge::new();
             let url = connection.clone();
-            let pool_result: Result<sqlx::PgPool, String> = bridge.block_on(async move {
-                sqlx::postgres::PgPoolOptions::new()
+            let pool = bridge.block_on(async move {
+                let options = sqlx::postgres::PgPoolOptions::new()
                     .max_connections(5)
-                    .connect(&url)
-                    .await
-                    .map_err(|e| e.to_string())
-            });
-            if let Ok(pool) = pool_result {
-                self.backend = ConcurrentBackend::Postgres { pool, bridge };
-                self.connection = connection;
-            }
-            // On error: keep previous backend unchanged.
+                    .acquire_timeout(timeout);
+                if lazy {
+                    options.connect_lazy(&url)
+                } else {
+                    options.connect(&url).await
+                }
+                .map_err(|e| e.to_string())
+            })?;
+            Ok(Self {
+                backend: ConcurrentBackend::Postgres { pool, bridge },
+                connection,
+            })
         } else {
             let is_memory = connection == "default" || connection == ":memory:";
             let pool_result = if is_memory {
                 // Single connection for in-memory: all ops see the same DB.
                 Pool::builder()
                     .max_size(1)
+                    .connection_timeout(timeout)
                     .build(SqliteConnectionManager::memory())
             } else {
                 // File DB: up to 8 concurrent connections with WAL journal mode
                 // (readers don't block each other).
-                Pool::builder().max_size(8).build(
-                    SqliteConnectionManager::file(&connection).with_init(|conn| {
-                        conn.execute_batch(
-                            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
-                        )?;
-                        Ok(())
-                    }),
-                )
+                Pool::builder()
+                    .max_size(8)
+                    .connection_timeout(timeout)
+                    .build(
+                        SqliteConnectionManager::file(&connection).with_init(|conn| {
+                            conn.execute_batch(
+                                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+                            )?;
+                            Ok(())
+                        }),
+                    )
             };
-            if let Ok(pool) = pool_result {
-                self.backend = ConcurrentBackend::Sqlite(pool);
-            }
-            self.connection = connection;
+            let pool = pool_result.map_err(|e| e.to_string())?;
+            Ok(Self {
+                backend: ConcurrentBackend::Sqlite(pool),
+                connection,
+            })
         }
     }
 }
@@ -996,16 +1215,15 @@ impl ConcurrentDB {
 /// handles); no lock is held during actual SQL execution.  Previously this was
 /// `Lazy<Mutex<DBManager>>` which held the mutex for the full SQL round-trip,
 /// serialising every concurrent DB call in the process.
-pub static GLOBAL_DB: Lazy<RwLock<ConcurrentDB>> =
-    Lazy::new(|| RwLock::new(ConcurrentDB::new()));
+pub static GLOBAL_DB: Lazy<RwLock<ConcurrentDB>> = Lazy::new(|| RwLock::new(ConcurrentDB::new()));
 
-// ── Thread-local transaction helpers ─────────────────────────────────────────
+// ── Transaction helpers              ─────────────────────────────────────────
 
-/// Temporarily remove the active Postgres transaction connection from this
-/// thread's `THREAD_TXN` and return it.  The caller **must** call
+/// Temporarily remove the active Postgres transaction connection from the
+/// active scope and return it.  The caller **must** call
 /// [`restore_pg_txn`] (or drop the values) to put it back / release.
-fn take_pg_txn() -> Option<(sqlx::pool::PoolConnection<sqlx::Postgres>, AsyncBridge)> {
-    let state = THREAD_TXN.with(|txn| {
+fn take_pg_txn() -> Option<(PgTransaction, AsyncBridge)> {
+    let state = with_transaction(|txn| {
         let mut borrow = txn.borrow_mut();
         if matches!(&*borrow, TxnState::Postgres { .. }) {
             Some(std::mem::replace(&mut *borrow, TxnState::None))
@@ -1016,16 +1234,16 @@ fn take_pg_txn() -> Option<(sqlx::pool::PoolConnection<sqlx::Postgres>, AsyncBri
     match state? {
         TxnState::Postgres { conn, bridge } => Some((conn, bridge)),
         other => {
-            THREAD_TXN.with(|txn| *txn.borrow_mut() = other);
+            with_transaction(|txn| *txn.borrow_mut() = other);
             None
         }
     }
 }
 
-/// Restore a Postgres transaction connection into this thread's `THREAD_TXN`
+/// Restore a Postgres transaction connection into the current scope
 /// after it was taken out by [`take_pg_txn`].
-fn restore_pg_txn(conn: sqlx::pool::PoolConnection<sqlx::Postgres>, bridge: AsyncBridge) {
-    THREAD_TXN.with(|txn| {
+fn restore_pg_txn(conn: PgTransaction, bridge: AsyncBridge) {
+    with_transaction(|txn| {
         *txn.borrow_mut() = TxnState::Postgres { conn, bridge };
     });
 }
@@ -1033,17 +1251,37 @@ fn restore_pg_txn(conn: sqlx::pool::PoolConnection<sqlx::Postgres>, bridge: Asyn
 /// Clone the backend Arc handles from the global state (read lock held
 /// for this brief clone, then released).
 fn snapshot_backend() -> ConcurrentBackend {
-    GLOBAL_DB.read().unwrap().backend.clone()
+    match super::named::current() {
+        Some(active) => active.backend.clone(),
+        None => GLOBAL_DB.read().unwrap().backend.clone(),
+    }
 }
 
 // ── Global public functions ───────────────────────────────────────────────────
 
 /// SELECT — routes through any active per-thread transaction, else pool.
 pub fn global_select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
+    select_on(query, bindings, false)
+}
+
+pub(super) fn select_on(
+    query: &str,
+    bindings: &[Value],
+    primary: bool,
+) -> Result<Vec<Value>, String> {
+    savepoint::check_access()?;
     // ── SQLite txn on this thread ─────────────────────────────────────────
     {
-        let maybe = THREAD_TXN.with(|txn| {
-            if let TxnState::Sqlite(conn) = &*txn.borrow() {
+        let maybe = with_transaction(|txn| {
+            let mut state = txn.borrow_mut();
+            #[cfg(feature = "sqlserver")]
+            if let TxnState::SqlServer(session) = &mut *state {
+                return Some(session.select(query, bindings));
+            }
+            if let TxnState::MySql(session) = &mut *state {
+                return Some(session.select(query, bindings));
+            }
+            if let TxnState::Sqlite(conn) = &*state {
                 Some(sqlite_select(conn, query, bindings))
             } else {
                 None
@@ -1067,46 +1305,114 @@ pub fn global_select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, Stri
         let bridge_store = bridge.clone();
         let (rows_result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let rows = sqlx::query_with(&pg_sql, args)
+            let rows = sqlx::query_with(AssertSqlSafe(pg_sql), args)
                 .fetch_all(&mut *c)
                 .await
                 .map_err(|e| e.to_string());
             (rows, c)
         });
         restore_pg_txn(conn_back, bridge_store);
-        return rows_result.map(pg_rows_to_json);
+        return rows_result.and_then(pg_rows_to_json);
     }
 
-    // ── Pool path (no lock held during SQL) ───────────────────────────────
-    match snapshot_backend() {
+    if !primary {
+        if let Some(connections) = super::named::read_connections() {
+            let mut last_error = None;
+            for connection in connections {
+                match select_from_pool(connection.backend.clone(), query, &pg_sql, bindings) {
+                    Ok(records) => return Ok(records),
+                    Err(SelectFailure::Query(error)) => return Err(error),
+                    Err(SelectFailure::Unavailable(error)) => last_error = Some(error),
+                }
+            }
+            return Err(last_error.unwrap_or_else(|| "no read connection available".into()));
+        }
+    }
+
+    select_from_pool(snapshot_backend(), query, &pg_sql, bindings).map_err(SelectFailure::message)
+}
+
+pub(super) enum SelectFailure {
+    Unavailable(String),
+    Query(String),
+}
+
+impl SelectFailure {
+    fn message(self) -> String {
+        match self {
+            Self::Unavailable(message) | Self::Query(message) => message,
+        }
+    }
+}
+
+fn select_from_pool(
+    backend: ConcurrentBackend,
+    query: &str,
+    pg_sql: &str,
+    bindings: &[Value],
+) -> Result<Vec<Value>, SelectFailure> {
+    match backend {
+        #[cfg(feature = "sqlserver")]
+        ConcurrentBackend::SqlServer(db) => db.select_from_pool(query, bindings),
+        ConcurrentBackend::MySql(db) => db.select_from_pool(query, bindings),
         ConcurrentBackend::Sqlite(pool) => {
-            let conn = pool.get().map_err(|e| e.to_string())?;
-            sqlite_select(&conn, query, bindings)
+            let conn = pool
+                .get()
+                .map_err(|e| SelectFailure::Unavailable(e.to_string()))?;
+            sqlite_select(&conn, query, bindings).map_err(SelectFailure::Query)
         }
         ConcurrentBackend::Postgres { pool, bridge } => {
-            let args = build_pg_args(bindings)?;
+            let args = build_pg_args(bindings).map_err(SelectFailure::Query)?;
+            let pg_sql = pg_sql.to_owned();
             let rows = bridge.block_on(async move {
-                sqlx::query_with(&pg_sql, args)
-                    .fetch_all(&pool)
+                let mut connection = pool
+                    .acquire()
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| SelectFailure::Unavailable(e.to_string()))?;
+                sqlx::query_with(AssertSqlSafe(pg_sql), args)
+                    .fetch_all(&mut *connection)
+                    .await
+                    .map_err(|e| SelectFailure::Query(e.to_string()))
             })?;
-            Ok(pg_rows_to_json(rows))
+            pg_rows_to_json(rows).map_err(SelectFailure::Query)
         }
     }
 }
 
 /// INSERT — routes through any active per-thread transaction, else pool.
 pub fn global_insert(query: &str, bindings: &[Value]) -> Result<u64, String> {
+    insert_checked(query, bindings).map_err(InsertError::message)
+}
+
+pub(super) fn insert_checked(query: &str, bindings: &[Value]) -> Result<u64, InsertError> {
+    savepoint::check_access()?;
+    let result = insert_operation(query, bindings);
+    if result.is_ok() {
+        super::named::record_write();
+    }
+    result
+}
+
+fn insert_operation(query: &str, bindings: &[Value]) -> Result<u64, InsertError> {
     // ── SQLite txn ────────────────────────────────────────────────────────
     {
-        let maybe = THREAD_TXN.with(|txn| {
-            if let TxnState::Sqlite(conn) = &*txn.borrow() {
-                let params: Vec<rusqlite::types::Value> =
-                    bindings.iter().map(json_to_sqlite).collect();
+        let maybe = with_transaction(|txn| {
+            let mut state = txn.borrow_mut();
+            #[cfg(feature = "sqlserver")]
+            if let TxnState::SqlServer(session) = &mut *state {
+                return Some(session.insert_checked(query, bindings));
+            }
+            if let TxnState::MySql(session) = &mut *state {
+                return Some(session.insert_checked(query, bindings));
+            }
+            if let TxnState::Sqlite(conn) = &*state {
+                let params = match sqlite_args(bindings) {
+                    Ok(params) => params,
+                    Err(err) => return Some(Err(err.into())),
+                };
                 let r = conn
                     .execute(query, params_from_iter(params.iter()))
-                    .map_err(|e| e.to_string())
+                    .map_err(InsertError::from)
                     .map(|_| conn.last_insert_rowid() as u64);
                 Some(r)
             } else {
@@ -1119,70 +1425,83 @@ pub fn global_insert(query: &str, bindings: &[Value]) -> Result<u64, String> {
     }
 
     // ── Build Postgres RETURNING sql ──────────────────────────────────────
-    let pg_sql_base = translate_placeholders(query);
-    let pg_sql_returning = if pg_sql_base.trim_end().to_uppercase().contains("RETURNING") {
-        pg_sql_base
-    } else {
-        format!("{} RETURNING id", pg_sql_base.trim_end())
-    };
+    let pg_sql_returning = postgres_sql::prepare(query, true);
 
-    // ── PG txn ────────────────────────────────────────────────────────────
     if let Some((conn, bridge)) = take_pg_txn() {
         let args = match build_pg_args(bindings) {
             Ok(a) => a,
             Err(e) => {
                 restore_pg_txn(conn, bridge);
-                return Err(e);
+                return Err(e.into());
             }
         };
         let bridge_store = bridge.clone();
         let pg_sql = pg_sql_returning.clone();
         let (row_result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let r = sqlx::query_with(&pg_sql, args)
+            let r = sqlx::query_with(AssertSqlSafe(pg_sql), args)
                 .fetch_one(&mut *c)
                 .await
-                .map_err(|e| e.to_string());
+                .map_err(InsertError::from);
             (r, c)
         });
         restore_pg_txn(conn_back, bridge_store);
         let row = row_result?;
-        let id: i64 = row.try_get("id").map_err(|e| e.to_string())?;
-        return Ok(id as u64);
+        return pg_insert_id(&row).map_err(InsertError::Other);
     }
 
     // ── Pool path ─────────────────────────────────────────────────────────
     match snapshot_backend() {
+        #[cfg(feature = "sqlserver")]
+        ConcurrentBackend::SqlServer(db) => db.session().insert_checked(query, bindings),
+        ConcurrentBackend::MySql(db) => db.session().insert_checked(query, bindings),
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
-            let params: Vec<rusqlite::types::Value> =
-                bindings.iter().map(json_to_sqlite).collect();
+            let params = sqlite_args(bindings)?;
             conn.execute(query, params_from_iter(params.iter()))
-                .map_err(|e| e.to_string())?;
+                .map_err(InsertError::from)?;
             Ok(conn.last_insert_rowid() as u64)
         }
         ConcurrentBackend::Postgres { pool, bridge } => {
             let args = build_pg_args(bindings)?;
             let row: PgRow = bridge.block_on(async move {
-                sqlx::query_with(&pg_sql_returning, args)
+                sqlx::query_with(AssertSqlSafe(pg_sql_returning), args)
                     .fetch_one(&pool)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(InsertError::from)
             })?;
-            let id: i64 = row.try_get("id").map_err(|e| e.to_string())?;
-            Ok(id as u64)
+            pg_insert_id(&row).map_err(InsertError::Other)
         }
     }
 }
 
 /// UPDATE — routes through any active per-thread transaction, else pool.
 pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
+    savepoint::check_access()?;
+    let result = update_operation(query, bindings);
+    if matches!(result, Ok(changed) if changed > 0) {
+        super::named::record_write();
+    }
+    result
+}
+
+fn update_operation(query: &str, bindings: &[Value]) -> Result<u64, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
     {
-        let maybe = THREAD_TXN.with(|txn| {
-            if let TxnState::Sqlite(conn) = &*txn.borrow() {
-                let params: Vec<rusqlite::types::Value> =
-                    bindings.iter().map(json_to_sqlite).collect();
+        let maybe = with_transaction(|txn| {
+            let mut state = txn.borrow_mut();
+            #[cfg(feature = "sqlserver")]
+            if let TxnState::SqlServer(session) = &mut *state {
+                return Some(session.update(query, bindings));
+            }
+            if let TxnState::MySql(session) = &mut *state {
+                return Some(session.update(query, bindings));
+            }
+            if let TxnState::Sqlite(conn) = &*state {
+                let params = match sqlite_args(bindings) {
+                    Ok(params) => params,
+                    Err(err) => return Some(Err(err)),
+                };
                 Some(
                     conn.execute(query, params_from_iter(params.iter()))
                         .map_err(|e| e.to_string())
@@ -1212,7 +1531,7 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
         let pg_sql_c = pg_sql.clone();
         let (result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let r = sqlx::query_with(&pg_sql_c, args)
+            let r = sqlx::query_with(AssertSqlSafe(pg_sql_c), args)
                 .execute(&mut *c)
                 .await
                 .map(|r| r.rows_affected())
@@ -1225,10 +1544,12 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
 
     // ── Pool path ─────────────────────────────────────────────────────────
     match snapshot_backend() {
+        #[cfg(feature = "sqlserver")]
+        ConcurrentBackend::SqlServer(db) => db.session().update(query, bindings),
+        ConcurrentBackend::MySql(db) => db.session().update(query, bindings),
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
-            let params: Vec<rusqlite::types::Value> =
-                bindings.iter().map(json_to_sqlite).collect();
+            let params = sqlite_args(bindings)?;
             conn.execute(query, params_from_iter(params.iter()))
                 .map_err(|e| e.to_string())
                 .map(|n| n as u64)
@@ -1236,7 +1557,7 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
         ConcurrentBackend::Postgres { pool, bridge } => {
             let args = build_pg_args(bindings)?;
             bridge.block_on(async move {
-                sqlx::query_with(&pg_sql, args)
+                sqlx::query_with(AssertSqlSafe(pg_sql), args)
                     .execute(&pool)
                     .await
                     .map(|r| r.rows_affected())
@@ -1248,12 +1569,31 @@ pub fn global_update(query: &str, bindings: &[Value]) -> Result<u64, String> {
 
 /// DELETE — routes through any active per-thread transaction, else pool.
 pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
+    savepoint::check_access()?;
+    let result = delete_operation(query, bindings);
+    if matches!(result, Ok(changed) if changed > 0) {
+        super::named::record_write();
+    }
+    result
+}
+
+fn delete_operation(query: &str, bindings: &[Value]) -> Result<u64, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
     {
-        let maybe = THREAD_TXN.with(|txn| {
-            if let TxnState::Sqlite(conn) = &*txn.borrow() {
-                let params: Vec<rusqlite::types::Value> =
-                    bindings.iter().map(json_to_sqlite).collect();
+        let maybe = with_transaction(|txn| {
+            let mut state = txn.borrow_mut();
+            #[cfg(feature = "sqlserver")]
+            if let TxnState::SqlServer(session) = &mut *state {
+                return Some(session.update(query, bindings));
+            }
+            if let TxnState::MySql(session) = &mut *state {
+                return Some(session.update(query, bindings));
+            }
+            if let TxnState::Sqlite(conn) = &*state {
+                let params = match sqlite_args(bindings) {
+                    Ok(params) => params,
+                    Err(err) => return Some(Err(err)),
+                };
                 Some(
                     conn.execute(query, params_from_iter(params.iter()))
                         .map_err(|e| e.to_string())
@@ -1283,7 +1623,7 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
         let pg_sql_c = pg_sql.clone();
         let (result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let r = sqlx::query_with(&pg_sql_c, args)
+            let r = sqlx::query_with(AssertSqlSafe(pg_sql_c), args)
                 .execute(&mut *c)
                 .await
                 .map(|r| r.rows_affected())
@@ -1296,10 +1636,12 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
 
     // ── Pool path ─────────────────────────────────────────────────────────
     match snapshot_backend() {
+        #[cfg(feature = "sqlserver")]
+        ConcurrentBackend::SqlServer(db) => db.session().update(query, bindings),
+        ConcurrentBackend::MySql(db) => db.session().update(query, bindings),
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
-            let params: Vec<rusqlite::types::Value> =
-                bindings.iter().map(json_to_sqlite).collect();
+            let params = sqlite_args(bindings)?;
             conn.execute(query, params_from_iter(params.iter()))
                 .map_err(|e| e.to_string())
                 .map(|n| n as u64)
@@ -1307,7 +1649,7 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
         ConcurrentBackend::Postgres { pool, bridge } => {
             let args = build_pg_args(bindings)?;
             bridge.block_on(async move {
-                sqlx::query_with(&pg_sql, args)
+                sqlx::query_with(AssertSqlSafe(pg_sql), args)
                     .execute(&pool)
                     .await
                     .map(|r| r.rows_affected())
@@ -1320,11 +1662,32 @@ pub fn global_delete(query: &str, bindings: &[Value]) -> Result<u64, String> {
 /// Raw DDL / multi-statement — routes through any per-thread transaction,
 /// else pool.
 pub fn global_statement(query: &str) -> Result<bool, String> {
+    savepoint::check_access()?;
+    let result = statement_operation(query);
+    if result.is_ok() {
+        super::named::record_write();
+    }
+    result
+}
+
+fn statement_operation(query: &str) -> Result<bool, String> {
     // ── SQLite txn ────────────────────────────────────────────────────────
     {
-        let maybe = THREAD_TXN.with(|txn| {
-            if let TxnState::Sqlite(conn) = &*txn.borrow() {
-                Some(conn.execute_batch(query).map(|_| true).map_err(|e| e.to_string()))
+        let maybe = with_transaction(|txn| {
+            let mut state = txn.borrow_mut();
+            #[cfg(feature = "sqlserver")]
+            if let TxnState::SqlServer(session) = &mut *state {
+                return Some(session.statement(query));
+            }
+            if let TxnState::MySql(session) = &mut *state {
+                return Some(session.statement(query));
+            }
+            if let TxnState::Sqlite(conn) = &*state {
+                Some(
+                    conn.execute_batch(query)
+                        .map(|_| true)
+                        .map_err(|e| e.to_string()),
+                )
             } else {
                 None
             }
@@ -1336,25 +1699,15 @@ pub fn global_statement(query: &str) -> Result<bool, String> {
 
     // ── PG txn ────────────────────────────────────────────────────────────
     if let Some((conn, bridge)) = take_pg_txn() {
-        let stmts: Vec<String> = query
-            .split(';')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let sql = query.to_owned();
         let bridge_store = bridge.clone();
         let (result, conn_back) = bridge.block_on(async move {
             let mut c = conn;
-            let mut r: Result<bool, String> = Ok(true);
-            for stmt in stmts {
-                if let Err(e) = sqlx::query(&stmt)
-                    .execute(&mut *c)
-                    .await
-                    .map_err(|e| e.to_string())
-                {
-                    r = Err(e);
-                    break;
-                }
-            }
+            let r = sqlx::raw_sql(AssertSqlSafe(sql))
+                .execute(&mut *c)
+                .await
+                .map(|_| true)
+                .map_err(|e| e.to_string());
             (r, c)
         });
         restore_pg_txn(conn_back, bridge_store);
@@ -1363,14 +1716,19 @@ pub fn global_statement(query: &str) -> Result<bool, String> {
 
     // ── Pool path ─────────────────────────────────────────────────────────
     match snapshot_backend() {
+        #[cfg(feature = "sqlserver")]
+        ConcurrentBackend::SqlServer(db) => db.session().statement(query),
+        ConcurrentBackend::MySql(db) => db.session().statement(query),
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
-            conn.execute_batch(query).map(|_| true).map_err(|e| e.to_string())
+            conn.execute_batch(query)
+                .map(|_| true)
+                .map_err(|e| e.to_string())
         }
         ConcurrentBackend::Postgres { pool, bridge } => {
             let sql = query.to_string();
             bridge.block_on(async move {
-                sqlx::raw_sql(&sql)
+                sqlx::raw_sql(AssertSqlSafe(sql))
                     .execute(&pool)
                     .await
                     .map(|_| true)
@@ -1382,7 +1740,23 @@ pub fn global_statement(query: &str) -> Result<bool, String> {
 
 /// Drop all user tables (test isolation — DB::refresh equivalent).
 pub fn global_refresh() -> Result<(), String> {
+    let result = refresh_operation();
+    if result.is_ok() {
+        super::named::record_write();
+    }
+    result
+}
+
+fn refresh_operation() -> Result<(), String> {
+    if in_transaction() {
+        return Err("cannot refresh during a transaction".into());
+    }
     match snapshot_backend() {
+        #[cfg(feature = "sqlserver")]
+        ConcurrentBackend::SqlServer(_) => {
+            Err("use DB::wipe_sqlserver_schema to confirm the target".into())
+        }
+        ConcurrentBackend::MySql(db) => db.session().refresh(),
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             let names = sqlite_list_tables(&conn)?;
@@ -1402,12 +1776,11 @@ pub fn global_refresh() -> Result<(), String> {
         ConcurrentBackend::Postgres { pool, bridge } => {
             let pool2 = pool.clone();
             let names: Vec<String> = bridge.block_on(async move {
-                let rows = sqlx::query(
-                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
-                )
-                .fetch_all(&pool2)
-                .await
-                .map_err(|e| e.to_string())?;
+                let rows =
+                    sqlx::query("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+                        .fetch_all(&pool2)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 Ok::<Vec<String>, String>(
                     rows.into_iter()
                         .filter_map(|r| r.try_get::<String, _>("tablename").ok())
@@ -1421,12 +1794,17 @@ pub fn global_refresh() -> Result<(), String> {
 
             let drop_sql = names
                 .iter()
-                .map(|n| format!("DROP TABLE IF EXISTS \"{}\" CASCADE;", n.replace('"', "\"\"")))
+                .map(|n| {
+                    format!(
+                        "DROP TABLE IF EXISTS \"{}\" CASCADE;",
+                        n.replace('"', "\"\"")
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
 
             bridge.block_on(async move {
-                sqlx::raw_sql(&drop_sql)
+                sqlx::raw_sql(AssertSqlSafe(drop_sql))
                     .execute(&pool)
                     .await
                     .map(|_| ())
@@ -1436,97 +1814,202 @@ pub fn global_refresh() -> Result<(), String> {
     }
 }
 
-/// Begin a per-thread transaction: checks out a dedicated pool connection,
-/// runs `BEGIN`, and stores it in this thread's `THREAD_TXN`.
-///
-/// All subsequent `global_*` calls on this thread route through that
-/// connection until [`global_commit`] or [`global_rollback`] is called.
-pub fn global_begin_transaction() -> Result<(), String> {
-    let already_active = THREAD_TXN.with(|txn| !matches!(&*txn.borrow(), TxnState::None));
-    if already_active {
-        return Err("transaction already active on this thread".to_string());
+#[cfg(feature = "sqlserver")]
+pub(super) fn wipe_sqlserver_schema(database: &str, schema: &str) -> Result<(), String> {
+    if in_transaction() {
+        return Err("cannot wipe a SQL Server schema during a transaction".into());
     }
+    let ConcurrentBackend::SqlServer(db) = snapshot_backend() else {
+        return Err("expected an active SQL Server connection".into());
+    };
+    db.wipe_schema(database, schema)?;
+    super::named::record_write();
+    Ok(())
+}
 
+fn start_transaction() -> Result<TxnState, String> {
+    savepoint::check_access()?;
+    if in_transaction() {
+        return Err("a transaction is already active in this scope".into());
+    }
     match snapshot_backend() {
+        #[cfg(feature = "sqlserver")]
+        ConcurrentBackend::SqlServer(db) => {
+            let mut session = db.session();
+            session.begin()?;
+            Ok(TxnState::SqlServer(Box::new(session)))
+        }
+        ConcurrentBackend::MySql(db) => {
+            let mut session = db.session();
+            session.begin()?;
+            Ok(TxnState::MySql(Box::new(session)))
+        }
         ConcurrentBackend::Sqlite(pool) => {
             let conn = pool.get().map_err(|e| e.to_string())?;
             conn.execute_batch("BEGIN").map_err(|e| e.to_string())?;
-            THREAD_TXN.with(|txn| *txn.borrow_mut() = TxnState::Sqlite(conn));
-            Ok(())
+            Ok(TxnState::Sqlite(conn))
         }
         ConcurrentBackend::Postgres { pool, bridge } => {
-            let bridge_store = bridge.clone();
-            let conn_result: Result<sqlx::pool::PoolConnection<sqlx::Postgres>, String> =
-                bridge.block_on(async move {
-                    let mut c = pool.acquire().await.map_err(|e| e.to_string())?;
-                    sqlx::query("BEGIN")
-                        .execute(&mut *c)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(c)
-                });
-            let conn = conn_result?;
-            THREAD_TXN.with(|txn| {
-                *txn.borrow_mut() = TxnState::Postgres { conn, bridge: bridge_store };
-            });
-            Ok(())
+            let conn =
+                bridge.block_on(async move { pool.begin().await.map_err(|e| e.to_string()) })?;
+            Ok(TxnState::Postgres { conn, bridge })
         }
     }
 }
 
-/// Commit the current thread's active transaction and return the connection
-/// to the pool.
+fn finish_transaction(state: TxnState, commit: bool) -> Result<(), String> {
+    match state {
+        #[cfg(feature = "sqlserver")]
+        TxnState::SqlServer(mut session) => session.finish(commit),
+        TxnState::MySql(mut session) => session.finish(commit),
+        TxnState::None => Err("no active transaction".into()),
+        TxnState::Sqlite(conn) => {
+            let result = conn.execute_batch(if commit { "COMMIT" } else { "ROLLBACK" });
+            // A deferred constraint can fail at COMMIT, keeping the transaction open.
+            if result.is_err() && !conn.is_autocommit() {
+                conn.execute_batch("ROLLBACK").map_err(|e| e.to_string())?;
+            }
+            result.map_err(|e| e.to_string())
+        }
+        TxnState::Postgres { conn, bridge } => bridge.block_on(async move {
+            if commit {
+                commit_postgres(conn).await
+            } else {
+                conn.rollback().await.map_err(|e| e.to_string())
+            }
+        }),
+    }
+}
+
+/// A scoped transaction commits on success and rolls back on errors or cancellation.
+pub(super) async fn transaction<T, F>(
+    work: impl FnOnce() -> F,
+) -> Result<T, super::db::TransactionFailure>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    use super::db::{TransactionFailure, TransactionPhase};
+    let slot = TransactionSlot::new(
+        start_transaction().map_err(TransactionFailure::at(TransactionPhase::Start))?,
+    );
+    let (value, callbacks) =
+        super::named::on_commit(savepoint::scope(ASYNC_TXN.scope(slot, async move {
+            let result = work().await;
+            // A cancelled, leaked or failed savepoint must never allow a partial commit.
+            savepoint::check_access()
+                .map_err(TransactionFailure::at(TransactionPhase::Savepoint))?;
+            let phase = if result.is_ok() {
+                TransactionPhase::Commit
+            } else {
+                TransactionPhase::Rollback
+            };
+            let callbacks = ASYNC_TXN
+                .with(|slot| slot.finish(result.is_ok()))
+                .map_err(TransactionFailure::at(phase))?;
+            result
+                .map(|value| (value, callbacks))
+                .map_err(TransactionFailure::at(TransactionPhase::Work))
+        })))
+        .await?;
+    // Restore the parent context and update sticky reads before listeners
+    // can issue a query or open another transaction.
+    run_callbacks(callbacks);
+    Ok(value)
+}
+
+/// Start a synchronous transaction. An async task can migrate between workers,
+/// so it must use the scope API instead of leaving state on a worker thread.
+pub fn global_begin_transaction() -> Result<(), String> {
+    if in_async_scope() || tokio::task::try_id().is_some() || super::named::current().is_some() {
+        return Err("use DB::transaction in Tokio tasks".into());
+    }
+    let state = start_transaction()?;
+    THREAD_TXN.with(|slot| slot.state.replace(state));
+    Ok(())
+}
+
+fn finish_manual(commit: bool) -> Result<(), String> {
+    if in_async_scope() || tokio::task::try_id().is_some() {
+        return Err("cannot end a manual transaction in a Tokio task".into());
+    }
+    let callbacks = THREAD_TXN.with(|slot| slot.finish(commit))?;
+    run_callbacks(callbacks);
+    Ok(())
+}
+
+/// Commit a manual transaction on the calling thread.
 pub fn global_commit() -> Result<(), String> {
-    let state =
-        THREAD_TXN.with(|txn| std::mem::replace(&mut *txn.borrow_mut(), TxnState::None));
-    match state {
-        TxnState::None => Err("no active transaction to commit".to_string()),
-        TxnState::Sqlite(conn) => {
-            conn.execute_batch("COMMIT").map_err(|e| e.to_string())
-            // `conn` dropped here → returned to the r2d2 pool.
-        }
-        TxnState::Postgres { conn, bridge } => bridge.block_on(async move {
-            let mut c = conn;
-            sqlx::query("COMMIT")
-                .execute(&mut *c)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-            // `c` dropped → returned to the sqlx pool.
-        }),
-    }
+    finish_manual(true)
 }
 
-/// Roll back the current thread's active transaction and return the connection
-/// to the pool.
+/// Roll back a manual transaction on the calling thread.
 pub fn global_rollback() -> Result<(), String> {
-    let state =
-        THREAD_TXN.with(|txn| std::mem::replace(&mut *txn.borrow_mut(), TxnState::None));
-    match state {
-        TxnState::None => Err("no active transaction to rollback".to_string()),
-        TxnState::Sqlite(conn) => {
-            conn.execute_batch("ROLLBACK").map_err(|e| e.to_string())
-        }
-        TxnState::Postgres { conn, bridge } => bridge.block_on(async move {
-            let mut c = conn;
-            sqlx::query("ROLLBACK")
-                .execute(&mut *c)
-                .await
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        }),
-    }
+    finish_manual(false)
 }
 
-/// Reconfigure the global DB to point at a different database.
-/// Acquires the write lock briefly.
-pub fn global_set_connection(connection: String) {
-    GLOBAL_DB.write().unwrap().set_connection(connection);
+pub(super) fn in_transaction() -> bool {
+    with_transaction(|txn| !matches!(&*txn.borrow(), TxnState::None))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Dialect {
+    #[cfg(feature = "sqlserver")]
+    SqlServer,
+    Sqlite,
+    Postgres,
+    MySql,
+}
+
+pub(super) fn dialect() -> Dialect {
+    with_transaction(|txn| match &*txn.borrow() {
+        TxnState::None => match snapshot_backend() {
+            ConcurrentBackend::Sqlite(_) => Dialect::Sqlite,
+            ConcurrentBackend::Postgres { .. } => Dialect::Postgres,
+            #[cfg(feature = "sqlserver")]
+            ConcurrentBackend::SqlServer(_) => Dialect::SqlServer,
+            ConcurrentBackend::MySql(_) => Dialect::MySql,
+        },
+        TxnState::Sqlite(_) => Dialect::Sqlite,
+        TxnState::Postgres { .. } => Dialect::Postgres,
+        #[cfg(feature = "sqlserver")]
+        TxnState::SqlServer(_) => Dialect::SqlServer,
+        TxnState::MySql(_) => Dialect::MySql,
+    })
+}
+
+pub(super) fn is_sqlserver() -> bool {
+    #[cfg(feature = "sqlserver")]
+    {
+        dialect() == Dialect::SqlServer
+    }
+    #[cfg(not(feature = "sqlserver"))]
+    false
+}
+
+pub(super) fn is_mysql() -> bool {
+    dialect() == Dialect::MySql
+}
+
+/// Open the new connection before taking the global write lock.
+pub fn global_set_connection(connection: String) -> Result<(), String> {
+    if super::named::current().is_some() {
+        return Err("cannot change the default database inside a named connection scope".into());
+    }
+    if in_transaction() {
+        return Err("cannot change connection during a transaction".into());
+    }
+    let configured = ConcurrentDB::connect(connection)?;
+    let previous = std::mem::replace(&mut *GLOBAL_DB.write().unwrap(), configured);
+    drop(previous);
+    Ok(())
 }
 
 /// Return the current global connection name / URL (brief read lock).
 pub fn global_connection_name() -> String {
-    GLOBAL_DB.read().unwrap().connection_name().to_string()
+    match super::named::current() {
+        Some(active) => active.connection_name().to_owned(),
+        None => GLOBAL_DB.read().unwrap().connection_name().to_owned(),
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1534,6 +2017,23 @@ pub fn global_connection_name() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_vector_decoding_checks_layout_and_finite_components() {
+        let mut bytes = vec![0, 2, 0, 0];
+        bytes.extend_from_slice(&1.5_f32.to_be_bytes());
+        bytes.extend_from_slice(&(-0.5_f32).to_be_bytes());
+        let expected = serde_json::json!([1.5, -0.5]);
+        assert_eq!(decode_pg_vector(&bytes, true).unwrap(), expected);
+        assert_eq!(decode_pg_vector(b"[1.5,-0.5]", false).unwrap(), expected);
+        assert!(decode_pg_vector(b"[]", false).is_err());
+        assert!(decode_pg_vector(&bytes[..11], true).is_err());
+        bytes[3] = 1;
+        assert!(decode_pg_vector(&bytes, true).is_err());
+        bytes[3] = 0;
+        bytes[4..8].copy_from_slice(&f32::INFINITY.to_be_bytes());
+        assert!(decode_pg_vector(&bytes, true).is_err());
+    }
 
     // ── Placeholder translation unit tests (no server needed) ─────────────────
 
@@ -1616,10 +2116,16 @@ mod tests {
     #[test]
     fn test_select_honors_bindings() {
         let mut m = seeded();
-        m.insert("INSERT INTO users (name) VALUES (?)", &[serde_json::json!("Alice")])
-            .unwrap();
-        m.insert("INSERT INTO users (name) VALUES (?)", &[serde_json::json!("Bob")])
-            .unwrap();
+        m.insert(
+            "INSERT INTO users (name) VALUES (?)",
+            &[serde_json::json!("Alice")],
+        )
+        .unwrap();
+        m.insert(
+            "INSERT INTO users (name) VALUES (?)",
+            &[serde_json::json!("Bob")],
+        )
+        .unwrap();
 
         let rows = m
             .select(
@@ -1648,7 +2154,10 @@ mod tests {
         assert_eq!(updated, 3);
 
         let deleted = m
-            .delete("DELETE FROM users WHERE name = ?", &[serde_json::json!("b")])
+            .delete(
+                "DELETE FROM users WHERE name = ?",
+                &[serde_json::json!("b")],
+            )
             .unwrap();
         assert_eq!(deleted, 1);
         assert_eq!(m.select("SELECT id FROM users", &[]).unwrap().len(), 2);
@@ -1658,8 +2167,11 @@ mod tests {
     fn test_transaction_rollback_discards_changes() {
         let mut m = seeded();
         m.begin_transaction().unwrap();
-        m.insert("INSERT INTO users (name) VALUES (?)", &[serde_json::json!("temp")])
-            .unwrap();
+        m.insert(
+            "INSERT INTO users (name) VALUES (?)",
+            &[serde_json::json!("temp")],
+        )
+        .unwrap();
         m.rollback().unwrap();
         assert_eq!(m.select("SELECT id FROM users", &[]).unwrap().len(), 0);
     }
@@ -1667,8 +2179,11 @@ mod tests {
     #[test]
     fn test_refresh_drops_all_user_tables() {
         let mut m = seeded();
-        m.insert("INSERT INTO users (name) VALUES (?)", &[serde_json::json!("x")])
-            .unwrap();
+        m.insert(
+            "INSERT INTO users (name) VALUES (?)",
+            &[serde_json::json!("x")],
+        )
+        .unwrap();
         m.statement("CREATE TABLE posts (id INTEGER PRIMARY KEY, body TEXT)")
             .unwrap();
         assert_eq!(m.select("SELECT id FROM users", &[]).unwrap().len(), 1);
@@ -1687,13 +2202,15 @@ mod tests {
         let mut m = DBManager::new();
         // Block A
         m.refresh().unwrap();
-        m.statement("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        m.statement("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
         m.insert("INSERT INTO t DEFAULT VALUES", &[]).unwrap();
         m.insert("INSERT INTO t DEFAULT VALUES", &[]).unwrap();
         assert_eq!(m.select("SELECT id FROM t", &[]).unwrap().len(), 2);
         // Block B must not see block A's rows.
         m.refresh().unwrap();
-        m.statement("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        m.statement("CREATE TABLE t (id INTEGER PRIMARY KEY)")
+            .unwrap();
         m.insert("INSERT INTO t DEFAULT VALUES", &[]).unwrap();
         assert_eq!(m.select("SELECT id FROM t", &[]).unwrap().len(), 1);
     }
@@ -1702,6 +2219,36 @@ mod tests {
     fn test_select_on_missing_table_errors() {
         let mut m = DBManager::new();
         assert!(m.select("SELECT * FROM nope", &[]).is_err());
+    }
+
+    #[test]
+    fn failed_connection_changes_keep_the_original_database_and_transaction() {
+        let mut manager = DBManager::new();
+        manager
+            .statement("CREATE TABLE original (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        assert!(manager.try_set_connection(String::new()).is_err());
+        assert!(manager
+            .try_set_connection("unopenable\0path".into())
+            .is_err());
+        assert_eq!(manager.connection_name(), "default");
+        manager.begin_transaction().unwrap();
+        manager
+            .statement("INSERT INTO original (id) VALUES (1)")
+            .unwrap();
+        assert!(manager.try_set_connection(":memory:".into()).is_err());
+        assert_eq!(
+            manager
+                .select("SELECT id FROM original", &[])
+                .unwrap()
+                .len(),
+            1
+        );
+        manager.rollback().unwrap();
+        assert!(manager
+            .select("SELECT id FROM original", &[])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1742,9 +2289,7 @@ mod tests {
         // Spawn 8 threads all doing a SELECT via the global functions.
         let handles: Vec<_> = (0..8)
             .map(|_| {
-                std::thread::spawn(|| {
-                    global_select("SELECT id, v FROM conc_probe", &[]).unwrap()
-                })
+                std::thread::spawn(|| global_select("SELECT id, v FROM conc_probe", &[]).unwrap())
             })
             .collect();
 
@@ -1762,6 +2307,16 @@ mod tests {
     }
 
     // ── Global connection name via new API ────────────────────────────────────
+    // Test DDL only affects newly created tables in a disposable database.
+    // A collision aborts CREATE instead of pre-emptively dropping a user table.
+    fn pg_fixture_table(prefix: &str) -> String {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("{prefix}_{}_{suffix}", std::process::id())
+    }
+
     #[test]
     fn test_global_connection_name_default() {
         assert_eq!(global_connection_name(), "default");
@@ -1794,31 +2349,23 @@ mod tests {
         // Use a fresh local DBManager (not GLOBAL_DB) so this test does not
         // interfere with the SQLite-backed tests running concurrently.
         let mut m = DBManager::new();
-        m.set_connection(url.clone());
-        assert!(
-            m.connection_name().starts_with("postgres"),
-            "set_connection({url}) did not switch to Postgres backend — \
-             is the server reachable?"
-        );
-        println!("Connected to Postgres: {url}");
-
-        // ── DDL — CREATE TABLE (idempotent via DROP IF EXISTS) ─────────────────
-        m.statement("DROP TABLE IF EXISTS rf_pg_integ_test CASCADE")
-            .expect("DROP TABLE IF EXISTS failed");
-        m.statement(
-            "CREATE TABLE rf_pg_integ_test (\
+        m.try_set_connection(url)
+            .expect("Postgres test connection failed");
+        let table = pg_fixture_table("rf_pg_integ_test");
+        m.statement(&format!(
+            "CREATE TABLE {table} (\
                  id    BIGSERIAL PRIMARY KEY, \
                  name  TEXT NOT NULL, \
                  score INTEGER NOT NULL DEFAULT 0\
-             )",
-        )
+             )"
+        ))
         .expect("CREATE TABLE failed");
         println!("CREATE TABLE rf_pg_integ_test OK");
 
         // ── INSERT — RETURNING id must come back as a positive integer ─────────
         let id = m
             .insert(
-                "INSERT INTO rf_pg_integ_test (name, score) VALUES (?, ?)",
+                &format!("INSERT INTO {table} (name, score) VALUES (?, ?)"),
                 &[serde_json::json!("Alice"), serde_json::json!(42i64)],
             )
             .expect("INSERT failed");
@@ -1828,7 +2375,7 @@ mod tests {
         // ── SELECT — row must exist with correct values ────────────────────────
         let rows = m
             .select(
-                "SELECT id, name, score FROM rf_pg_integ_test WHERE id = ?",
+                &format!("SELECT id, name, score FROM {table} WHERE id = ?"),
                 &[serde_json::json!(id as i64)],
             )
             .expect("SELECT failed");
@@ -1840,7 +2387,7 @@ mod tests {
         // ── UPDATE — affected rows must be 1 ──────────────────────────────────
         let affected = m
             .update(
-                "UPDATE rf_pg_integ_test SET score = ? WHERE id = ?",
+                &format!("UPDATE {table} SET score = ? WHERE id = ?"),
                 &[serde_json::json!(99i64), serde_json::json!(id as i64)],
             )
             .expect("UPDATE failed");
@@ -1849,7 +2396,7 @@ mod tests {
         // Verify the update landed.
         let after_update = m
             .select(
-                "SELECT score FROM rf_pg_integ_test WHERE id = ?",
+                &format!("SELECT score FROM {table} WHERE id = ?"),
                 &[serde_json::json!(id as i64)],
             )
             .expect("SELECT after UPDATE failed");
@@ -1863,14 +2410,14 @@ mod tests {
         // ── DELETE — row must disappear ────────────────────────────────────────
         let deleted = m
             .delete(
-                "DELETE FROM rf_pg_integ_test WHERE id = ?",
+                &format!("DELETE FROM {table} WHERE id = ?"),
                 &[serde_json::json!(id as i64)],
             )
             .expect("DELETE failed");
         assert_eq!(deleted, 1, "DELETE should affect 1 row, got {deleted}");
 
         let remaining = m
-            .select("SELECT id FROM rf_pg_integ_test", &[])
+            .select(&format!("SELECT id FROM {table}"), &[])
             .expect("SELECT after DELETE failed");
         assert!(
             remaining.is_empty(),
@@ -1880,7 +2427,7 @@ mod tests {
         println!("DELETE OK: table is empty");
 
         // ── Cleanup ───────────────────────────────────────────────────────────
-        m.statement("DROP TABLE IF EXISTS rf_pg_integ_test CASCADE")
+        m.statement(&format!("DROP TABLE {table}"))
             .expect("DROP TABLE cleanup failed");
         println!("PASS: test_postgres_integration_full_cycle completed (id={id})");
     }
@@ -1910,22 +2457,15 @@ mod tests {
         };
 
         let mut m = DBManager::new();
-        m.set_connection(url.clone());
-        assert!(
-            m.connection_name().starts_with("postgres"),
-            "set_connection({url}) did not switch to Postgres — is the server reachable?"
-        );
-        println!("Connected to Postgres: {url}");
-
-        // ── Setup — idempotent table ──────────────────────────────────────────
-        m.statement("DROP TABLE IF EXISTS rf_pg_txn_atomicity_test CASCADE")
-            .expect("DROP failed");
-        m.statement(
-            "CREATE TABLE rf_pg_txn_atomicity_test (\
+        m.try_set_connection(url)
+            .expect("Postgres test connection failed");
+        let table = pg_fixture_table("rf_pg_txn_atomicity_test");
+        m.statement(&format!(
+            "CREATE TABLE {table} (\
                  id   BIGSERIAL PRIMARY KEY, \
                  val  TEXT NOT NULL\
-             )",
-        )
+             )"
+        ))
         .expect("CREATE TABLE failed");
         println!("CREATE TABLE rf_pg_txn_atomicity_test OK");
 
@@ -1939,20 +2479,20 @@ mod tests {
         m.begin_transaction().expect("BEGIN failed");
 
         m.insert(
-            "INSERT INTO rf_pg_txn_atomicity_test (val) VALUES (?)",
+            &format!("INSERT INTO {table} (val) VALUES (?)"),
             &[serde_json::json!("will-be-rolled-back-1")],
         )
         .expect("INSERT A1 failed");
 
         m.insert(
-            "INSERT INTO rf_pg_txn_atomicity_test (val) VALUES (?)",
+            &format!("INSERT INTO {table} (val) VALUES (?)"),
             &[serde_json::json!("will-be-rolled-back-2")],
         )
         .expect("INSERT A2 failed");
 
         // Verify the rows are visible *within* the transaction.
         let in_txn = m
-            .select("SELECT val FROM rf_pg_txn_atomicity_test", &[])
+            .select(&format!("SELECT val FROM {table}"), &[])
             .expect("SELECT inside txn failed");
         assert_eq!(
             in_txn.len(),
@@ -1966,7 +2506,7 @@ mod tests {
 
         // KEY ASSERTION: after rollback the table must be empty.
         let after_rollback = m
-            .select("SELECT val FROM rf_pg_txn_atomicity_test", &[])
+            .select(&format!("SELECT val FROM {table}"), &[])
             .expect("SELECT after ROLLBACK failed");
         assert_eq!(
             after_rollback.len(),
@@ -1987,7 +2527,7 @@ mod tests {
 
         let committed_id = m
             .insert(
-                "INSERT INTO rf_pg_txn_atomicity_test (val) VALUES (?)",
+                &format!("INSERT INTO {table} (val) VALUES (?)"),
                 &[serde_json::json!("committed-row")],
             )
             .expect("INSERT B failed");
@@ -1997,7 +2537,7 @@ mod tests {
         // KEY ASSERTION: the committed row persists after COMMIT.
         let after_commit = m
             .select(
-                "SELECT id, val FROM rf_pg_txn_atomicity_test WHERE val = ?",
+                &format!("SELECT id, val FROM {table} WHERE val = ?"),
                 &[serde_json::json!("committed-row")],
             )
             .expect("SELECT after COMMIT failed");
@@ -2008,30 +2548,12 @@ mod tests {
             after_commit.len()
         );
         assert_eq!(after_commit[0]["val"], serde_json::json!("committed-row"));
-        println!(
-            "  PASS scenario B: committed row id={committed_id} persists after COMMIT"
-        );
+        println!("  PASS scenario B: committed row id={committed_id} persists after COMMIT");
 
         // ── Cleanup ───────────────────────────────────────────────────────────
-        m.statement("DROP TABLE IF EXISTS rf_pg_txn_atomicity_test CASCADE")
+        m.statement(&format!("DROP TABLE {table}"))
             .expect("DROP cleanup failed");
         println!("PASS: test_postgres_transaction_atomicity completed");
-    }
-
-    // ── Postgres integration tests (require a live server) ────────────────────
-    //
-    // Run with:
-    //   cargo test -p rf-orm --features integration-tests -- pg_crud
-    //
-    // The URL can be overridden with the RF_ORM_TEST_PG_URL env var; the
-    // default points at the throwaway Docker container started by cycle-7.
-
-    #[cfg(feature = "integration-tests")]
-    const DEFAULT_PG_URL: &str = "postgres://postgres:pw@localhost:5433/postgres";
-
-    #[cfg(feature = "integration-tests")]
-    fn pg_url() -> String {
-        std::env::var("RF_ORM_TEST_PG_URL").unwrap_or_else(|_| DEFAULT_PG_URL.to_string())
     }
 
     /// Full CRUD + type-mapping probe on the real Postgres backend.
@@ -2041,34 +2563,30 @@ mod tests {
     /// rows), DELETE (affected rows), and DROP TABLE (refresh / cleanup).
     #[cfg(feature = "integration-tests")]
     #[test]
+    #[ignore = "requires RF_ORM_TEST_PG_URL"]
     fn test_pg_crud_full_roundtrip() {
         let mut m = DBManager::new();
-        m.set_connection(pg_url());
-        assert!(
-            m.connection_name().starts_with("postgres"),
-            "failed to connect to Postgres – is the container running? URL: {}",
-            pg_url()
-        );
-
-        // ── DDL ────────────────────────────────────────────────────────────────
-        m.statement(
-            "DROP TABLE IF EXISTS rf_pg_probe; \
-             CREATE TABLE rf_pg_probe (\
+        let url = std::env::var("RF_ORM_TEST_PG_URL").expect("set RF_ORM_TEST_PG_URL");
+        m.try_set_connection(url)
+            .expect("Postgres test connection failed");
+        let table = pg_fixture_table("rf_pg_probe");
+        m.statement(&format!(
+            "CREATE TABLE {table} (\
                id    BIGSERIAL PRIMARY KEY,\
                name  TEXT NOT NULL,\
                score FLOAT8,\
                flag  BOOL\
-             )",
-        )
+             )"
+        ))
         .expect("CREATE TABLE failed");
 
         // ── INSERT + RETURNING id ──────────────────────────────────────────────
         let id1 = m
             .insert(
-                "INSERT INTO rf_pg_probe (name, score, flag) VALUES (?, ?, ?)",
+                &format!("INSERT INTO {table} (name, score, flag) VALUES (?, ?, ?)"),
                 &[
                     serde_json::json!("Alice"),
-                    serde_json::json!(3.14),
+                    serde_json::json!(3.25),
                     serde_json::json!(true),
                 ],
             )
@@ -2078,7 +2596,7 @@ mod tests {
 
         let id2 = m
             .insert(
-                "INSERT INTO rf_pg_probe (name, score, flag) VALUES (?, ?, ?)",
+                &format!("INSERT INTO {table} (name, score, flag) VALUES (?, ?, ?)"),
                 &[
                     serde_json::json!("Bob"),
                     serde_json::json!(2.72),
@@ -2091,20 +2609,26 @@ mod tests {
 
         // ── SELECT + type mapping ──────────────────────────────────────────────
         let rows = m
-            .select("SELECT id, name, score, flag FROM rf_pg_probe ORDER BY id", &[])
+            .select(
+                &format!("SELECT id, name, score, flag FROM {table} ORDER BY id"),
+                &[],
+            )
             .expect("SELECT all failed");
         println!("SELECT rows = {rows:#?}");
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0]["name"], serde_json::json!("Alice"));
         assert_eq!(rows[0]["id"], serde_json::json!(1i64));
         // FLOAT8 decoded as JSON Number
-        assert!(rows[0]["score"].is_number(), "score should decode as number");
+        assert!(
+            rows[0]["score"].is_number(),
+            "score should decode as number"
+        );
         assert_eq!(rows[0]["flag"], serde_json::json!(true));
 
         // ── SELECT with ? binding ──────────────────────────────────────────────
         let filtered = m
             .select(
-                "SELECT name FROM rf_pg_probe WHERE name = ?",
+                &format!("SELECT name FROM {table} WHERE name = ?"),
                 &[serde_json::json!("Bob")],
             )
             .expect("SELECT filtered failed");
@@ -2115,7 +2639,7 @@ mod tests {
         // ── UPDATE ────────────────────────────────────────────────────────────
         let updated = m
             .update(
-                "UPDATE rf_pg_probe SET flag = ? WHERE id = ?",
+                &format!("UPDATE {table} SET flag = ? WHERE id = ?"),
                 &[serde_json::json!(false), serde_json::json!(1i64)],
             )
             .expect("UPDATE failed");
@@ -2124,14 +2648,17 @@ mod tests {
 
         // Verify the update took effect.
         let check = m
-            .select("SELECT flag FROM rf_pg_probe WHERE id = $1", &[serde_json::json!(1i64)])
+            .select(
+                &format!("SELECT flag FROM {table} WHERE id = $1"),
+                &[serde_json::json!(1i64)],
+            )
             .expect("SELECT after UPDATE failed");
         assert_eq!(check[0]["flag"], serde_json::json!(false));
 
         // ── DELETE ────────────────────────────────────────────────────────────
         let deleted = m
             .delete(
-                "DELETE FROM rf_pg_probe WHERE id = ?",
+                &format!("DELETE FROM {table} WHERE id = ?"),
                 &[serde_json::json!(2i64)],
             )
             .expect("DELETE failed");
@@ -2139,12 +2666,13 @@ mod tests {
         assert_eq!(deleted, 1);
 
         let remaining = m
-            .select("SELECT id FROM rf_pg_probe", &[])
+            .select(&format!("SELECT id FROM {table}"), &[])
             .expect("SELECT after DELETE failed");
         assert_eq!(remaining.len(), 1);
 
         // ── CLEANUP ───────────────────────────────────────────────────────────
-        m.statement("DROP TABLE rf_pg_probe").expect("DROP failed");
+        m.statement(&format!("DROP TABLE {table}"))
+            .expect("DROP failed");
         println!("Postgres CRUD probe PASSED");
     }
 }

@@ -7,13 +7,18 @@ use crate::error::RustForgeError;
 use crate::friendly::FriendlyError;
 use colored::*;
 use owo_colors::OwoColorize;
-use std::fmt;
+use std::{
+    backtrace::Backtrace,
+    fmt,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 /// Development error display
 pub struct DevErrorDisplay<'a> {
     error: &'a RustForgeError,
     show_backtrace: bool,
-    show_code_snippet: bool,
+    source_root: Option<PathBuf>,
 }
 
 impl<'a> DevErrorDisplay<'a> {
@@ -21,8 +26,8 @@ impl<'a> DevErrorDisplay<'a> {
     pub fn new(error: &'a RustForgeError) -> Self {
         Self {
             error,
-            show_backtrace: true,
-            show_code_snippet: true,
+            show_backtrace: false,
+            source_root: None,
         }
     }
 
@@ -34,7 +39,19 @@ impl<'a> DevErrorDisplay<'a> {
 
     /// Disable code snippet display
     pub fn without_code_snippet(mut self) -> Self {
-        self.show_code_snippet = false;
+        self.source_root = None;
+        self
+    }
+
+    /// Capture a real backtrace of the local reporting call.
+    pub fn with_backtrace(mut self) -> Self {
+        self.show_backtrace = true;
+        self
+    }
+
+    /// Permit local diagnostics to read Rust source within this trusted root.
+    pub fn with_source_root(mut self, root: impl AsRef<Path>) -> Self {
+        self.source_root = root.as_ref().canonicalize().ok().filter(|p| p.is_dir());
         self
     }
 
@@ -51,11 +68,9 @@ impl<'a> DevErrorDisplay<'a> {
         output.push('\n');
 
         // Code snippet if available
-        if self.show_code_snippet {
-            if let Some(snippet) = self.format_code_snippet() {
-                output.push_str(&snippet);
-                output.push('\n');
-            }
+        if let Some(snippet) = self.format_code_snippet() {
+            output.push_str(&snippet);
+            output.push('\n');
         }
 
         // Friendly error information
@@ -142,38 +157,35 @@ impl<'a> DevErrorDisplay<'a> {
         let ctx = self.error.context()?;
         let loc = ctx.location.as_ref()?;
 
-        let mut output = String::new();
-
-        output.push_str("│  \n");
-        output.push_str(&format!("│ {}  \n", "Code:".bright_cyan().bold()));
-
-        // Try to read source file (simplified - in real impl would read actual file)
-        // For demo purposes, show placeholder
-        let line_num = loc.line;
-        let _file = &loc.file;
-
-        // Show line numbers with context
-        output.push_str(&format!(
-            "│ {} │ // ... context ...  \n",
-            format!("{:>4}", line_num - 1).bright_black()
-        ));
-
-        output.push_str(&format!(
-            "│ {} │ {}  \n",
-            format!("{:>4}", line_num).bright_yellow().bold(),
-            "let result = operation()?; // ← Error occurred here".white()
-        ));
-
-        output.push_str(&format!(
-            "│      │ {}  \n",
-            "     ^^^^^^^^^^^^^^^^".bright_red().bold()
-        ));
-
-        output.push_str(&format!(
-            "│ {} │ // ... context ...  \n",
-            format!("{:>4}", line_num + 1).bright_black()
-        ));
-
+        let root = self.source_root.as_ref()?;
+        let file = root.join(&loc.file).canonicalize().ok()?;
+        if !file.starts_with(root) || file.extension()?.to_str()? != "rs" || !file.is_file() {
+            return None;
+        }
+        let mut source = String::new();
+        std::fs::File::open(file)
+            .ok()?
+            .take(256 * 1024)
+            .read_to_string(&mut source)
+            .ok()?;
+        let line = usize::try_from(loc.line).ok()?.checked_sub(1)?;
+        let lines: Vec<_> = source.lines().collect();
+        lines.get(line)?;
+        let mut output = String::from("Code:\n");
+        for (index, text) in lines
+            .iter()
+            .enumerate()
+            .skip(line.saturating_sub(2))
+            .take(5)
+        {
+            let marker = if index == line { '>' } else { ' ' };
+            let clean: String = text
+                .chars()
+                .take(240)
+                .filter(|ch| !ch.is_control())
+                .collect();
+            output.push_str(&format!("{marker} {:>4} │ {clean}\n", index + 1));
+        }
         Some(output)
     }
 
@@ -234,22 +246,12 @@ impl<'a> DevErrorDisplay<'a> {
 
     /// Format backtrace (if available)
     fn format_backtrace(&self) -> Option<String> {
-        // In a real implementation, this would capture and format the actual backtrace
-        // For now, return a placeholder
-        if !self.show_backtrace {
-            return None;
-        }
-
-        let mut output = String::new();
-        output.push('\n');
-        output.push_str(&format!("{}\n", "Stack Trace:".bright_cyan().bold()));
-        output.push_str(
-            &"  (Set RUST_BACKTRACE=1 for full trace)\n"
-                .bright_black()
-                .to_string(),
-        );
-
-        Some(output)
+        self.show_backtrace.then(|| {
+            format!(
+                "Stack Trace (reporting call):\n{}",
+                Backtrace::force_capture()
+            )
+        })
     }
 }
 
@@ -266,7 +268,9 @@ pub fn format_dev_error(error: &RustForgeError) -> String {
 
 /// Format error with full backtrace
 pub fn format_dev_error_verbose(error: &RustForgeError) -> String {
-    DevErrorDisplay::new(error).format_terminal()
+    DevErrorDisplay::new(error)
+        .with_backtrace()
+        .format_terminal()
 }
 
 /// Format error without code snippet (for logs)
@@ -279,7 +283,7 @@ pub fn format_dev_error_compact(error: &RustForgeError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{ErrorContext, ErrorLocation};
+
     use crate::error::DatabaseError;
 
     #[test]
@@ -288,8 +292,8 @@ mod tests {
         let err = RustForgeError::Database(db_err);
 
         let display = DevErrorDisplay::new(&err);
-        assert!(display.show_backtrace);
-        assert!(display.show_code_snippet);
+        assert!(!display.show_backtrace);
+        assert!(display.source_root.is_none());
     }
 
     #[test]
@@ -328,5 +332,26 @@ mod tests {
 
         let formatted = format_dev_error_compact(&err);
         assert!(!formatted.is_empty());
+    }
+
+    #[test]
+    fn real_source_and_trace_are_explicit_local_options() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("fixture.rs");
+        std::fs::write(&source, "first line\nreal fixture source\nlast line").unwrap();
+        let context =
+            crate::ErrorContext::new().with_location(crate::ErrorLocation::new("fixture.rs", 2, 1));
+        let error = RustForgeError::Database(
+            DatabaseError::connection("local", "db", "user").with_context(context),
+        );
+        let default = DevErrorDisplay::new(&error).format_terminal();
+        assert!(!default.contains("real fixture source"));
+        assert!(!default.contains("Stack Trace"));
+        let local = DevErrorDisplay::new(&error)
+            .with_source_root(root.path())
+            .with_backtrace()
+            .format_terminal();
+        assert!(local.contains("real fixture source"));
+        assert!(local.contains("Stack Trace (reporting call)"));
     }
 }

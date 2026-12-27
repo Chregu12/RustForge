@@ -4,7 +4,7 @@
 //! This module provides short aliases for common commands and support for
 //! user-defined aliases via .forge.toml configuration.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, ffi::OsString};
 
 /// Built-in command aliases
 pub fn get_builtin_aliases() -> HashMap<String, String> {
@@ -41,11 +41,53 @@ pub fn get_builtin_aliases() -> HashMap<String, String> {
     aliases.insert("q:f".to_string(), "queue:failed".to_string());
 
     // Other shortcuts
-    aliases.insert("serve".to_string(), "serve --port 8000".to_string());
     aliases.insert("s".to_string(), "serve".to_string());
     aliases.insert("t".to_string(), "tinker".to_string());
 
     aliases
+}
+
+/// Expand just the command. Keep all caller-supplied values as individual
+/// OS strings, including paths containing spaces and values containing colons.
+pub fn normalize(
+    mut args: Vec<OsString>,
+    user: &HashMap<String, String>,
+    commands: &clap::Command,
+) -> Vec<OsString> {
+    let Some(name) = args.get(1).and_then(|argument| argument.to_str()) else {
+        return args;
+    };
+    if name.starts_with('-') {
+        return args;
+    }
+    let primary = name.split(':').next().unwrap_or(name);
+    let expanded = if commands.find_subcommand(primary).is_some() {
+        // A checkout's .forge.toml must never redirect a built-in command.
+        name.to_owned()
+    } else {
+        expand_alias(name, user)
+    };
+    let mut alias = expanded.split_ascii_whitespace();
+    let Some(command) = alias.next() else {
+        return args;
+    };
+    let parts: Vec<_> = if let Some(name) = command.strip_prefix("app:") {
+        vec!["app", name]
+    } else {
+        command.split(':').collect()
+    };
+    let replacement = parts
+        .into_iter()
+        .chain(alias)
+        .map(OsString::from)
+        .collect::<Vec<_>>();
+    args.splice(1..2, replacement);
+    if args.get(1).is_some_and(|arg| arg == "migrate")
+        && (args.len() == 2 || args.get(2).is_some_and(|arg| arg == "--force"))
+    {
+        args.insert(2, "run".into());
+    }
+    args
 }
 
 /// Expand an alias to its full command

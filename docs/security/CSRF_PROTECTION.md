@@ -1,255 +1,63 @@
-# CSRF Protection Guide
+# Request forgery protection
 
-## Overview
+Use `CsrfLayer` on routes that use browser session cookies. Put
+`session_scope` outside the CSRF layer so the token can be validated against
+the caller's session. Use a separate router for stateless APIs and webhooks.
 
-Cross-Site Request Forgery (CSRF) protection prevents malicious websites from making unauthorized requests on behalf of authenticated users.
-
-## How It Works
-
-CSRF protection in RustForge uses a token-based approach:
-1. Server generates a unique token for each session
-2. Token is embedded in forms or sent via headers
-3. Server validates the token on state-changing requests (POST, PUT, DELETE, PATCH)
-
-## Basic Usage
-
-### 1. Enable CSRF Middleware
-
-Add the CSRF middleware to your application:
+In an HTTPS deployment, configure the public origin with `CsrfOriginPolicy`.
+When the request carries a matching `Origin` and `Sec-Fetch-Site: same-origin`,
+the browser check passes. Behind a TLS proxy, configure the HTTPS origin
+seen by the browser. [Laravel 13 origin verification](https://laravel.com/php/docs/13.x/csrf#origin-verification).
 
 ```rust
-use rf_web::CsrfMiddleware;
+use axum::{
+    http::{header, StatusCode},
+    middleware,
+    routing::{get, post},
+    Router,
+};
+use rf::{session_scope, web::{CsrfLayer, CsrfOriginPolicy, InvalidCsrfOrigin}};
 
-let csrf = CsrfMiddleware::new()
-    .exempt("/api/*")        // Exempt API endpoints
-    .exempt("/webhooks/*");  // Exempt webhook endpoints
+fn browser_routes() -> Result<Router, InvalidCsrfOrigin> {
+    let policy = CsrfOriginPolicy::new("https://app.example.com")?;
+    let protection = CsrfLayer::new().with_origin_policy(policy);
+    let token_source = protection.clone();
 
-// Add to your Axum router
-app = app.layer(axum::middleware::from_fn(move |req, next| {
-    csrf.handle(req, next)
-}));
-```
-
-### 2. Generate and Use Tokens
-
-#### In Templates
-
-```html
-<form method="POST" action="/posts">
-    <input type="hidden" name="_csrf_token" value="{{ csrf_token }}">
-    <!-- form fields -->
-</form>
-```
-
-#### With AJAX/JavaScript
-
-```javascript
-// Get token from meta tag or API
-const csrfToken = document.querySelector('meta[name="csrf-token"]').content;
-
-// Include in request headers
-fetch('/api/posts', {
-    method: 'POST',
-    headers: {
-        'Content-Type': 'application/json',
-        'X-CSRF-Token': csrfToken
-    },
-    body: JSON.stringify({ title: 'New Post' })
-});
-```
-
-### 3. Generate Tokens in Handlers
-
-```rust
-use rf_web::CsrfMiddleware;
-use axum::extract::State;
-
-async fn show_form(
-    State(csrf): State<Arc<CsrfMiddleware>>,
-) -> Html<String> {
-    let token = csrf.store().generate().await;
-
-    Html(format!(
-        r#"<form method="POST">
-            <input type="hidden" name="_csrf_token" value="{}">
-            <button type="submit">Submit</button>
-        </form>"#,
-        token
-    ))
+    Ok(Router::new()
+        .route("/csrf-token", get(move || {
+            let token_source = token_source.clone();
+            async move {
+                let token = token_source.session_token()
+                    .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                Ok::<_, StatusCode>(([(header::CACHE_CONTROL, "no-store")], token.to_string()))
+            }
+        }))
+        .route("/save", post(|| async { StatusCode::NO_CONTENT }))
+        .layer(protection)
+        .layer(middleware::from_fn(session_scope)))
 }
 ```
 
-## Configuration
+For local HTTP development, use `CsrfLayer::new().bind_to_session()`. For
+a trusted frontend on a sibling origin, call
+`policy.allow_same_site("https://dashboard.example.com")?` to register that
+specific origin. The request must carry both the configured origin and
+`Sec-Fetch-Site: same-site`.
 
-### Custom Error Messages
+Requests without verified origin metadata use a session token by default.
+Submit it in the `X-CSRF-TOKEN` header or use the `_token` field in a
+URL-encoded or multipart form. Use `policy.origin_only()` when supported
+clients always send the required browser metadata. Failed verification
+returns HTTP 403.
 
-```rust
-use rf_web::CsrfConfig;
+Inside a handler covered by the layer, the `rf::prelude` helpers
+`csrf_token()` and `csrf_field()` use the current session token.
 
-let config = CsrfConfig::new()
-    .error_message("CSRF validation failed. Please refresh and try again.")
-    .exempt("/api/*");
+The session token can be reused until expiry. It rotates when
+`Session::regenerate()` changes the session ID and is discarded by
+`Session::flush()`. Use `CsrfConfig::lifetime_hours` to change the lifetime
+from two hours. The standalone `CsrfTokenStore` supports explicitly
+registered one-use tokens.
 
-let csrf = CsrfMiddleware::with_config(config);
-```
-
-### One-Time Tokens
-
-For extra security, enable one-time use tokens:
-
-```rust
-let config = CsrfConfig::new()
-    .one_time_tokens(true);
-```
-
-**Note:** One-time tokens are removed after validation, preventing replay attacks but requiring a new token for each form submission.
-
-## Exempting Routes
-
-Some routes should be exempt from CSRF protection:
-
-### API Endpoints
-```rust
-let csrf = CsrfMiddleware::new()
-    .exempt("/api/*");  // All API routes
-```
-
-### Webhooks
-```rust
-let csrf = CsrfMiddleware::new()
-    .exempt("/webhooks/stripe")
-    .exempt("/webhooks/github");
-```
-
-### Public Endpoints
-```rust
-let csrf = CsrfMiddleware::new()
-    .exempt("/public/*")
-    .exempt("/health")
-    .exempt("/metrics");
-```
-
-## Integration with SPA/React
-
-For Single Page Applications:
-
-### 1. Store token in meta tag
-```html
-<meta name="csrf-token" content="{{ csrf_token }}">
-```
-
-### 2. Configure Axios (or fetch)
-```javascript
-import axios from 'axios';
-
-// Get token from meta tag
-const token = document.querySelector('meta[name="csrf-token"]').content;
-
-// Set default header for all requests
-axios.defaults.headers.common['X-CSRF-Token'] = token;
-```
-
-### 3. Handle token rotation
-```javascript
-// After successful request, update token if server sends a new one
-axios.interceptors.response.use(response => {
-    const newToken = response.headers['x-csrf-token'];
-    if (newToken) {
-        document.querySelector('meta[name="csrf-token"]').content = newToken;
-        axios.defaults.headers.common['X-CSRF-Token'] = newToken;
-    }
-    return response;
-});
-```
-
-## Best Practices
-
-### ✅ DO
-- Enable CSRF protection for all state-changing operations
-- Use unique tokens per session
-- Validate tokens before processing requests
-- Exempt only truly stateless endpoints (webhooks, public APIs)
-- Use HTTPS to prevent token interception
-
-### ❌ DON'T
-- Disable CSRF protection globally
-- Store tokens in URLs or GET parameters
-- Reuse tokens across different users
-- Exempt authenticated endpoints without good reason
-- Send tokens in response bodies (use headers or hidden fields)
-
-## Testing
-
-### Test CSRF Protection
-
-```rust
-#[tokio::test]
-async fn test_csrf_protection() {
-    let app = create_test_app().await;
-
-    // Request without token should fail
-    let response = app
-        .post("/posts")
-        .json(&json!({ "title": "Test" }))
-        .await;
-
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-
-    // Request with valid token should succeed
-    let csrf_token = get_csrf_token(&app).await;
-    let response = app
-        .post("/posts")
-        .header("X-CSRF-Token", csrf_token)
-        .json(&json!({ "title": "Test" }))
-        .await;
-
-    assert_eq!(response.status(), StatusCode::CREATED);
-}
-```
-
-## Troubleshooting
-
-### Token Validation Fails
-
-**Problem:** All POST requests return 403 Forbidden
-
-**Solutions:**
-1. Verify token is being sent (check request headers/body)
-2. Check token format (should be 32 characters)
-3. Ensure middleware is properly configured
-4. Check if route is accidentally exempt
-
-### Token Not Persisting
-
-**Problem:** Token changes between requests
-
-**Solution:** Ensure session storage is properly configured:
-
-```rust
-// Use persistent session storage
-let session_store = RedisSessionStore::new("redis://localhost");
-```
-
-### AJAX Requests Failing
-
-**Problem:** JavaScript requests fail CSRF validation
-
-**Solutions:**
-1. Include token in `X-CSRF-Token` header
-2. Verify token is correctly extracted from DOM
-3. Check CORS configuration allows custom headers
-
-## Security Considerations
-
-1. **Token Length**: Use at least 32 random characters
-2. **Token Storage**: Store tokens server-side, never client-side only
-3. **HTTPS**: Always use HTTPS to prevent token interception
-4. **SameSite Cookies**: Use `SameSite=Strict` for session cookies
-5. **Token Rotation**: Consider rotating tokens periodically
-6. **Rate Limiting**: Combine with rate limiting to prevent brute force
-
-## Related Documentation
-
-- [Session Management](./SESSION_MANAGEMENT.md)
-- [Rate Limiting](./RATE_LIMITING.md)
-- [Security Best Practices](./SECURITY_BEST_PRACTICES.md)
+Run the loopback HTTP verification with
+`cargo test --locked -p rf-web --test request_forgery`.

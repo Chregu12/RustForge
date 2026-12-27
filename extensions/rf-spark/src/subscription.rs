@@ -1,8 +1,16 @@
 //! Subscription management
 
-use crate::{Spark, SparkError, SparkResult};
+use crate::{validate_stripe_id, Spark, SparkError, SparkResult};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use stripe_billing::subscription::{
+    CancelSubscription, CreateSubscription, CreateSubscriptionAutomaticTax,
+    CreateSubscriptionItems, DiscountsDataParam, ListSubscription, UpdateSubscription,
+    UpdateSubscriptionItems, UpdateSubscriptionProrationBehavior,
+};
+use stripe_billing::{
+    Subscription as StripeSubscription, SubscriptionStatus as StripeSubscriptionStatus,
+};
 
 /// Subscription status
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,19 +23,21 @@ pub enum SubscriptionStatus {
     Incomplete,
     IncompleteExpired,
     Paused,
+    Unknown,
 }
 
-impl From<stripe::SubscriptionStatus> for SubscriptionStatus {
-    fn from(status: stripe::SubscriptionStatus) -> Self {
+impl From<StripeSubscriptionStatus> for SubscriptionStatus {
+    fn from(status: StripeSubscriptionStatus) -> Self {
         match status {
-            stripe::SubscriptionStatus::Active => SubscriptionStatus::Active,
-            stripe::SubscriptionStatus::Trialing => SubscriptionStatus::Trialing,
-            stripe::SubscriptionStatus::PastDue => SubscriptionStatus::PastDue,
-            stripe::SubscriptionStatus::Canceled => SubscriptionStatus::Canceled,
-            stripe::SubscriptionStatus::Unpaid => SubscriptionStatus::Unpaid,
-            stripe::SubscriptionStatus::Incomplete => SubscriptionStatus::Incomplete,
-            stripe::SubscriptionStatus::IncompleteExpired => SubscriptionStatus::IncompleteExpired,
-            stripe::SubscriptionStatus::Paused => SubscriptionStatus::Paused,
+            StripeSubscriptionStatus::Active => SubscriptionStatus::Active,
+            StripeSubscriptionStatus::Trialing => SubscriptionStatus::Trialing,
+            StripeSubscriptionStatus::PastDue => SubscriptionStatus::PastDue,
+            StripeSubscriptionStatus::Canceled => SubscriptionStatus::Canceled,
+            StripeSubscriptionStatus::Unpaid => SubscriptionStatus::Unpaid,
+            StripeSubscriptionStatus::Incomplete => SubscriptionStatus::Incomplete,
+            StripeSubscriptionStatus::IncompleteExpired => SubscriptionStatus::IncompleteExpired,
+            StripeSubscriptionStatus::Paused => SubscriptionStatus::Paused,
+            _ => SubscriptionStatus::Unknown,
         }
     }
 }
@@ -45,6 +55,16 @@ pub struct Subscription {
     pub ends_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub items: Vec<SubscriptionItem>,
+}
+
+impl Subscription {
+    /// Whether an active or trialing subscription has a future cancellation.
+    pub fn on_grace_period(&self) -> bool {
+        matches!(
+            self.stripe_status,
+            SubscriptionStatus::Active | SubscriptionStatus::Trialing
+        ) && self.ends_at.is_some_and(|end| end > Utc::now())
+    }
 }
 
 /// Subscription item
@@ -67,6 +87,7 @@ pub struct SubscriptionBuilder<'a> {
     trial_days: Option<u32>,
     coupon: Option<String>,
     metadata: std::collections::HashMap<String, String>,
+    automatic_tax: bool,
     cancel_at_period_end: bool,
 }
 
@@ -88,6 +109,7 @@ impl<'a> SubscriptionBuilder<'a> {
             trial_days: None,
             coupon: None,
             metadata: std::collections::HashMap::new(),
+            automatic_tax: false,
             cancel_at_period_end: false,
         }
     }
@@ -122,38 +144,49 @@ impl<'a> SubscriptionBuilder<'a> {
         self
     }
 
+    /// Ask Stripe to calculate tax from the account settings and customer location.
+    pub fn automatic_tax(mut self, enabled: bool) -> Self {
+        self.automatic_tax = enabled;
+        self
+    }
+
     /// Create the subscription
     pub async fn create(self) -> SparkResult<Subscription> {
-        use stripe::{CreateSubscription, CreateSubscriptionItems, Subscription as StripeSub};
-
-        let customer_id = self.stripe_customer_id.ok_or_else(|| {
-            SparkError::CustomerNotFound("No Stripe customer ID".to_string())
+        let customer_id = self
+            .stripe_customer_id
+            .ok_or_else(|| SparkError::CustomerNotFound("No Stripe customer ID".to_string()))?;
+        let customer_id = validate_stripe_id(&customer_id, &["cus_"])?;
+        let quantity = u64::try_from(self.quantity).map_err(|_| {
+            SparkError::InvalidRequest("Subscription quantity must be non-negative".into())
         })?;
+        let item = CreateSubscriptionItems {
+            price: Some(self.price_id),
+            quantity: Some(quantity),
+            ..Default::default()
+        };
+        let mut metadata = self.metadata;
+        metadata
+            .entry("name".into())
+            .or_insert_with(|| self.name.clone());
 
-        let mut items = CreateSubscriptionItems::default();
-        items.price = Some(self.price_id.clone());
-        items.quantity = Some(self.quantity as u64);
-
-        let mut params = CreateSubscription::new(customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-        params.items = Some(vec![items]);
-        params.cancel_at_period_end = Some(self.cancel_at_period_end);
-
+        let mut request = CreateSubscription::new()
+            .customer(customer_id)
+            .items(vec![item])
+            .cancel_at_period_end(self.cancel_at_period_end)
+            .metadata(metadata);
+        if self.automatic_tax {
+            request = request.automatic_tax(CreateSubscriptionAutomaticTax::new(true));
+        }
         if let Some(days) = self.trial_days {
-            params.trial_period_days = Some(days);
+            request = request.trial_period_days(days);
         }
-
-        if let Some(ref coupon) = self.coupon {
-            params.coupon = Some(coupon.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
+        if let Some(coupon) = self.coupon {
+            request = request.discounts(vec![DiscountsDataParam {
+                coupon: Some(coupon),
+                ..Default::default()
+            }]);
         }
-
-        // Add metadata
-        if !self.metadata.is_empty() {
-            params.metadata = Some(self.metadata.clone());
-        }
-
-        let subscription = StripeSub::create(self.spark.stripe(), params)
-            .await
-            .map_err(|e| SparkError::StripeError(e.to_string()))?;
+        let subscription = request.send(self.spark.stripe()).await?;
 
         Ok(convert_subscription(&self.name, subscription))
     }
@@ -222,18 +255,16 @@ pub async fn list_subscriptions(
     client: &stripe::Client,
     customer_id: &str,
 ) -> SparkResult<Vec<Subscription>> {
-    use stripe::{ListSubscriptions, Subscription as StripeSub};
-
-    let mut params = ListSubscriptions::new();
-    params.customer = Some(customer_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?);
-
-    let subscriptions = StripeSub::list(client, &params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let customer_id = validate_stripe_id(customer_id, &["cus_"])?;
+    let subscriptions = ListSubscription::new()
+        .customer(customer_id)
+        .send(client)
+        .await?;
 
     Ok(subscriptions
         .data
         .into_iter()
+        .filter(|sub| sub.customer.id().as_str() == customer_id)
         .map(|s| {
             let name = s
                 .metadata
@@ -245,40 +276,85 @@ pub async fn list_subscriptions(
         .collect())
 }
 
-/// Cancel a subscription
-pub async fn cancel(
-    client: &stripe::Client,
-    customer_id: &str,
-    name: &str,
-) -> SparkResult<()> {
-    use stripe::Subscription as StripeSub;
-
-    if let Some(sub) = get_subscription(client, customer_id, name).await? {
-        StripeSub::cancel(client, &sub.stripe_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?, stripe::CancelSubscription::default())
-            .await
-            .map_err(|e| SparkError::StripeError(e.to_string()))?;
-    }
-
+/// Schedule cancellation at the end of the current billing period.
+pub async fn cancel(client: &stripe::Client, customer_id: &str, name: &str) -> SparkResult<()> {
+    let sub = get_subscription(client, customer_id, name)
+        .await?
+        .ok_or_else(|| SparkError::SubscriptionError("Subscription not found".into()))?;
+    UpdateSubscription::new(validate_stripe_id(&sub.stripe_id, &["sub_"])?)
+        .cancel_at_period_end(true)
+        .send(client)
+        .await?;
     Ok(())
 }
 
-/// Resume a cancelled subscription
-pub async fn resume(
+/// Cancel immediately, without a grace period.
+pub async fn cancel_now(client: &stripe::Client, customer_id: &str, name: &str) -> SparkResult<()> {
+    let sub = get_subscription(client, customer_id, name)
+        .await?
+        .ok_or_else(|| SparkError::SubscriptionError("Subscription not found".into()))?;
+    CancelSubscription::new(validate_stripe_id(&sub.stripe_id, &["sub_"])?)
+        .send(client)
+        .await?;
+    Ok(())
+}
+
+/// Resume a subscription with a pending cancellation.
+pub async fn resume(client: &stripe::Client, customer_id: &str, name: &str) -> SparkResult<()> {
+    let sub = get_subscription(client, customer_id, name)
+        .await?
+        .filter(Subscription::on_grace_period)
+        .ok_or_else(|| {
+            SparkError::SubscriptionError("Subscription has no pending cancellation".into())
+        })?;
+    UpdateSubscription::new(validate_stripe_id(&sub.stripe_id, &["sub_"])?)
+        .cancel_at_period_end(false)
+        .send(client)
+        .await?;
+    Ok(())
+}
+
+#[cfg(feature = "portal")]
+pub(crate) async fn portal_cancellation(
     client: &stripe::Client,
-    customer_id: &str,
-    name: &str,
+    customer: &str,
+    id: &str,
+    cancel: bool,
 ) -> SparkResult<()> {
-    use stripe::{Subscription as StripeSub, UpdateSubscription};
-
-    if let Some(sub) = get_subscription(client, customer_id, name).await? {
-        let mut params = UpdateSubscription::default();
-        params.cancel_at_period_end = Some(false);
-
-        StripeSub::update(client, &sub.stripe_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?, params)
-            .await
-            .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let id = validate_stripe_id(id, &["sub_"])?;
+    let subscription = stripe_billing::subscription::RetrieveSubscription::new(id)
+        .send(client)
+        .await?;
+    if subscription.id.as_str() != id || subscription.customer.id().as_str() != customer {
+        return Err(SparkError::InvalidRequest(
+            "Subscription is unavailable for this customer".into(),
+        ));
     }
-
+    let subscription = convert_subscription("", subscription);
+    if if cancel {
+        !matches!(
+            subscription.stripe_status,
+            SubscriptionStatus::Active | SubscriptionStatus::Trialing
+        ) || subscription.ends_at.is_some()
+    } else {
+        !subscription.on_grace_period()
+    } {
+        return Err(SparkError::InvalidRequest(
+            "Subscription cannot be changed in its current state".into(),
+        ));
+    }
+    let updated = UpdateSubscription::new(id)
+        .cancel_at_period_end(cancel)
+        .send(client)
+        .await?;
+    if updated.id.as_str() != id
+        || updated.customer.id().as_str() != customer
+        || updated.cancel_at_period_end != cancel
+    {
+        return Err(SparkError::StripeError(
+            "Unexpected subscription update".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -288,75 +364,48 @@ pub async fn swap(
     customer_id: &str,
     name: &str,
     new_price_id: &str,
-    _prorate: bool,
+    prorate: bool,
 ) -> SparkResult<Subscription> {
-    use stripe::{Subscription as StripeSub, UpdateSubscription, UpdateSubscriptionItems};
-
     let sub = get_subscription(client, customer_id, name)
         .await?
         .ok_or_else(|| SparkError::SubscriptionError("Subscription not found".to_string()))?;
-
-    let mut item = UpdateSubscriptionItems::default();
-    item.id = sub.items.first().map(|i| i.id.clone());
-    item.price = Some(new_price_id.to_string());
-
-    let mut params = UpdateSubscription::default();
-    params.items = Some(vec![item]);
-    // Note: proration_behavior setting may require additional type handling in new async-stripe API
-    // For now, default behavior is used
-
-    let updated = StripeSub::update(client, &sub.stripe_id.parse().map_err(|_| SparkError::InvalidRequest("Invalid Stripe ID format".into()))?, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let item = sub
+        .items
+        .first()
+        .ok_or_else(|| SparkError::SubscriptionError("Subscription has no items".to_string()))?;
+    validate_stripe_id(new_price_id, &["price_"])?;
+    let item = UpdateSubscriptionItems {
+        id: Some(item.id.clone()),
+        price: Some(new_price_id.to_string()),
+        ..Default::default()
+    };
+    let behavior = if prorate {
+        UpdateSubscriptionProrationBehavior::CreateProrations
+    } else {
+        UpdateSubscriptionProrationBehavior::None
+    };
+    let updated = UpdateSubscription::new(validate_stripe_id(&sub.stripe_id, &["sub_"])?)
+        .items(vec![item])
+        .proration_behavior(behavior)
+        .send(client)
+        .await?;
 
     Ok(convert_subscription(name, updated))
 }
 
-/// Report metered usage
-/// Note: Usage record API may require additional features in async-stripe
-pub async fn report_usage(
-    _client: &stripe::Client,
-    _subscription_item_id: &str,
-    _quantity: i64,
-    _timestamp: Option<DateTime<Utc>>,
-) -> SparkResult<()> {
-    // Usage record creation requires specific feature set in async-stripe
-    // In production, enable the full feature set or use Stripe API directly
-    Ok(())
-}
-
-/// Usage record
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UsageRecord {
-    pub id: String,
-    pub quantity: i64,
-    pub timestamp: DateTime<Utc>,
-}
-
-/// List usage records
-/// Note: Usage record summaries require the 'usage' feature in async-stripe
-pub async fn list_usage_records(
-    _client: &stripe::Client,
-    _subscription_item_id: &str,
-) -> SparkResult<Vec<UsageRecord>> {
-    // Usage record summaries API not available in this async-stripe feature set
-    // In production, you would enable the full feature set or use the Stripe API directly
-    Ok(vec![])
-}
+pub use crate::metering::{
+    list_usage_records, report_usage, report_usage_with_identifier, UsageRecord,
+};
 
 /// Convert Stripe subscription to our type
-fn convert_subscription(name: &str, sub: stripe::Subscription) -> Subscription {
+fn convert_subscription(name: &str, sub: StripeSubscription) -> Subscription {
     let items: Vec<SubscriptionItem> = sub
         .items
         .data
         .iter()
         .map(|item| SubscriptionItem {
             id: item.id.to_string(),
-            price_id: item
-                .price
-                .as_ref()
-                .map(|p| p.id.to_string())
-                .unwrap_or_default(),
+            price_id: item.price.id.to_string(),
             quantity: item.quantity.unwrap_or(1) as i64,
         })
         .collect();
@@ -366,16 +415,28 @@ fn convert_subscription(name: &str, sub: stripe::Subscription) -> Subscription {
         name: name.to_string(),
         stripe_id: sub.id.to_string(),
         stripe_status: sub.status.into(),
-        stripe_price: items.first().map(|i| i.price_id.clone()).unwrap_or_default(),
+        stripe_price: items
+            .first()
+            .map(|i| i.price_id.clone())
+            .unwrap_or_default(),
         quantity: items.first().map(|i| i.quantity).unwrap_or(1),
-        trial_ends_at: sub
-            .trial_end
-            .and_then(|ts| DateTime::from_timestamp(ts, 0)),
+        trial_ends_at: sub.trial_end.and_then(|ts| DateTime::from_timestamp(ts, 0)),
         ends_at: sub
             .ended_at
+            .or(sub.cancel_at)
+            .or_else(|| {
+                sub.cancel_at_period_end
+                    .then(|| {
+                        sub.items
+                            .data
+                            .iter()
+                            .map(|item| item.current_period_end)
+                            .max()
+                    })
+                    .flatten()
+            })
             .and_then(|ts| DateTime::from_timestamp(ts, 0)),
-        created_at: DateTime::from_timestamp(sub.created, 0)
-            .unwrap_or_else(Utc::now),
+        created_at: DateTime::from_timestamp(sub.created, 0).unwrap_or_else(Utc::now),
         items,
     }
 }
@@ -388,7 +449,70 @@ mod tests {
     fn test_subscription_status() {
         assert_eq!(
             SubscriptionStatus::Active,
-            stripe::SubscriptionStatus::Active.into()
+            StripeSubscriptionStatus::Active.into()
+        );
+    }
+
+    #[tokio::test]
+    async fn creates_subscription_with_trial_discount_and_name() {
+        use serde_json::json;
+        use wiremock::{
+            matchers::{body_string_contains, method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/subscriptions"))
+            .and(body_string_contains("customer=cus_fixture"))
+            .and(body_string_contains("items[0][price]=price_fixture"))
+            .and(body_string_contains("items[0][quantity]=2"))
+            .and(body_string_contains("trial_period_days=14"))
+            .and(body_string_contains("discounts[0][coupon]=YEAR-END"))
+            .and(body_string_contains("metadata[name]=primary"))
+            .and(body_string_contains("automatic_tax[enabled]=true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "object": "subscription", "id": "sub_fixture", "customer": "cus_fixture",
+                "automatic_tax": { "enabled": false }, "billing_cycle_anchor": 1_700_000_000_i64,
+                "billing_mode": { "type": "classic" }, "billing_schedules": [],
+                "cancel_at_period_end": false, "collection_method": "charge_automatically",
+                "created": 1_700_000_000_i64, "currency": "usd", "discounts": [],
+                "invoice_settings": { "issuer": { "type": "self" } },
+                "items": { "object": "list", "url": "/v1/subscription_items", "data": [], "has_more": false },
+                "livemode": false, "metadata": { "name": "primary" }, "start_date": 1_700_000_000_i64,
+                "status": "trialing", "trial_end": 1_701_209_600_i64
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let spark = Spark {
+            config: crate::SparkConfig::default(),
+            stripe: {
+                rf_tls::install_default_provider().unwrap();
+                stripe::ClientBuilder::new("sk_test_fixture")
+            }
+            .url(server.uri())
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap(),
+        };
+
+        let subscription = spark
+            .customer("local-user", "cus_fixture")
+            .new_subscription("primary", "price_fixture")
+            .quantity(2)
+            .with_trial_days(14)
+            .with_coupon("YEAR-END")
+            .automatic_tax(true)
+            .create()
+            .await
+            .unwrap();
+        assert_eq!(subscription.name, "primary");
+        assert_eq!(subscription.stripe_id, "sub_fixture");
+        assert_eq!(subscription.stripe_status, SubscriptionStatus::Trialing);
+        assert_eq!(
+            subscription.trial_ends_at.unwrap().timestamp(),
+            1_701_209_600
         );
     }
 

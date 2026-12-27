@@ -127,6 +127,7 @@
 //! For more detailed documentation, see the [Testing Guide](TESTING_GUIDE.md).
 
 pub mod assertions;
+pub mod console;
 pub mod database;
 pub mod docker;
 mod error;
@@ -148,9 +149,9 @@ pub use factory::{Factory, FactoryBuilder, FactoryDefinition, FactoryError};
 pub use factory_advanced::{EnhancedFactory, FactoryState, RelationshipBuilder, Sequence};
 pub use fake::Fake;
 pub use fakes::{
-    EventFake, MailFake, MailRecord, QueueFake, StorageFake, TimeFake,
-    FakeClock, Clock, SystemClock, FileRecord, Visibility, FakeUploadedFile,
-    create_fake_file, create_fake_image, set_test_clock, reset_test_clock, current_time,
+    create_fake_file, create_fake_image, current_time, reset_test_clock, set_test_clock, Clock,
+    EventFake, FakeClock, FakeUploadedFile, FileRecord, MailFake, MailRecord, QueueFake,
+    StorageFake, SystemClock, TimeFake, Visibility,
 };
 pub use http::{HttpTester, TestResponse};
 pub use http_client::{RequestBuilder, TestClient, TestResponseBuilder};

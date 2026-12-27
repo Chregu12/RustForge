@@ -111,8 +111,12 @@ impl ConfigLoader {
     pub fn load<T: DeserializeOwned>(&self) -> Result<T, ConfigError> {
         // Load .env file — use explicit path when set, otherwise search from CWD.
         match &self.env_file {
-            Some(path) => { dotenvy::from_path(path).ok(); }
-            None => { dotenvy::dotenv().ok(); }
+            Some(path) => {
+                dotenvy::from_path(path).ok();
+            }
+            None => {
+                dotenvy::dotenv().ok();
+            }
         }
 
         let default_path = Path::new(&self.config_dir).join("default.toml");
@@ -199,16 +203,16 @@ mod tests {
         // Clear any pre-existing value so we can verify the file took effect
         std::env::remove_var("APP__SERVER__PORT");
 
-        let result = ConfigLoader::new()
-            .env_file(tmp.path())
-            .load::<AppConfig>();
+        let result = ConfigLoader::new().env_file(tmp.path()).load::<AppConfig>();
 
         // Clean up env
         std::env::remove_var("APP__SERVER__PORT");
 
         match result {
-            Ok(config) => assert_eq!(config.server.port, 7654,
-                "env_file value must override the default"),
+            Ok(config) => assert_eq!(
+                config.server.port, 7654,
+                "env_file value must override the default"
+            ),
             Err(_) => {
                 // Config files may not exist in test environment — acceptable.
             }

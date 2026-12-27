@@ -3,8 +3,8 @@
 //! This module provides a fluent builder API for configuring routes
 //! with middleware, names, and other options.
 
-use crate::{Route as RfRoute, HttpMethod};
 use crate::facade::registry::global_router;
+use crate::{HttpMethod, Route as RfRoute};
 
 /// Builder for configuring a route with a fluent API.
 ///
@@ -24,6 +24,7 @@ use crate::facade::registry::global_router;
 /// ```
 pub struct FacadeRouteBuilder {
     pub(crate) route: RfRoute,
+    pub(crate) name_prefix: String,
 }
 
 impl FacadeRouteBuilder {
@@ -31,6 +32,7 @@ impl FacadeRouteBuilder {
     pub fn new(path: impl Into<String>, methods: Vec<HttpMethod>) -> Self {
         Self {
             route: RfRoute::new(path.into(), methods),
+            name_prefix: String::new(),
         }
     }
 
@@ -47,7 +49,7 @@ impl FacadeRouteBuilder {
     /// ```
     pub fn name(mut self, name: impl Into<String>) -> Self {
         let mut route = std::mem::replace(&mut self.route, RfRoute::new("", vec![]));
-        route = route.name(name);
+        route = route.name(format!("{}{}", self.name_prefix, name.into()));
         self.route = route;
         self
     }
@@ -87,6 +89,62 @@ impl FacadeRouteBuilder {
         route = route.middleware(middleware);
         self.route = route;
         self
+    }
+
+    /// Exclude a route middleware, group, or unparameterized alias. This
+    /// applies to facade route middleware, including entries inherited from
+    /// nested groups.
+    pub fn without_middleware(self, name: impl AsRef<str>) -> Self {
+        self.metadata(
+            format!("{}{}", super::options::EXCLUDE, name.as_ref()),
+            "true",
+        )
+    }
+
+    /// Match a decoded whole path parameter against a regular expression.
+    /// Failed matches return 404 before application middleware or controllers
+    /// run. Invalid regular expressions fail at router build.
+    pub fn where_param(self, name: impl AsRef<str>, pattern: impl Into<String>) -> Self {
+        self.metadata(
+            format!("{}{}", super::options::CONSTRAINT, name.as_ref()),
+            pattern,
+        )
+    }
+
+    pub fn where_number(self, name: impl AsRef<str>) -> Self {
+        self.where_param(name, "[0-9]+")
+    }
+
+    pub fn where_alpha(self, name: impl AsRef<str>) -> Self {
+        self.where_param(name, "[A-Za-z]+")
+    }
+
+    pub fn where_alphanumeric(self, name: impl AsRef<str>) -> Self {
+        self.where_param(name, "[A-Za-z0-9]+")
+    }
+
+    pub fn where_uuid(self, name: impl AsRef<str>) -> Self {
+        self.where_param(name, "(?i:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})")
+    }
+
+    pub fn where_ulid(self, name: impl AsRef<str>) -> Self {
+        self.where_param(name, "[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}")
+    }
+
+    /// Accept a finite set of decoded values. Values are matched literally.
+    pub fn where_in(
+        self,
+        name: impl AsRef<str>,
+        values: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Self {
+        let values: Vec<_> = values
+            .into_iter()
+            .map(|value| regex::escape(value.as_ref()))
+            .collect();
+        if values.is_empty() {
+            return self.where_param(name, r"\z.");
+        }
+        self.where_param(name, values.join("|"))
     }
 
     /// Add the route to a group.
@@ -153,13 +211,7 @@ impl FacadeRouteBuilder {
     /// // Route will be: /api/users
     /// ```
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
-        let prefix = prefix.into();
-        let new_uri = if self.route.uri.starts_with('/') {
-            format!("{}{}", prefix, self.route.uri)
-        } else {
-            format!("{}/{}", prefix, self.route.uri)
-        };
-        self.route.uri = new_uri;
+        self.route.uri = join_path(&prefix.into(), &self.route.uri);
         self
     }
 
@@ -187,12 +239,22 @@ impl FacadeRouteBuilder {
     }
 }
 
+pub(crate) fn join_path(prefix: &str, uri: &str) -> String {
+    let base = prefix.trim_matches('/');
+    let tail = uri.trim_start_matches('/');
+    match (base.is_empty(), tail.is_empty()) {
+        (true, _) => format!("/{tail}"),
+        (_, true) => format!("/{base}"),
+        _ => format!("/{base}/{tail}"),
+    }
+}
+
 // Implement Drop to auto-register routes
 impl Drop for FacadeRouteBuilder {
     fn drop(&mut self) {
         // Only register if the route hasn't been consumed yet
         // Check if route has a valid URI (not the dummy "" we use in mem::replace)
-        if !self.route.uri.is_empty() {
+        if !std::thread::panicking() && !self.route.uri.is_empty() {
             global_router().register_route(self.route.clone());
         }
     }
@@ -214,8 +276,7 @@ mod tests {
 
     #[test]
     fn test_route_builder_name() {
-        let builder = FacadeRouteBuilder::new("/users", vec![HttpMethod::Get])
-            .name("users.index");
+        let builder = FacadeRouteBuilder::new("/users", vec![HttpMethod::Get]).name("users.index");
 
         let route = builder.into_route();
         assert_eq!(route.name, Some("users.index".to_string()));
@@ -270,8 +331,8 @@ mod tests {
 
     #[test]
     fn test_route_builder_domain() {
-        let builder = FacadeRouteBuilder::new("/users", vec![HttpMethod::Get])
-            .domain("api.example.com");
+        let builder =
+            FacadeRouteBuilder::new("/users", vec![HttpMethod::Get]).domain("api.example.com");
 
         let route = builder.into_route();
         assert_eq!(

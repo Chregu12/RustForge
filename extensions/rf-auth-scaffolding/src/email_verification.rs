@@ -19,6 +19,9 @@ impl EmailVerificationManager {
 
     /// Store an email verification token
     pub fn store(&self, verification: EmailVerification) {
+        if verification.token.trim().is_empty() {
+            return;
+        }
         let mut verifications = self
             .verifications
             .write()
@@ -32,7 +35,19 @@ impl EmailVerificationManager {
             .verifications
             .read()
             .expect("Email verification lock poisoned - unrecoverable state");
-        verifications.get(token).cloned()
+        verifications
+            .get(token)
+            .filter(|entry| !entry.is_expired())
+            .cloned()
+    }
+
+    /// Atomically redeem a valid token once, even when callers race.
+    pub fn consume(&self, token: &str) -> Option<EmailVerification> {
+        self.verifications
+            .write()
+            .ok()?
+            .remove(token)
+            .filter(|entry| !entry.is_expired())
     }
 
     /// Delete verification token

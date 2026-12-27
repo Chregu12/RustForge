@@ -111,8 +111,8 @@ async fn n_plus_1_vs_eager_query_count() {
         .unwrap();
 
     qc.fetch_add(1, Ordering::Relaxed); // query 2: SELECT all posts in one shot
-    // In an ORM this corresponds to `User::with("posts").get()` or
-    // sea-orm's `find_with_related(Post)` — a single IN-clause query.
+                                        // In an ORM this corresponds to `User::with("posts").get()` or
+                                        // sea-orm's `find_with_related(Post)` — a single IN-clause query.
     let _posts = sqlx::query(
         "SELECT id, user_id, title FROM np1_posts \
          WHERE user_id IN (SELECT id FROM np1_users)",
@@ -123,8 +123,7 @@ async fn n_plus_1_vs_eager_query_count() {
 
     let eager_queries = query_counter.load(Ordering::Relaxed);
     assert_eq!(
-        eager_queries,
-        2,
+        eager_queries, 2,
         "Eager loading must issue exactly 2 queries regardless of user count",
     );
 

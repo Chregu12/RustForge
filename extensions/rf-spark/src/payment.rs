@@ -1,8 +1,24 @@
 //! Payment method and charge management
 
-use crate::{SparkError, SparkResult};
+use crate::customer::retrieve_customer;
+use crate::{validate_stripe_id, SparkError, SparkResult};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use stripe_core::customer::{UpdateCustomer, UpdateCustomerInvoiceSettings};
+use stripe_core::payment_intent::{CreatePaymentIntent, RetrievePaymentIntent};
+use stripe_core::refund::CreateRefund;
+use stripe_core::setup_intent::CreateSetupIntent;
+use stripe_core::PaymentIntentStatus as StripePaymentIntentStatus;
+use stripe_payment::payment_method::{
+    AttachPaymentMethod, DetachPaymentMethod, ListPaymentMethod, ListPaymentMethodType,
+    RetrievePaymentMethod,
+};
+use stripe_payment::{
+    PaymentMethod as StripePaymentMethod, PaymentMethodType as StripePaymentMethodType,
+};
+use stripe_types::Currency;
+
+const PAYMENT_METHOD_PREFIXES: &[&str] = &["pm_", "card_", "src_", "ba_"];
 
 /// Payment method information
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,22 +67,22 @@ pub enum PaymentStatus {
     RequiresCapture,
     Canceled,
     Succeeded,
+    Unknown,
 }
 
-impl From<stripe::PaymentIntentStatus> for PaymentStatus {
-    fn from(status: stripe::PaymentIntentStatus) -> Self {
+impl From<StripePaymentIntentStatus> for PaymentStatus {
+    fn from(status: StripePaymentIntentStatus) -> Self {
         match status {
-            stripe::PaymentIntentStatus::RequiresPaymentMethod => {
+            StripePaymentIntentStatus::RequiresPaymentMethod => {
                 PaymentStatus::RequiresPaymentMethod
             }
-            stripe::PaymentIntentStatus::RequiresConfirmation => {
-                PaymentStatus::RequiresConfirmation
-            }
-            stripe::PaymentIntentStatus::RequiresAction => PaymentStatus::RequiresAction,
-            stripe::PaymentIntentStatus::Processing => PaymentStatus::Processing,
-            stripe::PaymentIntentStatus::RequiresCapture => PaymentStatus::RequiresCapture,
-            stripe::PaymentIntentStatus::Canceled => PaymentStatus::Canceled,
-            stripe::PaymentIntentStatus::Succeeded => PaymentStatus::Succeeded,
+            StripePaymentIntentStatus::RequiresConfirmation => PaymentStatus::RequiresConfirmation,
+            StripePaymentIntentStatus::RequiresAction => PaymentStatus::RequiresAction,
+            StripePaymentIntentStatus::Processing => PaymentStatus::Processing,
+            StripePaymentIntentStatus::RequiresCapture => PaymentStatus::RequiresCapture,
+            StripePaymentIntentStatus::Canceled => PaymentStatus::Canceled,
+            StripePaymentIntentStatus::Succeeded => PaymentStatus::Succeeded,
+            _ => PaymentStatus::Unknown,
         }
     }
 }
@@ -77,15 +93,13 @@ pub async fn add_payment_method(
     customer_id: &str,
     payment_method_id: &str,
 ) -> SparkResult<PaymentMethod> {
-    use stripe::{AttachPaymentMethod, PaymentMethod as StripePM};
-
-    let params = AttachPaymentMethod {
-        customer: customer_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid customer ID: {}", customer_id)))?,
-    };
-
-    let pm = StripePM::attach(client, &payment_method_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid payment method ID: {}", payment_method_id)))?, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let pm = AttachPaymentMethod::new(validate_stripe_id(
+        payment_method_id,
+        PAYMENT_METHOD_PREFIXES,
+    )?)
+    .customer(validate_stripe_id(customer_id, &["cus_"])?)
+    .send(client)
+    .await?;
 
     Ok(convert_payment_method(pm, false))
 }
@@ -95,17 +109,13 @@ pub async fn get_default_payment_method(
     client: &stripe::Client,
     customer_id: &str,
 ) -> SparkResult<Option<PaymentMethod>> {
-    use stripe::Customer;
+    let customer = retrieve_customer(client, customer_id).await?;
 
-    let customer = Customer::retrieve(client, &customer_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid customer ID: {}", customer_id)))?, &[])
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
-
-    if let Some(pm) = customer.invoice_settings.and_then(|s| s.default_payment_method) {
-        let pm_id = pm.id();
-        let pm = stripe::PaymentMethod::retrieve(client, &pm_id, &[])
-            .await
-            .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    if let Some(pm) = customer
+        .invoice_settings
+        .and_then(|s| s.default_payment_method)
+    {
+        let pm = RetrievePaymentMethod::new(pm.id()).send(client).await?;
         Ok(Some(convert_payment_method(pm, true)))
     } else {
         Ok(None)
@@ -118,17 +128,14 @@ pub async fn set_default_payment_method(
     customer_id: &str,
     payment_method_id: &str,
 ) -> SparkResult<()> {
-    use stripe::{Customer, UpdateCustomer, CustomerInvoiceSettings};
-
-    let mut invoice_settings = CustomerInvoiceSettings::default();
-    invoice_settings.default_payment_method = Some(payment_method_id.to_string());
-
-    let mut params = UpdateCustomer::default();
-    params.invoice_settings = Some(invoice_settings);
-
-    Customer::update(client, &customer_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid customer ID: {}", customer_id)))?, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let invoice_settings = UpdateCustomerInvoiceSettings {
+        default_payment_method: Some(payment_method_id.to_string()),
+        ..Default::default()
+    };
+    UpdateCustomer::new(validate_stripe_id(customer_id, &["cus_"])?)
+        .invoice_settings(invoice_settings)
+        .send(client)
+        .await?;
 
     Ok(())
 }
@@ -138,15 +145,11 @@ pub async fn list_payment_methods(
     client: &stripe::Client,
     customer_id: &str,
 ) -> SparkResult<Vec<PaymentMethod>> {
-    use stripe::{ListPaymentMethods, PaymentMethod as StripePM};
-
-    let mut params = ListPaymentMethods::new();
-    params.customer = Some(customer_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid customer ID: {}", customer_id)))?);
-    params.type_ = Some(stripe::PaymentMethodTypeFilter::Card);
-
-    let pms = StripePM::list(client, &params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let pms = ListPaymentMethod::new()
+        .customer(validate_stripe_id(customer_id, &["cus_"])?)
+        .type_(ListPaymentMethodType::Card)
+        .send(client)
+        .await?;
 
     // Get default payment method
     let default_id = get_default_payment_method(client, customer_id)
@@ -163,16 +166,54 @@ pub async fn list_payment_methods(
         .collect())
 }
 
+pub(crate) async fn ensure_payment_method_owner(
+    client: &stripe::Client,
+    customer: &str,
+    payment_method: &str,
+) -> SparkResult<()> {
+    let customer = validate_stripe_id(customer, &["cus_"])?;
+    let method_id = validate_stripe_id(payment_method, PAYMENT_METHOD_PREFIXES)?;
+    let method = RetrievePaymentMethod::new(method_id).send(client).await?;
+    if method.id.as_str() != method_id
+        || method.customer.as_ref().map(|owner| owner.id().as_str()) != Some(customer)
+    {
+        return Err(SparkError::InvalidRequest(
+            "Payment method is unavailable for this customer".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn ensure_charge_owner(
+    client: &stripe::Client,
+    customer: &str,
+    intent_id: &str,
+) -> SparkResult<()> {
+    let customer = validate_stripe_id(customer, &["cus_"])?;
+    let intent = RetrievePaymentIntent::new(validate_stripe_id(intent_id, &["pi_"])?)
+        .send(client)
+        .await?;
+    if intent.id.as_str() != intent_id
+        || intent.customer.as_ref().map(|owner| owner.id().as_str()) != Some(customer)
+    {
+        return Err(SparkError::InvalidRequest(
+            "Payment is unavailable for this customer".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Delete a payment method
 pub async fn delete_payment_method(
     client: &stripe::Client,
     payment_method_id: &str,
 ) -> SparkResult<()> {
-    use stripe::PaymentMethod as StripePM;
-
-    StripePM::detach(client, &payment_method_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid payment method ID: {}", payment_method_id)))?)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    DetachPaymentMethod::new(validate_stripe_id(
+        payment_method_id,
+        PAYMENT_METHOD_PREFIXES,
+    )?)
+    .send(client)
+    .await?;
 
     Ok(())
 }
@@ -185,8 +226,6 @@ pub async fn create_charge(
     currency: &str,
     description: &str,
 ) -> SparkResult<PaymentIntent> {
-    use stripe::{CreatePaymentIntent, PaymentIntent as StripePI};
-
     // Convert to cents (round to avoid fractional cent issues, then error on invalid amounts)
     let amount_cents = (amount * Decimal::from(100))
         .round_dp(0)
@@ -194,14 +233,20 @@ pub async fn create_charge(
         .parse::<i64>()
         .map_err(|_| SparkError::InvalidRequest(format!("Invalid payment amount: {}", amount)))?;
 
-    let mut params = CreatePaymentIntent::new(amount_cents, currency.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid currency: {}", currency)))?);
-    params.customer = Some(customer_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid customer ID: {}", customer_id)))?);
-    params.description = Some(description);
-    params.confirm = Some(true);
-
-    let pi = StripePI::create(client, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let stripe_currency = currency
+        .parse::<Currency>()
+        .unwrap_or_else(|never| match never {});
+    if matches!(stripe_currency, Currency::Unknown(_)) {
+        return Err(SparkError::InvalidRequest(format!(
+            "Invalid currency: {currency}"
+        )));
+    }
+    let pi = CreatePaymentIntent::new(amount_cents, stripe_currency)
+        .customer(validate_stripe_id(customer_id, &["cus_"])?)
+        .description(description)
+        .confirm(true)
+        .send(client)
+        .await?;
 
     Ok(PaymentIntent {
         id: pi.id.to_string(),
@@ -218,10 +263,8 @@ pub async fn create_refund(
     payment_intent_id: &str,
     amount: Option<Decimal>,
 ) -> SparkResult<()> {
-    use stripe::{CreateRefund, Refund};
-
-    let mut params = CreateRefund::default();
-    params.payment_intent = Some(payment_intent_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid payment intent ID: {}", payment_intent_id)))?);
+    let mut request =
+        CreateRefund::new().payment_intent(validate_stripe_id(payment_intent_id, &["pi_"])?);
 
     if let Some(amt) = amount {
         let amount_cents = (amt * Decimal::from(100))
@@ -229,12 +272,18 @@ pub async fn create_refund(
             .to_string()
             .parse::<i64>()
             .map_err(|_| SparkError::InvalidRequest(format!("Invalid refund amount: {}", amt)))?;
-        params.amount = Some(amount_cents);
+        if amount_cents <= 0 {
+            return Err(SparkError::InvalidRequest(
+                "Refund amount must be positive".into(),
+            ));
+        }
+        request = request.amount(amount_cents);
     }
 
-    Refund::create(client, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let refund = request.send(client).await?;
+    if matches!(refund.status.as_deref(), Some("failed" | "canceled")) {
+        return Err(SparkError::StripeError("Refund was unsuccessful".into()));
+    }
 
     Ok(())
 }
@@ -244,25 +293,20 @@ pub async fn create_setup_intent(
     client: &stripe::Client,
     customer_id: &str,
 ) -> SparkResult<String> {
-    use stripe::{CreateSetupIntent, SetupIntent};
-
-    let mut params = CreateSetupIntent::default();
-    params.customer = Some(customer_id.parse().map_err(|_| SparkError::InvalidRequest(format!("Invalid customer ID: {}", customer_id)))?);
-    // Usage is set automatically by Stripe
-
-    let intent = SetupIntent::create(client, params)
-        .await
-        .map_err(|e| SparkError::StripeError(e.to_string()))?;
+    let intent = CreateSetupIntent::new()
+        .customer(validate_stripe_id(customer_id, &["cus_"])?)
+        .send(client)
+        .await?;
 
     Ok(intent.client_secret.unwrap_or_default())
 }
 
 /// Convert Stripe payment method to our type
-fn convert_payment_method(pm: stripe::PaymentMethod, is_default: bool) -> PaymentMethod {
+fn convert_payment_method(pm: StripePaymentMethod, is_default: bool) -> PaymentMethod {
     let pm_type = match pm.type_ {
-        stripe::PaymentMethodType::Card => PaymentMethodType::Card,
-        stripe::PaymentMethodType::SepaDebit => PaymentMethodType::Sepa,
-        stripe::PaymentMethodType::UsBankAccount => PaymentMethodType::BankAccount,
+        StripePaymentMethodType::Card => PaymentMethodType::Card,
+        StripePaymentMethodType::SepaDebit => PaymentMethodType::Sepa,
+        StripePaymentMethodType::UsBankAccount => PaymentMethodType::BankAccount,
         _ => PaymentMethodType::Other,
     };
 
@@ -289,7 +333,7 @@ mod tests {
     fn test_payment_status() {
         assert_eq!(
             PaymentStatus::Succeeded,
-            stripe::PaymentIntentStatus::Succeeded.into()
+            StripePaymentIntentStatus::Succeeded.into()
         );
     }
 

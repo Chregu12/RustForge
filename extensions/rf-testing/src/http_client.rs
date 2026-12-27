@@ -5,7 +5,7 @@
 use crate::{TestError, TestResult};
 use axum::{
     body::Body,
-    http::{Request, StatusCode},
+    http::{header, Extensions, Request, StatusCode},
     Router,
 };
 use bytes::Bytes;
@@ -18,6 +18,7 @@ use tower::ServiceExt;
 pub struct TestClient {
     router: Router,
     headers: HashMap<String, String>,
+    extensions: Extensions,
 }
 
 impl TestClient {
@@ -26,12 +27,14 @@ impl TestClient {
         Self {
             router,
             headers: HashMap::new(),
+            extensions: Extensions::new(),
         }
     }
 
     /// Add a header to all subsequent requests
     pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.insert(key.into(), value.into());
+        self.headers
+            .insert(key.into().to_ascii_lowercase(), value.into());
         self
     }
 
@@ -44,6 +47,34 @@ impl TestClient {
     pub fn with_basic_auth(self, username: impl Into<String>, password: impl Into<String>) -> Self {
         let credentials = base64::encode(format!("{}:{}", username.into(), password.into()));
         self.with_header("Authorization", format!("Basic {}", credentials))
+    }
+
+    /// Supply the same typed identity that an application authentication
+    /// middleware would insert into a request. The identity is local to
+    /// this client and works with Axum's `Extension<T>` extractor.
+    pub fn acting_as<T: Clone + Send + Sync + 'static>(mut self, identity: T) -> Self {
+        self.extensions.insert(identity);
+        self
+    }
+
+    /// Stop injecting the selected typed identity into subsequent requests.
+    pub fn without_identity<T: Clone + Send + Sync + 'static>(mut self) -> Self {
+        self.extensions.remove::<T>();
+        self
+    }
+
+    /// Replay one explicitly named session cookie issued by the application.
+    /// This small in-process client only replays the selected cookie. Use a
+    /// browser test when testing browser cookie policies.
+    pub fn with_session_cookie(
+        self,
+        response: &TestResponseBuilder,
+        name: &str,
+    ) -> TestResult<Self> {
+        let cookie = response.cookie(name).ok_or_else(|| {
+            TestError::AssertionError("Expected session cookie was not issued".into())
+        })?;
+        Ok(self.with_header("cookie", format!("{name}={cookie}")))
     }
 
     /// Make a GET request
@@ -104,7 +135,8 @@ impl<'a> RequestBuilder<'a> {
 
     /// Add a header to this request
     pub fn header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.insert(key.into(), value.into());
+        self.headers
+            .insert(key.into().to_ascii_lowercase(), value.into());
         self
     }
 
@@ -114,7 +146,7 @@ impl<'a> RequestBuilder<'a> {
             .map_err(|e| TestError::Other(format!("Failed to serialize JSON: {}", e)))?;
         self.body = Some(json.into());
         self.headers
-            .insert("Content-Type".to_string(), "application/json".to_string());
+            .insert("content-type".to_string(), "application/json".to_string());
         Ok(self)
     }
 
@@ -124,7 +156,7 @@ impl<'a> RequestBuilder<'a> {
             .map_err(|e| TestError::Other(format!("Failed to serialize form: {}", e)))?;
         self.body = Some(form.into_bytes().into());
         self.headers.insert(
-            "Content-Type".to_string(),
+            "content-type".to_string(),
             "application/x-www-form-urlencoded".to_string(),
         );
         Ok(self)
@@ -145,10 +177,13 @@ impl<'a> RequestBuilder<'a> {
         }
 
         let body = self.body.unwrap_or_default();
-        let request = request
+        let mut request = request
             .body(Body::from(body))
             .map_err(|e| TestError::Other(format!("Failed to build request: {}", e)))?;
 
+        request
+            .extensions_mut()
+            .extend(self.client.extensions.clone());
         let response = self
             .client
             .router
@@ -186,6 +221,43 @@ impl TestResponseBuilder {
             .headers()
             .get(name)
             .and_then(|v| v.to_str().ok())
+    }
+
+    /// Read a named cookie from the response without combining Set-Cookie values.
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.response
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|cookie| cookie.to_str().ok())
+            .filter_map(|cookie| cookie.split(';').next()?.split_once('='))
+            .find_map(|(key, value)| (key == name).then_some(value))
+    }
+
+    pub fn assert_redirect_to(self, location: &str) -> Self {
+        assert!(
+            self.status().is_redirection(),
+            "Expected a redirect response"
+        );
+        assert!(
+            self.header("location") == Some(location),
+            "Redirect location did not match"
+        );
+        self
+    }
+
+    pub async fn assert_invalid(mut self, fields: &[&str]) -> Self {
+        assert_eq!(self.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = self.body_json().await.expect("Expected validation JSON");
+        let errors = body
+            .get("errors")
+            .and_then(Value::as_object)
+            .expect("Expected a validation errors object");
+        assert!(
+            fields.iter().all(|name| errors.contains_key(*name)),
+            "Expected selected fields in the validation errors"
+        );
+        self
     }
 
     /// Get the response body as bytes
@@ -322,16 +394,35 @@ impl TestResponseBuilder {
     /// Assert JSON path exists and has the expected value
     pub async fn assert_json_path(mut self, path: &str, expected: Value) -> Self {
         let body: Value = self.body_json().await.expect("Failed to parse JSON");
-        let results = jsonpath_lib::select(&body, path).expect("Invalid JSON path");
-        let actual = results
-            .first()
-            .unwrap_or_else(|| panic!("Path '{}' not found", path));
+        let actual =
+            json_value(&body, path).unwrap_or_else(|| panic!("JSON path {path} not found"));
 
         assert_eq!(
-            *actual, &expected,
+            actual, &expected,
             "JSON path '{}' mismatch:\nExpected: {}\nActual: {}",
             path, expected, actual
         );
+        self
+    }
+
+    /// Assert that a path is absent. A present JSON null is still a match.
+    pub async fn assert_json_path_missing(mut self, path: &str) -> Self {
+        let body: Value = self.body_json().await.expect("Failed to parse JSON");
+        assert!(json_value(&body, path).is_none(), "JSON path {path} exists");
+        self
+    }
+
+    /// Assert the length of a JSON array or object at a path, or at the root.
+    pub async fn assert_json_count(mut self, path: Option<&str>, expected: usize) -> Self {
+        let body: Value = self.body_json().await.expect("Failed to parse JSON");
+        let path = path.unwrap_or("$");
+        let value = json_value(&body, path).unwrap_or_else(|| panic!("JSON path {path} not found"));
+        let count = match value {
+            Value::Array(items) => items.len(),
+            Value::Object(items) => items.len(),
+            _ => panic!("Expected an array or object at {path}"),
+        };
+        assert_eq!(count, expected, "JSON count at {path}");
         self
     }
 
@@ -340,14 +431,10 @@ impl TestResponseBuilder {
         let body: Value = self.body_json().await.expect("Failed to parse JSON");
 
         for path in paths {
-            let parts: Vec<&str> = path.split('.').collect();
-            let mut current = &body;
-
-            for part in parts {
-                current = current
-                    .get(part)
-                    .unwrap_or_else(|| panic!("JSON path '{}' not found at '{}'", path, part));
-            }
+            assert!(
+                json_value(&body, path).is_some(),
+                "JSON path {path} not found"
+            );
         }
 
         self
@@ -376,6 +463,32 @@ impl TestResponseBuilder {
         );
         self
     }
+}
+
+fn json_value<'a>(body: &'a Value, path: &str) -> Option<&'a Value> {
+    if path == "$" || path.starts_with('/') {
+        return body.pointer(if path == "$" { "" } else { path });
+    }
+    let path = path
+        .strip_prefix("$.")
+        .or_else(|| path.strip_prefix('$').filter(|part| part.starts_with('[')))
+        .unwrap_or(path);
+    let mut current = body;
+    for part in path.split('.') {
+        let mut pieces = part.split('[');
+        let key = pieces.next()?;
+        if !key.is_empty() || !part.starts_with('[') {
+            current = match current {
+                Value::Array(items) => items.get(key.parse::<usize>().ok()?)?,
+                _ => current.get(key)?,
+            };
+        }
+        for piece in pieces {
+            let index = piece.strip_suffix(']')?.parse::<usize>().ok()?;
+            current = current.get(index)?;
+        }
+    }
+    Some(current)
 }
 
 mod base64 {
@@ -413,24 +526,6 @@ mod base64 {
 }
 
 // Mock jsonpath for JSON path assertions (in production, use jsonpath-rust or similar)
-mod jsonpath_lib {
-    use serde_json::Value;
-
-    pub fn select<'a>(value: &'a Value, path: &str) -> Result<Vec<&'a Value>, String> {
-        // Simple implementation for basic paths like "$.data.name"
-        let parts: Vec<&str> = path.trim_start_matches("$.").split('.').collect();
-        let mut current = value;
-
-        for part in parts {
-            current = current
-                .get(part)
-                .ok_or_else(|| format!("Path segment '{}' not found", part))?;
-        }
-
-        Ok(vec![current])
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

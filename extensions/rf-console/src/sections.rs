@@ -28,11 +28,15 @@ pub fn debug(message: &str) {
 
 /// Print a header/section title
 pub fn header(message: &str) {
-    println!(
+    println!("{}", render_header(message));
+}
+
+fn render_header(message: &str) -> String {
+    format!(
         "\n{}\n{}",
         message.bold().underline(),
-        "=".repeat(message.len())
-    );
+        "=".repeat(message.chars().count())
+    )
 }
 
 /// Print a simple line
@@ -72,8 +76,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_sections_compile() {
-        // Just ensure the functions compile
-        // We can't test actual output without capturing stdout
+    fn header_length_counts_characters_instead_of_utf8_bytes() {
+        let output = render_header("Grüße");
+        assert!(output.contains("Grüße"));
+        assert_eq!(output.lines().last(), Some("====="));
     }
 }

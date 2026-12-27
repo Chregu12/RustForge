@@ -5,7 +5,7 @@ use crate::{Mail, MailError, Mailer};
 #[cfg(feature = "queue")]
 use async_trait::async_trait;
 #[cfg(feature = "queue")]
-use rf_queue::{dispatch, Job, Jobs, Queue, QueueError, Worker};
+use rf_queue::{Job, JobMetadata, Jobs, Queue, QueueError, WorkOutcome, Worker};
 #[cfg(feature = "queue")]
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "queue")]
@@ -13,19 +13,8 @@ use std::sync::Arc;
 
 /// Outcome summary returned by [`MailQueue::process_report`].
 ///
-/// Counts how many mail jobs in a single drain pass either delivered
-/// successfully or were permanently dead-lettered after exhausting retries.
-/// `delivered + dead_lettered` equals the number of jobs that were pending
-/// in the queue at the start of the drain (ignoring any delayed jobs not yet
-/// due).
-///
-/// # Backend note
-///
-/// `dead_lettered` is derived from the queue's
-/// [`failed()`](rf_queue::Queue::failed) list. Backends that do not track
-/// failed jobs (those that return an empty default) will always report
-/// `dead_lettered = 0`; use the in-memory backend (or a backend that
-/// overrides `failed()`) for accurate dead-letter counts.
+/// Counts the terminal outcomes acknowledged for this worker. Delayed jobs,
+/// pending retries and work performed by other consumers do not affect either count.
 #[cfg(feature = "queue")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryReport {
@@ -40,7 +29,7 @@ pub struct DeliveryReport {
 ///
 /// Fully self-contained: both [`push`](MailQueue::push) and
 /// [`process`](MailQueue::process) operate on the `Arc<dyn Queue>` injected at
-/// construction. No process-global [`rf_queue::DEFAULT_QUEUE`] is mutated, so
+/// construction. No process-global `rf_queue::DEFAULT_QUEUE` is mutated, so
 /// **multiple `MailQueue` instances can coexist concurrently** without racing
 /// each other (e.g. in parallel tests or multi-tenant setups).
 pub struct MailQueue {
@@ -59,36 +48,28 @@ impl MailQueue {
         Self { queue, mailer }
     }
 
-    /// Push a mail onto **this instance's queue** for background delivery.
-    ///
-    /// Enqueues a [`SendMailJob`] directly onto `self.queue` via
-    /// [`rf_queue::dispatch`] — no process-global state is read or written.
-    /// This means push and [`process`](Self::process) always target the
-    /// **same** backend (the queue passed to [`new`](Self::new)), making the
-    /// pair race-free under concurrent instantiation.
-    ///
-    /// For convenience dispatch onto the process-global default queue (e.g.
-    /// from [`Mailable::queue`](crate::Mailable::queue)), see
-    /// [`push_global`](Self::push_global).
-    ///
-    /// # Async signature, synchronous bridge
-    ///
-    /// This method is declared `async` for consistency with the surrounding
-    /// async interface, but the actual enqueue step is **synchronous** inside:
-    /// [`rf_queue::dispatch`] drives the queue's `push` future on a dedicated
-    /// [`AsyncBridge`](rf_async_bridge::AsyncBridge) thread rather than the
-    /// Tokio thread pool. This design means:
-    ///
-    /// - **Safe from inside any Tokio runtime** — calling `push().await` from
-    ///   an Axum handler, a spawned task, or `#[tokio::main]` will never panic
-    ///   with "cannot start a runtime from within a runtime".
-    /// - The bridge incurs a brief cross-thread round-trip. For very
-    ///   high-throughput enqueue paths, wrapping in
-    ///   `tokio::task::spawn_blocking` avoids holding a Tokio worker while the
-    ///   bridge completes, though in practice the overhead is negligible for
-    ///   single-message dispatches.
+    /// Enqueue on this instance's backend, independently of global routing.
     pub async fn push(&self, mail: Mail) -> Result<(), MailError> {
-        dispatch(Arc::clone(&self.queue), SendMailJob { mail })
+        self.push_later(mail, std::time::Duration::ZERO).await
+    }
+
+    /// Enqueue on the injected backend for processing after a delay.
+    pub async fn push_later(
+        &self,
+        mail: Mail,
+        delay: std::time::Duration,
+    ) -> Result<(), MailError> {
+        mail.validate().map_err(MailError::InvalidMessage)?;
+        let job = SendMailJob { mail };
+        let metadata = if delay.is_zero() {
+            JobMetadata::new(&job)
+        } else {
+            JobMetadata::new_delayed(&job, delay)
+        }
+        .map_err(|e| MailError::SendFailed(e.to_string()))?;
+        self.queue
+            .push(metadata)
+            .await
             .map_err(|e| MailError::SendFailed(format!("failed to enqueue mail job: {e}")))?;
         Ok(())
     }
@@ -106,7 +87,26 @@ impl MailQueue {
     /// When you *do* have a `MailQueue` instance, prefer the instance
     /// [`push`](Self::push) method — it is self-contained and race-free.
     pub async fn push_global(mail: Mail) -> Result<(), MailError> {
-        Jobs::dispatch(SendMailJob { mail })
+        Self::enqueue_global(mail, None, std::time::Duration::ZERO).await
+    }
+
+    pub(crate) async fn enqueue_global(
+        mail: Mail,
+        queue: Option<&str>,
+        delay: std::time::Duration,
+    ) -> Result<(), MailError> {
+        mail.validate().map_err(MailError::InvalidMessage)?;
+        if let Some(fake) = crate::testing::get_fake() {
+            if queue.is_some_and(|name| name.trim().is_empty()) {
+                return Err(MailError::ConfigError(
+                    "Queue name must not be empty".into(),
+                ));
+            }
+            fake.record_queued(mail);
+            return Ok(());
+        }
+        Jobs::enqueue(SendMailJob { mail }, queue, delay)
+            .await
             .map_err(|e| MailError::SendFailed(format!("failed to enqueue mail job: {e}")))?;
         Ok(())
     }
@@ -129,80 +129,33 @@ impl MailQueue {
         Ok(())
     }
 
-    /// Process queued emails and return a [`DeliveryReport`] with outcome counts.
-    ///
-    /// Drains every currently-pending [`SendMailJob`] exactly like
-    /// [`process`](Self::process) does, but returns a [`DeliveryReport`]
-    /// distinguishing jobs that **delivered** successfully from those that
-    /// **dead-lettered** after exhausting retries.
-    ///
-    /// # Counting method
-    ///
-    /// The counts are derived from the queue backend:
-    ///
-    /// - `total_pending` = `queue.size("mail")` sampled **before** the drain.
-    /// - `dead_lettered` = growth in `queue.failed()` across the drain.
-    /// - `delivered` = `total_pending - dead_lettered`.
-    ///
-    /// Jobs that are still being retried at the time `process_report` is called
-    /// are processed to completion (delivered or dead-lettered) before the
-    /// drain loop exits, so every initially-pending job is accounted for in
-    /// exactly one of the two counters.
-    ///
-    /// # Backend note
-    ///
-    /// Backends that do not override [`Queue::failed`](rf_queue::Queue::failed)
-    /// always return an empty list; on those backends `dead_lettered` will be
-    /// reported as `0` even when jobs exhaust retries. The in-memory
-    /// [`rf_queue::MemoryQueue`] fully tracks the dead-letter list and produces
-    /// accurate counts.
+    /// Drain ready jobs and count only the outcomes this worker acknowledged.
+    /// A terminal failure may be stored in a dead-letter queue depending on
+    /// the configured backend. A failed acknowledgement returns an error.
     pub async fn process_report(&self) -> Result<DeliveryReport, MailError> {
-        // Snapshot the pending count and the failed-jobs baseline BEFORE the drain
-        // so we can compute deltas after the loop exits.
-        let total_pending = self
-            .queue
-            .size("mail")
-            .await
-            .map_err(|e| MailError::SendFailed(format!("queue.size failed: {e}")))?;
-
-        let before_failed = self
-            .queue
-            .failed()
-            .await
-            .map_err(|e| MailError::SendFailed(format!("queue.failed failed: {e}")))?
-            .len();
-
         let mailer = Arc::clone(&self.mailer);
         let worker = Worker::new(Arc::clone(&self.queue))
             .queues(vec!["mail".to_string()])
             .handle::<SendMailJob>(move |job| {
                 let mailer = Arc::clone(&mailer);
-                Box::pin(async move {
-                    mailer
-                        .send(job.mail)
-                        .await
-                        .map_err(|e| QueueError::JobFailed(e.to_string()))
-                })
+                Box::pin(async move { mailer.send(job.mail).await.map_err(delivery_error) })
             });
-        while worker
-            .work_once()
+        let mut report = DeliveryReport {
+            delivered: 0,
+            dead_lettered: 0,
+        };
+        while let Some(outcome) = worker
+            .work_once_outcome()
             .await
             .map_err(|e| MailError::SendFailed(e.to_string()))?
-        {}
-
-        // Count newly dead-lettered jobs (those that were added to failed() by
-        // this drain run).
-        let after_failed = self
-            .queue
-            .failed()
-            .await
-            .map_err(|e| MailError::SendFailed(format!("queue.failed failed: {e}")))?
-            .len();
-
-        let dead_lettered = after_failed.saturating_sub(before_failed);
-        let delivered = total_pending.saturating_sub(dead_lettered);
-
-        Ok(DeliveryReport { delivered, dead_lettered })
+        {
+            match outcome {
+                WorkOutcome::Completed => report.delivered += 1,
+                WorkOutcome::Failed => report.dead_lettered += 1,
+                WorkOutcome::Retried => {}
+            }
+        }
+        Ok(report)
     }
 }
 
@@ -221,20 +174,21 @@ impl Job for SendMailJob {
     ///
     /// This method is invoked when a [`Worker`] is set up with
     /// [`Worker::register::<SendMailJob>()`] — the type-erased global dispatch
-    /// path. It routes through [`crate::facade::deliver_mail`]:
+    /// path. It routes through [`crate::facade::deliver_mail_async`]:
     /// mail-fake recorder (if active) ➜ configured SMTP ➜ the default
     /// `.eml`-on-disk [`FileMailer`](crate::FileMailer).
     ///
     /// **Instance path** (`MailQueue::process`): when you use
     /// [`MailQueue::process`], the worker is given a closure handler that
-    /// delivers through the *injected* [`Mailer`](crate::Mailer) instead of
+    /// delivers through the *injected* [`crate::Mailer`] instead of
     /// calling this `handle` method — so the two paths are consistent as long
     /// as the injected mailer and the global facade are configured to the same
     /// transport.
     async fn handle(&self) -> Result<(), QueueError> {
-        tracing::info!(subject = %self.mail.subject, "Processing SendMailJob via global facade");
-        crate::facade::deliver_mail(self.mail.clone())
-            .map_err(|e| QueueError::JobFailed(e.to_string()))
+        tracing::info!("Processing SendMailJob via global facade");
+        crate::facade::deliver_mail_async(self.mail.clone())
+            .await
+            .map_err(delivery_error)
     }
 
     fn job_type(&self) -> &'static str {
@@ -247,6 +201,15 @@ impl Job for SendMailJob {
 
     fn max_retries(&self) -> u32 {
         3
+    }
+}
+
+#[cfg(feature = "queue")]
+fn delivery_error(error: MailError) -> QueueError {
+    if matches!(error, MailError::RecipientsSuppressed) {
+        QueueError::PermanentFailure(error.to_string())
+    } else {
+        QueueError::JobFailed(error.to_string())
     }
 }
 
@@ -263,8 +226,14 @@ impl MailQueue {
         ))
     }
 
-    /// Stub: global push (feature disabled).
-    pub async fn push_global(_mail: crate::Mail) -> Result<(), crate::MailError> {
+    /// Record a queue intent if a mail fake is active. An actual queue backend
+    /// requires the `queue` feature.
+    pub async fn push_global(mail: crate::Mail) -> Result<(), crate::MailError> {
+        if let Some(fake) = crate::testing::get_fake() {
+            mail.validate().map_err(crate::MailError::InvalidMessage)?;
+            fake.record_queued(mail);
+            return Ok(());
+        }
         Err(crate::MailError::ConfigError(
             "Queue feature not enabled. Enable the 'queue' feature to use mail queuing.".into(),
         ))
@@ -279,8 +248,7 @@ mod tests {
 
     fn sample_mail() -> Mail {
         Mail {
-            // Unique id per call so concurrent deliveries never produce the
-            // same filename (FileMailer uses {timestamp}-{id}.eml).
+            // Keep the logical MIME message ID distinct across queued messages.
             id: uuid::Uuid::new_v4().to_string(),
             to: vec![Address::new("test@example.com")],
             cc: vec![],
@@ -295,7 +263,9 @@ mod tests {
 
     #[test]
     fn test_send_mail_job() {
-        let job = SendMailJob { mail: sample_mail() };
+        let job = SendMailJob {
+            mail: sample_mail(),
+        };
 
         assert_eq!(job.queue(), "mail");
         assert_eq!(job.job_type(), "send_mail");
@@ -304,7 +274,9 @@ mod tests {
 
     #[test]
     fn test_serialize_job() {
-        let job = SendMailJob { mail: sample_mail() };
+        let job = SendMailJob {
+            mail: sample_mail(),
+        };
 
         // Should be serializable
         let json = serde_json::to_string(&job).unwrap();
@@ -324,8 +296,13 @@ mod tests {
         // no process-global state, so this never races other tests.
         let dir = std::env::temp_dir().join(format!("rf-mail-queue-eml-{}", uuid::Uuid::new_v4()));
         let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
-        dispatch(Arc::clone(&queue), SendMailJob { mail: sample_mail() })
-            .expect("enqueue SendMailJob");
+        dispatch(
+            Arc::clone(&queue),
+            SendMailJob {
+                mail: sample_mail(),
+            },
+        )
+        .expect("enqueue SendMailJob");
 
         let mailer: Arc<dyn Mailer> = Arc::new(FileMailer::new(&dir));
         MailQueue::new(Arc::clone(&queue), mailer)
@@ -346,7 +323,10 @@ mod tests {
             "queued mail must produce exactly one .eml via the injected mailer"
         );
         let body = std::fs::read_to_string(emls[0].path()).unwrap();
-        assert!(body.contains("Test"), "eml should carry the subject: {body}");
+        assert!(
+            body.contains("Test"),
+            "eml should carry the subject: {body}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -394,8 +374,7 @@ mod tests {
         use crate::FileMailer;
         use rf_queue::{MemoryQueue, Queue};
 
-        let dir = std::env::temp_dir()
-            .join(format!("rf-mail-no-wiring-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("rf-mail-no-wiring-{}", uuid::Uuid::new_v4()));
 
         let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
         let mailer: Arc<dyn Mailer> = Arc::new(FileMailer::new(&dir));
@@ -420,7 +399,10 @@ mod tests {
 
         // Process drains self.queue (the same queue push landed on) and delivers
         // via the injected mailer → must produce a real .eml on disk.
-        mail_queue.process().await.expect("process must drain the queue");
+        mail_queue
+            .process()
+            .await
+            .expect("process must drain the queue");
 
         let emls: Vec<_> = std::fs::read_dir(&dir)
             .expect("mailbox dir must exist after process()")
@@ -434,7 +416,10 @@ mod tests {
              (0 = queued mail silently lost; >1 = cross-contamination)"
         );
         let body = std::fs::read_to_string(emls[0].path()).unwrap();
-        assert!(body.contains("Test"), "eml must carry the mail subject: {body}");
+        assert!(
+            body.contains("Test"),
+            "eml must carry the mail subject: {body}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -466,9 +451,7 @@ mod tests {
         impl Mailer for SubjectFilterMailer {
             async fn send(&self, mail: Mail) -> Result<(), MailError> {
                 if mail.subject.starts_with("FAIL:") {
-                    Err(MailError::SendFailed(
-                        "simulated delivery failure".into(),
-                    ))
+                    Err(MailError::SendFailed("simulated delivery failure".into()))
                 } else {
                     self.delivered.fetch_add(1, Ordering::Relaxed);
                     Ok(())
@@ -519,7 +502,10 @@ mod tests {
         }
 
         // Drain and observe the outcome report.
-        let report = mq.process_report().await.expect("process_report must not error");
+        let report = mq
+            .process_report()
+            .await
+            .expect("process_report must not error");
 
         assert_eq!(
             report.delivered, 3,
@@ -578,17 +564,17 @@ mod tests {
         let handles: Vec<_> = (0..INSTANCES)
             .map(|i| {
                 tokio::spawn(async move {
-                    let dir = std::env::temp_dir().join(format!(
-                        "rf-mail-parallel-{i}-{}",
-                        uuid::Uuid::new_v4()
-                    ));
+                    let dir = std::env::temp_dir()
+                        .join(format!("rf-mail-parallel-{i}-{}", uuid::Uuid::new_v4()));
                     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
                     let mailer: Arc<dyn Mailer> = Arc::new(FileMailer::new(&dir));
                     let mq = MailQueue::new(Arc::clone(&queue), Arc::clone(&mailer));
 
                     // Push MAILS_PER_INSTANCE mails onto THIS instance's queue.
                     for _ in 0..MAILS_PER_INSTANCE {
-                        mq.push(sample_mail()).await.expect("instance push must not fail");
+                        mq.push(sample_mail())
+                            .await
+                            .expect("instance push must not fail");
                     }
 
                     // Verify the queue holds exactly the right count before draining.
@@ -600,7 +586,9 @@ mod tests {
                     );
 
                     // Process drains self.queue through the injected mailer.
-                    mq.process().await.expect("process must drain without error");
+                    mq.process()
+                        .await
+                        .expect("process must drain without error");
 
                     // Count .eml files produced by the injected FileMailer.
                     let count = std::fs::read_dir(&dir)

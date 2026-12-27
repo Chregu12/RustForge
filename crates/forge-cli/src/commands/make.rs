@@ -6,11 +6,107 @@ use serde_json::json;
 use std::fs;
 use std::path::Path;
 
-use super::ensure_forge_project;
-use crate::{errors, interactive, progress};
+use super::{ensure_forge_project, is_windows_device_name};
+use crate::interactive;
 
-pub async fn model(name: &str, with_migration: bool) -> Result<()> {
+mod json_api;
+pub use json_api::resource as json_api_resource;
+
+pub(crate) fn validate_name(name: &str) -> Result<()> {
+    anyhow::ensure!(
+        name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && name
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-'))
+            && name.to_pascal_case() != "Self",
+        "Use a letter followed by letters, digits, hyphens or underscores"
+    );
+    Ok(())
+}
+
+fn write_new(path: &str, contents: impl AsRef<[u8]>) -> Result<()> {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)?;
+    file.write_all(contents.as_ref())?;
+    Ok(())
+}
+
+fn generated_source_path(directory: &str, stem: &str) -> Result<String> {
+    anyhow::ensure!(
+        !is_windows_device_name(stem),
+        "{stem} is a reserved Windows filename"
+    );
+    validate_name(stem)?;
+    anyhow::ensure!(
+        !matches!(
+            stem,
+            "as" | "break"
+                | "const"
+                | "continue"
+                | "crate"
+                | "else"
+                | "enum"
+                | "extern"
+                | "false"
+                | "fn"
+                | "for"
+                | "if"
+                | "impl"
+                | "in"
+                | "let"
+                | "loop"
+                | "match"
+                | "mod"
+                | "move"
+                | "mut"
+                | "pub"
+                | "ref"
+                | "return"
+                | "self"
+                | "static"
+                | "struct"
+                | "super"
+                | "trait"
+                | "true"
+                | "type"
+                | "unsafe"
+                | "use"
+                | "where"
+                | "while"
+                | "async"
+                | "await"
+                | "dyn"
+                | "abstract"
+                | "become"
+                | "box"
+                | "do"
+                | "final"
+                | "macro"
+                | "override"
+                | "priv"
+                | "typeof"
+                | "unsized"
+                | "virtual"
+                | "yield"
+                | "try"
+                | "gen"
+        ),
+        "{stem} is a reserved Rust module name"
+    );
+    Ok(format!("{directory}/{stem}.rs"))
+}
+
+pub async fn model(
+    name: &str,
+    with_migration: bool,
+    timestamps: bool,
+    soft_deletes: bool,
+) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating model: {}", name).green().bold());
 
@@ -18,27 +114,27 @@ pub async fn model(name: &str, with_migration: bool) -> Result<()> {
     let table_name = name.to_snake_case().to_plural();
 
     // Create model file
-    let model_path = format!("src/models/{}.rs", name.to_snake_case());
+    let model_path = generated_source_path("src/models", &name.to_snake_case())?;
 
     if Path::new(&model_path).exists() {
         anyhow::bail!("Model already exists: {}", model_path);
     }
 
-    let model_content = generate_model_content(&model_name, &table_name)?;
+    let model_content = render_model(&model_name, &table_name, timestamps, soft_deletes)?;
 
     // Ensure models directory exists
     fs::create_dir_all("src/models")?;
-    fs::write(&model_path, model_content)?;
+    write_new(&model_path, model_content)?;
 
     println!("  {} Created: {}", "✓".green(), model_path);
 
     // Update src/models/mod.rs
-    update_models_mod(&name.to_snake_case(), &model_name)?;
+    register_module("src/models", &name.to_snake_case(), Some(&model_name))?;
 
     // Create migration if requested
     if with_migration {
         let migration_name = format!("create_{}_table", table_name);
-        migration(&migration_name).await?;
+        write_configured_migration(&migration_name, true, timestamps, soft_deletes).await?;
     }
 
     println!();
@@ -47,8 +143,14 @@ pub async fn model(name: &str, with_migration: bool) -> Result<()> {
     Ok(())
 }
 
-pub async fn controller(name: &str, api: bool) -> Result<()> {
+pub async fn controller(
+    name: &str,
+    api: bool,
+    register: Option<bool>,
+    invokable: bool,
+) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!(
         "{}",
@@ -56,31 +158,56 @@ pub async fn controller(name: &str, api: bool) -> Result<()> {
     );
 
     let controller_name = if name.ends_with("Controller") {
-        name.to_string()
+        name.to_pascal_case()
     } else {
         format!("{}Controller", name.to_pascal_case())
     };
 
-    let controller_path = format!("src/controllers/{}.rs", controller_name.to_snake_case());
+    let controller_path =
+        generated_source_path("src/controllers", &controller_name.to_snake_case())?;
 
     if Path::new(&controller_path).exists() {
         anyhow::bail!("Controller already exists: {}", controller_path);
     }
 
-    let controller_content = if api {
+    let mut controller_content = if api {
         generate_api_controller_content(&controller_name)?
+    } else if invokable {
+        format!("pub struct {controller_name};\n\nimpl {controller_name} {{\n    pub async fn invoke() -> &'static str {{\n        \"OK\"\n    }}\n}}\n")
     } else {
         generate_web_controller_content(&controller_name)?
     };
+    if let Some(resource) = register {
+        anyhow::ensure!(api, "Route registration requires an API controller");
+        let lib = fs::read_to_string("src/lib.rs")?;
+        anyhow::ensure!(lib.contains("inventory::collect!(ControllerRoutes);"),
+              "This starter predates controller discovery. Generate the controller without --routes and merge its routes explicitly.");
+        let table = controller_name
+            .strip_suffix("Controller")
+            .unwrap_or(&controller_name)
+            .to_snake_case()
+            .to_plural();
+        let manifest = fs::read_to_string("Cargo.toml")?;
+        anyhow::ensure!(
+            !(table == "posts" && manifest.lines().any(|line| line.trim() == "api = true")),
+            "The API starter already registers /api/posts"
+        );
+        let methods = if resource {
+            format!("{controller_name}::routes")
+        } else {
+            format!("|| {controller_name}::routes().into_iter().take(1).collect()")
+        };
+        controller_content.push_str(&format!("\ninventory::submit! {{\n    crate::ControllerRoutes(\"{controller_name}\", {methods})\n}}\n"));
+    }
 
     // Ensure controllers directory exists
     fs::create_dir_all("src/controllers")?;
-    fs::write(&controller_path, controller_content)?;
+    write_new(&controller_path, controller_content)?;
 
     println!("  {} Created: {}", "✓".green(), controller_path);
 
     // Update src/controllers/mod.rs
-    update_controllers_mod(&controller_name.to_snake_case())?;
+    register_module("src/controllers", &controller_name.to_snake_case(), None)?;
 
     println!();
     println!("{}", "Controller generated successfully!".green().bold());
@@ -89,7 +216,17 @@ pub async fn controller(name: &str, api: bool) -> Result<()> {
 }
 
 pub async fn migration(name: &str) -> Result<()> {
+    write_configured_migration(name, false, true, false).await
+}
+
+async fn write_configured_migration(
+    name: &str,
+    model: bool,
+    timestamps: bool,
+    soft_deletes: bool,
+) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!(
         "{}",
@@ -102,7 +239,7 @@ pub async fn migration(name: &str) -> Result<()> {
 
     // Canonical convention: a timestamped directory with up.sql + down.sql.
     // All three generators (forge-cli, rf-scaffold, foundry-cli) emit this format.
-    // Runner: DB::statement(include_str!("up.sql")).expect("migration failed");
+    // The application runner applies these files using forge migrate run.
     let migration_dir = format!("src/migrations/{}_{}", timestamp, migration_name);
     let up_file = format!("{migration_dir}/up.sql");
     let down_file = format!("{migration_dir}/down.sql");
@@ -111,154 +248,174 @@ pub async fn migration(name: &str) -> Result<()> {
         anyhow::bail!("Migration already exists: {}", migration_dir);
     }
 
-    let (up_content, down_content) = generate_migration_sql(name);
+    let (up_content, down_content) = if timestamps && !soft_deletes {
+        generate_migration_sql(&migration_name, model)
+    } else {
+        migration_sql(&migration_name, model, timestamps, soft_deletes)
+    };
 
     // Create migration directory and write up.sql / down.sql
-    fs::create_dir_all(&migration_dir)?;
-    fs::write(&up_file, up_content)?;
-    fs::write(&down_file, down_content)?;
+    fs::create_dir_all("src/migrations")?;
+    fs::create_dir(&migration_dir)?;
+    write_new(&up_file, &up_content)?;
+    write_new(&down_file, down_content)?;
+    if migration_name.starts_with("create_") && migration_name.ends_with("_table") {
+        // Only adapt the boilerplate generated above. The runner never
+        // rewrites application-provided SQL.
+        let postgres = up_content
+            .replace(
+                "INTEGER PRIMARY KEY AUTOINCREMENT",
+                "BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+            )
+            .replace(" TIMESTAMP NOT NULL", " TIMESTAMPTZ NOT NULL")
+            .replace(" TIMESTAMP NULL", " TIMESTAMPTZ NULL");
+        let path = format!("{migration_dir}/up.postgres.sql");
+        write_new(&path, postgres)?;
+        println!("  {} Created: {}", "✓".green(), path);
+    }
 
     println!("  {} Created: {}", "✓".green(), up_file);
     println!("  {} Created: {}", "✓".green(), down_file);
     println!();
     println!("{}", "Migration generated successfully!".green().bold());
-    println!(
-        "Run {} to apply migrations",
-        "forge migrate".cyan()
-    );
+    println!("Run {} to apply migrations", "forge migrate run".cyan());
 
     Ok(())
 }
 
 pub async fn command(name: &str) -> Result<()> {
+    command_with_signature(name, None)
+}
+
+pub fn command_with_signature(name: &str, signature: Option<&str>) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating command: {}", name).green().bold());
 
     let command_name = name.to_pascal_case();
-    let command_path = format!("src/commands/{}.rs", name.to_snake_case());
+    let command_path = generated_source_path("src/commands", &name.to_snake_case())?;
 
     if Path::new(&command_path).exists() {
         anyhow::bail!("Command already exists: {}", command_path);
     }
 
-    let command_content = generate_command_content(&command_name)?;
+    anyhow::ensure!(
+        super::project::has_runner("command-runner")?,
+        "This starter needs the command-runner support from a current Forge template"
+    );
+    let default = name.to_snake_case().replace('_', "-");
+    let signature = signature.unwrap_or(&default);
+    anyhow::ensure!(
+        signature.len() <= 96
+            && !matches!(signature, "list" | "help")
+            && signature
+                .split(':')
+                .all(|part| part.starts_with(|c: char| c.is_ascii_lowercase())
+                    && part.bytes().all(|b| b.is_ascii_lowercase()
+                        || b.is_ascii_digit()
+                        || b == b'-'
+                        || b == b'_')),
+        "Use a lowercase command name, e.g. notes:export. list and help are reserved."
+    );
+    let command_content = include_str!("templates/make/command.rs.in")
+        .replace("@CLASS@", &command_name)
+        .replace("@SIGNATURE@", signature);
 
     // Ensure commands directory exists
     fs::create_dir_all("src/commands")?;
-    fs::write(&command_path, command_content)?;
+    write_new(&command_path, command_content)?;
+    register_module("src/commands", &name.to_snake_case(), None)?;
 
     println!("  {} Created: {}", "✓".green(), command_path);
     println!();
-    println!("{}", "Command generated successfully!".green().bold());
+    println!("  forge app:{signature} --help");
 
     Ok(())
 }
 
 // Helper functions for content generation
 
-fn generate_model_content(model_name: &str, table_name: &str) -> Result<String> {
-    let template = r#"use serde::{Deserialize, Serialize};
-use sqlx::FromRow;
-use chrono::{DateTime, Utc};
-
-#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
-pub struct {{model_name}} {
-    pub id: i32,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    // Add your fields here
+pub(super) fn render_record(model: &str, table: &str, timestamps: bool) -> Result<String> {
+    render_model(model, table, timestamps, false)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Create{{model_name}} {
-    // Add your fields here
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Update{{model_name}} {
-    // Add your fields here
-}
-
-impl {{model_name}} {
-    pub fn table_name() -> &'static str {
-        "{{table_name}}"
+fn render_model(model: &str, table: &str, timestamps: bool, soft_deletes: bool) -> Result<String> {
+    validate_name(model)?;
+    anyhow::ensure!(
+        table
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && table
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+        "invalid table name"
+    );
+    let timestamps = if timestamps {
+        ("    pub created_at: chrono::DateTime<chrono::Utc>,\n    pub updated_at: chrono::DateTime<chrono::Utc>,\n",
+         ", created_at, updated_at", ", updated_at = CURRENT_TIMESTAMP")
+    } else {
+        ("", "", "")
+    };
+    let mut columns = timestamps.0.to_owned();
+    let mut fields = timestamps.1.to_owned();
+    let mut active = "";
+    let mut restore = "";
+    let mut delete = "DELETE FROM \"@TABLE@\"";
+    if soft_deletes {
+        columns.push_str("    pub deleted_at: Option<chrono::DateTime<chrono::Utc>>,\n");
+        fields.push_str(", deleted_at");
+        active = " AND deleted_at IS NULL";
+        restore = include_str!("templates/make/soft_deletes.rs.in");
+        delete = "UPDATE \"@TABLE@\" SET deleted_at = CURRENT_TIMESTAMP@SET_UPDATED@";
     }
+    Ok(include_str!("templates/new/post.rs.in")
+        .replace("@RESTORE@", restore)
+        .replace("@DELETE@", delete)
+        .replace("@ACTIVE@", active)
+        .replace("@MODEL@", model)
+        .replace("@TABLE@", table)
+        .replace("@TIMESTAMPS@", &columns)
+        .replace("@FIELDS@", &fields)
+        .replace("@SET_UPDATED@", timestamps.2))
 }
-"#;
 
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("model", template)?;
-
-    let data = json!({
-        "model_name": model_name,
-        "table_name": table_name,
-    });
-
-    Ok(handlebars.render("model", &data)?)
+pub(super) fn render_api_controller(controller: &str, table: &str, source: &str) -> String {
+    include_str!("templates/new/posts.rs.in")
+        .replace("@CONTROLLER@", controller)
+        .replace("@SOURCE@", source)
+        .replace("@BASE@", &format!("/api/{table}"))
 }
 
 fn generate_api_controller_content(controller_name: &str) -> Result<String> {
-    let template = r#"use axum::{
-    extract::{Path, Query},
-    http::StatusCode,
-    Json,
-};
-use serde::{Deserialize, Serialize};
-use anyhow::Result;
-
-#[derive(Debug, Deserialize)]
-pub struct ListQuery {
-    pub limit: Option<i32>,
-    pub offset: Option<i32>,
-}
-
-pub struct {{controller_name}};
-
-impl {{controller_name}} {
-    /// GET /api/resource
-    pub async fn index(Query(query): Query<ListQuery>) -> Result<Json<Vec<String>>, StatusCode> {
-        // TODO: Implement list logic
-        Ok(Json(vec![]))
-    }
-
-    /// GET /api/resource/:id
-    pub async fn show(Path(id): Path<i32>) -> Result<Json<String>, StatusCode> {
-        // TODO: Implement show logic
-        Ok(Json(format!("Resource {}", id)))
-    }
-
-    /// POST /api/resource
-    pub async fn create(Json(payload): Json<serde_json::Value>) -> Result<Json<serde_json::Value>, StatusCode> {
-        // TODO: Implement create logic
-        Ok(Json(payload))
-    }
-
-    /// PUT /api/resource/:id
-    pub async fn update(
-        Path(id): Path<i32>,
-        Json(payload): Json<serde_json::Value>,
-    ) -> Result<Json<serde_json::Value>, StatusCode> {
-        // TODO: Implement update logic
-        Ok(Json(payload))
-    }
-
-    /// DELETE /api/resource/:id
-    pub async fn delete(Path(id): Path<i32>) -> Result<StatusCode, StatusCode> {
-        // TODO: Implement delete logic
-        Ok(StatusCode::NO_CONTENT)
-    }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("controller", template)?;
-
-    let data = json!({
-        "controller_name": controller_name,
-    });
-
-    Ok(handlebars.render("controller", &data)?)
+    let model = controller_name
+        .strip_suffix("Controller")
+        .unwrap_or(controller_name);
+    validate_name(model)?;
+    let module = model.to_snake_case();
+    let table = module.to_plural();
+    let model_source = generated_source_path("src/models", &module)?;
+    let source = if Path::new(&model_source).is_file() {
+        format!("use crate::models::{module}::{{{model} as Record, Create{model} as Input}};")
+    } else {
+        // A controller can be generated before a matching model exists.
+        // Keep that contract local until the user chooses a model.
+        let record = render_record("Record", &table, false)?;
+        let record = record
+            .lines()
+            .map(|line| {
+                if line.is_empty() {
+                    String::new()
+                } else {
+                    format!("    {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("pub mod records {{\n{record}\n}}\nuse records::{{CreateRecord as Input, Record}};")
+    };
+    Ok(render_api_controller(controller_name, &table, &source))
 }
 
 fn generate_web_controller_content(controller_name: &str) -> Result<String> {
@@ -266,7 +423,6 @@ fn generate_web_controller_content(controller_name: &str) -> Result<String> {
     extract::Path,
     response::Html,
 };
-use anyhow::Result;
 
 pub struct {{controller_name}};
 
@@ -296,11 +452,19 @@ impl {{controller_name}} {
 /// All three generators (forge-cli, rf-scaffold, foundry-cli) now emit this same
 /// convention: plain SQLite DDL files in a timestamped directory.
 ///
-/// Runner (the only path that runs against the real DB):
-///   `DB::statement(include_str!("up.sql")).expect("migration failed")`
+/// Starter applications apply these files with `forge migrate run`.
 ///
 /// Returns `(up_sql, down_sql)`.
-fn generate_migration_sql(name: &str) -> (String, String) {
+fn generate_migration_sql(name: &str, model: bool) -> (String, String) {
+    migration_sql(name, model, true, false)
+}
+
+fn migration_sql(
+    name: &str,
+    model: bool,
+    timestamps: bool,
+    soft_deletes: bool,
+) -> (String, String) {
     let is_create = name.starts_with("create_") && name.ends_with("_table");
 
     if is_create {
@@ -309,27 +473,36 @@ fn generate_migration_sql(name: &str) -> (String, String) {
             .and_then(|s| s.strip_suffix("_table"))
             .unwrap_or(name);
 
+        let mut columns = vec!["id INTEGER PRIMARY KEY AUTOINCREMENT"];
+        if model {
+            columns.push("title TEXT NOT NULL");
+        }
+        if timestamps {
+            columns.extend([
+                "created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+                "updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            ]);
+        }
+        if soft_deletes {
+            columns.push("deleted_at TIMESTAMP NULL");
+        }
+        let columns = columns.join(",\n    ");
         let up = format!(
             "-- Up migration: {name}\n\
              -- Canonical RustForge plain-SQL migration.\n\
-             -- Runner: DB::statement(include_str!(\"up.sql\")).expect(\"migration failed\");\n\
-             \n\
-             CREATE TABLE IF NOT EXISTS {table_name} (\n\
-             \x20   id INTEGER PRIMARY KEY AUTOINCREMENT,\n\
-             \x20   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,\n\
-             \x20   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP\n\
-             );\n"
+             -- Apply with forge migrate run.\n\n\
+             CREATE TABLE \"{table_name}\" (\n    {columns}\n);\n"
         );
         let down = format!(
             "-- Down migration: {name}\n\
-             DROP TABLE IF EXISTS {table_name};\n"
+             DROP TABLE IF EXISTS \"{table_name}\";\n"
         );
         (up, down)
     } else {
         let up = format!(
             "-- Up migration: {name}\n\
              -- Canonical RustForge plain-SQL migration.\n\
-             -- Runner: DB::statement(include_str!(\"up.sql\")).expect(\"migration failed\");\n\
+             -- Apply with forge migrate run.\n\
              --\n\
              -- TODO: Write your migration SQL here.\n"
         );
@@ -341,138 +514,52 @@ fn generate_migration_sql(name: &str) -> (String, String) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::generate_migration_sql;
-
-    #[test]
-    fn migration_sql_create_table_emits_plain_sql() {
-        let (up, down) = generate_migration_sql("create_posts_table");
-        // up.sql must be canonical plain-SQL (no sqlx/sea-orm Rust code)
-        assert!(
-            up.contains("CREATE TABLE IF NOT EXISTS posts"),
-            "up.sql must CREATE TABLE posts; got:\n{up}"
-        );
-        assert!(
-            up.contains("id INTEGER PRIMARY KEY AUTOINCREMENT"),
-            "up.sql must include id column; got:\n{up}"
-        );
-        assert!(
-            up.contains("DB::statement"),
-            "up.sql must reference the canonical runner; got:\n{up}"
-        );
-        // No Rust code in the SQL file
-        assert!(
-            !up.contains("use sqlx"),
-            "up.sql must not contain sqlx Rust code"
-        );
-        assert!(
-            !up.contains("SqlitePool"),
-            "up.sql must not contain sqlx Rust code"
-        );
-
-        assert!(
-            down.contains("DROP TABLE IF EXISTS posts"),
-            "down.sql must DROP TABLE posts; got:\n{down}"
-        );
-    }
-
-    #[test]
-    fn migration_sql_generic_emits_todo_skeleton() {
-        let (up, down) = generate_migration_sql("add_email_column");
-        assert!(up.contains("-- Up migration:"), "up.sql must be a comment skeleton");
-        assert!(up.contains("TODO"), "up.sql skeleton must contain a TODO");
-        assert!(down.contains("-- Down migration:"), "down.sql must be a comment skeleton");
-        assert!(!up.contains("SqlitePool"), "skeleton must not contain sqlx code");
-    }
-}
-
-fn generate_command_content(command_name: &str) -> Result<String> {
-    let template = r#"use anyhow::Result;
-
-pub struct {{command_name}};
-
-impl {{command_name}} {
-    pub async fn run() -> Result<()> {
-        println!("Running {{command_name}}...");
-
-        // TODO: Implement command logic
-
-        println!("✓ {{command_name}} completed!");
-        Ok(())
-    }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("command", template)?;
-
-    let data = json!({
-        "command_name": command_name,
-    });
-
-    Ok(handlebars.render("command", &data)?)
-}
-
-fn update_models_mod(file_name: &str, model_name: &str) -> Result<()> {
-    let mod_file = "src/models/mod.rs";
-
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
+fn register_module(directory: &str, file: &str, export: Option<&str>) -> Result<()> {
+    use std::io::Write;
+    let path = Path::new(directory).join("mod.rs");
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
     };
-
-    // Add module declaration
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
+    let lines = module_declarations(&content, file, export);
+    if !lines.is_empty() {
+        let mut module = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)?;
+        if !content.is_empty() && !content.ends_with('\n') {
+            writeln!(module)?;
+        }
+        writeln!(module, "{}", lines.join("\n"))?;
     }
-
-    // Add pub use
-    let use_line = format!("pub use {}::{{{{{}}}}};\n", file_name, model_name);
-    if !content.contains(&use_line) {
-        content.push_str(&use_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-
     Ok(())
 }
 
-fn update_controllers_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/controllers/mod.rs";
-
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    // Add module declaration
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
+fn module_declarations(content: &str, file: &str, export: Option<&str>) -> Vec<String> {
+    let mut lines = vec![format!("pub mod {file};")];
+    if let Some(symbol) = export {
+        lines.push(format!("pub use {file}::{symbol};"));
     }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-
-    Ok(())
+    lines.retain(|line| !content.lines().any(|old| old.trim() == line));
+    lines
 }
 
 pub async fn factory(name: &str, model_name: Option<&str>) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating factory: {}", name).green().bold());
 
     let factory_name = if name.ends_with("Factory") {
-        name.to_string()
+        name.to_pascal_case()
     } else {
         format!("{}Factory", name.to_pascal_case())
     };
 
+    if let Some(model) = model_name {
+        validate_name(model)?;
+    }
     let model = model_name.map(|m| m.to_pascal_case()).unwrap_or_else(|| {
         factory_name
             .strip_suffix("Factory")
@@ -480,7 +567,7 @@ pub async fn factory(name: &str, model_name: Option<&str>) -> Result<()> {
             .to_string()
     });
 
-    let factory_path = format!("tests/factories/{}.rs", factory_name.to_snake_case());
+    let factory_path = generated_source_path("tests/factories", &factory_name.to_snake_case())?;
 
     if Path::new(&factory_path).exists() {
         anyhow::bail!("Factory already exists: {}", factory_path);
@@ -490,36 +577,46 @@ pub async fn factory(name: &str, model_name: Option<&str>) -> Result<()> {
 
     // Ensure factories directory exists
     fs::create_dir_all("tests/factories")?;
-    fs::write(&factory_path, factory_content)?;
+    write_new(&factory_path, factory_content)?;
 
     println!("  {} Created: {}", "✓".green(), factory_path);
 
     // Update tests/factories/mod.rs
-    update_factories_mod(&factory_name.to_snake_case())?;
+    register_module("tests/factories", &factory_name.to_snake_case(), None)?;
+    if super::project::has_runner("console-runner")?
+        && !Path::new("tests/factory_examples.rs").exists()
+    {
+        write_new("tests/factory_examples.rs", "mod factories;\n")?;
+    }
 
     println!();
     println!("{}", "Factory generated successfully!".green().bold());
     println!();
     println!("Next steps:");
-    println!("  1. Implement the definition() method with fake data");
+    println!("  1. Customize the make() method with test data");
     println!("  2. Add custom state methods if needed");
-    println!("  3. Use in tests: {}::new().create().await", factory_name);
+    println!("  3. Use {}::make_many(5) in tests", factory_name);
 
     Ok(())
 }
 
+pub async fn seed(class: Option<&str>, force: bool) -> Result<()> {
+    super::migrate::seed(class, force)
+}
+
 pub async fn seeder(name: &str) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating seeder: {}", name).green().bold());
 
     let seeder_name = if name.ends_with("Seeder") {
-        name.to_string()
+        name.to_pascal_case()
     } else {
         format!("{}Seeder", name.to_pascal_case())
     };
 
-    let seeder_path = format!("database/seeders/{}.rs", seeder_name.to_snake_case());
+    let seeder_path = generated_source_path("database/seeders", &seeder_name.to_snake_case())?;
 
     if Path::new(&seeder_path).exists() {
         anyhow::bail!("Seeder already exists: {}", seeder_path);
@@ -529,7 +626,7 @@ pub async fn seeder(name: &str) -> Result<()> {
 
     // Ensure seeders directory exists
     fs::create_dir_all("database/seeders")?;
-    fs::write(&seeder_path, seeder_content)?;
+    write_new(&seeder_path, seeder_content)?;
 
     println!("  {} Created: {}", "✓".green(), seeder_path);
 
@@ -541,179 +638,21 @@ pub async fn seeder(name: &str) -> Result<()> {
     println!();
     println!("Next steps:");
     println!("  1. Implement the run() method");
-    println!("  2. Add to DatabaseSeeder if needed");
+    println!("  2. Call this seeder in DatabaseSeeder if needed");
     println!("  3. Run with: forge db:seed --class={}", seeder_name);
 
     Ok(())
 }
 
-pub async fn seed(class: Option<&str>, force: bool) -> Result<()> {
-    ensure_forge_project()?;
-
-    if !force {
-        // Check if production environment
-        if let Ok(env) = std::env::var("APP_ENV") {
-            if env == "production" {
-                anyhow::bail!("Cannot seed production database without --force flag");
-            }
-        }
-    }
-
-    if let Some(seeder_class) = class {
-        println!("{}", format!("Seeding: {}", seeder_class).green().bold());
-        // TODO: Load and run specific seeder
-        println!("  {} Running {}...", "→".blue(), seeder_class);
-        println!("  {} Completed!", "✓".green());
-    } else {
-        println!("{}", "Seeding database...".green().bold());
-        // TODO: Run all seeders from DatabaseSeeder
-        println!("  {} Running DatabaseSeeder...", "→".blue());
-        println!("  {} Database seeded successfully!", "✓".green());
-    }
-
-    Ok(())
-}
-
 fn generate_factory_content(factory_name: &str, model_name: &str) -> Result<String> {
-    let template = r#"use rf_testing::{Factory, FactoryDefinition, FactoryError, Fake};
-use async_trait::async_trait;
-use crate::models::{{model_name}};
-
-/// Factory for generating {{model_name}} test data
-pub struct {{factory_name}} {
-    model: {{model_name}},
-}
-
-impl Default for {{factory_name}} {
-    fn default() -> Self {
-        Self {
-            model: Self::definition(),
-        }
-    }
-}
-
-impl FactoryDefinition for {{factory_name}} {
-    type Model = {{model_name}};
-
-    fn definition() -> Self::Model {
-        {{model_name}} {
-            // TODO: Add fields with fake data
-            // Example:
-            // id: 0,
-            // name: Fake::name(),
-            // email: Fake::email(),
-            // created_at: Fake::datetime(),
-        }
-    }
-}
-
-// Implement the Factory trait using the macro
-rf_testing::impl_factory!({{factory_name}}, {{model_name}});
-
-// Optional: Add custom state methods
-impl {{factory_name}} {
-    // Example custom state method:
-    // pub fn admin(mut self) -> Self {
-    //     self.model.role = "admin".to_string();
-    //     self
-    // }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_factory_create() {
-        let instance = {{factory_name}}::new().create().await.unwrap();
-        // Add assertions
-    }
-
-    #[tokio::test]
-    async fn test_factory_create_many() {
-        let instances = {{factory_name}}::create_many(5).await.unwrap();
-        assert_eq!(instances.len(), 5);
-    }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("factory", template)?;
-
-    let data = json!({
-        "factory_name": factory_name,
-        "model_name": model_name,
-    });
-
-    Ok(handlebars.render("factory", &data)?)
+    validate_name(model_name)?;
+    Ok(include_str!("templates/make/factory.rs.in")
+        .replace("@TYPE@", factory_name)
+        .replace("@MODEL@", model_name))
 }
 
 fn generate_seeder_content(seeder_name: &str) -> Result<String> {
-    let template = r#"use rf_testing::{Seeder, SeederError};
-use async_trait::async_trait;
-// use crate::factories::*;
-
-/// Seeder for populating {{seeder_name}} data
-pub struct {{seeder_name}};
-
-#[async_trait]
-impl Seeder for {{seeder_name}} {
-    fn name(&self) -> &str {
-        "{{seeder_name}}"
-    }
-
-    async fn run(&self) -> Result<(), SeederError> {
-        println!("Seeding {{seeder_name}}...");
-
-        // TODO: Implement seeder logic
-        // Example:
-        // let users = UserFactory::create_many(50).await?;
-
-        Ok(())
-    }
-
-    // Optional: Add dependencies
-    // fn dependencies(&self) -> Vec<&str> {
-    //     vec!["UserSeeder"]
-    // }
-
-    // Optional: Add conditional execution
-    // async fn should_run(&self) -> bool {
-    //     // Only run if some condition is met
-    //     true
-    // }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("seeder", template)?;
-
-    let data = json!({
-        "seeder_name": seeder_name,
-    });
-
-    Ok(handlebars.render("seeder", &data)?)
-}
-
-fn update_factories_mod(file_name: &str) -> Result<()> {
-    let mod_file = "tests/factories/mod.rs";
-
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    // Add module declaration
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-
-    Ok(())
+    Ok(include_str!("templates/new/seeder.rs.in").replace("@SEEDER@", seeder_name))
 }
 
 fn update_seeders_mod(file_name: &str, seeder_name: &str) -> Result<()> {
@@ -732,11 +671,18 @@ fn update_seeders_mod(file_name: &str, seeder_name: &str) -> Result<()> {
     }
 
     // Add pub use
-    let use_line = format!("pub use {}::{{{}}};\n", file_name, seeder_name);
+    let use_line = format!("pub use {file_name}::{seeder_name};\n");
     if !content.contains(&use_line) {
         content.push_str(&use_line);
     }
 
+    const MARKER: &str = "// Forge seeder registrations";
+    if content.contains(MARKER) {
+        let registration = format!("\"{seeder_name}\" => {seeder_name}::run(db).await,");
+        if !content.contains(&registration) {
+            content = content.replacen(MARKER, &format!("{registration}\n        {MARKER}"), 1);
+        }
+    }
     fs::write(mod_file, content)?;
     println!("  {} Updated: {}", "✓".green(), mod_file);
 
@@ -747,16 +693,17 @@ fn update_seeders_mod(file_name: &str, seeder_name: &str) -> Result<()> {
 
 pub async fn request(name: &str) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating request: {}", name).green().bold());
 
     let request_name = if name.ends_with("Request") {
-        name.to_string()
+        name.to_pascal_case()
     } else {
         format!("{}Request", name.to_pascal_case())
     };
 
-    let request_path = format!("src/requests/{}.rs", request_name.to_snake_case());
+    let request_path = generated_source_path("src/requests", &request_name.to_snake_case())?;
 
     if Path::new(&request_path).exists() {
         anyhow::bail!("Request already exists: {}", request_path);
@@ -765,17 +712,17 @@ pub async fn request(name: &str) -> Result<()> {
     let request_content = generate_request_content(&request_name)?;
 
     fs::create_dir_all("src/requests")?;
-    fs::write(&request_path, request_content)?;
+    write_new(&request_path, request_content)?;
 
     println!("  {} Created: {}", "✓".green(), request_path);
 
-    update_requests_mod(&request_name.to_snake_case())?;
+    register_module("src/requests", &request_name.to_snake_case(), None)?;
 
     println!();
     println!("{}", "Request generated successfully!".green().bold());
     println!();
     println!("Next steps:");
-    println!("  1. Add validation rules in the rules() method");
+    println!("  1. Add validation rules in the validate() method");
     println!("  2. Customize authorization logic in authorize()");
     println!("  3. Add custom error messages if needed");
 
@@ -784,15 +731,19 @@ pub async fn request(name: &str) -> Result<()> {
 
 pub async fn policy(name: &str, model_name: Option<&str>) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating policy: {}", name).green().bold());
 
     let policy_name = if name.ends_with("Policy") {
-        name.to_string()
+        name.to_pascal_case()
     } else {
         format!("{}Policy", name.to_pascal_case())
     };
 
+    if let Some(model) = model_name {
+        validate_name(model)?;
+    }
     let model = model_name.map(|m| m.to_pascal_case()).unwrap_or_else(|| {
         policy_name
             .strip_suffix("Policy")
@@ -800,7 +751,7 @@ pub async fn policy(name: &str, model_name: Option<&str>) -> Result<()> {
             .to_string()
     });
 
-    let policy_path = format!("src/policies/{}.rs", policy_name.to_snake_case());
+    let policy_path = generated_source_path("src/policies", &policy_name.to_snake_case())?;
 
     if Path::new(&policy_path).exists() {
         anyhow::bail!("Policy already exists: {}", policy_path);
@@ -809,11 +760,11 @@ pub async fn policy(name: &str, model_name: Option<&str>) -> Result<()> {
     let policy_content = generate_policy_content(&policy_name, &model)?;
 
     fs::create_dir_all("src/policies")?;
-    fs::write(&policy_path, policy_content)?;
+    write_new(&policy_path, policy_content)?;
 
     println!("  {} Created: {}", "✓".green(), policy_path);
 
-    update_policies_mod(&policy_name.to_snake_case())?;
+    register_module("src/policies", &policy_name.to_snake_case(), None)?;
 
     println!();
     println!("{}", "Policy generated successfully!".green().bold());
@@ -823,11 +774,12 @@ pub async fn policy(name: &str, model_name: Option<&str>) -> Result<()> {
 
 pub async fn event(name: &str) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating event: {}", name).green().bold());
 
     let event_name = name.to_pascal_case();
-    let event_path = format!("src/events/{}.rs", event_name.to_snake_case());
+    let event_path = generated_source_path("src/events", &event_name.to_snake_case())?;
 
     if Path::new(&event_path).exists() {
         anyhow::bail!("Event already exists: {}", event_path);
@@ -836,11 +788,11 @@ pub async fn event(name: &str) -> Result<()> {
     let event_content = generate_event_content(&event_name)?;
 
     fs::create_dir_all("src/events")?;
-    fs::write(&event_path, event_content)?;
+    write_new(&event_path, event_content)?;
 
     println!("  {} Created: {}", "✓".green(), event_path);
 
-    update_events_mod(&event_name.to_snake_case(), &event_name)?;
+    register_module("src/events", &event_name.to_snake_case(), Some(&event_name))?;
 
     println!();
     println!("{}", "Event generated successfully!".green().bold());
@@ -850,6 +802,7 @@ pub async fn event(name: &str) -> Result<()> {
 
 pub async fn listener(name: &str, event_name: Option<&str>) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!(
         "{}",
@@ -857,9 +810,12 @@ pub async fn listener(name: &str, event_name: Option<&str>) -> Result<()> {
     );
 
     let listener_name = name.to_pascal_case();
+    if let Some(event) = event_name {
+        validate_name(event)?;
+    }
     let event = event_name.map(|e| e.to_pascal_case());
 
-    let listener_path = format!("src/listeners/{}.rs", listener_name.to_snake_case());
+    let listener_path = generated_source_path("src/listeners", &listener_name.to_snake_case())?;
 
     if Path::new(&listener_path).exists() {
         anyhow::bail!("Listener already exists: {}", listener_path);
@@ -868,11 +824,11 @@ pub async fn listener(name: &str, event_name: Option<&str>) -> Result<()> {
     let listener_content = generate_listener_content(&listener_name, event.as_deref())?;
 
     fs::create_dir_all("src/listeners")?;
-    fs::write(&listener_path, listener_content)?;
+    write_new(&listener_path, listener_content)?;
 
     println!("  {} Created: {}", "✓".green(), listener_path);
 
-    update_listeners_mod(&listener_name.to_snake_case())?;
+    register_module("src/listeners", &listener_name.to_snake_case(), None)?;
 
     println!();
     println!("{}", "Listener generated successfully!".green().bold());
@@ -882,11 +838,12 @@ pub async fn listener(name: &str, event_name: Option<&str>) -> Result<()> {
 
 pub async fn job(name: &str, queue_name: Option<&str>) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating job: {}", name).green().bold());
 
     let job_name = name.to_pascal_case();
-    let job_path = format!("src/jobs/{}.rs", job_name.to_snake_case());
+    let job_path = generated_source_path("src/jobs", &job_name.to_snake_case())?;
 
     if Path::new(&job_path).exists() {
         anyhow::bail!("Job already exists: {}", job_path);
@@ -895,11 +852,22 @@ pub async fn job(name: &str, queue_name: Option<&str>) -> Result<()> {
     let job_content = generate_job_content(&job_name, queue_name)?;
 
     fs::create_dir_all("src/jobs")?;
-    fs::write(&job_path, job_content)?;
+    write_new(&job_path, job_content)?;
 
     println!("  {} Created: {}", "✓".green(), job_path);
 
-    update_jobs_mod(&job_name.to_snake_case())?;
+    let module = job_name.to_snake_case();
+    register_module("src/jobs", &module, None)?;
+    const MARKER: &str = "// Forge job registrations";
+    let path = "src/jobs/mod.rs";
+    let mut index = fs::read_to_string(path)?;
+    if index.contains(MARKER) {
+        let handler = format!("let worker = worker.register::<{module}::{job_name}>();");
+        if !index.contains(&handler) {
+            index = index.replacen(MARKER, &format!("{handler}\n    {MARKER}"), 1);
+            fs::write(path, index)?;
+        }
+    }
 
     println!();
     println!("{}", "Job generated successfully!".green().bold());
@@ -908,7 +876,12 @@ pub async fn job(name: &str, queue_name: Option<&str>) -> Result<()> {
 }
 
 pub async fn mail(name: &str) -> Result<()> {
+    mail_with_format(name, false).await
+}
+
+pub async fn mail_with_format(name: &str, markdown: bool) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!(
         "{}",
@@ -916,20 +889,20 @@ pub async fn mail(name: &str) -> Result<()> {
     );
 
     let mail_name = name.to_pascal_case();
-    let mail_path = format!("src/mail/{}.rs", mail_name.to_snake_case());
+    let mail_path = generated_source_path("src/mail", &mail_name.to_snake_case())?;
 
     if Path::new(&mail_path).exists() {
         anyhow::bail!("Mailable already exists: {}", mail_path);
     }
 
-    let mail_content = generate_mail_content(&mail_name)?;
+    let mail_content = generate_mail_content(&mail_name, markdown);
 
     fs::create_dir_all("src/mail")?;
-    fs::write(&mail_path, mail_content)?;
+    write_new(&mail_path, mail_content)?;
 
     println!("  {} Created: {}", "✓".green(), mail_path);
 
-    update_mail_mod(&mail_name.to_snake_case())?;
+    register_module("src/mail", &mail_name.to_snake_case(), None)?;
 
     println!();
     println!("{}", "Mailable generated successfully!".green().bold());
@@ -939,6 +912,7 @@ pub async fn mail(name: &str) -> Result<()> {
 
 pub async fn notification(name: &str) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!(
         "{}",
@@ -946,7 +920,8 @@ pub async fn notification(name: &str) -> Result<()> {
     );
 
     let notification_name = name.to_pascal_case();
-    let notification_path = format!("src/notifications/{}.rs", notification_name.to_snake_case());
+    let notification_path =
+        generated_source_path("src/notifications", &notification_name.to_snake_case())?;
 
     if Path::new(&notification_path).exists() {
         anyhow::bail!("Notification already exists: {}", notification_path);
@@ -955,11 +930,15 @@ pub async fn notification(name: &str) -> Result<()> {
     let notification_content = generate_notification_content(&notification_name)?;
 
     fs::create_dir_all("src/notifications")?;
-    fs::write(&notification_path, notification_content)?;
+    write_new(&notification_path, notification_content)?;
 
     println!("  {} Created: {}", "✓".green(), notification_path);
 
-    update_notifications_mod(&notification_name.to_snake_case())?;
+    register_module(
+        "src/notifications",
+        &notification_name.to_snake_case(),
+        None,
+    )?;
 
     println!();
     println!("{}", "Notification generated successfully!".green().bold());
@@ -969,6 +948,7 @@ pub async fn notification(name: &str) -> Result<()> {
 
 pub async fn resource(name: &str, with_collection: bool) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!(
         "{}",
@@ -976,12 +956,12 @@ pub async fn resource(name: &str, with_collection: bool) -> Result<()> {
     );
 
     let resource_name = if name.ends_with("Resource") {
-        name.to_string()
+        name.to_pascal_case()
     } else {
         format!("{}Resource", name.to_pascal_case())
     };
 
-    let resource_path = format!("src/resources/{}.rs", resource_name.to_snake_case());
+    let resource_path = generated_source_path("src/resources", &resource_name.to_snake_case())?;
 
     if Path::new(&resource_path).exists() {
         anyhow::bail!("Resource already exists: {}", resource_path);
@@ -990,7 +970,7 @@ pub async fn resource(name: &str, with_collection: bool) -> Result<()> {
     let resource_content = generate_resource_content(&resource_name)?;
 
     fs::create_dir_all("src/resources")?;
-    fs::write(&resource_path, resource_content)?;
+    write_new(&resource_path, resource_content)?;
 
     println!("  {} Created: {}", "✓".green(), resource_path);
 
@@ -1001,14 +981,24 @@ pub async fn resource(name: &str, with_collection: bool) -> Result<()> {
                 .strip_suffix("Resource")
                 .unwrap_or(&resource_name)
         );
-        let collection_path = format!("src/resources/{}.rs", collection_name.to_snake_case());
+        let collection_path =
+            generated_source_path("src/resources", &collection_name.to_snake_case())?;
         let collection_content =
             generate_resource_collection_content(&collection_name, &resource_name)?;
-        fs::write(&collection_path, collection_content)?;
+        write_new(&collection_path, collection_content)?;
+        register_module(
+            "src/resources",
+            &collection_name.to_snake_case(),
+            Some(&collection_name),
+        )?;
         println!("  {} Created: {}", "✓".green(), collection_path);
     }
 
-    update_resources_mod(&resource_name.to_snake_case())?;
+    register_module(
+        "src/resources",
+        &resource_name.to_snake_case(),
+        Some(&resource_name),
+    )?;
 
     println!();
     println!("{}", "Resource generated successfully!".green().bold());
@@ -1018,41 +1008,42 @@ pub async fn resource(name: &str, with_collection: bool) -> Result<()> {
 
 pub async fn test(name: &str, unit: bool) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!("{}", format!("Generating test: {}", name).green().bold());
 
     let test_name = name.to_snake_case();
-    let test_path = if unit {
-        format!("tests/unit/{}.rs", test_name)
-    } else {
-        format!("tests/integration/{}.rs", test_name)
-    };
-
+    anyhow::ensure!(
+        test_name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_lowercase)
+            && test_name
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'),
+        "test name must produce a valid identifier"
+    );
+    let test_path = generated_source_path("tests", &test_name)?;
     if Path::new(&test_path).exists() {
-        anyhow::bail!("Test already exists: {}", test_path);
+        anyhow::bail!("Test already exists: {test_path}");
     }
-
-    let test_content = generate_test_content(&name.to_pascal_case(), unit)?;
-
-    if unit {
-        fs::create_dir_all("tests/unit")?;
-    } else {
-        fs::create_dir_all("tests/integration")?;
-    }
-
-    fs::write(&test_path, test_content)?;
+    let test_content =
+        generate_test_content(&test_name, unit, super::migrate::uses_starter_runner()?);
+    fs::create_dir_all("tests")?;
+    write_new(&test_path, test_content)?;
 
     println!("  {} Created: {}", "✓".green(), test_path);
 
     println!();
     println!("{}", "Test generated successfully!".green().bold());
-    println!("Run with: cargo test {}", test_name);
+    println!("Run with: cargo test --test {test_name}");
 
     Ok(())
 }
 
 pub async fn middleware(name: &str) -> Result<()> {
     ensure_forge_project()?;
+    validate_name(name)?;
 
     println!(
         "{}",
@@ -1060,12 +1051,13 @@ pub async fn middleware(name: &str) -> Result<()> {
     );
 
     let middleware_name = if name.ends_with("Middleware") {
-        name.to_string()
+        name.to_pascal_case()
     } else {
         format!("{}Middleware", name.to_pascal_case())
     };
 
-    let middleware_path = format!("src/middleware/{}.rs", middleware_name.to_snake_case());
+    let middleware_path =
+        generated_source_path("src/middleware", &middleware_name.to_snake_case())?;
 
     if Path::new(&middleware_path).exists() {
         anyhow::bail!("Middleware already exists: {}", middleware_path);
@@ -1074,11 +1066,11 @@ pub async fn middleware(name: &str) -> Result<()> {
     let middleware_content = generate_middleware_content(&middleware_name)?;
 
     fs::create_dir_all("src/middleware")?;
-    fs::write(&middleware_path, middleware_content)?;
+    write_new(&middleware_path, middleware_content)?;
 
     println!("  {} Created: {}", "✓".green(), middleware_path);
 
-    update_middleware_mod(&middleware_name.to_snake_case())?;
+    register_module("src/middleware", &middleware_name.to_snake_case(), None)?;
 
     println!();
     println!("{}", "Middleware generated successfully!".green().bold());
@@ -1089,83 +1081,7 @@ pub async fn middleware(name: &str) -> Result<()> {
 // Content generators for new make commands
 
 fn generate_request_content(request_name: &str) -> Result<String> {
-    let template = r#"use rf_validation::{Rule, ValidationErrors, Validator};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashMap;
-
-#[derive(Debug, Deserialize, Serialize)]
-pub struct {{request_name}} {
-    // TODO: Add your request fields here.
-    // Example:
-    // pub email: String,
-    // pub name: String,
-}
-
-impl {{request_name}} {
-    /// Validate the request data against the rules defined in `build_rules`.
-    pub async fn validate(&self) -> Result<(), ValidationErrors> {
-        let data: HashMap<String, Value> =
-            serde_json::from_value(serde_json::to_value(self).unwrap_or_default())
-                .unwrap_or_default();
-
-        let mut validator = Validator::new(data);
-        validator.rules(self.build_rules());
-        validator.validate().await.map(|_| ())
-    }
-
-    /// Returns true if the requesting user is authorized to make this request.
-    pub fn authorize(&self) -> bool {
-        // TODO: Replace with real authorization logic.
-        true
-    }
-
-    /// Validation rules for each field.
-    ///
-    /// Insert one entry per field that should be validated. Available rules live
-    /// in `rf_validation::rules` (e.g. `RequiredRule`, `EmailRule`, `StringRule`,
-    /// `MinLengthRule`, `MaxLengthRule`, `IntegerRule`, …).
-    fn build_rules(&self) -> HashMap<&str, Vec<Box<dyn Rule>>> {
-        let mut rules: HashMap<&str, Vec<Box<dyn Rule>>> = HashMap::new();
-
-        // TODO: Add validation rules.
-        // Example:
-        //   use rf_validation::rules::{RequiredRule, EmailRule};
-        //   rules.insert("email", vec![
-        //       Box::new(RequiredRule) as Box<dyn Rule>,
-        //       Box::new(EmailRule),
-        //   ]);
-        //   rules.insert("name", vec![
-        //       Box::new(RequiredRule) as Box<dyn Rule>,
-        //   ]);
-
-        rules
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_validation() {
-        let request = {{request_name}} {
-            // TODO: Add test field values here.
-        };
-
-        assert!(request.validate().await.is_ok());
-    }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("request", template)?;
-
-    let data = json!({
-        "request_name": request_name,
-    });
-
-    Ok(handlebars.render("request", &data)?)
+    Ok(include_str!("templates/make/request.rs.in").replace("@TYPE@", request_name))
 }
 
 fn generate_policy_content(policy_name: &str, model_name: &str) -> Result<String> {
@@ -1175,44 +1091,37 @@ pub struct {{policy_name}};
 
 impl {{policy_name}} {
     /// Determine if the user can view any models
-    pub fn view_any(user_id: i32) -> bool {
-        // TODO: Implement logic
-        true
+    pub fn view_any(_user_id: i32) -> bool {
+        false
     }
 
     /// Determine if the user can view the model
-    pub fn view(user_id: i32, model: &{{model_name}}) -> bool {
-        // TODO: Implement logic
-        true
+    pub fn view(_user_id: i32, _model: &{{model_name}}) -> bool {
+        false
     }
 
     /// Determine if the user can create models
-    pub fn create(user_id: i32) -> bool {
-        // TODO: Implement logic
-        true
+    pub fn create(_user_id: i32) -> bool {
+        false
     }
 
     /// Determine if the user can update the model
-    pub fn update(user_id: i32, model: &{{model_name}}) -> bool {
-        // TODO: Implement logic
-        true
+    pub fn update(_user_id: i32, _model: &{{model_name}}) -> bool {
+        false
     }
 
     /// Determine if the user can delete the model
-    pub fn delete(user_id: i32, model: &{{model_name}}) -> bool {
-        // TODO: Implement logic
-        true
+    pub fn delete(_user_id: i32, _model: &{{model_name}}) -> bool {
+        false
     }
 
     /// Determine if the user can restore the model
-    pub fn restore(user_id: i32, model: &{{model_name}}) -> bool {
-        // TODO: Implement logic
-        true
+    pub fn restore(_user_id: i32, _model: &{{model_name}}) -> bool {
+        false
     }
 
     /// Determine if the user can permanently delete the model
-    pub fn force_delete(user_id: i32, model: &{{model_name}}) -> bool {
-        // TODO: Implement logic
+    pub fn force_delete(_user_id: i32, _model: &{{model_name}}) -> bool {
         false
     }
 }
@@ -1248,6 +1157,8 @@ impl {{event_name}} {
     }
 }
 
+impl rf::background::events::Event for {{event_name}} {}
+
 impl Default for {{event_name}} {
     fn default() -> Self {
         Self::new()
@@ -1266,197 +1177,35 @@ impl Default for {{event_name}} {
 }
 
 fn generate_listener_content(listener_name: &str, event_name: Option<&str>) -> Result<String> {
-    let event = event_name.unwrap_or("Event");
-
-    let template = r#"use async_trait::async_trait;
-use anyhow::Result;
-
-pub struct {{listener_name}};
-
-#[async_trait]
-pub trait EventListener {
-    async fn handle(&self, event: &{{event_name}}) -> Result<()>;
-}
-
-#[async_trait]
-impl EventListener for {{listener_name}} {
-    async fn handle(&self, event: &{{event_name}}) -> Result<()> {
-        // TODO: Implement event handling logic
-        println!("Handling event: {:?}", event);
-        Ok(())
-    }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("listener", template)?;
-
-    let data = json!({
-        "listener_name": listener_name,
-        "event_name": event,
-    });
-
-    Ok(handlebars.render("listener", &data)?)
+    let (parameter, event) = match event_name {
+        Some(name) => ("", format!("crate::events::{name}")),
+        None => ("<E: rf::background::events::Event>", "E".to_owned()),
+    };
+    Ok(include_str!("templates/make/listener.rs.in")
+        .replace("@TYPE@", listener_name)
+        .replace("@GENERIC@", parameter)
+        .replace("@EVENT@", &event))
 }
 
 fn generate_job_content(job_name: &str, queue_name: Option<&str>) -> Result<String> {
     let queue = queue_name.unwrap_or("default");
-
-    let template = r#"use async_trait::async_trait;
-use anyhow::Result;
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct {{job_name}} {
-    // Add job data fields here
+    anyhow::ensure!(
+        !queue.trim().is_empty() && !queue.chars().any(char::is_control),
+        "invalid queue name"
+    );
+    Ok(include_str!("templates/make/job.rs.in")
+        .replace("@TYPE@", job_name)
+        .replace("@QUEUE@", &format!("{queue:?}")))
 }
 
-impl {{job_name}} {
-    pub fn new() -> Self {
-        Self {
-            // Initialize fields
-        }
-    }
-
-    pub fn queue_name(&self) -> &str {
-        "{{queue_name}}"
-    }
-
-    pub fn max_tries(&self) -> u32 {
-        3
-    }
-
-    pub fn timeout(&self) -> u64 {
-        60 // seconds
-    }
-}
-
-#[async_trait]
-pub trait Job {
-    async fn handle(&self) -> Result<()>;
-}
-
-#[async_trait]
-impl Job for {{job_name}} {
-    async fn handle(&self) -> Result<()> {
-        // TODO: Implement job logic
-        println!("Processing job: {{job_name}}");
-        Ok(())
-    }
-}
-
-impl Default for {{job_name}} {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("job", template)?;
-
-    let data = json!({
-        "job_name": job_name,
-        "queue_name": queue,
-    });
-
-    Ok(handlebars.render("job", &data)?)
-}
-
-fn generate_mail_content(mail_name: &str) -> Result<String> {
-    let template = r#"use rf_mail::{Mailable, MailMessage};
-use anyhow::Result;
-
-pub struct {{mail_name}} {
-    // Add mail data fields here
-}
-
-impl {{mail_name}} {
-    pub fn new() -> Self {
-        Self {
-            // Initialize fields
-        }
-    }
-}
-
-impl Mailable for {{mail_name}} {
-    fn build(&self) -> Result<MailMessage> {
-        let mut message = MailMessage::new()
-            .subject("{{mail_name}}")
-            .to("user@example.com")
-            .from("noreply@example.com");
-
-        // TODO: Customize email content
-        message = message.body("Email body here");
-
-        Ok(message)
-    }
-}
-
-impl Default for {{mail_name}} {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("mail", template)?;
-
-    let data = json!({
-        "mail_name": mail_name,
-    });
-
-    Ok(handlebars.render("mail", &data)?)
+fn generate_mail_content(mail_name: &str, markdown: bool) -> String {
+    include_str!("templates/make/mail.rs.in")
+        .replace("@TYPE@", mail_name)
+        .replace("@FORMAT@", if markdown { "markdown" } else { "text" })
 }
 
 fn generate_notification_content(notification_name: &str) -> Result<String> {
-    let template = r#"use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct {{notification_name}} {
-    pub title: String,
-    pub message: String,
-    // Add notification data fields here
-}
-
-impl {{notification_name}} {
-    pub fn new(title: String, message: String) -> Self {
-        Self {
-            title,
-            message,
-            // Initialize fields
-        }
-    }
-
-    /// Get notification channels (email, database, sms, etc.)
-    pub fn via(&self) -> Vec<&str> {
-        vec!["database", "mail"]
-    }
-
-    /// Convert to email message
-    pub fn to_mail(&self) -> String {
-        format!("{}\n\n{}", self.title, self.message)
-    }
-
-    /// Convert to database representation
-    pub fn to_database(&self) -> serde_json::Value {
-        serde_json::json!({
-            "title": self.title,
-            "message": self.message,
-        })
-    }
-}
-"#;
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("notification", template)?;
-
-    let data = json!({
-        "notification_name": notification_name,
-    });
-
-    Ok(handlebars.render("notification", &data)?)
+    Ok(include_str!("templates/make/notification.rs.in").replace("@TYPE@", notification_name))
 }
 
 fn generate_resource_content(resource_name: &str) -> Result<String> {
@@ -1533,44 +1282,31 @@ impl {{collection_name}} {
     Ok(handlebars.render("collection", &data)?)
 }
 
-fn generate_test_content(test_name: &str, is_unit: bool) -> Result<String> {
-    let template = if is_unit {
-        r#"#[cfg(test)]
-mod {{test_name_lower}}_tests {
-    use super::*;
-
-    #[test]
-    fn test_{{test_name_lower}}() {
-        // TODO: Implement test
-        assert!(true);
-    }
+fn generate_test_content(test_name: &str, is_unit: bool, starter: bool) -> String {
+    let template = if !starter {
+        r#"#[test]
+#[ignore = "wire this test into the existing application before enabling it"]
+fn test_@TEST_NAME@() {
+    todo!("add the application-specific assertion");
+}
+"#
+    } else if is_unit {
+        r#"#[test]
+fn test_@TEST_NAME@() {
+    assert!(app::DEFAULT_DATABASE_URL.starts_with("sqlite:"));
 }
 "#
     } else {
-        r#"use anyhow::Result;
-
-#[tokio::test]
-async fn test_{{test_name_lower}}() -> Result<()> {
-    // TODO: Implement integration test
-    Ok(())
-}
-"#
+        include_str!("templates/new/http.rs.in")
     };
-
-    let mut handlebars = Handlebars::new();
-    handlebars.register_template_string("test", template)?;
-
-    let data = json!({
-        "test_name": test_name,
-        "test_name_lower": test_name.to_snake_case(),
-    });
-
-    Ok(handlebars.render("test", &data)?)
+    template
+        .replace("@TEST_NAME@", test_name)
+        .replace("health_endpoint_is_live", &format!("test_{test_name}"))
+        .replace("@API_TEST@", "")
 }
 
 fn generate_middleware_content(middleware_name: &str) -> Result<String> {
     let template = r#"use axum::{
-    body::Body,
     extract::Request,
     http::StatusCode,
     middleware::Next,
@@ -1603,318 +1339,99 @@ impl {{middleware_name}} {
     Ok(handlebars.render("middleware", &data)?)
 }
 
-// Helper functions to update mod.rs files
-
-fn update_requests_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/requests/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-fn update_policies_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/policies/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-fn update_events_mod(file_name: &str, event_name: &str) -> Result<()> {
-    let mod_file = "src/events/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    let use_line = format!("pub use {}::{{{}}};\n", file_name, event_name);
-    if !content.contains(&use_line) {
-        content.push_str(&use_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-fn update_listeners_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/listeners/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-fn update_jobs_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/jobs/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-fn update_mail_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/mail/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-fn update_notifications_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/notifications/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-fn update_resources_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/resources/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-fn update_middleware_mod(file_name: &str) -> Result<()> {
-    let mod_file = "src/middleware/mod.rs";
-    let mut content = if Path::new(mod_file).exists() {
-        fs::read_to_string(mod_file)?
-    } else {
-        String::new()
-    };
-
-    let mod_line = format!("pub mod {};\n", file_name);
-    if !content.contains(&mod_line) {
-        content.push_str(&mod_line);
-    }
-
-    fs::write(mod_file, content)?;
-    println!("  {} Updated: {}", "✓".green(), mod_file);
-    Ok(())
-}
-
-// Interactive model generation
-pub async fn model_interactive() -> Result<()> {
+pub async fn model_interactive(migration: bool) -> Result<()> {
     ensure_forge_project()?;
-
     let config = interactive::prompt_model_config()?;
-
-    println!();
-    println!("{}", "Creating model...".green().bold());
-
-    let mut gen_progress = progress::GenerationProgress::new();
-
-    // Generate model
-    let model_task =
-        gen_progress.add_task(&format!("app/models/{}.rs", config.name.to_snake_case()));
-    let model_name = config.name.to_pascal_case();
-    let table_name = config.name.to_snake_case().to_plural();
-    let model_path = format!("src/models/{}.rs", config.name.to_snake_case());
-
-    if Path::new(&model_path).exists() {
-        gen_progress.fail_task(model_task, &model_path, "File already exists");
-        return Err(errors::file_already_exists(&model_path).into());
-    }
-
-    let model_content = generate_model_content(&model_name, &table_name)?;
-    fs::create_dir_all("src/models")?;
-    fs::write(&model_path, model_content)?;
-    update_models_mod(&config.name.to_snake_case(), &model_name)?;
-    gen_progress.complete_task(model_task, &model_path);
-
-    // Generate migration if requested
-    if config.create_migration {
-        let migration_name = format!("create_{}_table", table_name);
-        let mig_task = gen_progress.add_task(&format!("migrations/{}.rs", migration_name));
-        migration(&migration_name).await?;
-        gen_progress.complete_task(mig_task, &format!("migrations/{}.rs", migration_name));
-    }
-
-    // Generate factory if requested
+    model(
+        &config.name,
+        migration || config.create_migration,
+        config.add_timestamps,
+        config.add_soft_deletes,
+    )
+    .await?;
     if config.create_factory {
-        let factory_task = gen_progress.add_task(&format!(
-            "tests/factories/{}_factory.rs",
-            config.name.to_snake_case()
-        ));
         factory(&config.name, None).await?;
-        gen_progress.complete_task(
-            factory_task,
-            &format!("tests/factories/{}_factory.rs", config.name.to_snake_case()),
-        );
     }
-
-    // Generate seeder if requested
     if config.create_seeder {
-        let seeder_task = gen_progress.add_task(&format!(
-            "database/seeders/{}_seeder.rs",
-            config.name.to_snake_case()
-        ));
         seeder(&config.name).await?;
-        gen_progress.complete_task(
-            seeder_task,
-            &format!("database/seeders/{}_seeder.rs", config.name.to_snake_case()),
-        );
     }
-
-    interactive::print_next_steps(&[
-        &format!("Edit model: {}", model_path),
-        if config.create_migration {
-            "Run: forge migrate"
-        } else {
-            "Create a migration with: forge make:migration"
-        },
-    ]);
-
     Ok(())
 }
 
-// Interactive controller generation
-pub async fn controller_interactive() -> Result<()> {
+pub async fn controller_interactive(api: bool) -> Result<()> {
     ensure_forge_project()?;
-
     let config = interactive::prompt_controller_config()?;
-
-    println!();
-    println!("{}", "Creating controller...".green().bold());
-
-    let mut gen_progress = progress::GenerationProgress::new();
-
-    let controller_name = if config.name.ends_with("Controller") {
-        config.name.clone()
-    } else {
-        format!("{}Controller", config.name.to_pascal_case())
-    };
-
-    let controller_task = gen_progress.add_task(&format!(
-        "app/controllers/{}.rs",
-        controller_name.to_snake_case()
-    ));
-    let controller_path = format!("src/controllers/{}.rs", controller_name.to_snake_case());
-
-    if Path::new(&controller_path).exists() {
-        gen_progress.fail_task(controller_task, &controller_path, "File already exists");
-        return Err(errors::file_already_exists(&controller_path).into());
+    let generated_api = api
+        || matches!(
+            config.controller_type,
+            interactive::ControllerType::Api | interactive::ControllerType::Resource
+        );
+    controller(
+        &config.name,
+        generated_api,
+        config
+            .create_routes
+            .then_some(config.add_to_resource_routes),
+        config.controller_type == interactive::ControllerType::Invokable,
+    )
+    .await?;
+    if config.create_routes {
+        interactive::print_info("Use forge route:list to inspect registered routes.");
     }
-
-    let controller_content = match config.controller_type {
-        interactive::ControllerType::Api | interactive::ControllerType::Resource => {
-            generate_api_controller_content(&controller_name)?
-        }
-        interactive::ControllerType::Plain | interactive::ControllerType::Invokable => {
-            generate_web_controller_content(&controller_name)?
-        }
-    };
-
-    fs::create_dir_all("src/controllers")?;
-    fs::write(&controller_path, controller_content)?;
-    update_controllers_mod(&controller_name.to_snake_case())?;
-    gen_progress.complete_task(controller_task, &controller_path);
-
-    println!();
-
-    // Display generated methods based on controller type
-    if matches!(
-        config.controller_type,
-        interactive::ControllerType::Resource | interactive::ControllerType::Api
-    ) {
-        interactive::print_info("Generated methods:");
-        println!("  • {}    - GET    /resource", "index()".cyan());
-        println!("  • {}   - GET    /resource/create", "create()".cyan());
-        println!("  • {}    - POST   /resource", "store()".cyan());
-        println!("  • {}     - GET    /resource/:id", "show()".cyan());
-        println!("  • {}     - GET    /resource/:id/edit", "edit()".cyan());
-        println!("  • {}   - PUT    /resource/:id", "update()".cyan());
-        println!("  • {}  - DELETE /resource/:id", "destroy()".cyan());
-    }
-
-    interactive::print_next_steps(&[
-        &format!("Implement controller logic in {}", controller_path),
-        "Add routes to routes/web.rs or routes/api.rs",
-        if config.create_routes {
-            "Routes have been generated"
-        } else {
-            "Create routes manually"
-        },
-    ]);
-
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_migration_sql;
+
+    #[test]
+    fn migration_sql_create_table_emits_plain_sql() {
+        let (up, down) = generate_migration_sql("create_posts_table", false);
+        // up.sql must be canonical plain-SQL (no sqlx/sea-orm Rust code)
+        assert!(
+            up.contains("CREATE TABLE \"posts\"") && !up.contains("IF NOT EXISTS"),
+            "up.sql must CREATE TABLE posts; got:\n{up}"
+        );
+        assert!(
+            up.contains("id INTEGER PRIMARY KEY AUTOINCREMENT"),
+            "up.sql must include id column; got:\n{up}"
+        );
+        assert!(
+            up.contains("forge migrate run"),
+            "up.sql must reference the Forge runner; got:\n{up}"
+        );
+        // No Rust code in the SQL file
+        assert!(
+            !up.contains("use sqlx"),
+            "up.sql must not contain sqlx Rust code"
+        );
+        assert!(
+            !up.contains("SqlitePool"),
+            "up.sql must not contain sqlx Rust code"
+        );
+
+        assert!(
+            down.contains("DROP TABLE IF EXISTS \"posts\""),
+            "down.sql must DROP TABLE posts; got:\n{down}"
+        );
+    }
+
+    #[test]
+    fn migration_sql_generic_emits_todo_skeleton() {
+        let (up, down) = generate_migration_sql("add_email_column", false);
+        assert!(
+            up.contains("-- Up migration:"),
+            "up.sql must be a comment skeleton"
+        );
+        assert!(up.contains("TODO"), "up.sql skeleton must contain a TODO");
+        assert!(
+            down.contains("-- Down migration:"),
+            "down.sql must be a comment skeleton"
+        );
+        assert!(
+            !up.contains("SqlitePool"),
+            "skeleton must not contain sqlx code"
+        );
+    }
 }

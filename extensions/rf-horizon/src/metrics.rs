@@ -10,6 +10,8 @@ pub struct QueueMetrics {
     pub jobs_processed: u64,
     pub jobs_failed: u64,
     pub jobs_pending: u64,
+    #[serde(default)]
+    pub jobs_processing: u64,
     pub average_wait_time_ms: f64,
     pub average_processing_time_ms: f64,
     pub throughput_per_minute: f64,
@@ -24,6 +26,7 @@ impl QueueMetrics {
             jobs_processed: 0,
             jobs_failed: 0,
             jobs_pending: 0,
+            jobs_processing: 0,
             average_wait_time_ms: 0.0,
             average_processing_time_ms: 0.0,
             throughput_per_minute: 0.0,
@@ -35,7 +38,6 @@ impl QueueMetrics {
     pub fn record_success(&mut self, processing_time_ms: f64) {
         self.jobs_processed += 1;
         self.update_processing_time(processing_time_ms);
-        self.calculate_throughput();
         self.updated_at = Utc::now();
     }
 
@@ -65,12 +67,6 @@ impl QueueMetrics {
         let total_jobs = self.jobs_processed.max(1) as f64;
         self.average_processing_time_ms =
             ((self.average_processing_time_ms * (total_jobs - 1.0)) + new_time_ms) / total_jobs;
-    }
-
-    fn calculate_throughput(&mut self) {
-        // Simplified throughput calculation
-        // In production, this would track jobs over a time window
-        self.throughput_per_minute = self.jobs_processed as f64 / 60.0;
     }
 }
 

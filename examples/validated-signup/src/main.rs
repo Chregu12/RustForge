@@ -154,8 +154,7 @@ mod tests {
         );
 
         // ---- 3. Too-short password (@ min(8)) -> 422, body names `password`.
-        let (status, body) =
-            post_signup(&valid_body().replace("hunter2!", "short")).await;
+        let (status, body) = post_signup(&valid_body().replace("hunter2!", "short")).await;
         assert_eq!(
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -167,8 +166,7 @@ mod tests {
         );
 
         // ---- 4. Non-matching zipcode (@ regex) -> 422, body names `zipcode`.
-        let (status, body) =
-            post_signup(&valid_body().replace("12345", "abcde")).await;
+        let (status, body) = post_signup(&valid_body().replace("12345", "abcde")).await;
         assert_eq!(
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -180,8 +178,7 @@ mod tests {
         );
 
         // ---- 5. Non-alphanumeric username (@ alphanumeric) -> 422.
-        let (status, body) =
-            post_signup(&valid_body().replace("ada42", "ada_42")).await;
+        let (status, body) = post_signup(&valid_body().replace("ada42", "ada_42")).await;
         assert_eq!(
             status,
             StatusCode::UNPROCESSABLE_ENTITY,

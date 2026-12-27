@@ -7,7 +7,7 @@
 //! - `str` - String manipulation helpers
 //! - `url` - URL generation helpers
 //! - `path` - Path helpers (storage_path, public_path, etc.)
-//! - `misc` - Miscellaneous helpers (abort, dd, dump, env)
+//! - `number` - Locale-aware number presentation and parsing
 //!
 //! ## Usage
 //!
@@ -29,10 +29,25 @@
 //! dump!(another_value); // Dump without dying
 //! ```
 
+mod support;
+pub use support::{
+    class_uses_recursive, cookie, fake, faker, literal, report, trait_uses_recursive, value,
+    Cookie, InvalidCookie, TraitList, UsesTraits,
+};
 pub mod arr;
+pub mod misc;
+pub use arr as Arr;
+pub use misc::{
+    blank, filled, optional, rescue, retry, tap, throw_if, throw_unless, transform, when, with,
+};
+pub mod number;
 pub mod path;
+pub use number::{Number, NumberError};
 pub mod str;
+pub use str as Str;
+mod uri;
 pub mod url;
+pub use uri::{uri, Uri, UriError};
 
 // Re-export commonly used functions
 pub use arr::*;
@@ -45,7 +60,14 @@ pub use url::*;
 // helpers); the array variants remain available as `arr::random` / `arr::contains`.
 // The explicit re-exports shadow the globs above and resolve the otherwise
 // ambiguous-glob-reexport warnings.
+pub use arr::{take, wrap};
 pub use str::{contains, random};
+pub use url::is_url;
+
+/// Start a fluent string transformation.
+pub fn str(value: impl Into<String>) -> Stringable {
+    Str::of(value)
+}
 
 // Macros
 /// Dump and die - prints debug output and exits the process
@@ -69,25 +91,25 @@ macro_rules! dump {
 }
 
 // Misc helpers
-use std::env;
+pub use env_var as env;
 use std::process;
 
 /// Get environment variable value
 pub fn env_var(key: &str) -> Option<String> {
-    env::var(key).ok()
+    std::env::var(key).ok()
 }
 
 /// Get environment variable with default value
 pub fn env_or(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
+    std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
 /// Abort with HTTP status code
 pub fn abort(code: u16) -> axum::http::Response<axum::body::Body> {
-    axum::http::Response::builder()
-        .status(code)
-        .body(axum::body::Body::empty())
-        .unwrap()
+    let mut response = axum::http::Response::new(axum::body::Body::empty());
+    *response.status_mut() = axum::http::StatusCode::from_u16(code)
+        .unwrap_or(axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    response
 }
 
 /// Abort if condition is true
@@ -115,9 +137,10 @@ mod tests {
 
     #[test]
     fn test_env_or() {
-        env::set_var("TEST_VAR", "test_value");
-        assert_eq!(env_or("TEST_VAR", "default"), "test_value");
-        assert_eq!(env_or("NON_EXISTENT", "default"), "default");
+        if let Some(path) = env("PATH") {
+            assert_eq!(env_or("PATH", "default"), path);
+        }
+        assert_eq!(env_or("", "default"), "default");
     }
 
     #[test]

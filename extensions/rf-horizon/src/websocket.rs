@@ -5,14 +5,15 @@ use axum::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    response::Response,
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use futures::{sink::SinkExt, stream::StreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::time::{interval, Duration};
+use tokio::time::{interval_at, Duration, Instant};
 
-use crate::routes::AppState;
+use crate::routes::{queue_error, queue_snapshot, AppState, QueueSnapshot, RouteResult};
 
 /// WebSocket update message
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,91 +65,62 @@ pub struct StatsUpdate {
     pub jobs_per_minute: f64,
 }
 
-/// WebSocket handler
-pub async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> Response {
-    ws.on_upgrade(|socket| handle_socket(socket, state))
+/// The ungated legacy WebSocket entry point always denies access.
+///
+/// Mount [`crate::routes_with_gate`] to authorize upgrades and receive queue snapshots.
+pub async fn ws_handler(_ws: WebSocketUpgrade, State(_state): State<Arc<AppState>>) -> Response {
+    StatusCode::FORBIDDEN.into_response()
 }
 
-/// Handle WebSocket connection
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
+pub(crate) async fn authorized_ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<AppState>>,
+) -> RouteResult<Response> {
+    let initial = queue_snapshot(&state).await.map_err(queue_error)?;
+    Ok(ws
+        .max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |socket| handle_socket(socket, state, initial)))
+}
+
+async fn handle_socket(socket: WebSocket, state: Arc<AppState>, initial: QueueSnapshot) {
     let (mut sender, mut receiver) = socket.split();
-
-    // Create update interval (1 second)
-    let mut update_interval = interval(Duration::from_secs(1));
-
-    // Heartbeat interval (30 seconds)
-    let mut heartbeat_interval = interval(Duration::from_secs(30));
-
+    let msg = |snapshot: QueueSnapshot| {
+        Message::Text(
+            serde_json::json!({ "type": "queues", "data": snapshot })
+                .to_string()
+                .into(),
+        )
+    };
+    if sender.send(msg(initial)).await.is_err() {
+        return;
+    }
+    let period = Duration::from_secs(1);
+    let mut updates = interval_at(Instant::now() + period, period);
     loop {
         tokio::select! {
-            _ = update_interval.tick() => {
-                // Send metrics update
-                if let Ok(update) = collect_metrics_update(&state).await {
-                    let msg = serde_json::to_string(&update).unwrap_or_default();
-                    if sender.send(Message::Text(msg.into())).await.is_err() {
+            _ = updates.tick() => {
+                match queue_snapshot(&state).await {
+                    Ok(snapshot) => {
+                        if sender.send(msg(snapshot)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = sender.send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                            code: 1011,
+                            reason: "Queue backend unavailable".into(),
+                        }))).await;
                         break;
                     }
                 }
             }
-            _ = heartbeat_interval.tick() => {
-                // Send heartbeat
-                let heartbeat = WsUpdate::Heartbeat {
-                    timestamp: chrono::Utc::now().timestamp(),
-                };
-                let msg = serde_json::to_string(&heartbeat).unwrap_or_default();
-                if sender.send(Message::Text(msg.into())).await.is_err() {
-                    break;
-                }
-            }
-            msg = receiver.next() => {
-                match msg {
-                    Some(Ok(Message::Close(_))) => break,
-                    Some(Ok(Message::Ping(ping))) => {
-                        if sender.send(Message::Pong(ping)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Some(Err(_)) => break,
-                    None => break,
-                    _ => {}
-                }
+            message = receiver.next() => match message {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(_)) => {}
             }
         }
     }
-}
-
-/// Collect current metrics for update
-async fn collect_metrics_update(state: &Arc<AppState>) -> anyhow::Result<WsUpdate> {
-    let horizon_state = state.horizon.state().await;
-
-    // Calculate stats
-    let mut total_jobs = 0u64;
-    let mut jobs_pending = 0u64;
-    let mut jobs_completed = 0u64;
-    let mut jobs_failed = 0u64;
-    let mut jobs_per_minute = 0.0;
-
-    for metrics in horizon_state.metrics.values() {
-        total_jobs += metrics.jobs_processed + metrics.jobs_failed;
-        jobs_pending += metrics.jobs_pending;
-        jobs_completed += metrics.jobs_processed;
-        jobs_failed += metrics.jobs_failed;
-        jobs_per_minute += metrics.throughput_per_minute;
-    }
-
-    Ok(WsUpdate::Stats {
-        data: StatsUpdate {
-            total_jobs,
-            jobs_pending,
-            jobs_processing: 0, // TODO: Get from worker registry
-            jobs_completed,
-            jobs_failed,
-            jobs_per_minute,
-        },
-    })
 }
 
 #[cfg(test)]

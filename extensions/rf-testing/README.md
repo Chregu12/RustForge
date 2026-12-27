@@ -269,50 +269,40 @@ runner.run_all().await?;
 runner.run_one("UserSeeder").await?;
 ```
 
-## Database Testing Utilities
+## Database testing
 
-### Test Database
-
-```rust
-use rf_testing::TestDatabase;
-
-#[tokio::test]
-async fn test_user_creation() {
-    let test_db = TestDatabase::new().await.unwrap();
-    test_db.migrate().await.unwrap();
-
-    let user = UserFactory::new().create().await.unwrap();
-
-    assert!(!user.email.is_empty());
-
-    test_db.cleanup().await.unwrap();
-}
-```
-
-### Test Macro
+Enable `rf-testing/orm`. `TestDatabase` creates private in-memory SQLite
+independently of `DATABASE_URL`. Supply migration and seed statements
+explicitly. Each recipe runs in a transaction.
 
 ```rust
-use rf_testing::test_with_db;
+use rf_testing::{database::query, TestDatabase, TestDatabaseConfig};
 
-test_with_db!(test_user_creation, |db| async move {
-    let user = UserFactory::new().create().await?;
-    assert!(!user.email.is_empty());
-    Ok(())
-});
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let fixture = TestDatabase::with_sql(
+    TestDatabaseConfig { auto_seed: true, ..Default::default() },
+    &["CREATE TABLE users (id INTEGER PRIMARY KEY)"],
+    &["INSERT INTO users VALUES (1)"],
+).await?;
+let transaction = fixture.transaction().await?;
+query::assert_has(transaction.connection(), "users", &[("id", 1.into())]).await?;
+transaction.rollback().await?;
+fixture.refresh().await?;
+# Ok(())
+# }
 ```
 
-### Refresh Database
+`refresh` replaces the database and reruns enabled recipes. End open
+transactions before refreshing or closing the fixture. Obtain a new handle
+from `connection()` after a refresh. `rollback_all` replaces the fixture with
+an empty database. A `TransactionGuard` owns a real transaction and rolls
+back on drop.
 
-```rust
-use rf_testing::refresh_database;
-
-#[tokio::test]
-async fn test_with_fresh_db() {
-    refresh_database("sqlite::memory:").await.unwrap();
-
-    // Your test code here
-}
-```
+Use `database::with_rollback` and `database::query` for a caller-provided
+SeaORM connection. This crate leaves that connection's transport to the
+application. `refresh_database` and the `database::helpers` functions accept
+explicit existing SQLite fixture files. The refresh function removes fixture
+rows and preserves tables. Keep those files distinct from application data.
 
 ## HTTP Testing
 
@@ -512,12 +502,119 @@ All methods are static methods on the `Fake` struct. See the [full list](#fake-d
 
 ### TestDatabase
 
-- `new()` - Create test database
-- `migrate()` - Run migrations
-- `seed()` - Run seeders
-- `refresh()` - Refresh database
-- `cleanup()` - Clean up
+- `new()` creates an empty private SQLite fixture.
+- `with_sql(config, migrations, seed)` registers explicit SQL recipes.
+- `migrate()` and `seed()` execute their recipes explicitly.
+- `refresh()` replaces the database using the enabled recipes.
+- `cleanup()` closes the fixture.
 
 ## License
 
 MIT OR Apache-2.0
+
+## Transactional SeaORM factories
+
+Enable `rf-testing/orm` and use `rf_testing::factory::sql::SqlFactory` to build
+or persist SeaORM active models.
+
+```rust,ignore
+use rf_testing::factory::sql::SqlFactory;
+use sea_orm::Set;
+
+let comments = SqlFactory::new(|| comment::ActiveModel {
+    body: Set("A test comment".into()),
+    ..Default::default()
+});
+let posts = SqlFactory::new(|| post::ActiveModel {
+    title: Set("A test post".into()),
+    ..Default::default()
+})
+.sequence(|sequence, post| post.title = Set(format!("Post {}", sequence.index + 1)))
+.has_children(comments, 2);
+
+let saved = posts.create_many(&connection, 3).await?;
+```
+
+`make` and `make_many` generate unsaved models. Persisted factories apply
+`for_existing`, `for_parent`, and `has_children` through SeaORM's typed
+belongs-to metadata. The batch and its after-create callbacks share a
+transaction. A callback error rolls back related records and earlier rows in
+the batch.
+
+```bash
+cargo test --locked -p rf-testing --features orm --test sql_factory
+```
+
+The integration test runs on SQLite without an external fixture.
+
+## HTTP, identity, sessions and validation
+
+Use `TestClient` to send requests through the application's Axum router.
+`acting_as` supplies the typed identity the route expects as an extension.
+Use a real application login route and replay its named session cookie to
+test the actual account and session guards. The in-process client sends only
+the cookie you select. Use Dusk to verify browser cookie policies.
+
+```rust
+let guest = rf_testing::TestClient::new(app.clone());
+let login = guest.post("/login").form(&credentials)?.send().await?;
+let session = rf_testing::TestClient::new(app)
+    .with_session_cookie(&login, "session")?;
+session.get("/account").send().await?.assert_ok();
+```
+
+Use `assert_invalid` for selected JSON validation error keys and
+`assert_redirect_to` for the exact response location.
+[Laravel HTTP tests](https://laravel.com/docs/13.x/http-tests)
+
+## Database transactions and assertions
+
+With `orm` enabled, use an explicit SeaORM test connection and migrate it
+before running tests. `database::with_rollback` gives the test a real
+transaction and rolls it back on success or error. SeaORM also rolls back
+when the transaction is dropped. Use `database::query::assert_has`,
+`assert_missing` and `assert_count` on the transaction to observe
+uncommitted changes. Query values are bound and the assertion output omits
+their contents. Application code must use the supplied transaction to
+participate in rollback.
+[Laravel database tests](https://laravel.com/docs/13.x/database-testing)
+
+## Console programs and scoped fakes
+
+Pass an `rf_core::process::Process` to `console::ConsoleResult::run` to capture
+bounded stdout and stderr under a deadline. Assert exit status and exact
+output without placing the output or arguments in failed assertions.
+`Process::with_fake` verifies exact ordered commands inside the current
+async task. `fakes::time::with_test_clock` gives an async future its own clock,
+including across yields.
+[Laravel console tests](https://laravel.com/docs/13.x/console-tests) ·
+[Laravel mocking](https://laravel.com/docs/13.x/mocking)
+
+Use `has_attached(related_factory, pivot_factory, count)` to persist a
+many-to-many fixture. The pivot entity declares one belongs-to relation to
+each entity. The pivot factory fills other columns, including indexed state
+such as a position. A pivot constraint failure rolls back its related
+records and the owning model.
+
+HTTP response assertions accept dotted paths with array indexes such as
+`team.members.0.name`, simple bracket indexes such as `$.team.members[0].name`,
+and JSON Pointer syntax for keys containing dots. Use `assert_json_path_missing`
+to assert absence without treating JSON null as missing. Use `assert_json_count`
+with a path, or with `None` for the root array or object.
+[Laravel 13 HTTP testing assertions](https://laravel.com/docs/13.x/http-tests#available-assertions)
+
+```sh
+cargo test --locked -p rf-testing --test first_party_helpers
+```
+
+
+Use `ConsoleResult::run_with_input` for scripted stdin, `assert_success`
+or `assert_failed` for exit status, and `assert_stdout_contains` for a
+required output fragment. Console input and output are bytes. A script can
+answer a predetermined sequence of prompts.
+
+Docker fixture URLs use literal IPv4 loopback, including MinIO for S3
+emulation. The Compose helper targets a local Unix socket or Windows named
+pipe. PostgreSQL fixture URLs explicitly select loopback plaintext using
+`sslmode=disable`. Configure normal encrypted service connections in the
+application, where production TLS policies apply.

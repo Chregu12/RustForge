@@ -6,7 +6,7 @@
 
 use anyhow::Result;
 use console::style;
-use dialoguer::{theme::ColorfulTheme, Confirm, Input, MultiSelect, Select};
+use rf_console::{Prompts, Question};
 
 /// Configuration for creating a new model
 #[derive(Debug, Clone)]
@@ -109,122 +109,46 @@ pub fn print_next_steps(steps: &[&str]) {
     println!();
 }
 
-/// Prompt for model configuration interactively
-pub fn prompt_model_config() -> Result<ModelConfig> {
-    print_section_header("Create a new Eloquent Model");
-
-    let theme = ColorfulTheme::default();
-
-    // Model name
-    let name: String = Input::with_theme(&theme)
-        .with_prompt("Model name")
-        .validate_with(|input: &String| -> Result<(), &str> {
-            if input.trim().is_empty() {
-                Err("Model name cannot be empty")
-            } else if !input.chars().next().unwrap().is_uppercase() {
-                Err("Model name should start with an uppercase letter (e.g., User, BlogPost)")
-            } else {
-                Ok(())
+fn identifier(label: &str, upper: bool) -> Question<'_> {
+    Question::new(label)
+        .required()
+        .max_bytes(128)
+        .transform(|s| s.trim().to_owned())
+        .validate(move |s| {
+            if upper && !s.as_bytes().first().is_some_and(u8::is_ascii_uppercase) {
+                return Err("Start the name with an uppercase letter.".into());
             }
+            crate::commands::make::validate_name(s).map_err(|e| e.to_string())
         })
-        .interact_text()?;
+}
 
-    // Migration
-    let create_migration = Confirm::with_theme(&theme)
-        .with_prompt("Create migration?")
-        .default(true)
-        .interact()?;
-
-    // Factory
-    let create_factory = Confirm::with_theme(&theme)
-        .with_prompt("Create factory?")
-        .default(true)
-        .interact()?;
-
-    // Seeder
-    let create_seeder = Confirm::with_theme(&theme)
-        .with_prompt("Create seeder?")
-        .default(false)
-        .interact()?;
-
-    // Timestamps
-    let add_timestamps = Confirm::with_theme(&theme)
-        .with_prompt("Add timestamps?")
-        .default(true)
-        .interact()?;
-
-    // Soft deletes
-    let add_soft_deletes = Confirm::with_theme(&theme)
-        .with_prompt("Add soft deletes?")
-        .default(false)
-        .interact()?;
-
+pub fn prompt_model_config() -> Result<ModelConfig> {
+    let mut ui = Prompts::terminal();
     Ok(ModelConfig {
-        name,
-        create_migration,
-        create_factory,
-        create_seeder,
-        add_timestamps,
-        add_soft_deletes,
+        name: ui.text(identifier("Model name", true))?,
+        create_migration: ui.confirm("Create migration?", true)?,
+        create_factory: ui.confirm("Create factory?", true)?,
+        create_seeder: ui.confirm("Create seeder?", false)?,
+        add_timestamps: ui.confirm("Add timestamps?", true)?,
+        add_soft_deletes: ui.confirm("Add soft deletes?", false)?,
     })
 }
 
-/// Prompt for controller configuration interactively
 pub fn prompt_controller_config() -> Result<ControllerConfig> {
-    print_section_header("Create a new Controller");
-
-    let theme = ColorfulTheme::default();
-
-    // Controller name
-    let name: String = Input::with_theme(&theme)
-        .with_prompt("Controller name")
-        .validate_with(|input: &String| -> Result<(), &str> {
-            if input.trim().is_empty() {
-                Err("Controller name cannot be empty")
-            } else {
-                Ok(())
-            }
-        })
-        .interact_text()?;
-
-    // Controller type
-    let types = vec![
+    let mut ui = Prompts::terminal();
+    let name = ui.text(identifier("Controller name", true))?;
+    let types = [
         ControllerType::Resource,
         ControllerType::Api,
         ControllerType::Invokable,
         ControllerType::Plain,
     ];
-
-    let type_index = Select::with_theme(&theme)
-        .with_prompt("Type")
-        .items(&types)
-        .default(0)
-        .interact()?;
-
-    let controller_type = types[type_index].clone();
-
-    // Only ask about routes for Resource and API controllers
-    let (create_routes, add_to_resource_routes) = match controller_type {
-        ControllerType::Resource | ControllerType::Api => {
-            let create = Confirm::with_theme(&theme)
-                .with_prompt("Create route?")
-                .default(true)
-                .interact()?;
-
-            let add_resource = if create {
-                Confirm::with_theme(&theme)
-                    .with_prompt("Add to resource routes?")
-                    .default(true)
-                    .interact()?
-            } else {
-                false
-            };
-
-            (create, add_resource)
-        }
-        _ => (false, false),
-    };
-
+    let controller_type = types[ui.select("Type", &types, Some(0))?].clone();
+    let create_routes = matches!(
+        controller_type,
+        ControllerType::Resource | ControllerType::Api
+    ) && ui.confirm("Create route?", true)?;
+    let add_to_resource_routes = create_routes && ui.confirm("Add to resource routes?", true)?;
     Ok(ControllerConfig {
         name,
         controller_type,
@@ -233,127 +157,45 @@ pub fn prompt_controller_config() -> Result<ControllerConfig> {
     })
 }
 
-/// Prompt for migration configuration interactively
 pub fn prompt_migration_config() -> Result<MigrationConfig> {
-    print_section_header("Create a new Migration");
-
-    let theme = ColorfulTheme::default();
-
-    // Migration type
-    let types = vec![
+    let mut ui = Prompts::terminal();
+    let types = [
         MigrationType::Create,
         MigrationType::Modify,
         MigrationType::Drop,
         MigrationType::Custom,
     ];
-
-    let type_index = Select::with_theme(&theme)
-        .with_prompt("Migration type")
-        .items(&types)
-        .default(0)
-        .interact()?;
-
-    let migration_type = types[type_index].clone();
-
-    // Table name (for create/modify/drop)
-    let table_name = match migration_type {
-        MigrationType::Create | MigrationType::Modify | MigrationType::Drop => {
-            let name: String = Input::with_theme(&theme)
-                .with_prompt("Table name (plural)")
-                .validate_with(|input: &String| -> Result<(), &str> {
-                    if input.trim().is_empty() {
-                        Err("Table name cannot be empty")
-                    } else if input.chars().any(|c| c.is_uppercase()) {
-                        Err("Table name should be lowercase (e.g., users, blog_posts)")
-                    } else {
-                        Ok(())
-                    }
-                })
-                .interact_text()?;
-            Some(name)
-        }
-        MigrationType::Custom => None,
+    let migration_type = types[ui.select("Migration type", &types, Some(0))?].clone();
+    let table_name = if migration_type == MigrationType::Custom {
+        None
+    } else {
+        Some(
+            ui.text(
+                Question::new("Table name (plural)")
+                    .required()
+                    .validate(|s| {
+                        if s.bytes().any(|c| c.is_ascii_uppercase() || c == b'-') {
+                            return Err("Use lowercase letters, digits and underscores.".into());
+                        }
+                        crate::commands::make::validate_name(s).map_err(|e| e.to_string())
+                    }),
+            )?,
+        )
     };
-
-    // Migration name
-    let name = match migration_type {
-        MigrationType::Create => {
-            format!("create_{}_table", table_name.as_ref().unwrap())
+    let name = match (&migration_type, table_name.as_deref()) {
+        (MigrationType::Create, Some(table)) => format!("create_{table}_table"),
+        (MigrationType::Drop, Some(table)) => format!("drop_{table}_table"),
+        (MigrationType::Modify, Some(table)) => {
+            let change = ui.text(identifier("Change (e.g. add_email)", false))?;
+            format!("{change}_to_{table}")
         }
-        MigrationType::Modify => {
-            let action: String = Input::with_theme(&theme)
-                .with_prompt("What are you modifying? (e.g., add_email_to_users)")
-                .interact_text()?;
-            action
-        }
-        MigrationType::Drop => {
-            format!("drop_{}_table", table_name.as_ref().unwrap())
-        }
-        MigrationType::Custom => Input::with_theme(&theme)
-            .with_prompt("Migration name")
-            .interact_text()?,
+        _ => ui.text(identifier("Migration name", false))?,
     };
-
     Ok(MigrationConfig {
         name,
         table_name,
         migration_type,
     })
-}
-
-/// Prompt for confirmation with a custom message
-pub fn confirm(message: &str, default: bool) -> Result<bool> {
-    let theme = ColorfulTheme::default();
-    Confirm::with_theme(&theme)
-        .with_prompt(message)
-        .default(default)
-        .interact()
-        .map_err(Into::into)
-}
-
-/// Prompt for text input with validation
-pub fn prompt_text(prompt: &str, default: Option<&str>) -> Result<String> {
-    let theme = ColorfulTheme::default();
-    let mut input = Input::with_theme(&theme).with_prompt(prompt);
-
-    if let Some(def) = default {
-        input = input.default(def.to_string());
-    }
-
-    input.interact_text().map_err(Into::into)
-}
-
-/// Prompt for selecting from a list of options
-pub fn prompt_select<T: std::fmt::Display>(
-    prompt: &str,
-    items: &[T],
-    default: usize,
-) -> Result<usize> {
-    let theme = ColorfulTheme::default();
-    Select::with_theme(&theme)
-        .with_prompt(prompt)
-        .items(items)
-        .default(default)
-        .interact()
-        .map_err(Into::into)
-}
-
-/// Prompt for multiple selections
-pub fn prompt_multiselect<T: std::fmt::Display>(
-    prompt: &str,
-    items: &[T],
-    defaults: &[bool],
-) -> Result<Vec<usize>> {
-    let theme = ColorfulTheme::default();
-    let mut multi = MultiSelect::with_theme(&theme)
-        .with_prompt(prompt)
-        .items(items);
-
-    if !defaults.is_empty() {
-        multi = multi.defaults(defaults);
-    }
-
-    multi.interact().map_err(Into::into)
 }
 
 #[cfg(test)]

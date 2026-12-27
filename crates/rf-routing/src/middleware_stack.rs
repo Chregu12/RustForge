@@ -311,7 +311,7 @@ mod tests {
         stack.add_route_middleware("users.create", vec!["validate".to_string()]);
 
         // Resolve for a route with group
-        let resolved = stack.resolve("users.create", &vec!["api".to_string()]);
+        let resolved = stack.resolve("users.create", &["api".to_string()]);
 
         assert_eq!(resolved.len(), 4);
         assert_eq!(resolved[0], "cors"); // global
@@ -327,7 +327,7 @@ mod tests {
         stack.add_global("auth");
         stack.add_group("api", vec!["auth".to_string(), "throttle".to_string()]);
 
-        let resolved = stack.resolve("test.route", &vec!["api".to_string()]);
+        let resolved = stack.resolve("test.route", &["api".to_string()]);
 
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0], "auth");
@@ -391,7 +391,7 @@ mod tests {
         stack.add_group("web", vec!["session".to_string()]);
         stack.add_group("admin", vec!["auth".to_string(), "admin".to_string()]);
 
-        let resolved = stack.resolve("admin.users", &vec!["web".to_string(), "admin".to_string()]);
+        let resolved = stack.resolve("admin.users", &["web".to_string(), "admin".to_string()]);
 
         assert_eq!(resolved.len(), 4);
         assert_eq!(resolved[0], "cors");

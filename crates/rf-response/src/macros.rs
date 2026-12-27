@@ -32,13 +32,7 @@ macro_rules! redirect {
 #[macro_export]
 macro_rules! download {
     ($path:expr) => {
-        $crate::Response::download(
-            $path,
-            std::path::Path::new($path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("download"),
-        )
+        $crate::download($path)
     };
     ($path:expr, $filename:expr) => {
         $crate::Response::download($path, $filename)
@@ -47,8 +41,7 @@ macro_rules! download {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::Response;
+
     use serde_json::json;
 
     #[test]

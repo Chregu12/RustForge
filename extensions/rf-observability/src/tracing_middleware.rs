@@ -6,12 +6,15 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{
     propagation::{Extractor, Injector, TextMapPropagator},
     Context,
 };
 use opentelemetry_sdk::propagation::TraceContextPropagator;
 use std::time::Instant;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 
 use crate::metrics::METRICS;
 
@@ -63,29 +66,37 @@ impl TracingMiddleware {
     pub async fn middleware(request: Request, next: Next) -> Response {
         let start = Instant::now();
         let method = request.method().to_string();
-        let path = request.uri().path().to_string();
+        // Route templates keep identifiers and query strings out of metrics and spans.
+        let path = request
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .map(|matched| matched.as_str().to_owned())
+            .unwrap_or_else(|| "<unmatched>".to_owned());
+        let parent = Self::extract_trace_context(request.headers());
+        let span = tracing::info_span!(
+            "http.request",
+            otel.kind = "server",
+            http.request.method = %method,
+            http.route = %path,
+            http.response.status_code = tracing::field::Empty
+        );
+        if parent.span().span_context().is_valid() {
+            // Without an OpenTelemetry layer this middleware still records metrics.
+            let _ = span.set_parent(parent);
+        }
 
-        // Extract parent trace context from headers
-        let _parent_ctx = Self::extract_trace_context(request.headers());
-
-        // Note: Full span integration requires compatible OpenTelemetry versions
-        // For now, we focus on metrics and basic tracing logging
-
-        // Increment in-flight counter
+        struct InFlight;
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                METRICS.http_requests_in_flight.dec();
+            }
+        }
         METRICS.http_requests_in_flight.inc();
-
-        // Execute request
-        let response = next.run(request).await;
-
-        // Decrement in-flight counter
-        METRICS.http_requests_in_flight.dec();
-
-        let duration = start.elapsed();
-        let status = response.status();
-
-        // Record metrics
-        METRICS.record_http_request(&method, &path, status.as_u16(), duration);
-
+        let _in_flight = InFlight;
+        let response = next.run(request).instrument(span.clone()).await;
+        let status = response.status().as_u16();
+        span.record("http.response.status_code", status);
+        METRICS.record_http_request(&method, &path, status, start.elapsed());
         response
     }
 }
@@ -98,9 +109,6 @@ impl TracingMiddleware {
 /// span or when no OTel layer is wired, which is the honest fail-open
 /// behaviour rather than fabricating an id.
 pub fn current_trace_id() -> Option<String> {
-    use opentelemetry::trace::TraceContextExt;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
-
     let ctx = tracing::Span::current().context();
     let sc = ctx.span().span_context().clone();
     if sc.is_valid() {
@@ -115,9 +123,6 @@ pub fn current_trace_id() -> Option<String> {
 /// Returns `Some(hex_span_id)` when there is an active OTel-instrumented span
 /// on the current thread, `None` otherwise.
 pub fn current_span_id() -> Option<String> {
-    use opentelemetry::trace::TraceContextExt;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
-
     let ctx = tracing::Span::current().context();
     let sc = ctx.span().span_context().clone();
     if sc.is_valid() {
@@ -131,14 +136,13 @@ pub fn current_span_id() -> Option<String> {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
-    use opentelemetry::trace::TraceContextExt;
 
     /// Verify that `current_trace_id` / `current_span_id` return a real hex id
     /// when the current thread is inside a span backed by an OTel tracer, and
     /// return `None` when outside such a span (honest fail-open).
     #[test]
     fn test_trace_id_correlation_inside_otel_span() {
-        use opentelemetry_sdk::trace::TracerProvider as SdkProvider;
+        use opentelemetry_sdk::trace::SdkTracerProvider as SdkProvider;
         use tracing_subscriber::layer::SubscriberExt;
 
         // Outside any otel-wired span: should be None, not fabricated.
@@ -166,7 +170,12 @@ mod tests {
             "current_trace_id() must return Some inside an OTel-instrumented span, got None"
         );
         let tid = trace_id.unwrap();
-        assert_eq!(tid.len(), 32, "trace_id should be 32 hex chars, got {:?}", tid);
+        assert_eq!(
+            tid.len(),
+            32,
+            "trace_id should be 32 hex chars, got {:?}",
+            tid
+        );
 
         let span_id = current_span_id();
         assert!(
@@ -174,7 +183,12 @@ mod tests {
             "current_span_id() must return Some inside an OTel-instrumented span, got None"
         );
         let sid = span_id.unwrap();
-        assert_eq!(sid.len(), 16, "span_id should be 16 hex chars, got {:?}", sid);
+        assert_eq!(
+            sid.len(),
+            16,
+            "span_id should be 16 hex chars, got {:?}",
+            sid
+        );
     }
 
     #[test]

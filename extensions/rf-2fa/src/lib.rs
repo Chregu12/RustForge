@@ -221,12 +221,7 @@ impl RateLimitedVerifier {
     ///   the code is **not** checked.
     /// * Returns other `Err` variants on configuration/infrastructure errors
     ///   (bad secret, etc.) without touching the failure counter.
-    pub fn verify(
-        &mut self,
-        identity: &str,
-        secret: &str,
-        code: &str,
-    ) -> TwoFactorResult<bool> {
+    pub fn verify(&mut self, identity: &str, secret: &str, code: &str) -> TwoFactorResult<bool> {
         let now = Instant::now();
 
         // Retrieve or create the attempt record, resetting if the window lapsed.
@@ -705,11 +700,8 @@ mod tests {
         let secret = manager.generate_secret();
 
         // Use a 50 ms window so we can test expiry without a long sleep.
-        let mut verifier = RateLimitedVerifier::with_limits(
-            TotpManager::default(),
-            2,
-            Duration::from_millis(50),
-        );
+        let mut verifier =
+            RateLimitedVerifier::with_limits(TotpManager::default(), 2, Duration::from_millis(50));
 
         // Lock out within the window
         let _ = verifier.verify("user1", &secret, "000000");

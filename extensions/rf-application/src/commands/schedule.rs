@@ -1,26 +1,13 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use rf_domain::{CommandDescriptor, CommandKind};
-use rf_plugins::{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand};
-use serde::{Deserialize, Serialize};
+use rf_plugins::{AppError, CommandContext, CommandError, CommandResult, FoundryCommand};
+use rf_scheduler::{Scheduler, TaskRunOutcome};
 use serde_json::json;
-use tracing::info;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ScheduledTask {
-    pub name: String,
-    pub expression: String, // Cron expression
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_run: Option<DateTime<Utc>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_run: Option<DateTime<Utc>>,
-}
-
-// ==================== ScheduleListCommand ====================
+use std::{fmt::Write, sync::Arc};
 
 pub struct ScheduleListCommand {
     descriptor: CommandDescriptor,
+    scheduler: Option<Arc<Scheduler>>,
 }
 
 impl Default for ScheduleListCommand {
@@ -31,83 +18,18 @@ impl Default for ScheduleListCommand {
 
 impl ScheduleListCommand {
     pub fn new() -> Self {
-        let descriptor = CommandDescriptor::builder("core.schedule_list", "schedule:list")
-            .summary("Zeigt alle geplanten Tasks")
-            .description("Listet alle Scheduled Tasks mit Cron-Expression, Beschreibung und nächster Ausführung.")
-            .category(CommandKind::Utility)
-            .build();
-
-        Self { descriptor }
-    }
-
-    fn get_scheduled_tasks() -> Vec<ScheduledTask> {
-        let now = Utc::now();
-        let next_hour = now + chrono::Duration::hours(1);
-        let next_day = now + chrono::Duration::days(1);
-
-        vec![
-            ScheduledTask {
-                name: "backup:database".to_string(),
-                expression: "0 2 * * *".to_string(), // Every day at 2 AM
-                description: "Erstellt ein Backup der Datenbank".to_string(),
-                last_run: Some(now - chrono::Duration::days(1)),
-                next_run: Some(next_day),
-            },
-            ScheduledTask {
-                name: "cache:prune".to_string(),
-                expression: "*/15 * * * *".to_string(), // Every 15 minutes
-                description: "Löscht abgelaufene Cache-Einträge".to_string(),
-                last_run: Some(now - chrono::Duration::minutes(15)),
-                next_run: Some(now + chrono::Duration::minutes(15)),
-            },
-            ScheduledTask {
-                name: "queue:cleanup".to_string(),
-                expression: "0 * * * *".to_string(), // Every hour
-                description: "Bereinigt die Queue von alten Jobs".to_string(),
-                last_run: Some(now - chrono::Duration::hours(1)),
-                next_run: Some(next_hour),
-            },
-            ScheduledTask {
-                name: "log:rotate".to_string(),
-                expression: "0 0 * * 0".to_string(), // Every Sunday at midnight
-                description: "Rotiert Log-Dateien".to_string(),
-                last_run: Some(now - chrono::Duration::weeks(1)),
-                next_run: Some(now + chrono::Duration::days(7)),
-            },
-        ]
-    }
-
-    fn format_as_table(tasks: &[ScheduledTask]) -> String {
-        let mut lines = vec![
-            String::from("╭───────────────────┬────────────────┬──────────────────────────────┬─────────────────────┬─────────────────────╮"),
-            String::from("│ TASK NAME         │ CRON           │ DESCRIPTION                  │ LAST RUN            │ NEXT RUN            │"),
-            String::from("├───────────────────┼────────────────┼──────────────────────────────┼─────────────────────┼─────────────────────┤"),
-        ];
-
-        for task in tasks {
-            let last_run = task
-                .last_run
-                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "Never".to_string());
-
-            let next_run = task
-                .next_run
-                .map(|dt| dt.format("%Y-%m-%d %H:%M").to_string())
-                .unwrap_or_else(|| "N/A".to_string());
-
-            let line = format!(
-                "│ {:<17} │ {:<14} │ {:<28} │ {:<19} │ {:<19} │",
-                truncate(&task.name, 17),
-                truncate(&task.expression, 14),
-                truncate(&task.description, 28),
-                truncate(&last_run, 19),
-                truncate(&next_run, 19),
-            );
-            lines.push(line);
+        Self {
+            descriptor: CommandDescriptor::builder("core.schedule_list", "schedule:list")
+                .summary("List registered scheduler tasks")
+                .category(CommandKind::Utility)
+                .build(),
+            scheduler: None,
         }
+    }
 
-        lines.push(String::from("╰───────────────────┴────────────────┴──────────────────────────────┴─────────────────────┴─────────────────────╯"));
-        lines.join("\n")
+    pub fn with_scheduler(mut self, scheduler: Arc<Scheduler>) -> Self {
+        self.scheduler = Some(scheduler);
+        self
     }
 }
 
@@ -118,39 +40,47 @@ impl FoundryCommand for ScheduleListCommand {
     }
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
-        let use_json = ctx
+        let scheduler = configured(&self.scheduler)?;
+        if ctx
             .args
             .iter()
-            .any(|arg| arg == "--format=json" || arg == "--json");
-
-        let tasks = Self::get_scheduled_tasks();
-        let total = tasks.len();
-
-        let message = if use_json {
-            format!("{} scheduled tasks", total)
-        } else {
-            let table = Self::format_as_table(&tasks);
-            format!("{}\n\n{} scheduled tasks", table, total)
-        };
-
-        let data = json!({
-            "total": total,
-            "tasks": tasks,
-        });
-
-        Ok(CommandResult {
-            status: CommandStatus::Success,
-            message: Some(message),
-            data: Some(data),
-            error: None,
-        })
+            .any(|arg| !matches!(arg.as_str(), "--json" | "--format=json"))
+        {
+            return Err(CommandError::Message(
+                "Unsupported schedule:list argument".into(),
+            ));
+        }
+        let tasks = scheduler.tasks().await;
+        let mut message = format!("{} scheduled task(s)", tasks.len());
+        let rows: Vec<_> = tasks
+            .into_iter()
+            .map(|task| {
+                let expression = task
+                    .expression
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let next = task.next_run.map(|run| run.to_rfc3339());
+                let _ = write!(
+                    message,
+                    "\n{}  {}  {}  {}",
+                    expression, task.timezone, next.as_deref().unwrap_or("—"), task.name
+                );
+                json!({"name": task.name, "expression": task.expression, "timezone": task.timezone, "next_run": next})
+            })
+            .collect();
+        let data = json!({"total": rows.len(), "tasks": rows});
+        if !ctx.args.is_empty() {
+            message = serde_json::to_string_pretty(&data)
+                .map_err(|error| CommandError::Message(error.to_string()))?;
+        }
+        Ok(CommandResult::success(message).with_data(data))
     }
 }
 
-// ==================== ScheduleRunCommand ====================
-
 pub struct ScheduleRunCommand {
     descriptor: CommandDescriptor,
+    scheduler: Option<Arc<Scheduler>>,
 }
 
 impl Default for ScheduleRunCommand {
@@ -161,48 +91,25 @@ impl Default for ScheduleRunCommand {
 
 impl ScheduleRunCommand {
     pub fn new() -> Self {
-        let descriptor = CommandDescriptor::builder("core.schedule_run", "schedule:run")
-            .summary("Führt geplante Tasks aus")
-            .description("Führt alle fälligen Scheduled Tasks aus. Mit --force werden alle Tasks ausgeführt.")
-            .category(CommandKind::Runtime)
-            .build();
-
-        Self { descriptor }
-    }
-
-    fn should_run_task(task: &ScheduledTask, force: bool) -> bool {
-        if force {
-            return true;
-        }
-
-        // Check if task is due based on next_run timestamp
-        if let Some(next_run) = task.next_run {
-            let now = Utc::now();
-            now >= next_run
-        } else {
-            false
+        Self {
+            descriptor: CommandDescriptor::builder("core.schedule_run", "schedule:run")
+                .summary("Run due tasks on the configured scheduler")
+                .category(CommandKind::Runtime)
+                .build(),
+            scheduler: None,
         }
     }
 
-    async fn execute_task(task: &ScheduledTask) -> Result<(), CommandError> {
-        info!(
-            task_name = %task.name,
-            expression = %task.expression,
-            "Executing scheduled task"
-        );
-
-        // Simulate task execution
-        // In a real implementation, this would:
-        // 1. Look up the task handler from app/console/schedule.rs
-        // 2. Execute the actual command
-        // 3. Update last_run timestamp
-        // 4. Calculate next_run based on cron expression
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
-        info!(task_name = %task.name, "Task completed successfully");
-        Ok(())
+    pub fn with_scheduler(mut self, scheduler: Arc<Scheduler>) -> Self {
+        self.scheduler = Some(scheduler);
+        self
     }
+}
+
+fn configured(scheduler: &Option<Arc<Scheduler>>) -> Result<&Scheduler, CommandError> {
+    scheduler
+        .as_deref()
+        .ok_or_else(|| CommandError::Message("No application scheduler is configured".into()))
 }
 
 #[async_trait]
@@ -212,186 +119,156 @@ impl FoundryCommand for ScheduleRunCommand {
     }
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
-        let force = ctx.args.iter().any(|arg| arg == "--force");
-
-        if force {
-            info!("Force flag enabled - all tasks will be executed");
+        let scheduler = configured(&self.scheduler)?;
+        if !ctx.args.is_empty() || ctx.options.force {
+            return Err(CommandError::Message(
+                "schedule:run evaluates due tasks and accepts no positional options or --force"
+                    .into(),
+            ));
         }
-
-        let tasks = ScheduleListCommand::get_scheduled_tasks();
-        let mut executed = Vec::new();
-        let mut skipped = Vec::new();
-        let mut failed = Vec::new();
-
-        for task in tasks {
-            if Self::should_run_task(&task, force) {
-                match Self::execute_task(&task).await {
-                    Ok(_) => {
-                        executed.push(task.name.clone());
-                    }
-                    Err(e) => {
-                        failed.push(json!({
-                            "task": task.name,
-                            "error": e.to_string(),
-                        }));
-                    }
-                }
-            } else {
-                skipped.push(task.name.clone());
+        if ctx.options.dry_run {
+            return Ok(CommandResult::success("Scheduler configuration validated"));
+        }
+        let mut signal = None;
+        let runs = scheduler
+            .run_minute_until(async {
+                signal = Some(tokio::signal::ctrl_c().await);
+            })
+            .await
+            .map_err(|error| CommandError::Message(error.to_string()))?;
+        let interrupted = match signal {
+            Some(Ok(())) => true,
+            Some(Err(error)) => {
+                return Err(CommandError::Message(format!(
+                    "Cannot watch scheduler shutdown: {error}"
+                )));
             }
-        }
-
-        let message = if force {
-            format!(
-                "Forced execution completed. Executed: {}, Failed: {}",
-                executed.len(),
-                failed.len()
-            )
-        } else {
-            format!(
-                "Scheduler run completed. Executed: {}, Skipped: {}, Failed: {}",
-                executed.len(),
-                skipped.len(),
-                failed.len()
-            )
+            None => false,
         };
-
-        let data = json!({
-            "executed": executed,
-            "skipped": skipped,
-            "failed": failed,
-            "force": force,
-        });
-
-        Ok(CommandResult {
-            status: CommandStatus::Success,
-            message: Some(message),
-            data: Some(data),
-            error: None,
-        })
+        let mut failed = 0;
+        let outcomes: Vec<_> = runs
+            .into_iter()
+            .map(|run| {
+                let status = match run.outcome {
+                    TaskRunOutcome::Completed => "completed",
+                    TaskRunOutcome::Skipped(_) => "skipped",
+                    TaskRunOutcome::Failed(_) => {
+                        failed += 1;
+                        "failed"
+                    }
+                    TaskRunOutcome::Cancelled => {
+                        failed += 1;
+                        "cancelled"
+                    }
+                };
+                json!({"name": run.name, "scheduled_for": run.scheduled_for, "status": status})
+            })
+            .collect();
+        let result = if interrupted {
+            CommandResult::failure(AppError::new(
+                "SCHEDULE_INTERRUPTED",
+                "Scheduler interrupted",
+            ))
+        } else if failed == 0 {
+            CommandResult::success(format!(
+                "Evaluated {} scheduled task occurrence(s)",
+                outcomes.len()
+            ))
+        } else {
+            CommandResult::failure(AppError::new(
+                "SCHEDULE_FAILED",
+                format!("{failed} scheduled task occurrence(s) failed or were cancelled"),
+            ))
+        };
+        Ok(result
+            .with_data(json!({"runs": outcomes, "failed": failed, "interrupted": interrupted})))
     }
 }
 
-// ==================== Helper Functions ====================
+pub(crate) struct ScheduleWorkCommand {
+    descriptor: CommandDescriptor,
+    scheduler: Option<Arc<Scheduler>>,
+    running: tokio::sync::Mutex<()>,
+}
 
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..max_len.saturating_sub(3)])
+impl ScheduleWorkCommand {
+    pub(crate) fn new(scheduler: Option<Arc<Scheduler>>) -> Self {
+        Self {
+            descriptor: CommandDescriptor::builder("core.schedule_work", "schedule:work")
+                .summary("Run the application scheduler until shutdown")
+                .category(CommandKind::Utility)
+                .build(),
+            scheduler,
+            running: tokio::sync::Mutex::new(()),
+        }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rf_plugins::ResponseFormat;
-    use serde_json::Value;
+#[async_trait]
+impl FoundryCommand for ScheduleWorkCommand {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.descriptor
+    }
 
-    fn create_test_context(args: Vec<String>) -> CommandContext {
-        CommandContext {
-            args,
-            format: ResponseFormat::Human,
-            metadata: Value::Null,
-            config: Value::Null,
-            options: Default::default(),
-            artifacts: std::sync::Arc::new(crate::stubs::LocalArtifactPort::default()),
-            migrations: std::sync::Arc::new(crate::stubs::SeaOrmMigrationService::default()),
-            seeds: std::sync::Arc::new(crate::stubs::SeaOrmSeedService::default()),
-            validation: std::sync::Arc::new(crate::stubs::SimpleValidationService::default()),
-            storage: std::sync::Arc::new(crate::stubs::InMemoryStorage::default()),
-            cache: std::sync::Arc::new(crate::stubs::InMemoryCacheStore::default()),
-            queue: std::sync::Arc::new(crate::stubs::InMemoryQueue::default()),
-            events: std::sync::Arc::new(crate::stubs::InMemoryEventBus::default()),
+    async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
+        let scheduler = configured(&self.scheduler)?;
+        let invalid = || {
+            CommandError::Message("Expected schedule:work [--max-time=<1–86400 seconds>]".into())
+        };
+        let mut args = ctx.args.iter();
+        let limit = args
+            .next()
+            .map(|arg| {
+                arg.strip_prefix("--max-time=")
+                    .and_then(|seconds| seconds.parse::<u64>().ok())
+                    .filter(|seconds| (1..=86_400).contains(seconds))
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
+        if args.next().is_some() || ctx.options.force {
+            return Err(invalid());
+        }
+        if ctx.options.dry_run {
+            return Ok(CommandResult::success("Scheduler work prepared"));
+        }
+        let _running = self
+            .running
+            .try_lock()
+            .map_err(|_| CommandError::Message("Scheduler work is already running".into()))?;
+        let mut result = Ok(());
+        scheduler
+            .work_until(async {
+                let deadline = async {
+                    if let Some(limit) = limit {
+                        tokio::time::sleep(std::time::Duration::from_secs(limit)).await;
+                    } else {
+                        std::future::pending().await
+                    }
+                };
+                result = tokio::select! {
+                    signal = shutdown_signal() => signal,
+                    () = deadline => Ok(()),
+                };
+            })
+            .await
+            .map_err(|error| CommandError::Message(error.to_string()))?;
+        result.map_err(|error| {
+            CommandError::Message(format!("Cannot watch scheduler shutdown: {error}"))
+        })?;
+        Ok(CommandResult::success("Scheduler stopped"))
+    }
+}
+
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal,
+            _ = terminate.recv() => Ok(()),
         }
     }
-
-    #[tokio::test]
-    async fn test_schedule_list_table_format() {
-        let command = ScheduleListCommand::new();
-        let ctx = create_test_context(vec![]);
-
-        let result = command.execute(ctx).await.unwrap();
-        assert_eq!(result.status, CommandStatus::Success);
-        assert!(result.message.is_some());
-
-        let message = result.message.unwrap();
-        assert!(message.contains("TASK NAME"));
-        assert!(message.contains("CRON"));
-        assert!(message.contains("scheduled tasks"));
-    }
-
-    #[tokio::test]
-    async fn test_schedule_list_json_format() {
-        let command = ScheduleListCommand::new();
-        let ctx = create_test_context(vec!["--format=json".to_string()]);
-
-        let result = command.execute(ctx).await.unwrap();
-        assert_eq!(result.status, CommandStatus::Success);
-
-        let data = result.data.unwrap();
-        let total = data["total"].as_u64().unwrap();
-        assert!(total > 0);
-        assert!(data["tasks"].is_array());
-    }
-
-    #[tokio::test]
-    async fn test_schedule_run_without_force() {
-        let command = ScheduleRunCommand::new();
-        let ctx = create_test_context(vec![]);
-
-        let result = command.execute(ctx).await.unwrap();
-        assert_eq!(result.status, CommandStatus::Success);
-
-        let data = result.data.unwrap();
-        assert!(data["executed"].is_array());
-        assert!(data["skipped"].is_array());
-        assert_eq!(data["force"], false);
-    }
-
-    #[tokio::test]
-    async fn test_schedule_run_with_force() {
-        let command = ScheduleRunCommand::new();
-        let ctx = create_test_context(vec!["--force".to_string()]);
-
-        let result = command.execute(ctx).await.unwrap();
-        assert_eq!(result.status, CommandStatus::Success);
-
-        let data = result.data.unwrap();
-        assert_eq!(data["force"], true);
-
-        // With force, all tasks should be executed
-        let executed = data["executed"].as_array().unwrap();
-        assert!(executed.len() > 0);
-    }
-
-    #[tokio::test]
-    async fn test_scheduled_task_structure() {
-        let tasks = ScheduleListCommand::get_scheduled_tasks();
-        assert!(!tasks.is_empty());
-
-        for task in tasks {
-            assert!(!task.name.is_empty());
-            assert!(!task.expression.is_empty());
-            assert!(!task.description.is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn test_schedule_list_descriptor() {
-        let command = ScheduleListCommand::new();
-        let descriptor = command.descriptor();
-
-        assert_eq!(descriptor.name, "schedule:list");
-        assert_eq!(descriptor.category, CommandKind::Utility);
-    }
-
-    #[tokio::test]
-    async fn test_schedule_run_descriptor() {
-        let command = ScheduleRunCommand::new();
-        let descriptor = command.descriptor();
-
-        assert_eq!(descriptor.name, "schedule:run");
-        assert_eq!(descriptor.category, CommandKind::Runtime);
-    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }

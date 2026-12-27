@@ -1,132 +1,29 @@
-//! Global router registry for managing routes across the application.
-//!
-//! This module provides a thread-safe global router that can be accessed
-//! from anywhere in the application.
+//! Compatibility API for the controller registry. All public facade entry
+//! points share the same process-global routes, bindings and named URLs.
 
 use axum::Router;
 use once_cell::sync::Lazy;
-use parking_lot::RwLock;
-use rf_routing::{Route as RfRoute, RouteRegistry, NamedRoute};
-use std::collections::HashMap;
+pub use rf_routing::facade::registry::RouteInfo;
+use std::ops::Deref;
 
-/// Information about a registered route
-#[derive(Debug, Clone)]
-pub struct RouteInfo {
-    /// The route definition
-    pub route: RfRoute,
-    /// Whether this route has been registered with Axum
-    pub registered: bool,
-}
-
-/// Global router registry that maintains all routes in the application.
 #[derive(Debug)]
-pub struct GlobalRouter {
-    /// All registered routes
-    routes: RwLock<Vec<RouteInfo>>,
-    /// Named route registry
-    named_routes: RwLock<RouteRegistry>,
-    /// Route groups
-    groups: RwLock<Vec<String>>,
-    /// Middleware registry
-    middleware: RwLock<HashMap<String, Vec<String>>>,
+enum Registry {
+    Shared(&'static rf_routing::GlobalRouter),
+    Owned(Box<rf_routing::GlobalRouter>),
 }
 
-impl GlobalRouter {
-    /// Create a new global router.
-    pub fn new() -> Self {
-        Self {
-            routes: RwLock::new(Vec::new()),
-            named_routes: RwLock::new(RouteRegistry::new()),
-            groups: RwLock::new(Vec::new()),
-            middleware: RwLock::new(HashMap::new()),
+/// A controller registry, retaining the generic router of the original facade.
+#[derive(Debug)]
+pub struct GlobalRouter(Registry);
+
+impl Deref for GlobalRouter {
+    type Target = rf_routing::GlobalRouter;
+
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            Registry::Shared(routes) => routes,
+            Registry::Owned(routes) => routes,
         }
-    }
-
-    /// Register a new route.
-    pub fn register_route(&self, route: RfRoute) {
-        let mut routes = self.routes.write();
-
-        // Register named route if it has a name
-        if let Some(name) = &route.name {
-            let named_route = NamedRoute::new(name, &route.uri);
-            self.named_routes.write().register(named_route);
-        }
-
-        routes.push(RouteInfo {
-            route,
-            registered: false,
-        });
-    }
-
-    /// Get all registered routes.
-    pub fn routes(&self) -> Vec<RfRoute> {
-        self.routes
-            .read()
-            .iter()
-            .map(|info| info.route.clone())
-            .collect()
-    }
-
-    /// Get a route by name.
-    pub fn get_route(&self, name: &str) -> Option<RfRoute> {
-        self.routes
-            .read()
-            .iter()
-            .find(|info| info.route.name.as_deref() == Some(name))
-            .map(|info| info.route.clone())
-    }
-
-    /// Generate a URL for a named route.
-    pub fn url(&self, name: &str, params: &HashMap<String, String>) -> Option<String> {
-        let params_converted: HashMap<String, rf_routing::ParamValue> = params
-            .iter()
-            .map(|(k, v)| (k.clone(), rf_routing::ParamValue::String(v.clone())))
-            .collect();
-
-        self.named_routes.read().url(name, &params_converted)
-    }
-
-    /// Register a route group.
-    pub fn register_group(&self, group: String) {
-        let mut groups = self.groups.write();
-        if !groups.contains(&group) {
-            groups.push(group);
-        }
-    }
-
-    /// Register middleware for a group.
-    pub fn register_middleware(&self, group: String, middleware: Vec<String>) {
-        self.middleware.write().insert(group, middleware);
-    }
-
-    /// Get middleware for a group.
-    pub fn get_middleware(&self, group: &str) -> Vec<String> {
-        self.middleware
-            .read()
-            .get(group)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    /// Clear all routes (useful for testing).
-    pub fn clear(&self) {
-        self.routes.write().clear();
-        *self.named_routes.write() = RouteRegistry::new();
-        self.groups.write().clear();
-        self.middleware.write().clear();
-    }
-
-    /// Build an Axum router from all registered routes.
-    ///
-    /// Note: This is a placeholder that returns an empty router.
-    /// In a real implementation, you would convert RouteInfo into actual Axum routes.
-    pub fn build_router<S>(&self) -> Router<S>
-    where
-        S: Clone + Send + Sync + 'static,
-    {
-        // This would need actual handler storage and conversion
-        // For now, return an empty router
-        Router::new()
     }
 }
 
@@ -136,34 +33,55 @@ impl Default for GlobalRouter {
     }
 }
 
-/// Global router instance accessible from anywhere in the application.
-pub static GLOBAL_ROUTER: Lazy<GlobalRouter> = Lazy::new(GlobalRouter::new);
+impl GlobalRouter {
+    /// A separate registry, useful for independently mounted applications.
+    pub fn new() -> Self {
+        Self(Registry::Owned(Box::default()))
+    }
 
-/// Get a reference to the global router.
-///
-/// # Examples
-///
-/// ```rust
-/// use rf_route_facade::global_router;
-///
-/// let router = global_router();
-/// let routes = router.routes();
-/// ```
+    /// Build a validated snapshot suitable for mounting on a router with state.
+    pub fn try_build_router<S: Clone + Send + Sync + 'static>(
+        &self,
+    ) -> Result<Router<S>, crate::RouteBuildError> {
+        self.deref()
+            .try_build_router()
+            .map(|router| router.with_state(()))
+    }
+
+    /// Panics on invalid definitions. Use [`Self::try_build_router`] to handle errors.
+    pub fn build_router<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
+        self.deref().build_router().with_state(())
+    }
+}
+
+pub static GLOBAL_ROUTER: Lazy<GlobalRouter> =
+    Lazy::new(|| GlobalRouter(Registry::Shared(rf_routing::global_router())));
+
+/// Get the shared controller registry.
 pub fn global_router() -> &'static GlobalRouter {
     &GLOBAL_ROUTER
+}
+
+/// Unit tests that mutate the process-global router must own it through the last assertion.
+#[cfg(test)]
+pub(crate) fn test_registry() -> parking_lot::MutexGuard<'static, ()> {
+    static TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let guard = TESTS.lock();
+    global_router().clear();
+    guard
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rf_routing::HttpMethod;
+    use rf_routing::{HttpMethod, Route as RfRoute};
+    use std::collections::HashMap;
 
     #[test]
     fn test_global_router_register() {
         let router = GlobalRouter::new();
 
-        let route = RfRoute::new("/test", vec![HttpMethod::Get])
-            .name("test.route");
+        let route = RfRoute::new("/test", vec![HttpMethod::Get]).name("test.route");
 
         router.register_route(route.clone());
 
@@ -176,8 +94,7 @@ mod tests {
     fn test_global_router_get_route() {
         let router = GlobalRouter::new();
 
-        let route = RfRoute::new("/users", vec![HttpMethod::Get])
-            .name("users.index");
+        let route = RfRoute::new("/users", vec![HttpMethod::Get]).name("users.index");
 
         router.register_route(route);
 
@@ -190,8 +107,7 @@ mod tests {
     fn test_global_router_url_generation() {
         let router = GlobalRouter::new();
 
-        let route = RfRoute::new("/users/{id}", vec![HttpMethod::Get])
-            .name("users.show");
+        let route = RfRoute::new("/users/{id}", vec![HttpMethod::Get]).name("users.show");
 
         router.register_route(route);
 
@@ -209,7 +125,7 @@ mod tests {
         router.register_group("api".to_string());
         router.register_group("admin".to_string());
 
-        let groups = router.groups.read();
+        let groups = router.registered_groups();
         assert_eq!(groups.len(), 2);
         assert!(groups.contains(&"api".to_string()));
         assert!(groups.contains(&"admin".to_string()));
@@ -241,7 +157,7 @@ mod tests {
         router.clear();
 
         assert_eq!(router.routes().len(), 0);
-        assert_eq!(router.groups.read().len(), 0);
+        assert_eq!(router.registered_groups().len(), 0);
     }
 
     #[test]

@@ -1,0 +1,50 @@
+use rf_api_resources::{JsonApiError, JsonApiFields, JsonApiProjection, ResourceIdentifier};
+
+pub const RESOURCE_TYPE: &str = "@TYPE@";
+
+/// A JSON:API view of an application-authorized record.
+pub struct @RESOURCE@<Fields> {
+    id: String,
+    fields: Fields,
+    self_link: Option<String>,
+}
+
+impl<Fields> @RESOURCE@<Fields>
+where
+    Fields: Fn(&mut JsonApiFields<'_>) -> Result<(), JsonApiError>,
+{
+    /// Register only fields the current viewer may see. Pass expensive
+    /// calculations to `JsonApiFields::attribute` as closures so sparse fieldsets
+    /// can skip them. Resolve requested relations with `JsonApiSelection::load_include`
+    /// from the handler, scoped to the current viewer and authorized parents.
+    pub fn new(id: impl ToString, fields: Fields) -> Self {
+        Self {
+            id: id.to_string(),
+            fields,
+            self_link: None,
+        }
+    }
+
+    /// Attach a link supplied by the application's routing layer.
+    pub fn with_self_link(mut self, href: impl Into<String>) -> Self {
+        self.self_link = Some(href.into());
+        self
+    }
+}
+
+impl<Fields> JsonApiProjection for @RESOURCE@<Fields>
+where
+    Fields: Fn(&mut JsonApiFields<'_>) -> Result<(), JsonApiError>,
+{
+    fn identifier(&self) -> ResourceIdentifier {
+        ResourceIdentifier::new(RESOURCE_TYPE, &self.id)
+    }
+
+    fn fields(&self, fields: &mut JsonApiFields<'_>) -> Result<(), JsonApiError> {
+        (self.fields)(fields)
+    }
+
+    fn self_link(&self) -> Option<String> {
+        self.self_link.clone()
+    }
+}

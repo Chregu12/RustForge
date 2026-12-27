@@ -307,12 +307,18 @@ mod tests {
     #[async_trait]
     impl Observer<TestModel> for TestObserver {
         async fn created(&self, model: &TestModel) -> EventResult {
-            self.log.lock().unwrap().push(format!("created:{}", model.name));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("created:{}", model.name));
             Ok(())
         }
 
         async fn deleting(&self, model: &TestModel) -> EventResult {
-            self.log.lock().unwrap().push(format!("deleting:{}", model.name));
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("deleting:{}", model.name));
             Ok(())
         }
     }
@@ -324,9 +330,17 @@ mod tests {
 
         registry.register::<TestModel, _>(TestObserver { log: log.clone() });
 
-        let model = TestModel { name: "alice".to_string() };
-        registry.dispatch(ModelEvent::Created, &model).await.unwrap();
-        registry.dispatch(ModelEvent::Deleting, &model).await.unwrap();
+        let model = TestModel {
+            name: "alice".to_string(),
+        };
+        registry
+            .dispatch(ModelEvent::Created, &model)
+            .await
+            .unwrap();
+        registry
+            .dispatch(ModelEvent::Deleting, &model)
+            .await
+            .unwrap();
 
         let entries = log.lock().unwrap().clone();
         assert_eq!(entries, vec!["created:alice", "deleting:alice"]);
@@ -339,9 +353,14 @@ mod tests {
 
         registry.register::<TestModel, _>(TestObserver { log: log.clone() });
 
-        let model = TestModel { name: "bob".to_string() };
+        let model = TestModel {
+            name: "bob".to_string(),
+        };
         // Updating has the default no-op implementation
-        registry.dispatch(ModelEvent::Updating, &model).await.unwrap();
+        registry
+            .dispatch(ModelEvent::Updating, &model)
+            .await
+            .unwrap();
 
         assert!(log.lock().unwrap().is_empty());
     }
@@ -355,8 +374,13 @@ mod tests {
         registry.register::<TestModel, _>(TestObserver { log: log1.clone() });
         registry.register::<TestModel, _>(TestObserver { log: log2.clone() });
 
-        let model = TestModel { name: "charlie".to_string() };
-        registry.dispatch(ModelEvent::Created, &model).await.unwrap();
+        let model = TestModel {
+            name: "charlie".to_string(),
+        };
+        registry
+            .dispatch(ModelEvent::Created, &model)
+            .await
+            .unwrap();
 
         assert_eq!(log1.lock().unwrap().len(), 1);
         assert_eq!(log2.lock().unwrap().len(), 1);

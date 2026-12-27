@@ -10,7 +10,7 @@ description = "RustForge flagship reference application — exercises every stab
 [dependencies]
 # The rf umbrella: prelude with Model!, validate!, create!/find!/update!/delete!,
 # input(), json(), Cache (CacheFacade), Storage (StorageFacade), DB, Mail facade
-rf = { path = "../../crates/rf" }
+rf = { path = "../../crates/rf", default-features = false }
 
 # Auth: JwtManager (JWT issue/verify), PasswordHasher (bcrypt), Claims
 rf-auth = { path = "../../crates/rf-auth" }
@@ -24,8 +24,9 @@ rf-metrics = { path = "../../crates/rf-metrics" }
 # Logging: init_logging, LogConfig (tracing-subscriber setup)
 rf-logging = { path = "../../crates/rf-logging" }
 
-# Queue: Job trait, MemoryQueue, Worker, Jobs facade (dispatch_now, set_queue)
-rf-queue = { path = "../../crates/rf-queue" }
+# Queue: insert on the active DB transaction, consume through leased reservations
+rf-queue = { path = "../../crates/rf-queue", features = ["database", "after-commit"] }
+rf-ratelimit = { path = "../../crates/rf-ratelimit" }
 
 # Mail: Mailable, MailBuilder, Address, MailFacade (FileMailer default)
 rf-mail = { path = "../../crates/rf-mail" }

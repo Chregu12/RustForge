@@ -1,0 +1,35 @@
+const currentPassword = {
+  label: 'Current password', name: 'current_password', type: 'password',
+  autocomplete: 'current-password', required: true,
+};
+const secondFactor = {
+  label: 'Second factor code (if enrolled)', name: 'code', autocomplete: 'one-time-code',
+};
+
+export function profileForms(user) {
+  return [
+    {
+      heading: 'Update profile', label: 'Update profile', action: '/user/profile-information',
+      fields: [
+        { label: 'Name', name: 'name', value: user.name, required: true },
+        { label: 'Email', name: 'email', value: user.email, type: 'email', required: true },
+        currentPassword, secondFactor,
+      ],
+    },
+    {
+      heading: 'Change password', label: 'Change password', action: '/user/password',
+      fields: [
+        currentPassword,
+        { label: 'New password', name: 'password', type: 'password',
+          autocomplete: 'new-password', required: true },
+        { label: 'Confirm password', name: 'password_confirmation', type: 'password',
+          autocomplete: 'new-password', required: true },
+        secondFactor,
+      ],
+    },
+    {
+      heading: 'Sessions', label: 'Sign out other sessions', action: '/user/logout-other-sessions',
+      fields: [currentPassword, secondFactor],
+    },
+  ];
+}

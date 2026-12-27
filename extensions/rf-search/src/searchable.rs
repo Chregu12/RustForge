@@ -22,6 +22,11 @@ pub trait Searchable: Sized + Send + Sync {
     /// Name of the search index (e.g., "posts", "users")
     fn index_name() -> &'static str;
 
+    /// Whether automatic index synchronization and import should include this record.
+    fn should_be_searchable(&self) -> bool {
+        true
+    }
+
     /// Optional: Get filterable fields (for filtering search results)
     fn filterable_fields() -> Vec<&'static str> {
         Vec::new()
@@ -91,7 +96,7 @@ impl<T> SearchResult<T> {
     /// Check if there are more results
     pub fn has_more_pages(&self) -> bool {
         if let (Some(page), Some(per_page)) = (self.page, self.per_page) {
-            (page * per_page) < self.total
+            per_page != 0 && page.saturating_mul(per_page) < self.total
         } else {
             false
         }
@@ -138,11 +143,22 @@ impl<T> SearchHit<T> {
     }
 }
 
+/// Membership test against an allowlisted search field.
+#[derive(Debug, Clone)]
+pub struct MembershipFilter {
+    pub field: String,
+    pub values: Vec<String>,
+    pub negated: bool,
+}
+
 /// Search options for filtering and pagination
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct SearchOptions {
     /// Filters to apply (field -> value)
     pub filters: HashMap<String, String>,
+
+    /// Membership tests combined with equality filters using AND.
+    pub membership_filters: Vec<MembershipFilter>,
 
     /// Maximum number of results to return
     pub limit: usize,
@@ -157,11 +173,41 @@ pub struct SearchOptions {
     pub sort: Option<(String, bool)>,
 }
 
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SearchOptions {
+    pub(crate) fn validate_fields<T: Searchable>(&self) -> crate::Result<()> {
+        let allowed = T::filterable_fields();
+        for name in self
+            .filters
+            .keys()
+            .chain(self.membership_filters.iter().map(|filter| &filter.field))
+        {
+            if !allowed.contains(&name.as_str()) {
+                return Err(crate::SearchError::InvalidQuery(format!(
+                    "field {name} cannot be filtered"
+                )));
+            }
+        }
+        if let Some((name, _)) = &self.sort {
+            if !T::sortable_fields().contains(&name.as_str()) {
+                return Err(crate::SearchError::InvalidQuery(format!(
+                    "field {name} cannot be sorted"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Create new search options with default limit
     pub fn new() -> Self {
         Self {
             filters: HashMap::new(),
+            membership_filters: Vec::new(),
             limit: 10,
             offset: 0,
             highlight_fields: Vec::new(),
@@ -173,6 +219,40 @@ impl SearchOptions {
     pub fn filter(mut self, field: impl Into<String>, value: impl Into<String>) -> Self {
         self.filters.insert(field.into(), value.into());
         self
+    }
+
+    /// Require one of the given values. An empty list matches no records.
+    pub fn where_in(
+        mut self,
+        field: impl Into<String>,
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.membership_filters.push(MembershipFilter {
+            field: field.into(),
+            values: values.into_iter().map(Into::into).collect(),
+            negated: false,
+        });
+        self
+    }
+
+    /// Exclude the given values. An empty list leaves the results unchanged.
+    pub fn where_not_in(
+        mut self,
+        field: impl Into<String>,
+        values: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.membership_filters.push(MembershipFilter {
+            field: field.into(),
+            values: values.into_iter().map(Into::into).collect(),
+            negated: true,
+        });
+        self
+    }
+
+    pub(crate) fn matches_no_documents(&self) -> bool {
+        self.membership_filters
+            .iter()
+            .any(|filter| !filter.negated && filter.values.is_empty())
     }
 
     /// Set result limit
@@ -201,7 +281,7 @@ impl SearchOptions {
 
     /// Paginate by page number
     pub fn page(mut self, page: usize, per_page: usize) -> Self {
-        self.offset = page * per_page;
+        self.offset = page.saturating_mul(per_page);
         self.limit = per_page;
         self
     }

@@ -452,7 +452,7 @@ impl PoolOptimizer {
         let stmt = Statement::from_string(backend, "SELECT 1".to_string());
         let _result = self
             .db
-            .execute(stmt)
+            .execute_raw(stmt)
             .await
             .map_err(PoolError::DatabaseError)?;
 
@@ -542,22 +542,26 @@ mod tests {
 
     #[test]
     fn test_pool_stats_utilization() {
-        let mut stats = PoolStats::default();
-        stats.total_connections = 20;
-        stats.active_connections = 15;
+        let stats = PoolStats {
+            total_connections: 20,
+            active_connections: 15,
+            ..Default::default()
+        };
 
         assert_eq!(stats.utilization_rate(), 0.75);
     }
 
     #[test]
     fn test_pool_stats_health() {
-        let mut stats = PoolStats::default();
-        stats.total_connections = 20;
-        stats.active_connections = 10;
-        stats.acquire_attempts = 1000;
-        stats.acquire_timeouts = 10;
-        stats.connections_created = 100;
-        stats.connection_errors = 0;
+        let mut stats = PoolStats {
+            total_connections: 20,
+            active_connections: 10,
+            acquire_attempts: 1000,
+            acquire_timeouts: 10,
+            connections_created: 100,
+            connection_errors: 0,
+            ..Default::default()
+        };
 
         assert!(stats.is_healthy());
 
@@ -568,9 +572,11 @@ mod tests {
 
     #[test]
     fn test_pool_stats_timeout_rate() {
-        let mut stats = PoolStats::default();
-        stats.acquire_attempts = 100;
-        stats.acquire_timeouts = 5;
+        let stats = PoolStats {
+            acquire_attempts: 100,
+            acquire_timeouts: 5,
+            ..Default::default()
+        };
 
         assert_eq!(stats.timeout_rate(), 0.05);
     }

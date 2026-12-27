@@ -2,10 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_pagination::{
-        Paginator, PaginationLinks, PaginatedResponse,
-        CursorPaginator,
-    };
+    use rf_pagination::{CursorPaginator, PaginatedResponse, PaginationLinks, Paginator};
 
     // ── Paginator ────────────────────────────────────────────────
 
@@ -77,11 +74,8 @@ mod tests {
     #[test]
     fn paginated_response() {
         let p = Paginator::new(3, 10, 1).expect("valid");
-        let response = PaginatedResponse::new(
-            vec!["item1", "item2", "item3"],
-            p,
-            Some("/api/items"),
-        );
+        let response =
+            PaginatedResponse::new(vec!["item1", "item2", "item3"], p, Some("/api/items"));
         assert_eq!(response.data.len(), 3);
         assert_eq!(response.meta.total, 3);
         assert_eq!(response.meta.current_page, 1);

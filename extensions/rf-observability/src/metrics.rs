@@ -319,10 +319,11 @@ mod tests {
 
     #[test]
     fn test_metrics_registry_exists() {
-        // The global REGISTRY should be initialized
-        let families = REGISTRY.gather();
-        // Registry should exist (may or may not have metrics registered)
-        assert!(families.len() >= 0);
+        let _ = &*METRICS;
+        assert!(REGISTRY
+            .gather()
+            .iter()
+            .any(|family| family.name() == "rustforge_http_requests_in_flight"));
     }
 
     #[test]
@@ -345,28 +346,19 @@ mod tests {
     fn test_http_timing_appears_in_global_gather() {
         // Ensure METRICS lazy_static is initialised (registers collectors on
         // the default registry via REGISTRY).
-        METRICS.record_http_request(
-            "GET",
-            "/probe",
-            200,
-            std::time::Duration::from_millis(1),
-        );
+        METRICS.record_http_request("GET", "/probe", 200, std::time::Duration::from_millis(1));
 
         let families = prometheus::gather();
-        let names: Vec<&str> = families.iter().map(|f| f.get_name()).collect();
+        let names: Vec<&str> = families.iter().map(|f| f.name()).collect();
 
         assert!(
-            names
-                .iter()
-                .any(|n| *n == "rustforge_http_request_duration_seconds"),
+            names.contains(&"rustforge_http_request_duration_seconds"),
             "rustforge_http_request_duration_seconds must appear in prometheus::gather(); \
              found: {:?}",
             names
         );
         assert!(
-            names
-                .iter()
-                .any(|n| *n == "rustforge_http_requests_total"),
+            names.contains(&"rustforge_http_requests_total"),
             "rustforge_http_requests_total must appear in prometheus::gather(); \
              found: {:?}",
             names

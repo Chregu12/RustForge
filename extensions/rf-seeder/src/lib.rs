@@ -19,7 +19,7 @@
 //! ```
 
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// Error type for seeder operations
@@ -63,7 +63,7 @@ pub trait Seeder: Send + Sync {
 
 /// Seeder runner that manages and executes seeders
 pub struct SeederRunner {
-    seeders: HashMap<String, Arc<dyn Seeder>>,
+    seeders: BTreeMap<String, Arc<dyn Seeder>>,
     executed: Vec<String>,
 }
 
@@ -77,7 +77,7 @@ impl SeederRunner {
     /// Create a new seeder runner
     pub fn new() -> Self {
         Self {
-            seeders: HashMap::new(),
+            seeders: BTreeMap::new(),
             executed: Vec::new(),
         }
     }
@@ -92,12 +92,7 @@ impl SeederRunner {
     /// Run all registered seeders
     pub async fn run_all(&mut self) -> Result<(), SeederError> {
         let names: Vec<String> = self.seeders.keys().cloned().collect();
-
-        for name in names {
-            self.run_seeder(&name).await?;
-        }
-
-        Ok(())
+        self.run_selected(names.iter().map(String::as_str)).await
     }
 
     /// Run a specific seeder by name
@@ -106,31 +101,25 @@ impl SeederRunner {
         name: &'a str,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SeederError>> + Send + 'a>>
     {
-        Box::pin(async move {
-            // Skip if already executed
-            if self.executed.contains(&name.to_string()) {
-                return Ok(());
-            }
+        Box::pin(async move { self.run_selected([name]).await })
+    }
 
-            let seeder = self
-                .seeders
-                .get(name)
-                .ok_or_else(|| SeederError::new(format!("Seeder '{}' not found", name)))?
-                .clone();
-
-            // Run dependencies first
-            for dep in seeder.depends_on() {
-                self.run_seeder(dep).await?;
-            }
-
-            // Run the seeder
+    /// Validate the complete dependency graph and run selected seeders in
+    /// dependency order. Successful seeders are skipped on retry.
+    pub async fn run_selected<'a>(
+        &mut self,
+        names: impl IntoIterator<Item = &'a str> + Send,
+    ) -> Result<(), SeederError> {
+        let executed = self.executed.iter().map(String::as_str).collect();
+        let plan = plan(names, executed, |name| {
+            self.seeders.get(name).map(|seeder| seeder.depends_on())
+        })?;
+        for name in plan {
             tracing::info!("Running seeder: {}", name);
-            seeder.run().await?;
-            self.executed.push(name.to_string());
-            tracing::info!("Completed seeder: {}", name);
-
-            Ok(())
-        })
+            self.seeders[&name].run().await?;
+            self.executed.push(name);
+        }
+        Ok(())
     }
 
     /// Get list of executed seeders
@@ -142,6 +131,106 @@ impl SeederRunner {
     pub fn reset(&mut self) {
         self.executed.clear();
     }
+}
+
+/// A seeder that uses an application-supplied context, such as a migration
+/// transaction or a test fixture connection.
+#[async_trait]
+pub trait ContextSeeder<C>: Send + Sync {
+    async fn run(&self, context: &C) -> Result<(), SeederError>;
+
+    fn name(&self) -> &str {
+        std::any::type_name::<Self>()
+    }
+
+    fn depends_on(&self) -> Vec<&str> {
+        Vec::new()
+    }
+}
+
+/// Run named seeders against the same caller-owned context. Every invocation
+/// plans a new run, so a rolled-back transaction can be retried.
+pub struct ContextSeeders<C> {
+    seeders: BTreeMap<String, Arc<dyn ContextSeeder<C>>>,
+}
+
+impl<C: Sync> ContextSeeders<C> {
+    pub fn new() -> Self {
+        Self {
+            seeders: BTreeMap::new(),
+        }
+    }
+
+    pub fn register<S: ContextSeeder<C> + 'static>(&mut self, seeder: S) -> &mut Self {
+        self.seeders
+            .insert(seeder.name().to_owned(), Arc::new(seeder));
+        self
+    }
+
+    pub async fn run_all(&self, context: &C) -> Result<Vec<String>, SeederError> {
+        self.run_selected(context, self.seeders.keys().map(String::as_str))
+            .await
+    }
+
+    pub async fn run_selected<'a>(
+        &self,
+        context: &C,
+        names: impl IntoIterator<Item = &'a str> + Send,
+    ) -> Result<Vec<String>, SeederError> {
+        let plan = plan(names, HashSet::new(), |name| {
+            self.seeders.get(name).map(|seeder| seeder.depends_on())
+        })?;
+        for name in &plan {
+            self.seeders[name].run(context).await?;
+        }
+        Ok(plan)
+    }
+}
+
+impl<C: Sync> Default for ContextSeeders<C> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn plan<'a, 's>(
+    names: impl IntoIterator<Item = &'a str>,
+    completed: HashSet<&str>,
+    dependencies: impl Fn(&str) -> Option<Vec<&'s str>>,
+) -> Result<Vec<String>, SeederError> {
+    enum Visit<'a> {
+        Enter(&'a str),
+        Leave(&'a str),
+    }
+
+    let mut ready: HashSet<String> = completed.into_iter().map(str::to_owned).collect();
+    let mut visited = Vec::new();
+    let mut visiting = HashSet::new();
+    for name in names {
+        let mut stack = vec![Visit::Enter(name)];
+        while let Some(next) = stack.pop() {
+            match next {
+                Visit::Enter(name) if ready.contains(name) => {}
+                Visit::Enter(name) => {
+                    if !visiting.insert(name) {
+                        return Err(SeederError::new(format!(
+                            "Seeder dependency cycle at '{name}'"
+                        )));
+                    }
+                    let children = dependencies(name)
+                        .ok_or_else(|| SeederError::new(format!("Seeder '{name}' not found")))?;
+                    stack.push(Visit::Leave(name));
+                    stack.extend(children.into_iter().rev().map(Visit::Enter));
+                }
+                Visit::Leave(name) => {
+                    visiting.remove(name);
+                    ready.insert(name.to_owned());
+                    visited.push(name.to_owned());
+                }
+            }
+        }
+    }
+    Ok(visited)
 }
 
 /// Database seeder trait for calling other seeders

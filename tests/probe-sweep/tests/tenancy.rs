@@ -4,8 +4,8 @@
 
 use axum::{body::Body, http::Request, routing::get, Router};
 use rf_tenancy::{
-    guard_tenant, scope_to_current, spawn_with_tenant, with_current_tenant,
-    InMemoryTenantResolver, Tenant, TenantError, TenantLayer, TenantScoped,
+    guard_tenant, scope_to_current, spawn_with_tenant, with_current_tenant, InMemoryTenantResolver,
+    Tenant, TenantError, TenantLayer, TenantScoped,
 };
 use tower::ServiceExt; // oneshot
 
@@ -23,9 +23,18 @@ impl TenantScoped for Post {
 
 fn all_posts() -> Vec<Post> {
     vec![
-        Post { tenant_id: "acme".into(), title: "Acme welcome".into() },
-        Post { tenant_id: "globex".into(), title: "Globex secret".into() },
-        Post { tenant_id: "acme".into(), title: "Acme roadmap".into() },
+        Post {
+            tenant_id: "acme".into(),
+            title: "Acme welcome".into(),
+        },
+        Post {
+            tenant_id: "globex".into(),
+            title: "Globex secret".into(),
+        },
+        Post {
+            tenant_id: "acme".into(),
+            title: "Acme roadmap".into(),
+        },
     ]
 }
 
@@ -36,7 +45,9 @@ async fn my_posts() -> String {
 }
 
 async fn body_string(resp: axum::response::Response) -> String {
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     String::from_utf8_lossy(&bytes).to_string()
 }
 
@@ -108,17 +119,26 @@ async fn test_tenancy() -> anyhow::Result<()> {
         )
         .await
         .unwrap();
-    assert_eq!(missing_header_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        missing_header_resp.status(),
+        axum::http::StatusCode::BAD_REQUEST
+    );
 
     // Outside any request scope, there is no current tenant.
     assert!(Tenant::current().is_none());
 
     // guard_tenant: own row passes, foreign row yields CrossTenantAccess.
     with_current_tenant(Tenant::new("acme", "Acme Inc"), async {
-        let own = Post { tenant_id: "acme".into(), title: "ok".into() };
+        let own = Post {
+            tenant_id: "acme".into(),
+            title: "ok".into(),
+        };
         assert!(guard_tenant(&own).is_ok());
 
-        let foreign = Post { tenant_id: "globex".into(), title: "leak".into() };
+        let foreign = Post {
+            tenant_id: "globex".into(),
+            title: "leak".into(),
+        };
         match guard_tenant(&foreign) {
             Err(TenantError::CrossTenantAccess) => {}
             other => panic!("expected CrossTenantAccess, got {other:?}"),

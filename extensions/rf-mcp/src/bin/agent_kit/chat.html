@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>RustForge Agent Kit</title>
+  <script type="module" src="/chat.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Agent Kit</h1>
+    <form id="chat">
+      <p><label>Access token <input id="token" required type="password" autocomplete="off"></label></p>
+      <p><label>Thread <input id="thread" maxlength="128"></label>
+         <button type="button" id="threads">Conversations</button></p>
+      <p id="thread-picker" hidden>
+        <label>Previous conversation <select id="thread-choice"></select></label>
+        <button type="button" id="thread-more" hidden>More conversations</button>
+      </p>
+      <p><button type="button" id="load">Load history</button>
+         <button type="button" id="new">New conversation</button>
+         <button type="button" id="older" hidden>Load older messages</button>
+         <button type="button" id="resume" hidden>Resume queued message</button></p>
+      <p><label>Message <textarea id="message" required maxlength="8000"></textarea></label></p>
+      <p id="attachment-picker" hidden><label>Attachments
+        <input id="attachments" type="file" multiple accept="image/png,image/jpeg,image/webp,application/pdf,text/plain">
+      </label></p>
+      <button id="send">Send</button>
+    </form>
+    <p id="status" role="status"></p>
+    <section id="approval" aria-label="Tool approval" hidden>
+      <p id="approval-tool"></p>
+      <pre id="approval-arguments"></pre>
+      <button id="approve" type="button">Approve</button>
+      <button id="reject" type="button">Reject</button>
+      <button id="continue" type="button">Resume turn</button>
+    </section>
+    <ol id="conversation" aria-label="Conversation"></ol>
+  </main>
+</body>
+</html>

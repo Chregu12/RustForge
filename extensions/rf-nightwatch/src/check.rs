@@ -8,7 +8,8 @@ use std::pin::Pin;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-type CheckHandler = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = CheckResult> + Send>> + Send + Sync>;
+type CheckHandler =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = CheckResult> + Send>> + Send + Sync>;
 
 static CHECK_REGISTRY: OnceLock<Arc<CheckRegistry>> = OnceLock::new();
 

@@ -523,7 +523,10 @@ mod tests {
     #[test]
     fn test_auth_check_returns_false_inside_scope_when_no_user() {
         with_auth_scope_sync(|| {
-            assert!(!Auth::check(), "no user logged in → check() is false (not a panic)");
+            assert!(
+                !Auth::check(),
+                "no user logged in → check() is false (not a panic)"
+            );
         });
     }
 
@@ -548,7 +551,10 @@ mod tests {
     #[test]
     fn test_auth_guest_returns_true_inside_scope_when_no_user() {
         with_auth_scope_sync(|| {
-            assert!(Auth::guest(), "no user logged in → guest() is true (not a panic)");
+            assert!(
+                Auth::guest(),
+                "no user logged in → guest() is true (not a panic)"
+            );
         });
     }
 
@@ -651,10 +657,7 @@ mod tests {
             Auth::login(serde_json::json!({"id": 42, "email": "alice@example.com"})).unwrap();
             let user: Option<serde_json::Value> = Auth::user();
             assert!(user.is_some());
-            assert_eq!(
-                user.unwrap().get("id").and_then(|v| v.as_u64()),
-                Some(42)
-            );
+            assert_eq!(user.unwrap().get("id").and_then(|v| v.as_u64()), Some(42));
         });
     }
 

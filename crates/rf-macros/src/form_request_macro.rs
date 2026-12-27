@@ -31,13 +31,13 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::{quote, format_ident};
+use quote::{format_ident, quote};
 use syn::{
-    parse::{Parse, ParseStream},
-    parse_macro_input,
-    Attribute, Fields, Ident, ItemFn, ItemStruct, Token, Type, Visibility,
-    punctuated::Punctuated,
     braced,
+    parse::{Parse, ParseStream, Parser},
+    parse_macro_input,
+    punctuated::Punctuated,
+    Attribute, Expr, Fields, Ident, ItemFn, ItemStruct, Token, Type, Visibility,
 };
 
 /// Parsed form request definition
@@ -200,8 +200,12 @@ fn parse_validation_attrs(attrs: &[Attribute]) -> syn::Result<Vec<ValidationRule
                     _ => {
                         // Check if it has arguments
                         if let syn::Meta::List(meta_list) = &attr.meta {
-                            let rule = parse_rule_with_args(&ident_str, &meta_list.tokens)?;
-                            rules.push(rule);
+                            let args = &meta_list.tokens;
+                            syn::meta::parser(|meta| {
+                                rules.push(parse_single_rule(&meta)?);
+                                Ok(())
+                            })
+                            .parse2(quote! { #ident(#args) })?;
                         }
                     }
                 }
@@ -213,7 +217,11 @@ fn parse_validation_attrs(attrs: &[Attribute]) -> syn::Result<Vec<ValidationRule
 }
 
 fn parse_single_rule(meta: &syn::meta::ParseNestedMeta) -> syn::Result<ValidationRule> {
-    let path = meta.path.get_ident().map(|i| i.to_string()).unwrap_or_default();
+    let ident = meta
+        .path
+        .get_ident()
+        .ok_or_else(|| meta.error("expected a validation rule name"))?;
+    let path = ident.to_string();
 
     match path.as_str() {
         "required" => Ok(ValidationRule::Required),
@@ -248,10 +256,13 @@ fn parse_single_rule(meta: &syn::meta::ParseNestedMeta) -> syn::Result<Validatio
         "between" => {
             let content;
             syn::parenthesized!(content in meta.input);
-            let min: TokenStream2 = content.parse()?;
-            let _comma: Token![,] = content.parse()?;
-            let max: TokenStream2 = content.parse()?;
-            Ok(ValidationRule::Between(min, max))
+            let min: Expr = content.parse()?;
+            content.parse::<Token![,]>()?;
+            let max: Expr = content.parse()?;
+            if !content.is_empty() {
+                return Err(content.error("expected two rule arguments"));
+            }
+            Ok(ValidationRule::Between(quote!(#min), quote!(#max)))
         }
         "min_length" | "minLength" => {
             let content;
@@ -298,18 +309,24 @@ fn parse_single_rule(meta: &syn::meta::ParseNestedMeta) -> syn::Result<Validatio
         "unique" => {
             let content;
             syn::parenthesized!(content in meta.input);
-            let table: TokenStream2 = content.parse()?;
-            let _comma: Token![,] = content.parse()?;
-            let column: TokenStream2 = content.parse()?;
-            Ok(ValidationRule::Unique(table, column))
+            let table: Expr = content.parse()?;
+            content.parse::<Token![,]>()?;
+            let column: Expr = content.parse()?;
+            if !content.is_empty() {
+                return Err(content.error("expected two rule arguments"));
+            }
+            Ok(ValidationRule::Unique(quote!(#table), quote!(#column)))
         }
         "exists" => {
             let content;
             syn::parenthesized!(content in meta.input);
-            let table: TokenStream2 = content.parse()?;
-            let _comma: Token![,] = content.parse()?;
-            let column: TokenStream2 = content.parse()?;
-            Ok(ValidationRule::Exists(table, column))
+            let table: Expr = content.parse()?;
+            content.parse::<Token![,]>()?;
+            let column: Expr = content.parse()?;
+            if !content.is_empty() {
+                return Err(content.error("expected two rule arguments"));
+            }
+            Ok(ValidationRule::Exists(quote!(#table), quote!(#column)))
         }
         "same" => {
             let content;
@@ -340,63 +357,119 @@ fn parse_single_rule(meta: &syn::meta::ParseNestedMeta) -> syn::Result<Validatio
     }
 }
 
-fn parse_rule_with_args(name: &str, tokens: &TokenStream2) -> syn::Result<ValidationRule> {
-    match name {
-        "min" => Ok(ValidationRule::Min(tokens.clone())),
-        "max" => Ok(ValidationRule::Max(tokens.clone())),
-        "min_length" | "minLength" => Ok(ValidationRule::MinLength(tokens.clone())),
-        "max_length" | "maxLength" => Ok(ValidationRule::MaxLength(tokens.clone())),
-        "size" => Ok(ValidationRule::Size(tokens.clone())),
-        "regex" => Ok(ValidationRule::Regex(tokens.clone())),
-        "date_format" | "dateFormat" => Ok(ValidationRule::DateFormat(tokens.clone())),
-        "before" => Ok(ValidationRule::Before(tokens.clone())),
-        "after" => Ok(ValidationRule::After(tokens.clone())),
-        _ => {
-            let ident = format_ident!("{}", name);
-            Ok(ValidationRule::Custom(ident, vec![tokens.clone()]))
-        }
-    }
-}
-
 fn rule_to_tokens(rule: &ValidationRule) -> TokenStream2 {
     match rule {
-        ValidationRule::Required => quote! { Box::new(rf_validation::rules::RequiredRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Email => quote! { Box::new(rf_validation::rules::EmailRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Url => quote! { Box::new(rf_validation::rules::UrlRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Ip => quote! { Box::new(rf_validation::rules::IpRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Uuid => quote! { Box::new(rf_validation::rules::UuidRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Integer => quote! { Box::new(rf_validation::rules::IntegerRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Numeric => quote! { Box::new(rf_validation::rules::NumericRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::String => quote! { Box::new(rf_validation::rules::StringRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Boolean => quote! { Box::new(rf_validation::rules::BooleanRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Array => quote! { Box::new(rf_validation::rules::ArrayRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Alpha => quote! { Box::new(rf_validation::rules::AlphaRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::AlphaNum => quote! { Box::new(rf_validation::rules::AlphaNumericRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Lowercase => quote! { Box::new(rf_validation::rules::LowercaseRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Uppercase => quote! { Box::new(rf_validation::rules::UppercaseRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Date => quote! { Box::new(rf_validation::rules::DateRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Confirmed => quote! { Box::new(rf_validation::rules::ConfirmedRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Nullable => quote! { Box::new(rf_validation::rules::NullableRule) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Min(val) => quote! { Box::new(rf_validation::rules::MinRule::new(#val)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Max(val) => quote! { Box::new(rf_validation::rules::MaxRule::new(#val)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Between(min, max) => quote! { Box::new(rf_validation::rules::BetweenRule::new(#min, #max)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::MinLength(val) => quote! { Box::new(rf_validation::rules::MinLengthRule::new(#val)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::MaxLength(val) => quote! { Box::new(rf_validation::rules::MaxLengthRule::new(#val)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Size(val) => quote! { Box::new(rf_validation::rules::SizeRule::new(#val)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::In(vals) => quote! { Box::new(rf_validation::rules::InRule::new(vec![#(#vals.to_string()),*])) as Box<dyn rf_validation::Rule> },
-        ValidationRule::NotIn(vals) => quote! { Box::new(rf_validation::rules::NotInRule::new(vec![#(#vals.to_string()),*])) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Regex(pattern) => quote! { Box::new(rf_validation::rules::RegexRule::new(#pattern)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::DateFormat(fmt) => quote! { Box::new(rf_validation::rules::DateFormatRule::new(#fmt)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Before(date) => quote! { Box::new(rf_validation::rules::BeforeRule::new(#date)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::After(date) => quote! { Box::new(rf_validation::rules::AfterRule::new(#date)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Unique(table, col) => quote! { Box::new(rf_validation::rules::SimpleUniqueRule::new(#table, #col)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Exists(table, col) => quote! { Box::new(rf_validation::rules::SimpleExistsRule::new(#table, #col)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Same(other) => quote! { Box::new(rf_validation::rules::SameRule::new(#other)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::Different(other) => quote! { Box::new(rf_validation::rules::DifferentRule::new(#other)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::RequiredIf(field, val) => quote! { Box::new(rf_validation::rules::RequiredIfRule::new(#field, #val)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::RequiredUnless(field, val) => quote! { Box::new(rf_validation::rules::RequiredUnlessRule::new(#field, #val)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::RequiredWith(field) => quote! { Box::new(rf_validation::rules::RequiredWithRule::new(#field)) as Box<dyn rf_validation::Rule> },
-        ValidationRule::RequiredWithout(field) => quote! { Box::new(rf_validation::rules::RequiredWithoutRule::new(#field)) as Box<dyn rf_validation::Rule> },
+        ValidationRule::Required => {
+            quote! { Box::new(rf_validation::rules::RequiredRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Email => {
+            quote! { Box::new(rf_validation::rules::EmailRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Url => {
+            quote! { Box::new(rf_validation::rules::UrlRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Ip => {
+            quote! { Box::new(rf_validation::rules::IpRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Uuid => {
+            quote! { Box::new(rf_validation::rules::UuidRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Integer => {
+            quote! { Box::new(rf_validation::rules::IntegerRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Numeric => {
+            quote! { Box::new(rf_validation::rules::NumericRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::String => {
+            quote! { Box::new(rf_validation::rules::StringRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Boolean => {
+            quote! { Box::new(rf_validation::rules::BooleanRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Array => {
+            quote! { Box::new(rf_validation::rules::ArrayRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Alpha => {
+            quote! { Box::new(rf_validation::rules::AlphaRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::AlphaNum => {
+            quote! { Box::new(rf_validation::rules::AlphaNumericRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Lowercase => {
+            quote! { Box::new(rf_validation::rules::LowercaseRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Uppercase => {
+            quote! { Box::new(rf_validation::rules::UppercaseRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Date => {
+            quote! { Box::new(rf_validation::rules::DateRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Confirmed => {
+            quote! { Box::new(rf_validation::rules::ConfirmedRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Nullable => {
+            quote! { Box::new(rf_validation::rules::NullableRule) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Min(val) => {
+            quote! { Box::new(rf_validation::rules::MinRule::new(#val)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Max(val) => {
+            quote! { Box::new(rf_validation::rules::MaxRule::new(#val)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Between(min, max) => {
+            quote! { Box::new(rf_validation::rules::BetweenRule::new(#min, #max)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::MinLength(val) => {
+            quote! { Box::new(rf_validation::rules::MinLengthRule::new(#val)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::MaxLength(val) => {
+            quote! { Box::new(rf_validation::rules::MaxLengthRule::new(#val)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Size(val) => {
+            quote! { Box::new(rf_validation::rules::SizeRule::new(#val)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::In(vals) => {
+            quote! { Box::new(rf_validation::rules::InRule::new(vec![#(#vals.to_string()),*])) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::NotIn(vals) => {
+            quote! { Box::new(rf_validation::rules::NotInRule::new(vec![#(#vals.to_string()),*])) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Regex(pattern) => {
+            quote! { Box::new(rf_validation::rules::RegexRule::new(#pattern)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::DateFormat(fmt) => {
+            quote! { Box::new(rf_validation::rules::DateFormatRule::new(#fmt)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Before(date) => {
+            quote! { Box::new(rf_validation::rules::BeforeRule::new(#date)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::After(date) => {
+            quote! { Box::new(rf_validation::rules::AfterRule::new(#date)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Unique(table, col) => {
+            quote! { Box::new(rf_validation::rules::SimpleUniqueRule::new(#table, #col)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Exists(table, col) => {
+            quote! { Box::new(rf_validation::rules::SimpleExistsRule::new(#table, #col)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Same(other) => {
+            quote! { Box::new(rf_validation::rules::SameRule::new(#other)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::Different(other) => {
+            quote! { Box::new(rf_validation::rules::DifferentRule::new(#other)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::RequiredIf(field, val) => {
+            quote! { Box::new(rf_validation::rules::RequiredIfRule::new(#field, #val)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::RequiredUnless(field, val) => {
+            quote! { Box::new(rf_validation::rules::RequiredUnlessRule::new(#field, #val)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::RequiredWith(field) => {
+            quote! { Box::new(rf_validation::rules::RequiredWithRule::new(#field)) as Box<dyn rf_validation::Rule> }
+        }
+        ValidationRule::RequiredWithout(field) => {
+            quote! { Box::new(rf_validation::rules::RequiredWithoutRule::new(#field)) as Box<dyn rf_validation::Rule> }
+        }
         ValidationRule::Custom(name, args) => {
             if args.is_empty() {
                 quote! { Box::new(#name) as Box<dyn rf_validation::Rule> }
@@ -414,24 +487,32 @@ pub fn form_request_impl(input: TokenStream) -> TokenStream {
     let name = &def.name;
 
     // Generate struct fields
-    let struct_fields: Vec<_> = def.fields.iter().map(|f| {
-        let fvis = &f.vis;
-        let fname = &f.name;
-        let fty = &f.ty;
-        quote! { #fvis #fname: #fty }
-    }).collect();
+    let struct_fields: Vec<_> = def
+        .fields
+        .iter()
+        .map(|f| {
+            let fvis = &f.vis;
+            let fname = &f.name;
+            let fty = &f.ty;
+            quote! { #fvis #fname: #fty }
+        })
+        .collect();
 
     // Generate rules for each field
-    let rules_entries: Vec<_> = def.fields.iter().filter_map(|f| {
-        if f.rules.is_empty() {
-            return None;
-        }
-        let fname = f.name.to_string();
-        let rule_tokens: Vec<_> = f.rules.iter().map(rule_to_tokens).collect();
-        Some(quote! {
-            rules.insert(#fname, vec![#(#rule_tokens),*]);
+    let rules_entries: Vec<_> = def
+        .fields
+        .iter()
+        .filter_map(|f| {
+            if f.rules.is_empty() {
+                return None;
+            }
+            let fname = f.name.to_string();
+            let rule_tokens: Vec<_> = f.rules.iter().map(rule_to_tokens).collect();
+            Some(quote! {
+                rules.insert(#fname, vec![#(#rule_tokens),*]);
+            })
         })
-    }).collect();
+        .collect();
 
     // Generate authorize function
     let authorize_impl = if let Some(func) = &def.authorize_fn {
@@ -457,13 +538,14 @@ pub fn form_request_impl(input: TokenStream) -> TokenStream {
         quote! { {} }
     };
 
+    let validation = generated_validation();
     let expanded = quote! {
         #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
         #vis struct #name {
             #(#struct_fields),*
         }
 
-        #[async_trait::async_trait]
+        #[rf_validation::form_request::__form_request_async_trait]
         impl rf_validation::FormRequest for #name {
             type Validated = Self;
 
@@ -485,40 +567,7 @@ pub fn form_request_impl(input: TokenStream) -> TokenStream {
                 #prepare_impl
             }
 
-            async fn validate(self) -> rf_validation::FormRequestResult<Self::Validated> {
-                // Check authorization first
-                if !self.authorize() {
-                    return Err(rf_validation::FormRequestError::Unauthorized);
-                }
-
-                // Get rules and messages
-                let rules = self.rules();
-                let messages = self.messages();
-
-                // Convert self to JSON for validation
-                let data: serde_json::Value = serde_json::to_value(&self)
-                    .map_err(|e| rf_validation::FormRequestError::InvalidBody(e.to_string()))?;
-
-                // Create validator
-                let data_map: std::collections::HashMap<String, serde_json::Value> =
-                    if let serde_json::Value::Object(obj) = data {
-                        obj.into_iter().collect()
-                    } else {
-                        std::collections::HashMap::new()
-                    };
-
-                let mut validator = rf_validation::Validator::new(data_map);
-                validator.rules(rules);
-                validator.messages(messages);
-
-                // Validate
-                match validator.validate().await {
-                    Ok(_) => Ok(self),
-                    Err(errors) => Err(rf_validation::FormRequestError::ValidationFailed(
-                        rf_validation::ValidationErrors::from_validator_errors(errors)
-                    )),
-                }
-            }
+            #validation
         }
     };
 
@@ -550,8 +599,10 @@ pub fn form_request_attr_impl(_attr: TokenStream, item: TokenStream) -> TokenStr
         _ => {
             return syn::Error::new_spanned(
                 &input,
-                "form_request only supports structs with named fields"
-            ).to_compile_error().into();
+                "form_request only supports structs with named fields",
+            )
+            .to_compile_error()
+            .into();
         }
     };
 
@@ -564,9 +615,7 @@ pub fn form_request_attr_impl(_attr: TokenStream, item: TokenStream) -> TokenStr
         for attr in &field.attrs {
             if attr.path().is_ident("validate") || attr.path().is_ident("rules") {
                 if let Err(e) = attr.parse_nested_meta(|meta| {
-                    if let Ok(rule) = parse_single_rule(&meta) {
-                        field_rules.push(rule);
-                    }
+                    field_rules.push(parse_single_rule(&meta)?);
                     Ok(())
                 }) {
                     return e.to_compile_error().into();
@@ -583,14 +632,18 @@ pub fn form_request_attr_impl(_attr: TokenStream, item: TokenStream) -> TokenStr
     }
 
     // Remove validation attributes from fields for the output struct
-    let clean_fields: Vec<_> = fields.iter().map(|f| {
-        let mut field = (*f).clone();
-        field.attrs.retain(|attr| {
-            !attr.path().is_ident("validate") && !attr.path().is_ident("rules")
-        });
-        field
-    }).collect();
+    let clean_fields: Vec<_> = fields
+        .iter()
+        .map(|f| {
+            let mut field = (*f).clone();
+            field
+                .attrs
+                .retain(|attr| !attr.path().is_ident("validate") && !attr.path().is_ident("rules"));
+            field
+        })
+        .collect();
 
+    let validation = generated_validation();
     let expanded = quote! {
         #(#attrs)*
         #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
@@ -598,7 +651,7 @@ pub fn form_request_attr_impl(_attr: TokenStream, item: TokenStream) -> TokenStr
             #(#clean_fields),*
         }
 
-        #[async_trait::async_trait]
+        #[rf_validation::form_request::__form_request_async_trait]
         impl rf_validation::FormRequest for #name {
             type Validated = Self;
 
@@ -608,37 +661,33 @@ pub fn form_request_attr_impl(_attr: TokenStream, item: TokenStream) -> TokenStr
                 rules
             }
 
-            async fn validate(self) -> rf_validation::FormRequestResult<Self::Validated> {
-                if !self.authorize() {
-                    return Err(rf_validation::FormRequestError::Unauthorized);
-                }
-
-                let rules = self.rules();
-                let messages = self.messages();
-
-                let data: serde_json::Value = serde_json::to_value(&self)
-                    .map_err(|e| rf_validation::FormRequestError::InvalidBody(e.to_string()))?;
-
-                let data_map: std::collections::HashMap<String, serde_json::Value> =
-                    if let serde_json::Value::Object(obj) = data {
-                        obj.into_iter().collect()
-                    } else {
-                        std::collections::HashMap::new()
-                    };
-
-                let mut validator = rf_validation::Validator::new(data_map);
-                validator.rules(rules);
-                validator.messages(messages);
-
-                match validator.validate().await {
-                    Ok(_) => Ok(self),
-                    Err(errors) => Err(rf_validation::FormRequestError::ValidationFailed(
-                        rf_validation::ValidationErrors::from_validator_errors(errors)
-                    )),
-                }
-            }
+            #validation
         }
     };
 
     TokenStream::from(expanded)
+}
+
+// The generated direct validate method also checks its rules. The extractor
+// delegates to that method so both entry points check the prepared typed data.
+fn generated_validation() -> TokenStream2 {
+    quote! {
+        const VALIDATE_DECLARED_RULES: bool = false;
+
+        async fn validate(self) -> rf_validation::FormRequestResult<Self::Validated> {
+            if !self.authorize() {
+                return Err(rf_validation::FormRequestError::Unauthorized);
+            }
+
+            let data = serde_json::to_value(&self)
+                .and_then(serde_json::from_value)
+                .map_err(|error| rf_validation::FormRequestError::InvalidBody(error.to_string()))?;
+            let mut validator = rf_validation::Validator::new(data);
+            validator.rules(self.rules()).messages(self.messages());
+            if let Err(errors) = validator.validate().await {
+                return Err(self.fail_validation(errors));
+            }
+            Ok(self)
+        }
+    }
 }

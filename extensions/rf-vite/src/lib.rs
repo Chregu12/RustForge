@@ -11,27 +11,23 @@
 //! - **Asset Manifest**: Production asset fingerprinting
 //! - **Build Integration**: Automatic asset compilation
 //!
-//! ## Quick Start
+//! ## HTML and SSR
+//!
+//! Use [`ViteAssetMode`] at application startup to select the HTML head
+//! and corresponding Axum asset routes. The default loads the local
+//! production manifest. Use [`ViteDevAssets`] to opt into a loopback Vite
+//! origin during development.
 //!
 //! ```rust,no_run
-//! use rf_vite::ViteConfig;
+//! use rf_vite::{ViteAssetMode, ViteDevAssets};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // In development
-//! let config_dev = ViteConfig::new("./")
-//!     .entry("resources/js/app.js")
-//!     .entry("resources/css/app.css");
+//! let mode = ViteAssetMode::default();
+//! let (head, routes) = mode.load("public/build", "resources/js/app.js").await?;
 //!
-//! let vite = config_dev.dev_server().await?;
-//! let script_tag = vite.script("resources/js/app.js")?;
-//!
-//! // In production
-//! let config_prod = ViteConfig::new("./")
-//!     .entry("resources/js/app.js")
-//!     .entry("resources/css/app.css");
-//!
-//! let manifest = config_prod.build().await?;
-//! let prod_script_tag = manifest.script("resources/js/app.js")?;
+//! let local = ViteDevAssets::new("127.0.0.1:3000".parse()?, "127.0.0.1:5173".parse()?)?;
+//! let mode = ViteAssetMode::Development(local);
+//! let (head, routes) = mode.load("public/build", "resources/js/app.js").await?;
 //! # Ok(())
 //! # }
 //! ```
@@ -43,6 +39,14 @@ use std::process::Stdio;
 use thiserror::Error;
 use tokio::fs;
 use tokio::process::Command;
+
+mod development;
+mod mix;
+mod production;
+
+pub use development::{ViteAssetMode, ViteDevAssets};
+pub use mix::MixAssets;
+pub use production::ProductionAssets;
 
 /// Vite errors
 #[derive(Error, Debug)]
@@ -146,35 +150,32 @@ pub struct ViteDevServer {
 
 impl ViteDevServer {
     /// Start the dev server
-    pub async fn start(config: ViteConfig) -> ViteResult<Self> {
-        // Check if Vite is available
-        let vite_check = Command::new("npx")
-            .args(&["vite", "--version"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-
-        if vite_check.is_err() || !vite_check?.success() {
+    pub async fn start(mut config: ViteConfig) -> ViteResult<Self> {
+        let address = development::legacy_address(&config.host, config.port)?;
+        let vite = Path::new("node_modules/vite/bin/vite.js");
+        if !fs::metadata(config.root.join(vite))
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
             return Err(ViteError::NotFound(
-                "Vite not found. Install with: npm install -D vite".to_string(),
+                "install Vite in the project's node_modules before starting development".into(),
             ));
         }
 
-        // Start dev server
-        let child = Command::new("npx")
-            .args(&[
-                "vite",
-                "--port",
-                &config.port.to_string(),
+        let child = Command::new("node")
+            .arg(vite)
+            .args([
                 "--host",
-                &config.host,
+                &address.ip().to_string(),
+                "--port",
+                &address.port().to_string(),
+                "--strictPort",
             ])
             .current_dir(&config.root)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()?;
 
+        config.host = address.ip().to_string();
         Ok(Self {
             config,
             process: Some(child),
@@ -183,28 +184,26 @@ impl ViteDevServer {
 
     /// Get dev server URL
     pub fn url(&self) -> String {
-        format!("http://{}:{}", self.config.host, self.config.port)
+        if self.config.host.eq_ignore_ascii_case("localhost") {
+            return format!("http://localhost:{}", self.config.port);
+        }
+        let host = &self.config.host;
+        if let Ok(address) = host.parse::<std::net::Ipv6Addr>() {
+            return format!("http://[{address}]:{}", self.config.port);
+        }
+        format!("http://{host}:{}", self.config.port)
     }
 
     /// Generate script tag for dev server
     pub fn script(&self, entry: &str) -> ViteResult<String> {
-        let base_url = self.url();
-
-        // Vite dev server script tag
-        Ok(format!(
-            r#"<script type="module" src="{}/@vite/client"></script>
-<script type="module" src="{}/{}"></script>"#,
-            base_url, base_url, entry
-        ))
+        development::legacy_address(&self.config.host, self.config.port)?;
+        development::script(&self.url(), entry)
     }
 
     /// Generate link tag for CSS
     pub fn link(&self, entry: &str) -> ViteResult<String> {
-        let base_url = self.url();
-        Ok(format!(
-            r#"<link rel="stylesheet" href="{}/{}">"#,
-            base_url, entry
-        ))
+        development::legacy_address(&self.config.host, self.config.port)?;
+        development::link(&self.url(), entry)
     }
 
     /// Stop the dev server
@@ -233,7 +232,7 @@ impl ViteBuild {
     async fn run(config: ViteConfig) -> ViteResult<ViteManifest> {
         // Check if Vite is available
         let vite_check = Command::new("npx")
-            .args(&["vite", "--version"])
+            .args(["vite", "--version"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -247,7 +246,7 @@ impl ViteBuild {
 
         // Run build
         let output = Command::new("npx")
-            .args(&["vite", "build"])
+            .args(["vite", "build"])
             .current_dir(&config.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -270,6 +269,7 @@ impl ViteBuild {
 pub struct ViteManifest {
     entries: HashMap<String, ManifestEntry>,
     build_dir: PathBuf,
+    public_base: Option<String>,
 }
 
 impl ViteManifest {
@@ -278,7 +278,23 @@ impl ViteManifest {
         let content = fs::read_to_string(path).await?;
         let entries: HashMap<String, ManifestEntry> = serde_json::from_str(&content)?;
 
-        Ok(Self { entries, build_dir })
+        Ok(Self {
+            entries,
+            build_dir,
+            public_base: None,
+        })
+    }
+
+    /// Set the unescaped, origin-relative URL prefix, for example `/build`.
+    ///
+    /// Set this for an absolute build directory or when its public mount
+    /// differs from the relative build directory.
+    pub fn with_public_base(mut self, base: &str) -> ViteResult<Self> {
+        let path = base.strip_prefix('/').ok_or_else(|| {
+            ViteError::ManifestError("The public base must start with '/'".into())
+        })?;
+        self.public_base = Some(encode_relative_url_path(path)?);
+        Ok(self)
     }
 
     /// Get entry by name
@@ -293,14 +309,14 @@ impl ViteManifest {
             .get(entry)
             .ok_or_else(|| ViteError::ManifestError(format!("Entry not found: {}", entry)))?;
 
-        let build_path = format!("/{}/{}", self.build_dir.display(), manifest_entry.file);
+        let build_path = self.asset_url(&manifest_entry.file)?;
 
         let mut tags = format!(r#"<script type="module" src="{}"></script>"#, build_path);
 
         // Include CSS files
         if let Some(css) = &manifest_entry.css {
             for css_file in css {
-                let css_path = format!("/{}/{}", self.build_dir.display(), css_file);
+                let css_path = self.asset_url(css_file)?;
                 tags.push_str(&format!(r#"<link rel="stylesheet" href="{}">"#, css_path));
             }
         }
@@ -315,9 +331,66 @@ impl ViteManifest {
             .get(entry)
             .ok_or_else(|| ViteError::ManifestError(format!("Entry not found: {}", entry)))?;
 
-        let build_path = format!("/{}/{}", self.build_dir.display(), manifest_entry.file);
+        let build_path = self.asset_url(&manifest_entry.file)?;
         Ok(format!(r#"<link rel="stylesheet" href="{}">"#, build_path))
     }
+
+    fn asset_url(&self, filename: &str) -> ViteResult<String> {
+        let relative = encode_relative_url_path(filename)?;
+        if relative.is_empty() {
+            return Err(ViteError::ManifestError("The asset path is empty".into()));
+        }
+
+        let base = if let Some(base) = &self.public_base {
+            std::borrow::Cow::Borrowed(base.as_str())
+        } else {
+            let error = || {
+                ViteError::ManifestError(
+                    "Set with_public_base for a build directory without a relative URL path".into(),
+                )
+            };
+            let directory = self.build_dir.to_str().ok_or_else(error)?;
+            std::borrow::Cow::Owned(encode_relative_url_path(directory).map_err(|_| error())?)
+        };
+        if base.is_empty() {
+            Ok(format!("/{relative}"))
+        } else {
+            Ok(format!("/{base}/{relative}"))
+        }
+    }
+}
+
+fn encode_relative_url_path(path: &str) -> ViteResult<String> {
+    if path.starts_with(['/', '\\'])
+        || matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic())
+    {
+        return Err(ViteError::ManifestError(
+            "Expected a relative URL path".into(),
+        ));
+    }
+
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut url = String::with_capacity(path.len());
+    for component in path.split(['/', '\\']) {
+        match component {
+            "" | "." => continue,
+            ".." => return Err(ViteError::ManifestError("Parent URL path component".into())),
+            _ => {}
+        }
+        if !url.is_empty() {
+            url.push('/');
+        }
+        for byte in component.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                url.push(char::from(byte));
+            } else {
+                url.push('%');
+                url.push(char::from(HEX[usize::from(byte >> 4)]));
+                url.push(char::from(HEX[usize::from(byte & 15)]));
+            }
+        }
+    }
+    Ok(url)
 }
 
 /// Manifest entry
@@ -331,7 +404,7 @@ pub struct ManifestEntry {
     pub src: Option<String>,
 
     /// Is entry point
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(alias = "isEntry", skip_serializing_if = "Option::is_none")]
     pub is_entry: Option<bool>,
 
     /// CSS files
@@ -342,6 +415,10 @@ pub struct ManifestEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assets: Option<Vec<String>>,
 
+    /// Browser-enforced Subresource Integrity metadata from the build.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
+
     /// Imports
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imports: Option<Vec<String>>,
@@ -350,6 +427,53 @@ pub struct ManifestEntry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const JS_ENTRY: &str = "resources/js/app.js";
+    const CSS_ENTRY: &str = "resources/css/app.css";
+
+    struct ManifestFixture(PathBuf);
+
+    impl ManifestFixture {
+        async fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let directory = std::env::temp_dir().join(format!(
+                "RustForge Vite Zürich {} {}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&directory).await.unwrap();
+            let fixture = Self(directory);
+            fs::write(
+                fixture.0.join("manifest.json"),
+                r#"{
+                    "resources/js/app.js": {
+                        "file": "assets/app-abc123.js",
+                        "isEntry": true,
+                        "css": ["assets/app-xyz789.css"]
+                    },
+                    "resources/css/app.css": {
+                        "file": "assets/with space/Zürich & base.css"
+                    }
+                }"#,
+            )
+            .await
+            .unwrap();
+            fixture
+        }
+
+        async fn load(&self, build_dir: &str) -> ViteManifest {
+            ViteManifest::load(self.0.join("manifest.json"), PathBuf::from(build_dir))
+                .await
+                .unwrap()
+        }
+    }
+
+    impl Drop for ManifestFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn test_vite_config_builder() {
@@ -391,65 +515,80 @@ mod tests {
 
     #[tokio::test]
     async fn test_manifest_parsing() {
-        let manifest_json = r#"{
-            "resources/js/app.js": {
-                "file": "assets/app-abc123.js",
-                "src": "resources/js/app.js",
-                "isEntry": true,
-                "css": ["assets/app-xyz789.css"]
-            }
-        }"#;
-
-        // Create temp manifest file
-        let temp_dir = PathBuf::from("/tmp/rf-vite-test");
-        fs::create_dir_all(&temp_dir).await.ok();
-
-        let manifest_path = temp_dir.join("manifest.json");
-        fs::write(&manifest_path, manifest_json).await.ok();
-
-        let manifest = ViteManifest::load(&manifest_path, PathBuf::from("public/build"))
-            .await
-            .unwrap();
-
-        let entry = manifest.get("resources/js/app.js").unwrap();
+        let fixture = ManifestFixture::new().await;
+        let manifest = fixture.load("public/build").await;
+        let entry = manifest.get(JS_ENTRY).unwrap();
         assert_eq!(entry.file, "assets/app-abc123.js");
         assert_eq!(entry.css.as_ref().unwrap()[0], "assets/app-xyz789.css");
-
-        // Cleanup
-        fs::remove_dir_all(&temp_dir).await.ok();
     }
 
     #[tokio::test]
-    async fn test_manifest_script_generation() {
-        let manifest_json = r#"{
-            "resources/js/app.js": {
-                "file": "assets/app-abc123.js",
-                "src": "resources/js/app.js",
-                "isEntry": true,
-                "css": ["assets/app-xyz789.css"]
-            }
-        }"#;
+    async fn relative_windows_and_posix_build_dirs_generate_the_same_urls() {
+        let fixture = ManifestFixture::new().await;
+        for directory in ["public/build", r"public\build", r".\public\build\"] {
+            let manifest = fixture.load(directory).await;
+            assert_eq!(
+                manifest.script(JS_ENTRY).unwrap(),
+                concat!(
+                    r#"<script type="module" src="/public/build/assets/app-abc123.js"></script>"#,
+                    r#"<link rel="stylesheet" href="/public/build/assets/app-xyz789.css">"#
+                )
+            );
+            assert_eq!(
+                manifest.link(CSS_ENTRY).unwrap(),
+                r#"<link rel="stylesheet" href="/public/build/assets/with%20space/Z%C3%BCrich%20%26%20base.css">"#
+            );
+        }
+    }
 
-        // Create temp manifest file
-        let temp_dir = PathBuf::from("/tmp/rf-vite-test-2");
-        fs::create_dir_all(&temp_dir).await.ok();
+    #[tokio::test]
+    async fn absolute_filesystem_paths_use_an_explicit_public_base() {
+        let fixture = ManifestFixture::new().await;
+        for directory in [
+            "/srv/RustForge Zürich/build",
+            r"C:\app\RustForge Zürich\build",
+            r"\\server\share\RustForge Zürich\build",
+            r"C:build",
+        ] {
+            let manifest = fixture.load(directory).await;
+            assert!(manifest.get(JS_ENTRY).is_some());
+            assert!(manifest.script(JS_ENTRY).is_err(), "{directory}");
+            assert!(manifest.link(CSS_ENTRY).is_err(), "{directory}");
+            let manifest = manifest.with_public_base("/build").unwrap();
+            assert_eq!(
+                manifest.script(JS_ENTRY).unwrap(),
+                concat!(
+                    r#"<script type="module" src="/build/assets/app-abc123.js"></script>"#,
+                    r#"<link rel="stylesheet" href="/build/assets/app-xyz789.css">"#
+                )
+            );
+            assert_eq!(
+                manifest.link(CSS_ENTRY).unwrap(),
+                r#"<link rel="stylesheet" href="/build/assets/with%20space/Z%C3%BCrich%20%26%20base.css">"#
+            );
+        }
+    }
 
-        let manifest_path = temp_dir.join("manifest.json");
-        fs::write(&manifest_path, manifest_json).await.ok();
-
-        let manifest = ViteManifest::load(&manifest_path, PathBuf::from("public/build"))
-            .await
-            .unwrap();
-
-        let script_tag = manifest.script("resources/js/app.js").unwrap();
-
-        assert!(script_tag.contains("assets/app-abc123.js"));
-        assert!(script_tag.contains("assets/app-xyz789.css"));
-        assert!(script_tag.contains("<script type=\"module\""));
-        assert!(script_tag.contains("<link rel=\"stylesheet\""));
-
-        // Cleanup
-        fs::remove_dir_all(&temp_dir).await.ok();
+    #[tokio::test]
+    async fn public_base_stays_on_the_application_origin() {
+        let fixture = ManifestFixture::new().await;
+        let manifest = fixture.load("public/build").await;
+        assert!(manifest
+            .clone()
+            .with_public_base("//elsewhere.test")
+            .is_err());
+        assert!(manifest
+            .clone()
+            .with_public_base("/static/../private")
+            .is_err());
+        assert_eq!(
+            manifest
+                .with_public_base("/")
+                .unwrap()
+                .link(CSS_ENTRY)
+                .unwrap(),
+            r#"<link rel="stylesheet" href="/assets/with%20space/Z%C3%BCrich%20%26%20base.css">"#
+        );
     }
 
     #[test]

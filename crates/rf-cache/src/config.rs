@@ -199,36 +199,25 @@ impl Default for CacheConfigBuilder {
 #[cfg(test)]
 mod tests {
 
-    #[cfg(all(test, feature = "redis-backend"))]
-    async fn redis_available() -> bool {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        match redis::Client::open(redis_url.as_str()) {
-            Ok(client) => match client.get_multiplexed_async_connection().await {
-                Ok(mut conn) => {
-                    redis::cmd("PING")
-                        .query_async::<String>(&mut conn)
-                        .await
-                        .is_ok()
-                }
-                Err(_) => false,
-            },
-            Err(_) => false,
-        }
-    }
-
     use super::*;
     use crate::Cache;
     use std::time::Duration;
 
+    fn expect_memory(backend: CacheBackend) -> MemoryCache {
+        #[cfg(feature = "redis-backend")]
+        let CacheBackend::Memory(cache) = backend
+        else {
+            panic!("Expected memory backend");
+        };
+        #[cfg(not(feature = "redis-backend"))]
+        let CacheBackend::Memory(cache) = backend;
+        cache
+    }
+
     #[tokio::test]
     async fn test_memory_config() {
         let cache_backend = CacheConfig::memory().build().await.unwrap();
-        let cache = match cache_backend {
-            CacheBackend::Memory(ref c) => c,
-            #[cfg(feature = "redis-backend")]
-            _ => panic!("Expected memory backend"),
-        };
+        let cache = expect_memory(cache_backend);
         cache
             .set("key", &"value", Duration::from_secs(60))
             .await
@@ -244,11 +233,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let cache = match cache_backend {
-            CacheBackend::Memory(ref c) => c,
-            #[cfg(feature = "redis-backend")]
-            _ => panic!("Expected memory backend"),
-        };
+        let cache = expect_memory(cache_backend);
         cache
             .set("key", &"value", Duration::from_secs(60))
             .await
@@ -259,39 +244,34 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "redis-backend")]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
     async fn test_redis_config() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_config: Redis not available");
-            return;
-        }
-        let cache_backend = CacheConfig::redis("redis://localhost:6379", "test")
-            .build()
-            .await
-            .unwrap();
+        let url = std::env::var("RF_CACHE_TEST_REDIS_URL").expect("set RF_CACHE_TEST_REDIS_URL");
+        let prefix = format!("rf-cache-config-{:032x}", rand::random::<u128>());
+        let cache_backend = CacheConfig::redis(url, prefix).build().await.unwrap();
         let cache = match cache_backend {
             CacheBackend::Redis(ref c) => c,
             _ => panic!("Expected redis backend"),
         };
-        cache.flush().await.unwrap();
         cache
             .set("key", &"value", Duration::from_secs(60))
             .await
             .unwrap();
         let value: Option<String> = cache.get("key").await.unwrap();
         assert_eq!(value, Some("value".to_string()));
+        cache.flush().await.unwrap();
     }
 
     #[tokio::test]
     #[cfg(feature = "redis-backend")]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
     async fn test_builder_redis() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_builder_redis: Redis not available");
-            return;
-        }
+        let url = std::env::var("RF_CACHE_TEST_REDIS_URL").expect("set RF_CACHE_TEST_REDIS_URL");
+        let prefix = format!("rf-cache-config-{:032x}", rand::random::<u128>());
         let cache_backend = CacheConfigBuilder::new()
             .backend("redis")
-            .redis_url("redis://localhost:6379")
-            .prefix("test")
+            .redis_url(url)
+            .prefix(prefix)
             .build()
             .await
             .unwrap();
@@ -299,12 +279,12 @@ mod tests {
             CacheBackend::Redis(ref c) => c,
             _ => panic!("Expected redis backend"),
         };
-        cache.flush().await.unwrap();
         cache
             .set("key", &"value", Duration::from_secs(60))
             .await
             .unwrap();
         let value: Option<String> = cache.get("key").await.unwrap();
         assert_eq!(value, Some("value".to_string()));
+        cache.flush().await.unwrap();
     }
 }

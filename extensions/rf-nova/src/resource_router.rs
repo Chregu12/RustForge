@@ -77,7 +77,12 @@ where
 {
     Router::new()
         .route("/", get(index_handler::<E>).post(create_handler::<E>))
-        .route("/{id}", get(show_handler::<E>).put(update_handler::<E>).delete(delete_handler::<E>))
+        .route(
+            "/{id}",
+            get(show_handler::<E>)
+                .put(update_handler::<E>)
+                .delete(delete_handler::<E>),
+        )
         .with_state(db)
 }
 

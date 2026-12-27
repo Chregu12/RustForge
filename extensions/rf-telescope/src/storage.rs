@@ -2,10 +2,15 @@
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use tokio::sync::RwLock;
 use uuid::Uuid;
+
+mod sqlite;
 
 /// Type of telescope entry
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -17,6 +22,67 @@ pub enum EntryType {
     Cache,
     Job,
     Mail,
+    #[serde(rename = "http_client")]
+    HttpClient,
+    Gate,
+    Command,
+    Schedule,
+    Redis,
+    Batch,
+    Dump,
+    Event,
+    Log,
+    Model,
+    Notification,
+    View,
+}
+
+impl EntryType {
+    pub(crate) fn all_types() -> [Self; 18] {
+        [
+            Self::Request,
+            Self::Query,
+            Self::Exception,
+            Self::Cache,
+            Self::Job,
+            Self::Mail,
+            Self::HttpClient,
+            Self::Gate,
+            Self::Command,
+            Self::Schedule,
+            Self::Redis,
+            Self::Batch,
+            Self::Dump,
+            Self::Event,
+            Self::Log,
+            Self::Model,
+            Self::Notification,
+            Self::View,
+        ]
+    }
+
+    pub(crate) fn section(&self) -> &'static str {
+        match self {
+            Self::Request => "requests",
+            Self::Query => "queries",
+            Self::Exception => "exceptions",
+            Self::Cache => "cache",
+            Self::Job => "jobs",
+            Self::Mail => "mail",
+            Self::HttpClient => "http-client",
+            Self::Gate => "gates",
+            Self::Command => "commands",
+            Self::Schedule => "schedules",
+            Self::Redis => "redis",
+            Self::Batch => "batches",
+            Self::Dump => "dumps",
+            Self::Event => "events",
+            Self::Log => "logs",
+            Self::Model => "models",
+            Self::Notification => "notifications",
+            Self::View => "views",
+        }
+    }
 }
 
 /// Base telescope entry
@@ -54,141 +120,326 @@ impl Entry {
     }
 }
 
+#[derive(Default, Serialize)]
+pub(crate) struct Stats {
+    write_failures: u64,
+    total_entries: usize,
+    requests: usize,
+    queries: usize,
+    exceptions: usize,
+    cache: usize,
+    jobs: usize,
+    mail: usize,
+    by_type: BTreeMap<String, usize>,
+}
+
 /// Storage for telescope entries
+#[derive(Default)]
+struct History {
+    by_time: BTreeMap<(DateTime<Utc>, String), Entry>,
+    timestamps: HashMap<String, DateTime<Utc>>,
+}
+
+impl History {
+    fn discard_before(&mut self, cutoff: DateTime<Utc>, capacity: usize) {
+        while self
+            .by_time
+            .first_key_value()
+            .is_some_and(|((when, _), _)| *when < cutoff || self.by_time.len() > capacity)
+        {
+            if let Some(((_, id), _)) = self.by_time.pop_first() {
+                self.timestamps.remove(&id);
+            }
+        }
+    }
+}
+
+fn cutoff(hours: i64) -> DateTime<Utc> {
+    Duration::try_hours(hours.max(0))
+        .and_then(|period| Utc::now().checked_sub_signed(period))
+        .unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// Clones share a single bounded history. The time and ID indexes are
+/// updated together, including when an entry ID is reused.
 #[derive(Clone)]
 pub struct Storage {
-    entries: Arc<RwLock<HashMap<String, Entry>>>,
-    entries_by_type: Arc<RwLock<HashMap<EntryType, Vec<String>>>>,
+    history: Arc<RwLock<History>>,
+    capacity: usize,
+    retention_hours: Option<u32>,
+    database: Option<sqlite::Database>,
+    write_failures: Arc<AtomicU64>,
+    #[cfg(feature = "distributed-pulse")]
+    pulse: Option<crate::pulse::Pulse>,
 }
 
 impl Storage {
-    /// Create a new storage instance
     pub fn new() -> Self {
+        Self::with_capacity(10_000)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
         Self {
-            entries: Arc::new(RwLock::new(HashMap::new())),
-            entries_by_type: Arc::new(RwLock::new(HashMap::new())),
+            history: Arc::default(),
+            capacity,
+            retention_hours: None,
+            database: None,
+            write_failures: Arc::default(),
+            #[cfg(feature = "distributed-pulse")]
+            pulse: None,
         }
     }
 
-    /// Store an entry
+    /// Open bounded, durable telemetry storage in an application-owned directory.
+    pub async fn sqlite(
+        path: impl AsRef<std::path::Path>,
+        retention_hours: u32,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(retention_hours > 0, "Telescope retention must be positive");
+        let database = sqlite::Database::open(path.as_ref()).await?;
+        database.prune(i64::from(retention_hours)).await?;
+        Ok(Self {
+            database: Some(database),
+            retention_hours: Some(retention_hours),
+            ..Self::new()
+        })
+    }
+
+    #[cfg(feature = "distributed-pulse")]
+    pub(crate) fn set_pulse(&mut self, pulse: Option<crate::pulse::Pulse>) {
+        self.pulse = pulse;
+    }
+
+    pub(crate) fn set_retention(&mut self, hours: u32) {
+        self.retention_hours = Some(hours);
+    }
+
+    fn visible_since(&self) -> DateTime<Utc> {
+        self.retention_hours
+            .map_or(DateTime::<Utc>::MIN_UTC, |hours| cutoff(i64::from(hours)))
+    }
+
     pub async fn store(&self, entry: Entry) {
-        let entry_id = entry.id.clone();
-        let entry_type = entry.entry_type.clone();
-
-        // Store the entry
-        {
-            let mut entries = self.entries.write().await;
-            entries.insert(entry_id.clone(), entry);
-        }
-
-        // Index by type
-        {
-            let mut by_type = self.entries_by_type.write().await;
-            by_type
-                .entry(entry_type)
-                .or_insert_with(Vec::new)
-                .push(entry_id);
+        if self.try_store(entry).await.is_err() {
+            self.write_failures.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Get an entry by ID
+    pub async fn try_store(&self, mut entry: Entry) -> anyhow::Result<()> {
+        redact(&mut entry.content);
+        #[cfg(feature = "distributed-pulse")]
+        if let Some(pulse) = &self.pulse {
+            pulse.watcher_entry(&entry).await;
+        }
+        if let Some(database) = &self.database {
+            return database.store(self, &entry).await;
+        }
+        let mut history = self.history.write().await;
+        if let Some(previous) = history
+            .timestamps
+            .insert(entry.id.clone(), entry.created_at)
+        {
+            history.by_time.remove(&(previous, entry.id.clone()));
+        }
+        history
+            .by_time
+            .insert((entry.created_at, entry.id.clone()), entry);
+        history.discard_before(self.visible_since(), self.capacity);
+        Ok(())
+    }
+
     pub async fn get(&self, id: &str) -> Option<Entry> {
-        let entries = self.entries.read().await;
-        entries.get(id).cloned()
+        self.try_get(id).await.unwrap_or_default()
     }
 
-    /// Get all entries
-    pub async fn all(&self) -> Vec<Entry> {
-        let entries = self.entries.read().await;
-        let mut result: Vec<Entry> = entries.values().cloned().collect();
-        result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        result
-    }
-
-    /// Get entries by type
-    pub async fn by_type(&self, entry_type: EntryType) -> Vec<Entry> {
-        let by_type = self.entries_by_type.read().await;
-        let entries = self.entries.read().await;
-
-        if let Some(ids) = by_type.get(&entry_type) {
-            let mut result: Vec<Entry> = ids
-                .iter()
-                .filter_map(|id| entries.get(id).cloned())
-                .collect();
-            result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-            result
-        } else {
-            Vec::new()
+    pub async fn try_get(&self, id: &str) -> anyhow::Result<Option<Entry>> {
+        if let Some(database) = &self.database {
+            return database.get(self, id).await;
         }
+        let history = self.history.read().await;
+        Ok(history.timestamps.get(id).and_then(|when| {
+            (*when >= self.visible_since())
+                .then(|| history.by_time.get(&(*when, id.to_owned())).cloned())
+                .flatten()
+        }))
     }
 
-    /// Get entries with pagination
+    pub(crate) async fn stats(&self, allowed: Option<&[EntryType]>) -> anyhow::Result<Stats> {
+        let entries = self
+            .try_paginate_visible(None, allowed, None, 0, self.capacity)
+            .await?
+            .0;
+        let mut stats = Stats {
+            write_failures: if allowed.is_none() {
+                self.write_failures.load(Ordering::Relaxed)
+            } else {
+                0
+            },
+            ..Stats::default()
+        };
+        for entry in entries {
+            stats.total_entries += 1;
+            if let serde_json::Value::String(kind) = serde_json::to_value(&entry.entry_type)? {
+                *stats.by_type.entry(kind).or_default() += 1;
+            }
+            match entry.entry_type {
+                EntryType::Request => stats.requests += 1,
+                EntryType::Query => stats.queries += 1,
+                EntryType::Exception => stats.exceptions += 1,
+                EntryType::Cache => stats.cache += 1,
+                EntryType::Job => stats.jobs += 1,
+                EntryType::Mail => stats.mail += 1,
+                _ => {}
+            }
+        }
+        Ok(stats)
+    }
+
+    pub async fn all(&self) -> Vec<Entry> {
+        self.paginate(None, 0, self.capacity).await.0
+    }
+
+    pub async fn by_type(&self, entry_type: EntryType) -> Vec<Entry> {
+        self.paginate(Some(entry_type), 0, self.capacity).await.0
+    }
+
+    /// Return a zero-based page in reverse chronological order. Only entries
+    /// on the requested page are cloned.
     pub async fn paginate(
         &self,
         entry_type: Option<EntryType>,
         page: usize,
         per_page: usize,
     ) -> (Vec<Entry>, usize) {
-        let all_entries = if let Some(et) = entry_type {
-            self.by_type(et).await
-        } else {
-            self.all().await
-        };
-
-        let total = all_entries.len();
-        let start = page * per_page;
-        let end = (start + per_page).min(total);
-
-        let entries = if start < total {
-            all_entries[start..end].to_vec()
-        } else {
-            Vec::new()
-        };
-
-        (entries, total)
+        self.try_paginate(entry_type, None, page, per_page)
+            .await
+            .unwrap_or_default()
     }
 
-    /// Prune old entries
+    pub async fn try_paginate(
+        &self,
+        entry_type: Option<EntryType>,
+        tag: Option<&str>,
+        page: usize,
+        per_page: usize,
+    ) -> anyhow::Result<(Vec<Entry>, usize)> {
+        self.try_paginate_visible(entry_type, None, tag, page, per_page)
+            .await
+    }
+
+    pub(crate) async fn try_paginate_visible(
+        &self,
+        entry_type: Option<EntryType>,
+        allowed: Option<&[EntryType]>,
+        tag: Option<&str>,
+        page: usize,
+        per_page: usize,
+    ) -> anyhow::Result<(Vec<Entry>, usize)> {
+        let start = page.saturating_mul(per_page);
+        let matches = |entry: &Entry| {
+            entry_type
+                .as_ref()
+                .is_none_or(|kind| kind == &entry.entry_type)
+                && allowed.is_none_or(|kinds| kinds.contains(&entry.entry_type))
+                && tag.is_none_or(|tag| entry.tags.iter().any(|value| value == tag))
+        };
+        fn page_of<'a>(
+            entries: impl Iterator<Item = &'a Entry>,
+            start: usize,
+            limit: usize,
+        ) -> (Vec<Entry>, usize) {
+            let mut page = Vec::new();
+            let mut total = 0;
+            for entry in entries {
+                if total >= start && page.len() < limit {
+                    page.push(entry.clone());
+                }
+                total += 1;
+            }
+            (page, total)
+        }
+        if let Some(database) = &self.database {
+            return database
+                .page(self, entry_type, allowed, tag, start, per_page)
+                .await;
+        }
+        let history = self.history.read().await;
+        let cutoff = self.visible_since();
+        let entries = history
+            .by_time
+            .values()
+            .rev()
+            .take_while(|entry| entry.created_at >= cutoff)
+            .filter(|entry| matches(entry));
+        Ok(page_of(entries, start, per_page))
+    }
+
     pub async fn prune(&self, older_than_hours: i64) {
-        let cutoff = Utc::now() - Duration::hours(older_than_hours);
-        let mut entries = self.entries.write().await;
-        let mut by_type = self.entries_by_type.write().await;
+        let _ = self.try_prune(older_than_hours).await;
+    }
 
-        // Find entries to remove
-        let to_remove: Vec<String> = entries
-            .iter()
-            .filter(|(_, entry)| entry.created_at < cutoff)
-            .map(|(id, _)| id.clone())
-            .collect();
+    pub async fn try_prune(&self, older_than_hours: i64) -> anyhow::Result<()> {
+        if let Some(database) = &self.database {
+            return database.prune(older_than_hours).await;
+        }
+        self.history
+            .write()
+            .await
+            .discard_before(cutoff(older_than_hours), self.capacity);
+        Ok(())
+    }
 
-        // Remove from main storage
-        for id in &to_remove {
-            if let Some(entry) = entries.remove(id) {
-                // Remove from type index
-                if let Some(ids) = by_type.get_mut(&entry.entry_type) {
-                    ids.retain(|i| i != id);
+    pub async fn clear(&self) {
+        if let Some(database) = &self.database {
+            let _ = database.clear().await;
+        } else {
+            *self.history.write().await = History::default();
+        }
+    }
+
+    pub async fn count(&self, entry_type: Option<EntryType>) -> usize {
+        self.paginate(entry_type, 0, 0).await.1
+    }
+}
+
+fn redact(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            for (key, field) in fields {
+                let normalized = key.to_ascii_lowercase().replace('-', "_");
+                if normalized == "bindings" {
+                    if let Some(items) = field.as_array_mut() {
+                        for item in items {
+                            *item = serde_json::Value::String("[redacted]".to_owned());
+                        }
+                    } else {
+                        *field = serde_json::Value::Null;
+                    }
+                    continue;
+                }
+                if [
+                    "password",
+                    "secret",
+                    "token",
+                    "authorization",
+                    "cookie",
+                    "api_key",
+                    "bindings",
+                    "body",
+                    "headers",
+                    "payload",
+                ]
+                .iter()
+                .any(|name| normalized.contains(name))
+                {
+                    *field = serde_json::Value::Null;
+                } else {
+                    redact(field);
                 }
             }
         }
-    }
-
-    /// Clear all entries
-    pub async fn clear(&self) {
-        let mut entries = self.entries.write().await;
-        let mut by_type = self.entries_by_type.write().await;
-        entries.clear();
-        by_type.clear();
-    }
-
-    /// Get count of entries by type
-    pub async fn count(&self, entry_type: Option<EntryType>) -> usize {
-        if let Some(et) = entry_type {
-            let by_type = self.entries_by_type.read().await;
-            by_type.get(&et).map(|ids| ids.len()).unwrap_or(0)
-        } else {
-            let entries = self.entries.read().await;
-            entries.len()
-        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(redact),
+        _ => {}
     }
 }
 
@@ -413,5 +664,29 @@ mod tests {
         assert_eq!(all[0].content["order"], 3);
         assert_eq!(all[1].content["order"], 2);
         assert_eq!(all[2].content["order"], 1);
+    }
+
+    #[tokio::test]
+    async fn replacements_expiry_and_eviction_keep_indexes_consistent() {
+        let mut storage = Storage::with_capacity(2);
+        let mut item = Entry::new(EntryType::Request, json!({}));
+        item.created_at -= Duration::hours(3);
+        storage.store(item.clone()).await;
+        item.entry_type = EntryType::Query;
+        storage.store(item.clone()).await;
+        assert_eq!(storage.count(Some(EntryType::Request)).await, 0);
+        assert_eq!(storage.count(Some(EntryType::Query)).await, 1);
+        for _ in 0..2 {
+            storage.store(Entry::new(EntryType::Mail, json!({}))).await;
+        }
+        assert!(storage.get(&item.id).await.is_none());
+        let (entries, total) = storage.paginate(None, usize::MAX, usize::MAX).await;
+        assert!(entries.is_empty());
+        assert_eq!(total, 2);
+        storage.set_retention(1);
+        storage.clear().await;
+        storage.store(item.clone()).await;
+        assert_eq!(storage.count(None).await, 0);
+        assert!(storage.get(&item.id).await.is_none());
     }
 }

@@ -47,7 +47,7 @@ pub mod facade;
 pub mod manager;
 pub mod typed;
 
-pub use facade::Event;
+pub use facade::{Event, EventFake};
 pub use manager::{EventManager, GLOBAL_EVENT};
 
 // Typed, synchronous, in-process event surface (the vision's `event(payload)`).

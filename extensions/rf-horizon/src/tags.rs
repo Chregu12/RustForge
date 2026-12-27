@@ -249,12 +249,7 @@ impl TagRegistry {
 
     /// Get all tags
     pub async fn all_tags(&self) -> Vec<String> {
-        self.tag_to_jobs
-            .read()
-            .await
-            .keys()
-            .cloned()
-            .collect()
+        self.tag_to_jobs.read().await.keys().cloned().collect()
     }
 
     /// Get job count for a tag

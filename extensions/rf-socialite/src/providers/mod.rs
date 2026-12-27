@@ -19,6 +19,11 @@ pub enum Provider {
     Google,
     Facebook,
     Twitter,
+    GitLab,
+    Bitbucket,
+    LinkedInOpenId,
+    SlackOpenId,
+    SlackBot,
     Generic(GenericProvider),
 }
 
@@ -30,6 +35,11 @@ impl Provider {
             Provider::Google => "google",
             Provider::Facebook => "facebook",
             Provider::Twitter => "twitter",
+            Provider::GitLab => "gitlab",
+            Provider::Bitbucket => "bitbucket",
+            Provider::LinkedInOpenId => "linkedin-openid",
+            Provider::SlackOpenId => "slack-openid",
+            Provider::SlackBot => "slack-bot",
             Provider::Generic(p) => &p.name,
         }
     }
@@ -41,6 +51,13 @@ impl Provider {
             Provider::Google => GoogleProvider::authorize_url(),
             Provider::Facebook => FacebookProvider::authorize_url(),
             Provider::Twitter => TwitterProvider::authorize_url(),
+            Provider::GitLab => "https://gitlab.com/oauth/authorize".to_owned(),
+            Provider::Bitbucket => "https://bitbucket.org/site/oauth2/authorize".to_owned(),
+            Provider::LinkedInOpenId => {
+                "https://www.linkedin.com/oauth/v2/authorization".to_owned()
+            }
+            Provider::SlackOpenId => "https://slack.com/openid/connect/authorize".to_owned(),
+            Provider::SlackBot => "https://slack.com/oauth/v2/authorize".to_owned(),
             Provider::Generic(p) => p.authorize_url.clone(),
         }
     }
@@ -52,6 +69,11 @@ impl Provider {
             Provider::Google => GoogleProvider::token_url(),
             Provider::Facebook => FacebookProvider::token_url(),
             Provider::Twitter => TwitterProvider::token_url(),
+            Provider::GitLab => "https://gitlab.com/oauth/token".to_owned(),
+            Provider::Bitbucket => "https://bitbucket.org/site/oauth2/access_token".to_owned(),
+            Provider::LinkedInOpenId => "https://www.linkedin.com/oauth/v2/accessToken".to_owned(),
+            Provider::SlackOpenId => "https://slack.com/api/openid.connect.token".to_owned(),
+            Provider::SlackBot => "https://slack.com/api/oauth.v2.access".to_owned(),
             Provider::Generic(p) => p.token_url.clone(),
         }
     }
@@ -63,6 +85,11 @@ impl Provider {
             Provider::Google => GoogleProvider::user_url(),
             Provider::Facebook => FacebookProvider::user_url(),
             Provider::Twitter => TwitterProvider::user_url(),
+            Provider::GitLab => "https://gitlab.com/api/v4/user".to_owned(),
+            Provider::Bitbucket => "https://api.bitbucket.org/2.0/user".to_owned(),
+            Provider::LinkedInOpenId => "https://api.linkedin.com/v2/userinfo".to_owned(),
+            Provider::SlackOpenId => "https://slack.com/api/openid.connect.userInfo".to_owned(),
+            Provider::SlackBot => "https://slack.com/api/auth.test".to_owned(),
             Provider::Generic(p) => p.user_url.clone(),
         }
     }
@@ -74,6 +101,13 @@ impl Provider {
             Provider::Google => GoogleProvider::default_scopes(),
             Provider::Facebook => FacebookProvider::default_scopes(),
             Provider::Twitter => TwitterProvider::default_scopes(),
+            Provider::GitLab => vec!["read_user".into()],
+            // Bitbucket takes the authorized scopes from its consumer registration.
+            Provider::Bitbucket => Vec::new(),
+            Provider::SlackBot => Vec::new(),
+            Provider::LinkedInOpenId | Provider::SlackOpenId => {
+                vec!["openid".into(), "profile".into(), "email".into()]
+            }
             Provider::Generic(p) => p.scopes.clone(),
         }
     }

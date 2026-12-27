@@ -87,7 +87,12 @@ impl ExceptionWatcher {
     }
 
     /// Record an exception
-    pub async fn record(&self, info: ExceptionInfo) {
+    pub async fn record(&self, mut info: ExceptionInfo) {
+        if let Some(path) = &mut info.request_path {
+            if let Some(end) = path.find(['?', '#']) {
+                path.truncate(end);
+            }
+        }
         let entry = Entry::new(
             EntryType::Exception,
             json!({
@@ -96,7 +101,6 @@ impl ExceptionWatcher {
                 "file": info.file,
                 "line": info.line,
                 "stack_trace": info.stack_trace,
-                "context": info.context,
                 "request_path": info.request_path,
                 "user_id": info.user_id,
                 "occurred_at": info.occurred_at,

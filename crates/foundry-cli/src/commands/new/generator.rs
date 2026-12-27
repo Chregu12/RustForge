@@ -169,6 +169,8 @@ impl ProjectGenerator {
     ) -> Result<()> {
         use sqlx::postgres::PgPoolOptions;
 
+        let query = create_database_statement(&db_config.name)?;
+
         // Connect to postgres database
         let pool = PgPoolOptions::new()
             .max_connections(1)
@@ -176,8 +178,9 @@ impl ProjectGenerator {
             .await?;
 
         // Create new database
-        let query = format!("CREATE DATABASE {}", db_config.name);
-        sqlx::query(&query).execute(&pool).await?;
+        sqlx::query(sqlx::AssertSqlSafe(query))
+            .execute(&pool)
+            .await?;
 
         Ok(())
     }
@@ -275,5 +278,41 @@ mod tests {
 
         let generator = ProjectGenerator::new(config);
         assert!(std::mem::size_of_val(&generator) > 0);
+    }
+}
+
+// PostgreSQL cannot bind identifiers. Accept only a single, losslessly quoted name.
+fn create_database_statement(name: &str) -> Result<String> {
+    if name.is_empty()
+        || name.len() > 63
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        color_eyre::eyre::bail!("Invalid PostgreSQL database name");
+    }
+    Ok(format!(r#"CREATE DATABASE "{name}""#))
+}
+
+#[cfg(test)]
+mod database_statement_tests {
+    use super::create_database_statement;
+
+    #[test]
+    fn validates_database_identifier_before_connecting() {
+        assert_eq!(
+            create_database_statement("blog-api").unwrap(),
+            r#"CREATE DATABASE "blog-api""#
+        );
+        for bad in [
+            "",
+            "a.b",
+            "app; extra",
+            "app\n",
+            "bad\"name",
+            &"x".repeat(64),
+        ] {
+            assert!(create_database_statement(bad).is_err());
+        }
     }
 }

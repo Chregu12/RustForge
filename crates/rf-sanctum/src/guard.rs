@@ -7,7 +7,10 @@ use crate::{
     config::SanctumConfig, repository::TokenRepository, transient::TransientTokenStore,
     LoadFromToken, PersonalAccessToken, SanctumError,
 };
-use axum::{extract::FromRequestParts, http::request::Parts};
+use axum::{
+    extract::{ConnectInfo, FromRequestParts},
+    http::{header, request::Parts},
+};
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
 
@@ -15,15 +18,15 @@ use std::sync::Arc;
 ///
 /// Supports both:
 /// - API Token authentication (Bearer tokens)
-/// - SPA Cookie authentication (session-based)
+/// - SPA cookie authentication with the `spa-session` feature and [`crate::spa`] middleware
 ///
 /// # Example
 ///
-/// ```rust,ignore
-/// use rf_sanctum::{SanctumGuard, LoadFromToken};
+/// ```no_run
+/// use rf_sanctum::{LoadFromToken, SanctumGuard};
 ///
-/// async fn protected(guard: SanctumGuard<User>) -> Json<User> {
-///     Json(guard.user)
+/// async fn session_origin<T: LoadFromToken>(guard: SanctumGuard<T>) -> &'static str {
+///     if guard.is_cookie_auth() { "browser" } else { "bearer" }
 /// }
 /// ```
 #[derive(Debug, Clone)]
@@ -93,220 +96,160 @@ where
 {
     type Rejection = SanctumError;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
-        _state: &S,
-    ) -> Result<Self, Self::Rejection> {
-        // Get config from extensions (optional, use default if not provided)
-        let config = parts
-            .extensions
-            .get::<SanctumConfig>()
-            .cloned()
-            .unwrap_or_default();
-
-        // Clone the Arc<DatabaseConnection> if present (cheap clone of Arc pointer)
-        let db_opt = parts
-            .extensions
-            .get::<Arc<DatabaseConnection>>()
-            .cloned();
-
-        // --- Bearer token path ---
-        if let Some(bearer_token) = extract_bearer_token(parts) {
-            // Prefer database path when a connection is available
-            if let Some(ref db) = db_opt {
-                return authenticate_via_token(bearer_token, db, &config, parts).await;
-            }
-
-            // Fall back to transient store (DB-free / test deployments)
-            if config.allow_transient_tokens {
-                if let Some(store) = parts.extensions.get::<TransientTokenStore>().cloned() {
-                    return authenticate_via_transient_token(
-                        bearer_token,
-                        &store,
-                        &config,
-                        parts,
-                    )
-                    .await;
-                }
-            }
-
-            // Bearer token present but no auth backend is configured
-            return Err(SanctumError::Unauthenticated);
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        if let Some(bearer) = extract_bearer_token(parts)? {
+            let (user, token) = authenticate_bearer(bearer, parts).await?;
+            return Ok(SanctumGuard {
+                user,
+                token: Some(token),
+                auth_method: AuthMethod::Token,
+            });
         }
 
-        // --- SPA cookie / session path (requires database) ---
-        if let Some(ref db) = db_opt {
-            if let Some(user_id) = extract_session_user_id(parts) {
-                return authenticate_via_cookie(user_id, db).await;
-            }
+        #[cfg(feature = "spa-session")]
+        if let (Some(db), Some(identity)) = (
+            database(parts),
+            parts
+                .extensions
+                .get::<crate::spa::VerifiedSessionIdentity>(),
+        ) {
+            let user = T::load_from_token(identity.account_id(), &db).await?;
+            return Ok(SanctumGuard {
+                user,
+                token: None,
+                auth_method: AuthMethod::Cookie,
+            });
         }
 
         Err(SanctumError::Unauthenticated)
     }
 }
 
-/// Extract bearer token from Authorization header
-fn extract_bearer_token(parts: &Parts) -> Option<String> {
-    parts
-        .headers
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(|s| s.to_string())
-}
-
-/// Extract user ID from session cookie
-fn extract_session_user_id(parts: &Parts) -> Option<i64> {
-    // This is a placeholder - actual implementation would:
-    // 1. Parse session cookie
-    // 2. Decrypt/verify session data
-    // 3. Extract user ID from session
-    // For now, we'll check for a simple user_id extension
-    parts.extensions.get::<i64>().copied()
-}
-
-/// Authenticate via API token
-async fn authenticate_via_token<T>(
-    bearer_token: String,
-    db: &DatabaseConnection,
-    config: &SanctumConfig,
-    parts: &mut Parts,
-) -> Result<SanctumGuard<T>, SanctumError>
-where
-    T: LoadFromToken,
-{
-    // Strip prefix if configured
-    let token = config.strip_prefix(&bearer_token);
-
-    // Hash the token
-    let hashed = PersonalAccessToken::hash_token(token);
-
-    // Find token in database
-    let repo = TokenRepository::new(db);
-    let token_model = repo
-        .find_by_token(&hashed)
-        .await?
-        .ok_or(SanctumError::InvalidToken)?;
-
-    // Check if expired
-    if token_model.is_expired() {
-        return Err(SanctumError::TokenExpired);
-    }
-
-    // Extract IP address if device tracking is enabled
-    let ip = if config.track_devices {
-        extract_client_ip(parts)
-    } else {
-        None
-    };
-
-    // Update last_used_at and IP
-    if config.track_devices && ip.is_some() {
-        token_model.touch_with_ip(db, ip.clone()).await.ok();
-    } else {
-        token_model.touch(db).await.ok();
-    }
-
-    // Load user
-    let user = T::load_from_token(token_model.tokenable_id, db).await?;
-
-    // Convert to PersonalAccessToken
-    let token = PersonalAccessToken::from_model(token_model.clone());
-
-    // Store in extensions for middleware
-    parts.extensions.insert(token.clone());
-
-    Ok(SanctumGuard {
-        user,
-        token: Some(token),
-        auth_method: AuthMethod::Token,
-    })
-}
-
-/// Authenticate via SPA cookie/session
-async fn authenticate_via_cookie<T>(
-    user_id: i64,
-    db: &DatabaseConnection,
-) -> Result<SanctumGuard<T>, SanctumError>
-where
-    T: LoadFromToken,
-{
-    // Load user from session
-    let user = T::load_from_token(user_id, db).await?;
-
-    Ok(SanctumGuard {
-        user,
-        token: None,
-        auth_method: AuthMethod::Cookie,
-    })
-}
-
-/// Authenticate via in-memory TransientTokenStore (no database required)
-async fn authenticate_via_transient_token<T>(
-    bearer_token: String,
-    store: &TransientTokenStore,
-    config: &SanctumConfig,
-    parts: &mut Parts,
-) -> Result<SanctumGuard<T>, SanctumError>
-where
-    T: LoadFromToken,
-{
-    // Strip prefix if configured
-    let raw = config.strip_prefix(&bearer_token);
-
-    // Hash the token to look it up in the store
-    let hashed = PersonalAccessToken::hash_token(raw);
-
-    // Find token in the transient store
-    let token_data = store
-        .find(&hashed)?
-        .ok_or(SanctumError::InvalidToken)?;
-
-    // Check expiry
-    if token_data.is_expired() {
-        return Err(SanctumError::TokenExpired);
-    }
-
-    // Update last_used_at in the transient store
-    store.touch(&hashed)?;
-
-    // Load user via the transient (DB-free) hook on LoadFromToken
-    let user = T::load_from_transient_token(&token_data).await?;
-
-    // Store token in extensions for downstream middleware
-    parts.extensions.insert(token_data.clone());
-
-    Ok(SanctumGuard {
-        user,
-        token: Some(token_data),
-        auth_method: AuthMethod::Token,
-    })
-}
-
-/// Extract client IP address from request
-fn extract_client_ip(parts: &Parts) -> Option<String> {
-    // Try X-Forwarded-For first (proxy/load balancer)
-    if let Some(xff) = parts.headers.get("X-Forwarded-For") {
-        if let Ok(value) = xff.to_str() {
-            // Take the first IP in the list
-            if let Some(ip) = value.split(',').next() {
-                return Some(ip.trim().to_string());
-            }
-        }
-    }
-
-    // Try X-Real-IP
-    if let Some(xri) = parts.headers.get("X-Real-IP") {
-        if let Ok(value) = xri.to_str() {
-            return Some(value.to_string());
-        }
-    }
-
-    // Try to get from connection info (requires extension)
+fn database(parts: &Parts) -> Option<DatabaseConnection> {
     parts
         .extensions
-        .get::<std::net::SocketAddr>()
-        .map(|addr| addr.ip().to_string())
+        .get::<Arc<DatabaseConnection>>()
+        .map(|db| db.as_ref().clone())
+        .or_else(|| parts.extensions.get::<DatabaseConnection>().cloned())
+}
+
+/// An invalid Authorization header cannot fall back to a cookie.
+pub(crate) fn extract_bearer_token(parts: &Parts) -> Result<Option<String>, SanctumError> {
+    let mut values = parts.headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let (scheme, credentials) = value
+        .to_str()
+        .ok()
+        .and_then(|value| value.split_once(' '))
+        .ok_or(SanctumError::InvalidToken)?;
+    if values.next().is_some()
+        || !scheme.eq_ignore_ascii_case("Bearer")
+        || credentials.is_empty()
+        || credentials.len() > 4096
+        || credentials
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte == b',')
+    {
+        return Err(SanctumError::InvalidToken);
+    }
+    Ok(Some(credentials.to_owned()))
+}
+
+pub(crate) async fn authenticate_bearer<T: LoadFromToken>(
+    bearer: String,
+    parts: &mut Parts,
+) -> Result<(T, PersonalAccessToken), SanctumError> {
+    let config = parts
+        .extensions
+        .get::<SanctumConfig>()
+        .cloned()
+        .unwrap_or_default();
+    let (id, secret) = match bearer.split_once('|') {
+        Some((id, secret)) if !secret.is_empty() && !secret.contains('|') => {
+            let id = id
+                .parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .ok_or(SanctumError::InvalidToken)?;
+            (Some(id), secret)
+        }
+        Some(_) => return Err(SanctumError::InvalidToken),
+        None => (None, bearer.as_str()),
+    };
+    let hash = PersonalAccessToken::hash_token(config.strip_prefix(secret));
+    let cutoff = config
+        .default_expiration
+        .map(|age| {
+            if age <= chrono::Duration::zero() {
+                return Err(SanctumError::TokenExpired);
+            }
+            chrono::Utc::now()
+                .checked_sub_signed(age)
+                .ok_or(SanctumError::TokenExpired)
+        })
+        .transpose()?;
+
+    let (user, token) = if let Some(db) = database(parts) {
+        let repo = TokenRepository::new(&db);
+        let model = match id {
+            Some(id) => repo.find_id_and_token(id, &hash).await?,
+            None => repo.find_by_token(&hash).await?,
+        }
+        .ok_or(SanctumError::InvalidToken)?;
+        let mut token = PersonalAccessToken::from_model(model);
+        validate_scope::<T>(&token, cutoff)?;
+        let user = T::load_from_token(token.tokenable_id, &db).await?;
+        let ip = config
+            .track_devices
+            .then(|| extract_client_ip(parts))
+            .flatten();
+        let used_at = repo.touch_active(&token, cutoff, ip.clone()).await?;
+        token.last_used_at = Some(used_at);
+        if ip.is_some() {
+            token.last_used_ip = ip;
+        }
+        (user, token)
+    } else {
+        if !config.allow_transient_tokens || id.is_some() {
+            return Err(SanctumError::Unauthenticated);
+        }
+        let store = parts
+            .extensions
+            .get::<TransientTokenStore>()
+            .cloned()
+            .ok_or(SanctumError::Unauthenticated)?;
+        let token = store.find(&hash)?.ok_or(SanctumError::InvalidToken)?;
+        validate_scope::<T>(&token, cutoff)?;
+        let user = T::load_from_transient_token(&token).await?;
+        store.touch(&hash)?;
+        (user, token)
+    };
+    parts.extensions.insert(token.clone());
+    Ok((user, token))
+}
+
+fn validate_scope<T: LoadFromToken>(
+    token: &PersonalAccessToken,
+    cutoff: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<(), SanctumError> {
+    if token.tokenable_type != T::expected_tokenable_type() {
+        return Err(SanctumError::InvalidToken);
+    }
+    if token.is_expired() || cutoff.is_some_and(|cutoff| token.created_at <= cutoff) {
+        return Err(SanctumError::TokenExpired);
+    }
+    Ok(())
+}
+
+fn extract_client_ip(parts: &Parts) -> Option<String> {
+    parts
+        .extensions
+        .get::<ConnectInfo<std::net::SocketAddr>>()
+        .map(|ConnectInfo(addr)| addr)
+        .or_else(|| parts.extensions.get::<std::net::SocketAddr>())
+        .map(|address| address.ip().to_string())
 }
 
 #[cfg(test)]
@@ -334,7 +277,7 @@ mod tests {
 
         let (parts, _) = req.into_parts();
 
-        let token = extract_bearer_token(&parts);
+        let token = extract_bearer_token(&parts).unwrap();
         assert_eq!(token, Some("test_token_123".to_string()));
     }
 
@@ -344,7 +287,7 @@ mod tests {
 
         let (parts, _) = req.into_parts();
 
-        let token = extract_bearer_token(&parts);
+        let token = extract_bearer_token(&parts).unwrap();
         assert_eq!(token, None);
     }
 
@@ -394,8 +337,7 @@ mod tests {
         parts.extensions.insert(store.clone());
         parts.extensions.insert(SanctumConfig::default());
 
-        let result =
-            SanctumGuard::<GuardTestUser>::from_request_parts(&mut parts, &()).await;
+        let result = SanctumGuard::<GuardTestUser>::from_request_parts(&mut parts, &()).await;
         assert!(
             result.is_ok(),
             "valid transient bearer must succeed: {:?}",
@@ -424,8 +366,7 @@ mod tests {
         parts.extensions.insert(store.clone());
         parts.extensions.insert(SanctumConfig::default());
 
-        let result =
-            SanctumGuard::<GuardTestUser>::from_request_parts(&mut parts, &()).await;
+        let result = SanctumGuard::<GuardTestUser>::from_request_parts(&mut parts, &()).await;
         assert!(result.is_err());
         let err = result.err().unwrap();
         assert!(

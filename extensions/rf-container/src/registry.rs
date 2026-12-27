@@ -396,12 +396,12 @@ mod tests {
             })
         });
 
-        let _service1: Arc<Counter> = registry.resolve().unwrap();
-        let _service2: Arc<Counter> = registry.resolve().unwrap();
+        let service1: Arc<Counter> = registry.resolve().unwrap();
+        let service2: Arc<Counter> = registry.resolve().unwrap();
+        assert!(Arc::ptr_eq(&service1, &service2));
 
         // Factory should only be called once for singleton
-        let count = counter.lock().unwrap();
-        assert_eq!(*count, 1);
+        assert_eq!(*service2.count.lock().unwrap(), 1);
     }
 
     #[test]
@@ -418,12 +418,12 @@ mod tests {
             })
         });
 
-        let _service1: Arc<Counter> = registry.resolve().unwrap();
-        let _service2: Arc<Counter> = registry.resolve().unwrap();
+        let service1: Arc<Counter> = registry.resolve().unwrap();
+        let service2: Arc<Counter> = registry.resolve().unwrap();
+        assert!(!Arc::ptr_eq(&service1, &service2));
 
         // Factory should be called twice for transient
-        let count = counter.lock().unwrap();
-        assert_eq!(*count, 2);
+        assert_eq!(*service2.count.lock().unwrap(), 2);
     }
 
     #[test]

@@ -12,6 +12,10 @@ pub enum McpError {
     #[error("Invalid input: {0}")]
     InvalidInput(String),
 
+    /// The current principal has no access to this resource or operation.
+    #[error("Permission denied")]
+    PermissionDenied,
+
     /// Tool not found
     #[error("Tool not found: {0}")]
     ToolNotFound(String),

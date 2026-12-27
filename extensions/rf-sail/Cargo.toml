@@ -8,11 +8,19 @@ description = "Docker development environment for RustForge - Laravel Sail inspi
 keywords = ["docker", "development", "containers", "devops", "environment"]
 
 [dependencies]
+rf-tls = { path = "../../crates/rf-tls", features = ["server"] }
+clap.workspace = true
+axum.workspace = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+uuid.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["process"] }
+tokio-rustls = { version = "0.26.4", default-features = false }
+tempfile = "3"
 chrono.workspace = true
 tracing.workspace = true
 futures.workspace = true
@@ -22,7 +30,7 @@ toml.workspace = true
 bollard = "0.17"
 
 # YAML generation
-serde_yaml = "0.9"
+noyalib = { version = "0.0.65", default-features = false, features = ["std", "compat-serde-yaml"] }
 
 # Console output
 console.workspace = true
@@ -32,6 +40,10 @@ indicatif.workspace = true
 notify = "6.1"
 
 [dev-dependencies]
+tokio-tungstenite = "0.26"
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
+reqwest.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 [package.metadata.rustforge]

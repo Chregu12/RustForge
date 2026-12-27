@@ -30,7 +30,7 @@
 //!
 //! # Run
 //!
-//! ```
+//! ```bash
 //! cargo run -p typed-service
 //! # POST /posts → create; GET /posts → list
 //! ```
@@ -90,7 +90,11 @@ impl IntoResponse for AppError {
             AppError::NotFound => StatusCode::NOT_FOUND,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(serde_json::json!({ "error": self.to_string() }))).into_response()
+        (
+            status,
+            Json(serde_json::json!({ "error": self.to_string() })),
+        )
+            .into_response()
     }
 }
 
@@ -123,7 +127,7 @@ impl DbPostService {
 
     async fn ensure_schema(&self) -> Result<(), AppError> {
         let conn = self.db.connection();
-        conn.execute(Statement::from_string(
+        conn.execute_raw(Statement::from_string(
             DbBackend::Sqlite,
             "CREATE TABLE IF NOT EXISTS posts \
              (id INTEGER PRIMARY KEY AUTOINCREMENT, \
@@ -143,12 +147,12 @@ impl PostService for DbPostService {
 
         let conn = self.db.connection();
         let result = conn
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Sqlite,
                 "INSERT INTO posts (title, body) VALUES (?, ?)",
                 [
-                    Value::String(Some(Box::new(input.title.clone()))),
-                    Value::String(Some(Box::new(input.body.clone()))),
+                    Value::String(Some(input.title.clone())),
+                    Value::String(Some(input.body.clone())),
                 ],
             ))
             .await
@@ -166,7 +170,7 @@ impl PostService for DbPostService {
 
         let conn = self.db.connection();
         let rows = conn
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT id, title, body FROM posts ORDER BY id",
             ))
@@ -384,7 +388,11 @@ mod tests {
             body: "DatabaseManager::connect gives an owned pool, no GLOBAL_DB needed".into(),
         };
         let created = svc.create(input.clone()).await.unwrap();
-        assert!(created.id > 0, "id from AUTOINCREMENT must be positive, got {}", created.id);
+        assert!(
+            created.id > 0,
+            "id from AUTOINCREMENT must be positive, got {}",
+            created.id
+        );
         assert_eq!(created.title, input.title);
         assert_eq!(created.body, input.body);
 

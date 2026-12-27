@@ -1,0 +1,20 @@
+import { defineConfig } from 'vite';
+import react from '@vitejs/plugin-react';
+
+export default defineConfig(({ isSsrBuild }) => ({
+  plugins: [react()],
+  base: '/build/',
+  publicDir: false,
+  ssr: { noExternal: true },
+  build: isSsrBuild ? {
+    outDir: 'bootstrap/ssr',
+    emptyOutDir: true,
+  } : {
+    manifest: true,
+    outDir: 'public/build',
+    emptyOutDir: true,
+    rolldownOptions: {
+      input: 'resources/breeze/app.jsx',
+    },
+  },
+}));

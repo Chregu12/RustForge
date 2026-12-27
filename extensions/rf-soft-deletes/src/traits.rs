@@ -125,6 +125,7 @@ mod tests {
         assert!(model.deleted_at().is_none());
 
         model.set_deleted_at(Some(Utc::now()));
+        assert_eq!(model.id, 1);
         assert!(model.deleted_at().is_some());
 
         model.set_deleted_at(None);

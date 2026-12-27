@@ -65,6 +65,8 @@ impl ViewEngine {
         let mut tera = Tera::new(&pattern)
             .map_err(|e| ViewError::RenderError(format!("Failed to initialize Tera: {}", e)))?;
 
+        rf_view::register_template_builtins(&mut tera);
+
         // Configure Tera
         tera.autoescape_on(vec![".html", ".tera"]);
 
@@ -264,10 +266,9 @@ impl ViewEngine {
 
     /// Reload templates (useful in development)
     pub fn reload(&mut self) -> ViewResult<()> {
-        let pattern = self.config.glob_pattern();
-        let tera = Tera::new(&pattern)
+        let mut tera = self.tera.as_ref().clone();
+        tera.full_reload()
             .map_err(|e| ViewError::RenderError(format!("Failed to reload templates: {}", e)))?;
-
         self.tera = Arc::new(tera);
         Ok(())
     }
@@ -365,6 +366,29 @@ mod tests {
         );
         // If already has extension, it's still added (test.tera -> test/tera.tera) because of dot replacement
         // This is expected behavior - users should use either dots OR extensions, not both
+    }
+
+    #[test]
+    fn reload_keeps_registered_functions_and_escaping() {
+        let (mut engine, dir) = create_test_engine();
+        engine.set_csrf_token("<private-token>");
+        engine
+            .add_function(
+                "fixture",
+                |_: &std::collections::HashMap<String, serde_json::Value>| {
+                    Ok(serde_json::Value::String("callback".into()))
+                },
+            )
+            .unwrap();
+        fs::write(
+            dir.path().join("views").join("test.tera"),
+            r#"{% extends "layouts/app.tera" %}{% block content %}{{ csrf_token() }} {{ fixture() }} {{ 'Café' | slugify }}{% endblock content %}"#,
+        ).unwrap();
+        engine.reload().unwrap();
+        assert_eq!(
+            engine.render_str("test").unwrap(),
+            "<html>&lt;private-token&gt; callback cafe</html>"
+        );
     }
 
     #[test]

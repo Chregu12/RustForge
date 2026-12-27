@@ -1,8 +1,9 @@
 //! Authentication guard support
 
-use crate::auth_manager::GLOBAL_AUTH;
+use crate::auth_manager::{AuthManager, UserProvider};
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Authentication guard for multi-guard authentication.
 ///
@@ -31,9 +32,7 @@ pub struct Guard {
 impl Guard {
     /// Create a new guard
     pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-        }
+        Self { name: name.into() }
     }
 
     /// Get the guard name
@@ -41,46 +40,44 @@ impl Guard {
         &self.name
     }
 
+    /// Configure a provider for this guard in the application or active request.
+    pub fn set_provider(&self, provider: Arc<dyn UserProvider>) {
+        AuthManager.set_provider_for(&self.name, provider);
+    }
+
     /// Check if authenticated on this guard
     pub fn check(&self) -> bool {
-        let manager = GLOBAL_AUTH.read().unwrap();
-        manager.check()
+        AuthManager.using_guard(&self.name, || AuthManager.check())
     }
 
     /// Check if guest on this guard
     pub fn guest(&self) -> bool {
-        let manager = GLOBAL_AUTH.read().unwrap();
-        manager.guest()
+        AuthManager.using_guard(&self.name, || AuthManager.guest())
     }
 
     /// Get the user for this guard
     pub fn user<T: for<'de> serde::Deserialize<'de>>(&self) -> Option<T> {
-        let manager = GLOBAL_AUTH.read().unwrap();
-        manager.user()
+        AuthManager.using_guard(&self.name, || AuthManager.user())
     }
 
     /// Get the user ID for this guard
     pub fn id(&self) -> Option<u64> {
-        let manager = GLOBAL_AUTH.read().unwrap();
-        manager.id()
+        AuthManager.using_guard(&self.name, || AuthManager.id())
     }
 
     /// Login a user on this guard
     pub fn login<T: Serialize>(&self, user: T) -> Result<(), String> {
-        let manager = GLOBAL_AUTH.write().unwrap();
-        manager.login(user)
+        AuthManager.using_guard(&self.name, || AuthManager.login(user))
     }
 
     /// Logout on this guard
     pub fn logout(&self) {
-        let manager = GLOBAL_AUTH.write().unwrap();
-        manager.logout();
+        AuthManager.using_guard(&self.name, || AuthManager.logout());
     }
 
     /// Attempt login on this guard
     pub fn attempt(&self, credentials: Value) -> Result<bool, String> {
-        let manager = GLOBAL_AUTH.write().unwrap();
-        manager.attempt(credentials)
+        AuthManager.using_guard(&self.name, || AuthManager.attempt(credentials))
     }
 }
 
@@ -103,6 +100,34 @@ mod tests {
             // Initially not authenticated
             assert!(!guard.check());
             assert!(guard.guest());
+        });
+    }
+    #[test]
+    fn each_guard_has_its_own_identity_and_provider() {
+        struct Provider;
+        impl UserProvider for Provider {
+            fn retrieve_by_credentials(&self, _: &Value) -> Option<Value> {
+                Some(serde_json::json!({
+                    "id": 2,
+                    "password": crate::PasswordHasher::bcrypt(4).unwrap().hash("example").unwrap(),
+                }))
+            }
+        }
+        with_auth_scope_sync(|| {
+            let web = Guard::new("web");
+            let api = Guard::new("api");
+            api.set_provider(Arc::new(Provider));
+            let credentials = serde_json::json!({"password": "example"});
+            assert!(!web.attempt(credentials.clone()).unwrap());
+            assert!(api.attempt(credentials).unwrap());
+            assert_eq!(api.id(), Some(2));
+            assert!(!AuthManager.check());
+            web.login(serde_json::json!({"id": 1})).unwrap();
+            assert_eq!(AuthManager.id(), Some(1));
+            assert_eq!(AuthManager.guard_name(), "web");
+            api.logout();
+            assert!(api.guest());
+            assert_eq!(web.id(), Some(1));
         });
     }
 }

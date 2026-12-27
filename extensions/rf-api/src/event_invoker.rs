@@ -75,12 +75,10 @@ impl CommandInvoker for EventDispatchingInvoker {
                         "COMMAND_NOT_FOUND",
                         format!("Command `{}` not found", cmd),
                     ),
-                    ApplicationError::CommandAlreadyRegistered(cmd) => {
-                        rf_plugins::AppError::new(
-                            "COMMAND_ALREADY_REGISTERED",
-                            format!("Command `{}` already registered", cmd),
-                        )
-                    }
+                    ApplicationError::CommandAlreadyRegistered(cmd) => rf_plugins::AppError::new(
+                        "COMMAND_ALREADY_REGISTERED",
+                        format!("Command `{}` already registered", cmd),
+                    ),
                     ApplicationError::CommandExecution(msg) => rf_plugins::AppError::new(
                         "COMMAND_EXECUTION_ERROR",
                         format!("Command execution failed: {}", msg),

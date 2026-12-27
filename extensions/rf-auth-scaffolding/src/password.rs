@@ -18,6 +18,9 @@ impl PasswordResetManager {
 
     /// Store a password reset token
     pub fn store(&self, reset: PasswordReset) {
+        if reset.token.trim().is_empty() {
+            return;
+        }
         let mut resets = self
             .resets
             .write()
@@ -31,7 +34,19 @@ impl PasswordResetManager {
             .resets
             .read()
             .expect("Password reset lock poisoned - unrecoverable state");
-        resets.get(token).cloned()
+        resets
+            .get(token)
+            .filter(|entry| !entry.is_expired())
+            .cloned()
+    }
+
+    /// Atomically redeem a valid token once, even when callers race.
+    pub fn consume(&self, token: &str) -> Option<PasswordReset> {
+        self.resets
+            .write()
+            .ok()?
+            .remove(token)
+            .filter(|entry| !entry.is_expired())
     }
 
     /// Delete reset token

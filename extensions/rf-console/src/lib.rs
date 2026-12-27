@@ -11,6 +11,8 @@ mod colors;
 mod list;
 mod panel;
 mod progress;
+pub mod prompts;
+pub use prompts::{Prompts, Question};
 mod sections;
 mod spinner;
 mod styled;

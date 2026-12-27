@@ -1,75 +1,8 @@
-//! # Foundry Auth Scaffolding
-//!
-//! Complete authentication system for Rust web applications, inspired by Laravel Breeze and Jetstream.
-//! Drop-in authentication with minimal boilerplate.
-//!
-//! ## Features
-//!
-//! - **User Registration & Login** - Secure password-based authentication with Argon2
-//! - **Password Reset Flow** - Secure password reset via email with time-limited tokens
-//! - **Email Verification** - Optional email verification for new users
-//! - **Two-Factor Authentication (TOTP)** - Time-based one-time passwords with QR codes and recovery codes
-//! - **Session Management** - Secure session handling with configurable lifetimes
-//! - **Remember Me** - Long-lived sessions for trusted devices
-//! - **Profile Management** - User profile updates and password changes
-//! - **CSRF Protection** - Built-in protection against cross-site request forgery
-//! - **Rate Limiting** - Prevent brute force attacks on authentication endpoints
-//!
-//! ## Quick Start
-//!
-//! ```rust
-//! use rf_auth_scaffolding::{AuthService, AuthConfig, RegisterData, Credentials};
-//!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // 1. Configure authentication
-//! let config = AuthConfig {
-//!     session_lifetime: 7200,  // 2 hours
-//!     require_email_verification: true,
-//!     enable_two_factor: true,
-//!     ..Default::default()
-//! };
-//!
-//! // 2. Create auth service
-//! let auth_service = AuthService::new(config);
-//!
-//! // 3. Register a new user
-//! let register_data = RegisterData {
-//!     name: "John Doe".to_string(),
-//!     email: "john@example.com".to_string(),
-//!     password: "secure_password_123".to_string(),
-//!     password_confirmation: "secure_password_123".to_string(),
-//! };
-//!
-//! let user = auth_service.register(register_data)?;
-//!
-//! // 4. Authenticate user
-//! let credentials = Credentials {
-//!     email: "john@example.com".to_string(),
-//!     password: "secure_password_123".to_string(),
-//!     remember: false,
-//! };
-//!
-//! auth_service.attempt(&user, &credentials)?;
-//!
-//! // 5. Create session
-//! let session = auth_service.create_session(&user, false);
-//! # Ok(())
-//! # }
-//! ```
-//!
-//! ## Security
-//!
-//! - Passwords hashed with Argon2 (memory-hard, resistant to GPU attacks)
-//! - Constant-time comparison for sensitive operations (prevents timing attacks)
-//! - Secure random token generation for password resets and email verification
-//! - TOTP-based two-factor authentication with recovery codes
-//! - Session tokens generated with cryptographically secure randomness
-//!
-//! ## Web Framework Integration
-//!
-//! This crate provides Axum route handlers out of the box. See [`handlers`] module for details.
+#![doc = include_str!("../README.md")]
 
 pub mod auth;
+mod browser;
+pub use browser::{AuthenticatedUser, Notice, NotificationSink};
 pub mod email_verification;
 pub mod handlers;
 pub mod middleware;
@@ -81,13 +14,15 @@ pub mod templates;
 
 #[cfg(feature = "two-factor")]
 pub mod two_factor;
+#[cfg(feature = "two-factor")]
+pub use rf_encryption::KeyRing;
 
 #[cfg(feature = "email")]
 pub mod email;
 
 pub use auth::{AuthService, Credentials, RegisterData};
-pub use handlers::auth_routes;
-pub use middleware::{OptionalAuth, RequireAuth};
+pub use handlers::{auth_api_routes, auth_routes, auth_routes_with_options, AuthRouteOptions};
+pub use middleware::{OptionalAuth, RequireAuth, RequireConfirmedPassword};
 pub use models::{Session, User};
 pub use session::SessionManager;
 
@@ -109,7 +44,8 @@ pub struct AuthConfig {
     /// Require email verification
     pub require_email_verification: bool,
 
-    /// Enable two-factor authentication
+    /// Allow authenticator enrollment with AuthService::connect_with_two_factor.
+    /// Previously enrolled accounts always require their second factor.
     pub enable_two_factor: bool,
 
     /// Application name (for emails and 2FA)
@@ -150,3 +86,6 @@ mod tests {
         assert!(!config.require_email_verification);
     }
 }
+
+#[cfg(test)]
+mod browser_tests;

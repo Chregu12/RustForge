@@ -1,0 +1,8 @@
+import { createInertiaApp } from '@inertiajs/react';
+import { renderToString } from 'react-dom/server';
+import AccountPage from './AccountPage.jsx';
+import { serve } from './ssr-server.mjs';
+
+const pages = { Dashboard: AccountPage, Profile: AccountPage };
+const app = await createInertiaApp({ resolve: (name) => pages[name] });
+serve((page) => app(page, renderToString));

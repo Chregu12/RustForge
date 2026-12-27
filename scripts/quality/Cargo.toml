@@ -1,0 +1,9 @@
+[package]
+name = "rustforge-quality"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# This runner must build even when the parent workspace has a broken manifest
+# or an out-of-date lockfile. Each child command checks the workspace lock.
+[workspace]

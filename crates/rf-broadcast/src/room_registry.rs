@@ -7,8 +7,8 @@
 //! # Architecture
 //!
 //! Each connection receives a [`tokio::sync::mpsc::UnboundedSender`]. The registry
-//! stores senders in a [`DashMap`]-based concurrent map, so `broadcast` never
-//! blocks other callers.
+//! stores senders in a concurrent [`dashmap::DashMap`]. Sending a message
+//! does not wait for the receiving WebSocket to drain its queue.
 //!
 //! # Example
 //!
@@ -44,7 +44,7 @@ type ConnectionId = Uuid;
 
 /// Concurrent, in-memory registry of WebSocket connections grouped by room.
 ///
-/// Cheap to clone — all state lives behind an internal `Arc` inside each `DashMap`.
+/// Share a registry across WebSocket handlers with [`std::sync::Arc`].
 #[derive(Default)]
 pub struct RoomRegistry {
     /// room_id → { connection_id → sender }
@@ -57,7 +57,7 @@ impl RoomRegistry {
         Self::default()
     }
 
-    /// Add a connection to a room. Returns the assigned [`ConnectionId`].
+    /// Add a connection to a room. Returns the assigned `ConnectionId`.
     ///
     /// The room is created automatically if it does not exist yet.
     pub fn join(&self, room_id: &str, sender: UnboundedSender<Message>) -> ConnectionId {
@@ -234,7 +234,13 @@ mod tests {
         registry.join("session-1", tx);
 
         registry
-            .broadcast_json("session-1", &Payload { kind: "ROUND_STARTED", round: 3 })
+            .broadcast_json(
+                "session-1",
+                &Payload {
+                    kind: "ROUND_STARTED",
+                    round: 3,
+                },
+            )
             .expect("serialisation succeeds");
 
         let received = text_of(rx.try_recv().unwrap());

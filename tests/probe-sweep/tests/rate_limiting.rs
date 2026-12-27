@@ -45,8 +45,15 @@ async fn test_rate_limiting() -> anyhow::Result<()> {
     // reset(key) clears that key's counter.
     limiter.reset("user:42").await?;
     let after_reset = limiter.check("user:42").await?;
-    assert!(after_reset.allowed, "after reset the key should be allowed again");
-    assert_eq!(after_reset.remaining, N - 1, "counter should be fresh after reset");
+    assert!(
+        after_reset.allowed,
+        "after reset the key should be allowed again"
+    );
+    assert_eq!(
+        after_reset.remaining,
+        N - 1,
+        "counter should be fresh after reset"
+    );
 
     // info() is a non-mutating peek: must NOT consume quota.
     let info = limiter.info("user:99").await?;

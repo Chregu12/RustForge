@@ -9,9 +9,10 @@ license.workspace = true
 [dependencies]
 # Internal dependencies
 rf-core = { path = "../rf-core", features = ["axum"] }
+rf-response = { path = "../rf-response" }
 
 # Axum & Tower
-axum = { version = "0.8", features = ["macros", "json"] }
+axum = { version = "0.8", features = ["macros", "json", "multipart"] }
 tower.workspace = true
 tower-http = { version = "0.5", features = ["trace", "cors", "compression-gzip", "compression-br", "compression-deflate", "timeout"] }
 hyper = { version = "1.0", features = ["full"] }
@@ -33,13 +34,25 @@ base64.workspace = true
 once_cell.workspace = true
 rand = "0.8"
 subtle = "2.5"
+url = "2.5.9"
 thiserror.workspace = true
 futures = "0.3"
+cookie = "0.18"
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio"], optional = true }
+
+redis = { workspace = true, features = ["script"], optional = true }
+
+[features]
+session-redis = ["dep:redis"]
+session-sqlite = ["dep:sqlx", "sqlx/sqlite"]
+session-postgres = ["dep:sqlx", "sqlx/postgres", "sqlx/tls-rustls"]
 
 [dev-dependencies]
 tokio-test = "0.4"
 tower = { workspace = true, features = ["util"] }
 anyhow.workspace = true
+reqwest.workspace = true
+tempfile = "3"
 
 [package.metadata.rustforge]
 tier = "stable"

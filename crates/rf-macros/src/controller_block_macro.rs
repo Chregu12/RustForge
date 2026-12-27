@@ -131,30 +131,36 @@ pub fn controller_block_impl(input: TokenStream) -> TokenStream {
 
     let method_tokens: Vec<TokenStream2> = methods
         .into_iter()
-        .map(|ControllerMethod { name: mname, ret, mut body }| {
-            // Parity with `#[controller]`: resolve framework calls transparently so
-            // handler bodies can call `Post::all()` etc. without writing `.await`.
-            let mut transformer = AwaitTransformer::new();
-            for stmt in &mut body.stmts {
-                transformer.visit_stmt_mut(stmt);
-            }
-            if transformer.wrapped {
-                let mut stmts = AwaitTransformer::adapter_prelude();
-                stmts.append(&mut body.stmts);
-                body.stmts = stmts;
-            }
+        .map(
+            |ControllerMethod {
+                 name: mname,
+                 ret,
+                 mut body,
+             }| {
+                // Parity with `#[controller]`: resolve framework calls transparently so
+                // handler bodies can call `Post::all()` etc. without writing `.await`.
+                let mut transformer = AwaitTransformer::new();
+                for stmt in &mut body.stmts {
+                    transformer.visit_stmt_mut(stmt);
+                }
+                if transformer.wrapped {
+                    let mut stmts = AwaitTransformer::adapter_prelude();
+                    stmts.append(&mut body.stmts);
+                    body.stmts = stmts;
+                }
 
-            let ret_ty = match ret {
-                Some(t) => quote! { #t },
-                // `rf_response` re-exports axum's `IntoResponse` and is re-exported
-                // by the `rf` prelude, so this path resolves for an `rf`-only user.
-                None => quote! { impl rf_response::IntoResponse },
-            };
+                let ret_ty = match ret {
+                    Some(t) => quote! { #t },
+                    // `rf_response` re-exports axum's `IntoResponse` and is re-exported
+                    // by the `rf` prelude, so this path resolves for an `rf`-only user.
+                    None => quote! { impl rf_response::IntoResponse },
+                };
 
-            quote! {
-                pub async fn #mname() -> #ret_ty #body
-            }
-        })
+                quote! {
+                    pub async fn #mname() -> #ret_ty #body
+                }
+            },
+        )
         .collect();
 
     let expanded = quote! {

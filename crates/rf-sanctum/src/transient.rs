@@ -180,7 +180,11 @@ pub struct TransientTokenBuilder {
 
 impl TransientTokenBuilder {
     /// Create a new transient token builder
-    pub fn new(tokenable_type: impl Into<String>, tokenable_id: i64, name: impl Into<String>) -> Self {
+    pub fn new(
+        tokenable_type: impl Into<String>,
+        tokenable_id: i64,
+        name: impl Into<String>,
+    ) -> Self {
         Self {
             tokenable_type: tokenable_type.into(),
             tokenable_id,

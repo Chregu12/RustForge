@@ -1,6 +1,8 @@
 //! Customer management
 
-use crate::errors::{CashierError, CashierResult};
+use crate::errors::{validate_stripe_id, CashierError, CashierResult};
+use stripe_core::customer::{CreateCustomer, RetrieveCustomer, RetrieveCustomerReturned};
+use stripe_core::Customer as StripeCustomer;
 
 /// Builder for customer operations
 pub struct CustomerBuilder {
@@ -41,15 +43,35 @@ impl CustomerBuilder {
     }
 
     /// Create the customer
-    pub async fn create(self) -> CashierResult<stripe::Customer> {
-        let client = crate::config::get_config().stripe_client();
+    pub async fn create(self) -> CashierResult<StripeCustomer> {
+        let client = crate::config::get_config().try_stripe_client()?;
 
-        let mut params = stripe::CreateCustomer::new();
-        params.email = self.email.as_deref();
-        params.name = self.name.as_deref();
+        let mut request = CreateCustomer::new();
+        if let Some(email) = self.email {
+            request = request.email(email);
+        }
+        if let Some(name) = self.name {
+            request = request.name(name);
+        }
+        if !self.metadata.is_empty() {
+            request = request.metadata(self.metadata);
+        }
 
-        stripe::Customer::create(&client, params)
-            .await
-            .map_err(|e| CashierError::StripeError(e.to_string()))
+        Ok(request.send(&client).await?)
+    }
+}
+
+pub(crate) async fn retrieve_customer(
+    client: &stripe::Client,
+    customer_id: &str,
+) -> CashierResult<StripeCustomer> {
+    match RetrieveCustomer::new(validate_stripe_id(customer_id, &["cus_"])?)
+        .send(client)
+        .await?
+    {
+        RetrieveCustomerReturned::Customer(customer) => Ok(customer),
+        RetrieveCustomerReturned::DeletedCustomer(_) => {
+            Err(CashierError::CustomerNotFound(customer_id.to_string()))
+        }
     }
 }

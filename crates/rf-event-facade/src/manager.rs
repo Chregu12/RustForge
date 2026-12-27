@@ -1,125 +1,12 @@
-//! Global event manager
+//! Compatibility exports backed by the shared RustForge event registry.
 
-use once_cell::sync::Lazy;
-use serde_json::Value;
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
-
-/// Global event manager instance
-/// Uses std::sync::RwLock for synchronous access (no .await needed)
-pub static GLOBAL_EVENT: Lazy<RwLock<EventManager>> = Lazy::new(|| {
-    RwLock::new(EventManager::new())
-});
-
-/// Event listener callback type
-pub type EventListener = Box<dyn Fn(&Value) + Send + Sync>;
-
-/// Invoke a single listener with panic isolation.
-///
-/// A panicking listener is caught here so it neither poisons any lock held by
-/// the caller nor prevents the remaining listeners from running.
-pub(crate) fn invoke_isolated(listener: &Arc<EventListener>, data: &Value) {
-    // The default panic hook already reports the panic; we swallow the unwind
-    // here so one bad listener cannot brick the bus or stop the others.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(data)));
-}
-
-/// Event manager that holds event listeners and dispatches events
-#[derive(Default)]
-pub struct EventManager {
-    /// Event listeners mapped by event name
-    listeners: HashMap<String, Vec<Arc<EventListener>>>,
-    /// Event history (for testing/debugging)
-    history: Vec<(String, Value)>,
-}
-
-impl EventManager {
-    /// Create a new event manager
-    pub fn new() -> Self {
-        Self {
-            listeners: HashMap::new(),
-            history: Vec::new(),
-        }
-    }
-
-    /// Record the event in history and return a snapshot (cloned `Arc` handles)
-    /// of the listeners registered for it.
-    ///
-    /// Callers holding a shared lock over the manager (e.g. the global
-    /// [`Event`](crate::Event) facade) should call this, **drop the lock**, and
-    /// only then invoke the returned listeners — so a panicking or re-entrant
-    /// listener can neither poison nor deadlock the lock.
-    pub fn snapshot_listeners(&mut self, event_name: &str, data: &Value) -> Vec<Arc<EventListener>> {
-        self.history.push((event_name.to_string(), data.clone()));
-        self.listeners.get(event_name).cloned().unwrap_or_default()
-    }
-
-    /// Dispatch an event.
-    ///
-    /// Listeners are snapshotted first, then each is invoked wrapped in
-    /// [`std::panic::catch_unwind`] so a panic in one listener neither aborts the
-    /// remaining listeners nor escapes `dispatch`.
-    pub fn dispatch(&mut self, event_name: &str, data: Value) -> Result<(), String> {
-        let listeners = self.snapshot_listeners(event_name, &data);
-        for listener in &listeners {
-            invoke_isolated(listener, &data);
-        }
-        Ok(())
-    }
-
-    /// Listen for an event
-    pub fn listen<F>(&mut self, event_name: &str, callback: F)
-    where
-        F: Fn(&Value) + Send + Sync + 'static,
-    {
-        let listener = Arc::new(Box::new(callback) as EventListener);
-        self.listeners
-            .entry(event_name.to_string())
-            .or_default()
-            .push(listener);
-    }
-
-    /// Check if an event has listeners
-    pub fn has_listeners(&self, event_name: &str) -> bool {
-        self.listeners
-            .get(event_name)
-            .map(|l| !l.is_empty())
-            .unwrap_or(false)
-    }
-
-    /// Get the number of listeners for an event
-    pub fn listener_count(&self, event_name: &str) -> usize {
-        self.listeners
-            .get(event_name)
-            .map(|l| l.len())
-            .unwrap_or(0)
-    }
-
-    /// Forget all listeners for an event
-    pub fn forget(&mut self, event_name: &str) {
-        self.listeners.remove(event_name);
-    }
-
-    /// Forget all listeners
-    pub fn forget_all(&mut self) {
-        self.listeners.clear();
-    }
-
-    /// Get event history (for testing)
-    pub fn history(&self) -> &[(String, Value)] {
-        &self.history
-    }
-
-    /// Clear event history
-    pub fn clear_history(&mut self) {
-        self.history.clear();
-    }
-}
+pub use rf_events::{EventListenerFn as EventListener, EventManager, GLOBAL_EVENT};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn test_event_manager_new() {
@@ -175,7 +62,9 @@ mod tests {
 
         assert_eq!(manager.listener_count("test.event"), 2);
 
-        manager.dispatch("test.event", serde_json::json!({})).unwrap();
+        manager
+            .dispatch("test.event", serde_json::json!({}))
+            .unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 
@@ -220,7 +109,9 @@ mod tests {
     #[test]
     fn test_event_manager_clear_history() {
         let mut manager = EventManager::new();
-        manager.dispatch("test.event", serde_json::json!({})).unwrap();
+        manager
+            .dispatch("test.event", serde_json::json!({}))
+            .unwrap();
 
         assert_eq!(manager.history().len(), 1);
 

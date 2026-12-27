@@ -1,0 +1,192 @@
+use crate::{
+    control::{self, Control},
+    project_commands::ScheduleCommands,
+};
+use anyhow::{bail, ensure, Context, Result};
+use rf::background::queue::ControlAction;
+use rf_scheduler::{Scheduler, TaskRunOutcome};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::ErrorKind,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+async fn configured_scheduler() -> Result<Scheduler> {
+    let scheduler = Scheduler::new();
+    match std::env::var("RF_SCHEDULE_REDIS_URL") {
+        Err(std::env::VarError::NotPresent) => Ok(scheduler),
+        Err(error) => Err(error).context("RF_SCHEDULE_REDIS_URL must be Unicode"),
+        #[cfg(not(feature = "schedule-redis"))]
+        Ok(_) => bail!("Enable the schedule-redis Cargo feature to use RF_SCHEDULE_REDIS_URL"),
+        #[cfg(feature = "schedule-redis")]
+        Ok(url) => {
+            let namespace = std::env::var("RF_SCHEDULE_REDIS_NAMESPACE")
+                .context("Set RF_SCHEDULE_REDIS_NAMESPACE to a shared deployment name")?;
+            let config = rf_scheduler::RedisLockConfig::new(namespace);
+            Ok(scheduler.with_redis_locking(&url, config).await?)
+        }
+    }
+}
+
+fn lock_project() -> Result<File> {
+    app::settings::ensure_directory("storage/framework")?;
+    let path = "storage/framework/schedule.lock";
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => ensure!(
+            metadata.is_file() && !metadata.is_symlink(),
+            "Invalid scheduler lock file"
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Inspecting the scheduler lock"),
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .context("Opening the scheduler lock")?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => bail!("A scheduler is already running in this project"),
+        Err(TryLockError::Error(error)) => Err(error).context("Locking the scheduler"),
+    }
+}
+
+async fn shutdown(max_time: Option<u64>) -> Result<()> {
+    let deadline = async {
+        match max_time {
+            Some(seconds) => tokio::time::sleep(Duration::from_secs(seconds)).await,
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let terminate = rf::shutdown_signal().context("Watching for process termination")?;
+    tokio::select! {
+        _ = terminate => Ok(()),
+        _ = deadline => Ok(()),
+    }
+}
+
+pub async fn run(command: ScheduleCommands) -> Result<()> {
+    let action = match command {
+        ScheduleCommands::Pause => Some(ControlAction::Pause),
+        ScheduleCommands::Continue => Some(ControlAction::Resume),
+        ScheduleCommands::Interrupt => Some(ControlAction::Restart),
+        _ => None,
+    };
+    if let Some(action) = action {
+        control::print_state(
+            Control::open("schedule".into())
+                .await?
+                .change(action)
+                .await?,
+        );
+        return Ok(());
+    }
+    if matches!(command, ScheduleCommands::Status) {
+        control::print_state(Control::open("schedule".into()).await?.read().await?);
+        return Ok(());
+    }
+    let scheduler = configured_scheduler().await?;
+    app::schedule::register(&scheduler).await?;
+
+    match command {
+        ScheduleCommands::Pause
+        | ScheduleCommands::Continue
+        | ScheduleCommands::Interrupt
+        | ScheduleCommands::Status => unreachable!(),
+        ScheduleCommands::List { json } => {
+            let tasks = scheduler.tasks().await;
+            if json {
+                let rows: Vec<_> = tasks
+                    .into_iter()
+                    .map(|task| {
+                        serde_json::json!({
+                            "name": task.name,
+                            "expression": task.expression,
+                            "timezone": task.timezone,
+                            "next_run": task.next_run.map(|run| run.to_rfc3339()),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                println!("Expression  Timezone  Next run  Task");
+                for task in tasks {
+                    let expression = task
+                        .expression
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let next = task
+                        .next_run
+                        .map_or_else(|| "—".into(), |run| run.to_rfc3339());
+                    println!("{expression}  {}  {next}  {}", task.timezone, task.name);
+                }
+            }
+            Ok(())
+        }
+        ScheduleCommands::Run => {
+            let _lock = lock_project()?;
+            let control = Control::open("schedule".into()).await?;
+            let state = control.read().await?;
+            let paused = AtomicBool::new(state.paused);
+            let mut stopped = None;
+            let outcomes = scheduler
+                .run_minute_controlled_until(
+                    async {
+                        stopped = Some(tokio::select! {
+                            signal = shutdown(None) => signal,
+                            operator = control.watch(state, |value| paused.store(value, Ordering::Relaxed)) => operator,
+                        });
+                    },
+                    || paused.load(Ordering::Relaxed),
+                )
+                .await?;
+            if let Some(result) = stopped {
+                result?;
+                bail!("Scheduler interrupted");
+            }
+            let mut failed = false;
+            for run in outcomes {
+                let status = match run.outcome {
+                    TaskRunOutcome::Completed => "completed",
+                    TaskRunOutcome::Skipped(_) => "skipped",
+                    TaskRunOutcome::Failed(_) | TaskRunOutcome::Cancelled => {
+                        failed = true;
+                        "failed"
+                    }
+                };
+                println!("{}  {}  {status}", run.scheduled_for, run.name);
+            }
+            ensure!(!failed, "A scheduled task failed");
+            Ok(())
+        }
+        ScheduleCommands::Work { max_time } => {
+            let _lock = lock_project()?;
+            let _ = tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+                .try_init();
+            let control = Control::open("schedule".into()).await?;
+            let state = control.read().await?;
+            let paused = AtomicBool::new(state.paused);
+            let mut stop = Ok(());
+            scheduler
+                .start_controlled_until(
+                    async {
+                        stop = tokio::select! {
+                            signal = shutdown(max_time) => signal,
+                            operator = control.watch(state, |value| paused.store(value, Ordering::Relaxed)) => {
+                                operator.map(|()| println!("Scheduler interrupt requested"))
+                            },
+                        };
+                    },
+                    || paused.load(Ordering::Relaxed),
+                )
+                .await?;
+            stop
+        }
+    }
+}

@@ -550,8 +550,8 @@ mod tests {
 
     #[test]
     fn test_cast_float() {
-        let result = cast_value("3.14", CastType::Float).unwrap();
-        assert_eq!(result.as_f64().unwrap(), 3.14);
+        let result = cast_value("3.25", CastType::Float).unwrap();
+        assert_eq!(result.as_f64().unwrap(), 3.25);
     }
 
     #[test]

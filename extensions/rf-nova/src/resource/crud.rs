@@ -2,7 +2,9 @@
 //!
 //! Provides helper functions for common database operations.
 
-use super::resource::{PaginatedResponse, PaginationMeta, ResourceError, ResourceQuery, ResourceResult};
+use super::resource::{
+    PaginatedResponse, PaginationMeta, ResourceError, ResourceQuery, ResourceResult,
+};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, IdenStatic, IntoActiveModel,
     Iterable, PaginatorTrait, PrimaryKeyToColumn, QueryFilter,
@@ -412,8 +414,8 @@ where
             let data = wtr
                 .into_inner()
                 .map_err(|e| ResourceError::InvalidInput(e.to_string()))?;
-            let csv = String::from_utf8(data)
-                .map_err(|e| ResourceError::InvalidInput(e.to_string()))?;
+            let csv =
+                String::from_utf8(data).map_err(|e| ResourceError::InvalidInput(e.to_string()))?;
 
             Ok(csv)
         }
@@ -470,11 +472,9 @@ mod tests {
     }
 
     async fn seed_widgets(db: &DatabaseConnection) {
-        db.execute_unprepared(
-            "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-        )
-        .await
-        .unwrap();
+        db.execute_unprepared("CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+            .await
+            .unwrap();
 
         for (id, name) in [(1, "a"), (2, "b"), (3, "c"), (4, "d")] {
             widget::ActiveModel {
@@ -492,12 +492,10 @@ mod tests {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         seed_widgets(&db).await;
 
-        let removed = bulk_destroy::<widget::Entity>(
-            &db,
-            vec![serde_json::json!(2), serde_json::json!(4)],
-        )
-        .await
-        .unwrap();
+        let removed =
+            bulk_destroy::<widget::Entity>(&db, vec![serde_json::json!(2), serde_json::json!(4)])
+                .await
+                .unwrap();
 
         assert_eq!(removed, 2, "should report exactly the two rows deleted");
 
@@ -517,12 +515,10 @@ mod tests {
         seed_widgets(&db).await;
 
         // id 99 does not exist; only id 1 should be deleted.
-        let removed = bulk_destroy::<widget::Entity>(
-            &db,
-            vec![serde_json::json!(1), serde_json::json!(99)],
-        )
-        .await
-        .unwrap();
+        let removed =
+            bulk_destroy::<widget::Entity>(&db, vec![serde_json::json!(1), serde_json::json!(99)])
+                .await
+                .unwrap();
 
         assert_eq!(removed, 1, "count must reflect actually-deleted rows only");
         assert_eq!(widget::Entity::find().all(&db).await.unwrap().len(), 3);
@@ -541,11 +537,9 @@ mod tests {
     #[tokio::test]
     async fn bulk_destroy_works_with_string_primary_keys() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
-        db.execute_unprepared(
-            "CREATE TABLE things (slug TEXT PRIMARY KEY, label TEXT NOT NULL)",
-        )
-        .await
-        .unwrap();
+        db.execute_unprepared("CREATE TABLE things (slug TEXT PRIMARY KEY, label TEXT NOT NULL)")
+            .await
+            .unwrap();
         for (slug, label) in [("x", "X"), ("y", "Y"), ("z", "Z")] {
             thing::ActiveModel {
                 slug: Set(slug.to_string()),
@@ -653,11 +647,9 @@ mod tests {
     #[tokio::test]
     async fn create_works_with_string_primary_key_and_ignores_unknown_keys() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
-        db.execute_unprepared(
-            "CREATE TABLE things (slug TEXT PRIMARY KEY, label TEXT NOT NULL)",
-        )
-        .await
-        .unwrap();
+        db.execute_unprepared("CREATE TABLE things (slug TEXT PRIMARY KEY, label TEXT NOT NULL)")
+            .await
+            .unwrap();
 
         let mut data = HashMap::new();
         data.insert("slug".to_string(), serde_json::json!("alpha"));
@@ -734,7 +726,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(updated.get("id").and_then(|v| v.as_i64()), Some(2));
-        assert_eq!(updated.get("name").and_then(|v| v.as_str()), Some("renamed"));
+        assert_eq!(
+            updated.get("name").and_then(|v| v.as_str()),
+            Some("renamed")
+        );
 
         // Prove it was actually persisted by reading it back from the DB.
         let fetched = widget::Entity::find_by_id(2)
@@ -745,7 +740,11 @@ mod tests {
         assert_eq!(fetched.name, "renamed");
 
         // Sibling rows are untouched.
-        let other = widget::Entity::find_by_id(1).one(&db).await.unwrap().unwrap();
+        let other = widget::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(other.name, "a");
     }
 
@@ -772,7 +771,12 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(
-            widget::Entity::find_by_id(1).one(&db).await.unwrap().unwrap().name,
+            widget::Entity::find_by_id(1)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .name,
             "safe"
         );
     }

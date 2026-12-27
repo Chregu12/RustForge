@@ -14,7 +14,43 @@ use std::task::{Context, Poll};
 /// Response builder
 pub struct Response;
 
+#[derive(Clone)]
+struct FlashMessages(Vec<(String, String)>);
+
+/// Consume pending session messages at the middleware boundary. These values
+/// are server-side response extensions and are never HTTP headers.
+pub fn take_flash(response: &mut AxumResponse) -> Vec<(String, String)> {
+    response
+        .extensions_mut()
+        .remove::<FlashMessages>()
+        .map(|messages| messages.0)
+        .unwrap_or_default()
+}
+
 impl Response {
+    /// Start a response with a numeric HTTP status. Invalid codes fail closed
+    /// without sending a potentially sensitive response body.
+    pub fn status(code: u16) -> ResponseBuilder {
+        let mut response = ResponseBuilder::new();
+        match StatusCode::from_u16(code) {
+            Ok(status) => response.status(status),
+            Err(_) => {
+                response.invalid = true;
+                response
+            }
+        }
+    }
+
+    /// Stream a regular file already authorized by the application. The
+    /// caller may provide a trusted content type using the response builder.
+    pub fn file(path: impl AsRef<std::path::Path>) -> ResponseBuilder {
+        ResponseBuilder::new()
+            .file_body(crate::download::open_sync(path.as_ref()))
+            .header("content-type", "application/octet-stream")
+            .header("x-content-type-options", "nosniff")
+            .header("content-disposition", "inline")
+    }
+
     /// Create a JSON response
     pub fn json<T: Serialize>(data: &T) -> ResponseBuilder {
         ResponseBuilder::new().json(data).status(StatusCode::OK)
@@ -40,9 +76,27 @@ impl Response {
         ResponseBuilder::new().redirect(fallback)
     }
 
-    /// Create a file download response
+    /// Open an authorized local file synchronously and stream its contents on Tokio.
+    /// In async handlers prefer [`Response::download_async`].
     pub fn download(path: impl Into<String>, filename: impl Into<String>) -> ResponseBuilder {
         ResponseBuilder::new().download(path, filename)
+    }
+
+    /// Asynchronously open an authorized regular file and stream it in 64 KiB
+    /// chunks. Resolve user-visible identifiers to trusted paths before calling.
+    pub async fn download_async(
+        path: impl AsRef<std::path::Path>,
+        filename: impl AsRef<str>,
+    ) -> ResponseBuilder {
+        ResponseBuilder::new().download_async(path, filename).await
+    }
+
+    /// Send a generated attachment without buffering the complete stream.
+    pub fn stream_download<S>(stream: S, filename: impl AsRef<str>) -> ResponseBuilder
+    where
+        S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    {
+        ResponseBuilder::new().stream_download(stream, filename)
     }
 
     /// Create a streaming response
@@ -67,7 +121,7 @@ impl Response {
     ///
     /// Loads `resources/views/<name>.blade.html` (dots in `name` become path
     /// separators, e.g. `"users.index"`), interpolates `{{ var }}` placeholders
-    /// from `data`, and returns the rendered HTML. See [`crate::view`] for the
+    /// from `data`, and returns the rendered HTML. See [the view module](mod@crate::view) for the
     /// free-function form and rendering details.
     ///
     /// ```no_run
@@ -85,6 +139,7 @@ pub struct ResponseBuilder {
     headers: HeaderMap,
     body: Option<Body>,
     flash_data: Vec<(String, String)>,
+    invalid: bool,
 }
 
 impl ResponseBuilder {
@@ -94,6 +149,7 @@ impl ResponseBuilder {
             headers: HeaderMap::new(),
             body: None,
             flash_data: Vec::new(),
+            invalid: false,
         }
     }
 
@@ -110,6 +166,8 @@ impl ResponseBuilder {
             HeaderValue::from_str(value.as_ref()),
         ) {
             self.headers.insert(name, val);
+        } else {
+            self.invalid = true;
         }
         self
     }
@@ -117,14 +175,18 @@ impl ResponseBuilder {
     /// Set JSON body
     pub fn json<T: Serialize>(mut self, data: &T) -> Self {
         if let Ok(json) = serde_json::to_vec(data) {
+            self.headers.remove(header::CONTENT_LENGTH);
             self.body = Some(Body::from(json));
             self = self.header("content-type", "application/json");
+        } else {
+            self.invalid = true;
         }
         self
     }
 
     /// Set plain text body
     pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.headers.remove(header::CONTENT_LENGTH);
         self.body = Some(Body::from(text.into()));
         self = self.header("content-type", "text/plain");
         self
@@ -137,31 +199,57 @@ impl ResponseBuilder {
         self
     }
 
-    /// Set file download
-    pub fn download(mut self, path: impl Into<String>, filename: impl Into<String>) -> Self {
-        let path = path.into();
-        let filename = filename.into();
+    fn attachment(mut self, filename: &str) -> Self {
+        self.headers.remove(header::CONTENT_LENGTH);
+        let Some(value) = crate::download::disposition(filename) else {
+            self.invalid = true;
+            return self;
+        };
+        self.header("content-disposition", value)
+            .header("content-type", "application/octet-stream")
+    }
 
-        // Set the download headers regardless of whether the file exists, so a
-        // caller can always see what was requested.
-        self = self.header(
-            "content-disposition",
-            format!("attachment; filename=\"{}\"", filename),
-        );
-        self = self.header("content-type", "application/octet-stream");
-
-        // Serve the real file bytes off disk. A missing/unreadable file becomes a
-        // 404 with an empty body rather than fabricated content.
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                self.body = Some(Body::from(bytes));
-            }
-            Err(_) => {
-                self.status = StatusCode::NOT_FOUND;
-                self.body = Some(Body::empty());
-            }
+    /// Open a regular file on the calling thread and stream it on Tokio.
+    pub fn download(self, path: impl Into<String>, filename: impl Into<String>) -> Self {
+        let response = self.attachment(&filename.into());
+        if response.invalid {
+            return response;
         }
-        self
+        response.file_body(crate::download::open_sync(std::path::Path::new(
+            &path.into(),
+        )))
+    }
+
+    /// Open and stream a regular file asynchronously. The filename is the
+    /// display name. The path must already be authorized by the application.
+    pub async fn download_async(
+        self,
+        path: impl AsRef<std::path::Path>,
+        filename: impl AsRef<str>,
+    ) -> Self {
+        let response = self.attachment(filename.as_ref());
+        if response.invalid {
+            return response;
+        }
+        response.file_body(crate::download::open(path.as_ref()).await)
+    }
+
+    fn file_body(mut self, file: Option<(tokio::fs::File, u64)>) -> Self {
+        if let Some((file, len)) = file {
+            self.stream(crate::download::chunks(file, len))
+                .header("content-length", len.to_string())
+        } else {
+            self.body = Some(Body::empty());
+            self.status(StatusCode::NOT_FOUND)
+        }
+    }
+
+    /// Stream generated bytes with a safe attachment filename.
+    pub fn stream_download<S>(self, stream: S, filename: impl AsRef<str>) -> Self
+    where
+        S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+    {
+        self.attachment(filename.as_ref()).stream(stream)
     }
 
     /// Set streaming body
@@ -169,11 +257,13 @@ impl ResponseBuilder {
     where
         S: Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
     {
+        self.headers.remove(header::CONTENT_LENGTH);
         self.body = Some(Body::from_stream(stream));
         self
     }
 
-    /// Add flash data (for redirects)
+    /// Store a string for the next request using the RustForge session middleware.
+    /// Without a session layer the pending value stays local to this response.
     pub fn with(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.flash_data.push((key.into(), value.into()));
         self
@@ -181,22 +271,17 @@ impl ResponseBuilder {
 
     /// Build the response
     pub fn build(self) -> AxumResponse {
+        if self.invalid {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         let mut response = AxumResponse::new(self.body.unwrap_or_else(Body::empty));
         *response.status_mut() = self.status;
         *response.headers_mut() = self.headers;
 
-        // In a real implementation, flash data would be stored in session
-        // For now, we'll add it as a custom header for demonstration
         if !self.flash_data.is_empty() {
-            for (key, value) in self.flash_data {
-                if let Ok(header_value) = HeaderValue::from_str(&value) {
-                    response.headers_mut().insert(
-                        header::HeaderName::from_bytes(format!("x-flash-{}", key).as_bytes())
-                            .unwrap_or(header::HeaderName::from_static("x-flash-data")),
-                        header_value,
-                    );
-                }
-            }
+            response
+                .extensions_mut()
+                .insert(FlashMessages(self.flash_data));
         }
 
         response
@@ -270,6 +355,16 @@ pub fn download(path: impl Into<String>) -> ResponseBuilder {
     Response::download(path, filename)
 }
 
+/// Serve an authorized regular file using its final path component as the display name.
+pub async fn download_async(path: impl AsRef<std::path::Path>) -> ResponseBuilder {
+    let path = path.as_ref();
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("download");
+    Response::download_async(path, filename).await
+}
+
 /// Stream body wrapper
 pub struct StreamBody<S> {
     stream: S,
@@ -336,11 +431,38 @@ mod tests {
 
     #[test]
     fn test_flash_data() {
-        let response = Response::redirect("/dashboard")
+        let mut response = Response::redirect("/dashboard")
             .with("success", "Profile updated!")
             .build();
 
         assert_eq!(response.status(), StatusCode::FOUND);
-        // Flash data would be in headers (in real impl, it would be in session)
+        assert!(!response
+            .headers()
+            .keys()
+            .any(|key| key.as_str().starts_with("x-flash")));
+        assert_eq!(
+            take_flash(&mut response),
+            [("success".into(), "Profile updated!".into())]
+        );
+        assert!(take_flash(&mut response).is_empty());
+    }
+
+    #[tokio::test]
+    async fn malformed_responses_do_not_send_a_stale_body_or_a_success_status() {
+        let data = std::collections::HashMap::from([((1, 2), "secret")]);
+        let response = Response::text("previous secret")
+            .json(&data)
+            .status(StatusCode::CREATED)
+            .with("notice", "secret")
+            .build();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(response.extensions().get::<FlashMessages>().is_none());
+        assert!(axum::body::to_bytes(response.into_body(), 64)
+            .await
+            .unwrap()
+            .is_empty());
+        let invalid = Response::redirect("/ok\r\nInjected: secret").build();
+        assert_eq!(invalid.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!invalid.headers().contains_key(header::LOCATION));
     }
 }

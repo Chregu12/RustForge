@@ -1,0 +1,106 @@
+use app::{
+    events::NotePublished,
+    jobs::build_index::BuildIndex,
+    listeners::log_note::LogNote,
+    mail::welcome_note::WelcomeNote,
+    models::ReadingNote,
+    notifications::new_note::NewNote,
+    policies::reading_note_policy::ReadingNotePolicy,
+    resources::{ReadingNoteCollection, ReadingNoteResource},
+};
+use rf::{
+    background::{
+        events::EventDispatcher,
+        notifications::Notification,
+        queue::{Job, MemoryQueue, Queue, Worker},
+    },
+    services::mail::Mailable,
+};
+use std::sync::{atomic::Ordering, Arc};
+
+#[test]
+fn facade_validation_works_without_extra_crates() {
+    use rf::Validate;
+
+    #[derive(Validate)]
+    struct Request {
+        publish: bool,
+        #[validate(required_if = ["publish", "true"], email)]
+        contact: Option<String>,
+        #[validate(between = [1, 2])]
+        title: String,
+    }
+
+    let mut input = Request { publish: true, contact: None, title: "ÄÖ".into() };
+    let failures = input.validate().unwrap_err();
+    assert_eq!(failures.field_errors().len(), 1);
+    assert_eq!(failures.field_errors()["contact"][0].code, "required_if");
+    input.contact = Some("editor@example.org".into());
+    input.validate().unwrap();
+}
+
+#[tokio::test]
+async fn generated_controller_writes_and_deletes_a_real_model() -> anyhow::Result<()> {
+    use axum::{body::Body, http::{Request, StatusCode}};
+    use tower::ServiceExt;
+
+    let db = app::database("sqlite::memory:").await?;
+    app::migrations::run(&db, std::path::Path::new("src/migrations"), &["run".into()]).await?;
+    let api = app::router(db.clone());
+    let created = api.clone().oneshot(
+        Request::post("/api/reading_notes")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"title":"A reader's notes"}"#))?,
+    ).await?;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(created.headers()["location"], "/api/reading_notes/1");
+    assert_eq!(ReadingNote::find(&db, 1).await?.unwrap().title, "A reader's notes");
+    let deleted = api.oneshot(Request::delete("/api/reading_notes/1").body(Body::empty())?).await?;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert!(ReadingNote::find(&db, 1).await?.is_none());
+    assert!(ReadingNote::list(&db).await?.is_empty());
+    assert!(ReadingNote::update(&db, 1, "hidden".into()).await?.is_none());
+    assert!(!ReadingNote::delete(&db, 1).await?);
+    let hidden = ReadingNote::find_with_trashed(&db, 1).await?.unwrap();
+    assert!(hidden.deleted_at.is_some());
+    assert_eq!(ReadingNote::restore(&db, 1).await?.unwrap().title, "A reader's notes");
+    assert!(ReadingNote::restore(&db, 1).await?.is_none());
+    assert!(ReadingNote::force_delete(&db, 1).await?);
+    assert!(ReadingNote::find_with_trashed(&db, 1).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn generated_components_use_the_framework() -> anyhow::Result<()> {
+    let note = ReadingNote::default();
+    assert!(!ReadingNotePolicy::update(1, &note));
+    assert!(!ReadingNotePolicy::delete(1, &note));
+    let data = ReadingNoteCollection::new(vec![ReadingNoteResource::new(17)]).to_array();
+    assert_eq!(data["data"][0]["id"], 17);
+
+    let bus = EventDispatcher::new();
+    let listener = LogNote::default();
+    bus.listen::<NotePublished, _>(listener.clone()).await;
+    bus.dispatch(NotePublished::new()).await?;
+    assert_eq!(listener.handled.load(Ordering::Relaxed), 1);
+
+    let notice = NewNote::new("Published".into(), "One new note".into());
+    assert_eq!(notice.to_database().await.unwrap().title, "Published");
+    assert_eq!(notice.to_mail().await.unwrap().subject, "Published");
+    let email = WelcomeNote {
+        from: "sender@example.test".into(),
+        to: "reader@example.test".into(),
+        subject: "Welcome".into(),
+        body: "**New** note".into(),
+    };
+    assert_eq!(email.build().build()?.subject, "Welcome");
+
+    let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
+    BuildIndex { report_id: 13 }.dispatch(&queue).await?;
+    assert_eq!(queue.size("notes").await?, 1);
+    let worker = app::jobs::register(Worker::new(queue.clone()).queues(vec!["notes".into()]));
+    assert!(worker.work_once().await?);
+    assert!(queue.failed().await?.is_empty());
+    assert_eq!(std::fs::read_to_string("storage/jobs/BuildIndex/13.txt")?, "BuildIndex 13\n");
+    Ok(())
+}

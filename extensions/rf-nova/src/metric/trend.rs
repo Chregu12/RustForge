@@ -98,7 +98,7 @@ impl TrendData {
             data = data.add(current.format("%Y-%m").to_string(), value);
 
             // Move to next month using Duration
-            current = current + Duration::days(30); // Approximate month
+            current += Duration::days(30); // Approximate month
         }
 
         Ok(data.calculate_trend())
@@ -193,25 +193,23 @@ macro_rules! trend_metric {
     (
         name: $name:expr,
         calculate: |$range:ident| $body:expr
-    ) => {
-        {
-            struct CustomTrendMetric;
+    ) => {{
+        struct CustomTrendMetric;
 
-            #[async_trait::async_trait]
-            impl $crate::metric::TrendMetric for CustomTrendMetric {
-                fn name(&self) -> &str {
-                    $name
-                }
-
-                async fn calculate(
-                    &self,
-                    $range: $crate::metric::DateRange,
-                ) -> Result<$crate::metric::TrendData, $crate::metric::MetricError> {
-                    $body
-                }
+        #[async_trait::async_trait]
+        impl $crate::metric::TrendMetric for CustomTrendMetric {
+            fn name(&self) -> &str {
+                $name
             }
 
-            Box::new(CustomTrendMetric) as Box<dyn $crate::metric::TrendMetric>
+            async fn calculate(
+                &self,
+                $range: $crate::metric::DateRange,
+            ) -> Result<$crate::metric::TrendData, $crate::metric::MetricError> {
+                $body
+            }
         }
-    };
+
+        Box::new(CustomTrendMetric) as Box<dyn $crate::metric::TrendMetric>
+    }};
 }

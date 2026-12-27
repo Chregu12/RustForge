@@ -111,12 +111,71 @@ pub fn storage_logs_path(path: Option<&str>) -> PathBuf {
     }
 }
 
-/// Mix path helper (for compiled assets)
+fn asset_path(path: &str) -> bool {
+    !path.starts_with("//")
+        && !path.contains(['\\', ':', '?', '#', '%'])
+        && !path.chars().any(char::is_control)
+        && path
+            .trim_matches('/')
+            .split('/')
+            .all(|s| !matches!(s, "" | "." | ".."))
+}
+
+/// Resolve the versioned path below a trusted public root. A missing file
+/// or entry is an error, so production deployments can fail during startup.
+pub fn mix_in(
+    root: &std::path::Path,
+    path: &str,
+    directory: Option<&str>,
+) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+    let directory = directory.unwrap_or("");
+    let bad = || Error::new(ErrorKind::InvalidInput, "expected a local Mix asset path");
+    if !asset_path(path) || (!directory.is_empty() && !asset_path(directory)) {
+        return Err(bad());
+    }
+    let directory = directory.trim_matches('/');
+    let root = root.canonicalize()?;
+    let source = root
+        .join(directory)
+        .join("mix-manifest.json")
+        .canonicalize()?;
+    if !source.starts_with(&root) || source.metadata()?.len() > 8 * 1024 * 1024 {
+        return Err(bad());
+    }
+    let assets: std::collections::HashMap<String, String> =
+        serde_json::from_slice(&std::fs::read(source)?)?;
+    let key = format!("/{}", path.trim_start_matches('/'));
+    let value = assets
+        .get(&key)
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "unknown Mix asset"))?;
+    let (file, query) = value.split_once('?').unwrap_or((value, ""));
+    if !asset_path(file) || query.contains(['#', '\\']) || query.chars().any(char::is_control) {
+        return Err(bad());
+    }
+    let prefix = if directory.is_empty() {
+        String::new()
+    } else {
+        format!("/{directory}")
+    };
+    Ok(format!("{prefix}/{}", value.trim_start_matches('/')))
+}
+
+/// For development, fall back to the unversioned local path when no build exists.
 pub fn mix(path: &str, manifest_directory: Option<&str>) -> String {
-    // This would typically read from mix-manifest.json
-    // For now, return the path as-is
-    let directory = manifest_directory.unwrap_or("");
-    format!("{}/{}", directory, path.trim_start_matches('/'))
+    match mix_in(&public_path(None), path, manifest_directory) {
+        Ok(versioned) => versioned,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let directory = manifest_directory.unwrap_or("").trim_matches('/');
+            let prefix = if directory.is_empty() {
+                String::new()
+            } else {
+                format!("/{directory}")
+            };
+            format!("{prefix}/{}", path.trim_start_matches('/'))
+        }
+        Err(_) => String::new(),
+    }
 }
 
 #[cfg(test)]

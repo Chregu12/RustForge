@@ -17,11 +17,17 @@ rf-core = { path = "../rf-core" }
 rf-config = { path = "../rf-config" }
 rf-model-macro = { path = "../rf-model-macro" }
 rf-async-bridge = { path = "../rf-async-bridge" }
+rf-tls = { path = "../rf-tls", optional = true }
 # rf-cache integration uses decoupled QueryCacheStore trait (no direct dependency needed)
 rf-metrics = { path = "../rf-metrics", optional = true }
 
 # SeaORM
 sea-orm = { workspace = true, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "macros"] }
+mongodb = { version = "3.11", default-features = false, features = ["compat-3-3-0", "rustls-tls", "dns-resolver", "bson-3"], optional = true }
+redis = { workspace = true, optional = true }
+tiberius = { version = "=0.13.0", default-features = false, features = ["rustls", "tds73", "chrono", "bigdecimal"], optional = true }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+deadpool = { version = "0.12", default-features = false, features = ["managed", "rt_tokio_1"], optional = true }
 
 # Async
 tokio.workspace = true
@@ -34,18 +40,15 @@ serde_json.workspace = true
 once_cell.workspace = true
 
 # Synchronous SQLite driver backing the sync `DB` facade (no async runtime needed).
-# 0.32 pins libsqlite3-sys 0.30 to match sqlx (via sea-orm), so both share a
-# single bundled SQLite build instead of conflicting.
-rusqlite = { version = "0.32", features = ["bundled"] }
+# SQLx 0.9 and rusqlite 0.43 share libsqlite3-sys 0.40 (bundled SQLite 3.54.1).
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # r2d2 connection pool for the SQLite backend of the concurrent global DB.
-# r2d2_sqlite 0.25 targets rusqlite 0.32, keeping a single bundled SQLite.
 r2d2 = "0.8"
-r2d2_sqlite = "0.25"
+r2d2_sqlite = "0.38"
 
-# Async Postgres driver for the Postgres backend of the DB facade.
-# The workspace already declares sqlx 0.8 with postgres + sqlite features.
-sqlx = { workspace = true }
+# SQLx drivers for the servers behind the synchronous DB facade.
+sqlx = { workspace = true, features = ["mysql", "json", "chrono", "uuid", "bigdecimal"] }
 
 # Error handling
 thiserror.workspace = true
@@ -62,6 +65,8 @@ chrono.workspace = true
 parking_lot = "0.12"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 # [[example]]
@@ -75,9 +80,13 @@ migrate = ["sea-orm-migration"]
 metrics = ["rf-metrics"]
 # Enable integration tests that require a live database connection
 integration-tests = []
+mongodb = ["dep:mongodb"]
+redis = ["dep:redis", "rf-tls/redis"]
+sqlserver = ["dep:tiberius", "dep:tokio-util", "dep:deadpool", "dep:rf-tls"]
 
 [dependencies.sea-orm-migration]
-version = "0.12"
+version = "2.0.4"
+default-features = false
 optional = true
 
 [package.metadata.rustforge]

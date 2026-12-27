@@ -7,8 +7,9 @@ use anyhow::Result;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, State},
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     middleware,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -20,11 +21,11 @@ use rf_plugins::{
 use rf_storage::service::FileService;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::future::pending;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::info;
 
 const DEFAULT_MAX_BODY_SIZE: usize = 50 * 1024 * 1024;
 
@@ -133,11 +134,56 @@ impl HttpServer {
     }
 
     fn core_routes() -> AppRouter {
-        Router::new()
-            .route("/health", get(health))
+        Router::new().route("/health", get(health))
+    }
+
+    /// Add the privileged command and upload endpoints. Possession of this
+    /// token authorizes administrative commands. Use a dedicated random token,
+    /// restrict network access, and terminate TLS before any remote hop.
+    /// Call this before adding additional router-wide middleware.
+    pub fn with_management_token(self, token: &str) -> Result<Self> {
+        anyhow::ensure!(
+            token.len() >= 32 && token.bytes().all(|b| b.is_ascii_graphic()),
+            "Foundry requires a dedicated management token of at least 32 printable ASCII bytes without spaces"
+        );
+        let expected: Arc<[u8]> = Arc::from(token.as_bytes());
+        let routes = Router::new()
             .route("/commands", get(commands))
             .route("/invoke", post(invoke))
             .route("/upload", post(upload::upload_file))
+            .route_layer(middleware::from_fn(
+                move |mut request: axum::extract::Request, next: middleware::Next| {
+                    let expected = expected.clone();
+                    async move {
+                        let mut values = request.headers().get_all(header::AUTHORIZATION).iter();
+                        let supplied = values
+                            .next()
+                            .and_then(|value| value.to_str().ok())
+                            .and_then(|value| value.split_once(' '));
+                        let allowed = values.next().is_none()
+                            && supplied.is_some_and(|(scheme, token)| {
+                                scheme.eq_ignore_ascii_case("bearer")
+                                    && bool::from(token.as_bytes().ct_eq(&expected))
+                            });
+                        let mut response: Response = if allowed {
+                            request.headers_mut().remove(header::AUTHORIZATION);
+                            next.run(request).await
+                        } else {
+                            (
+                                StatusCode::UNAUTHORIZED,
+                                [(header::WWW_AUTHENTICATE, "Bearer")],
+                            )
+                                .into_response()
+                        };
+                        response.headers_mut().insert(
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static("private, no-store"),
+                        );
+                        response
+                    }
+                },
+            ));
+        Ok(self.merge_router(routes))
     }
 
     pub fn into_router(self) -> Router {
@@ -182,29 +228,12 @@ impl HttpServer {
     }
 
     pub async fn serve(self, addr: SocketAddr) -> Result<()> {
-        let router = self
-            .router
-            .clone()
-            .layer(DefaultBodyLimit::max(self.max_body_size))
-            .with_state(self.state.clone());
-
-        info!(%addr, "HTTP server gestartet");
-
+        let router = self.into_router();
         let listener = TcpListener::bind(addr).await?;
-        let server = axum::serve(listener, router.into_make_service());
-
-        tokio::select! {
-            result = server => {
-                if let Err(err) = result {
-                    error!(error = %err, "HTTP server beendet mit Fehler");
-                    return Err(err.into());
-                }
-            }
-            _ = ctrl_c_or_pending() => {
-                info!("Shutdown-Signal empfangen – HTTP server stoppt");
-            }
-        }
-
+        info!(addr = %listener.local_addr()?, "Foundry HTTP server started");
+        axum::serve(listener, router.into_make_service())
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
         Ok(())
     }
 }
@@ -303,28 +332,40 @@ fn map_application_error(err: ApplicationError) -> AppError {
             format!("Command `{command}` ist bereits registriert"),
         )
         .with_status(StatusCode::CONFLICT.as_u16()),
-        ApplicationError::CommandExecution(inner) => AppError::new(
-            "COMMAND_EXECUTION_ERROR",
-            format!("Command Execution Error: {inner}"),
-        )
-        .with_status(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
-        ApplicationError::StorageError(message) => {
-            AppError::new("STORAGE_ERROR", format!("Storage Error: {message}"))
-                .with_status(StatusCode::INTERNAL_SERVER_ERROR.as_u16())
-        }
-        ApplicationError::RegistryCorrupted => {
-            AppError::new("REGISTRY_CORRUPTED", "Registry corrupted: lock poisoned")
-                .with_status(StatusCode::INTERNAL_SERVER_ERROR.as_u16())
-        }
-        ApplicationError::LockPoisoned(msg) => {
-            AppError::new("LOCK_POISONED", format!("Lock poisoned: {msg}"))
+        ApplicationError::CommandExecution(_)
+        | ApplicationError::StorageError(_)
+        | ApplicationError::RegistryCorrupted
+        | ApplicationError::LockPoisoned(_) => {
+            AppError::new("COMMAND_EXECUTION_ERROR", "Command execution failed")
                 .with_status(StatusCode::INTERNAL_SERVER_ERROR.as_u16())
         }
     }
 }
 
-async fn ctrl_c_or_pending() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        pending::<()>().await;
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    let alternate = async {
+        if let Ok(mut terminate) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            terminate.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(windows)]
+    let alternate = async {
+        if let Ok(mut interrupt) = tokio::signal::windows::ctrl_break() {
+            interrupt.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
+    let alternate = std::future::pending::<()>();
+    tokio::select! {
+        _ = alternate => {},
+        _ = tokio::signal::ctrl_c() => {},
     }
+    info!("Draining Foundry HTTP requests");
 }

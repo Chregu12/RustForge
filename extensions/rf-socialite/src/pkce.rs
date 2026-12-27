@@ -8,7 +8,7 @@ use rand::Rng;
 use sha2::{Digest, Sha256};
 
 /// PKCE code verifier and challenge
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Pkce {
     /// Code verifier (random string)
     pub code_verifier: String,
@@ -41,13 +41,28 @@ impl Pkce {
         }
     }
 
+    #[cfg(feature = "postgres")]
+    pub(crate) fn from_verifier(code_verifier: String) -> Option<Self> {
+        if !(43..=128).contains(&code_verifier.len())
+            || !code_verifier.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            code_challenge: Self::generate_challenge(&code_verifier),
+            code_verifier,
+            code_challenge_method: "S256".into(),
+        })
+    }
+
     /// Generate a random code verifier
     ///
     /// The code verifier is a cryptographically random string between 43-128 characters
     fn generate_verifier() -> String {
-        let mut rng = rand::thread_rng();
-        let random_bytes: Vec<u8> = (0..32).map(|_| rng.gen()).collect();
-        URL_SAFE_NO_PAD.encode(&random_bytes)
+        let bytes: [u8; 32] = rand::thread_rng().gen();
+        URL_SAFE_NO_PAD.encode(bytes)
     }
 
     /// Generate code challenge from verifier using SHA256
@@ -55,7 +70,15 @@ impl Pkce {
         let mut hasher = Sha256::new();
         hasher.update(verifier.as_bytes());
         let hash = hasher.finalize();
-        URL_SAFE_NO_PAD.encode(&hash)
+        URL_SAFE_NO_PAD.encode(hash)
+    }
+}
+
+impl std::fmt::Debug for Pkce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pkce")
+            .field("code_challenge_method", &self.code_challenge_method)
+            .finish_non_exhaustive()
     }
 }
 

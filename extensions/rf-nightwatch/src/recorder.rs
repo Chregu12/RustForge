@@ -2,12 +2,7 @@
 
 use crate::metrics::MetricsRegistry;
 use crate::monitor::{EventType, Monitor};
-use axum::{
-    body::Body,
-    extract::Request,
-    middleware::Next,
-    response::Response,
-};
+use axum::{body::Body, extract::Request, middleware::Next, response::Response};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -76,10 +71,7 @@ pub async fn record_request(request: Request<Body>, next: Next) -> Response {
     let start = Instant::now();
 
     // Record request
-    monitor.record(
-        EventType::Request,
-        &format!("{} {}", method, uri),
-    );
+    monitor.record(EventType::Request, &format!("{} {}", method, uri));
 
     // Increment request counter
     metrics.counter("http_requests_total").increment();

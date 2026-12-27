@@ -1,0 +1,18 @@
+use rf::background::{
+    events::{EventListenerFor, EventResult},
+    queue::async_trait::async_trait,
+};
+use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+#[derive(Clone, Default)]
+pub struct @TYPE@ {
+    pub handled: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl@GENERIC@ EventListenerFor<@EVENT@> for @TYPE@ {
+    async fn handle(&self, _event: &@EVENT@) -> EventResult<()> {
+        self.handled.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}

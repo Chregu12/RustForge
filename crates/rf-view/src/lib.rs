@@ -10,6 +10,24 @@
 //! - **Custom Filters**: Register custom Tera filters
 //! - **Axum Integration**: First-class support for Axum responses
 //!
+//! ## File-based pages
+//!
+//! [`Folio`] discovers Tera pages at startup and creates a router for Axum.
+//! [`Head`] builds isolated document metadata from site defaults, page
+//! overrides and request-local metadata. A layout can include the rendered
+//! fragment with `{{ head_html | safe }}`.
+//!
+//! ```no_run
+//! use axum::Router;
+//! use rf_view::{Folio, Head};
+//!
+//! fn routes() -> Result<Router, rf_view::FolioError> {
+//!     let pages = Folio::load("templates/pages")?
+//!         .with_defaults(Head::new().description("RustForge pages"));
+//!     Ok(Router::new().nest("/site", pages.into_router()))
+//! }
+//! ```
+//!
 //! ## Quick Start
 //!
 //! ```rust,no_run
@@ -62,13 +80,20 @@
 pub mod engine;
 pub mod error;
 pub mod facade;
+pub mod folio;
+pub mod head;
+pub mod reactive;
 pub mod response;
+mod tera_builtins;
 pub mod view;
 
 pub use engine::ViewEngine;
 pub use error::{ViewError, ViewResult};
 pub use facade::{ViewFacade, ViewFacadeResponse, GLOBAL_VIEW_ENGINE};
+pub use folio::{Folio, FolioError, FolioRoutes, PageData, PageRequest};
+pub use head::{Head, HeadError, HeadLink};
 pub use response::ViewResponse;
+pub use tera_builtins::{register_template_builtins, template_engine};
 pub use view::View;
 
 // Re-export commonly used types

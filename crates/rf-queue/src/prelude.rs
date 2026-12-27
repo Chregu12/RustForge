@@ -9,11 +9,11 @@
 //! ```
 
 // Re-export commonly used items
-pub use crate:: config::{QueueConfig, QueueConfigBuilder};
-pub use crate:: error::{QueueError, QueueResult};
-pub use crate:: job::{Job, JobMetadata};
-pub use crate:: memory::MemoryQueue;
-pub use crate:: queue::Queue;
-pub use crate:: worker::Worker;
+pub use crate::config::{QueueConfig, QueueConfigBuilder};
+pub use crate::error::{QueueError, QueueResult};
+pub use crate::job::{Job, JobMetadata};
+pub use crate::queue::Queue;
 #[cfg(feature = "redis-backend")]
-pub use crate:: redis::RedisQueue;
+pub use crate::redis::RedisQueue;
+pub use crate::worker::Worker;
+pub use crate::{MemoryQueue, NullQueue};

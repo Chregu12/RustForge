@@ -16,18 +16,17 @@ tokio.workspace = true
 tracing.workspace = true
 chrono.workspace = true
 axum.workspace = true
-tower.workspace = true
 
 # OpenTelemetry dependencies
-opentelemetry = { version = "0.22", features = ["trace", "metrics"] }
-opentelemetry-otlp = { version = "0.15", features = ["trace", "metrics", "tonic"] }
-opentelemetry-semantic-conventions = "0.14"
-opentelemetry_sdk = { version = "0.22", features = ["rt-tokio", "trace", "metrics"] }
-tracing-opentelemetry = "0.23"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic", "tls-ring", "tls-webpki-roots"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
+tonic = { version = "0.14.10", default-features = false, features = ["tls-ring", "tls-webpki-roots"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 # Prometheus dependencies
-prometheus = { version = "0.13", features = ["process"] }
+prometheus = { version = "0.14.0", default-features = false, features = ["process"] }
 lazy_static = "1.5"
 
 # HTTP and utilities
@@ -40,6 +39,10 @@ uuid.workspace = true
 rf-plugins = { path = "../rf-plugins" }
 
 [dev-dependencies]
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = { version = "0.14.10", default-features = false, features = ["router", "transport"] }
+tower = { version = "0.5", features = ["util"] }
 tempfile = "3.10"
 tokio-test = "0.4"
 

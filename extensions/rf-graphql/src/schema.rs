@@ -120,8 +120,8 @@ impl<'a> ContextExt for Context<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_schema, GraphQLSchema, SchemaBuilder};
-    use async_graphql::{EmptyMutation, EmptySubscription, Object, SimpleObject, ID};
+    use super::{build_schema, SchemaBuilder};
+    use async_graphql::{Object, SimpleObject, ID};
 
     #[derive(SimpleObject, Clone)]
     struct User {
@@ -135,6 +135,13 @@ mod tests {
     impl QueryRoot {
         async fn hello(&self) -> &str {
             "Hello, world!"
+        }
+
+        async fn user(&self, id: ID) -> User {
+            User {
+                id,
+                name: "Ada".to_owned(),
+            }
         }
     }
 
@@ -154,9 +161,13 @@ mod tests {
             .complexity_limit(100)
             .build();
 
-        let query = r#"{ hello }"#;
+        let query = r#"{ user(id: "7") { id name } }"#;
         let result = schema.execute(query).await;
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.data,
+            async_graphql::value!({ "user": { "id": "7", "name": "Ada" } })
+        );
     }
 
     #[tokio::test]
@@ -164,6 +175,10 @@ mod tests {
         let schema = build_schema(QueryRoot, MutationRoot);
         let query = r#"{ hello }"#;
         let result = schema.execute(query).await;
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.data,
+            async_graphql::value!({ "hello": "Hello, world!" })
+        );
     }
 }

@@ -77,16 +77,17 @@ impl<'a> Wait<'a> {
         let start = std::time::Instant::now();
 
         while start.elapsed() < self.timeout {
-            if self.browser.assert_not_present(selector).await.is_ok() {
-                return Ok(());
+            match self.browser.assert_not_present(selector).await {
+                Ok(_) => return Ok(()),
+                Err(DuskError::AssertionFailed(_)) => {}
+                Err(error) => return Err(error),
             }
             sleep(self.poll_interval).await;
         }
 
-        Err(DuskError::Timeout(format!(
-            "Element '{}' still present after {:?}",
-            selector, self.timeout
-        )))
+        Err(DuskError::Timeout(
+            "Element remained present until the deadline".into(),
+        ))
     }
 
     /// Wait until text appears
@@ -100,17 +101,16 @@ impl<'a> Wait<'a> {
         let start = std::time::Instant::now();
 
         while start.elapsed() < self.timeout {
-            let source = self.browser.source().await?;
+            let source = self.browser.visible_text().await?;
             if !source.contains(text) {
                 return Ok(());
             }
             sleep(self.poll_interval).await;
         }
 
-        Err(DuskError::Timeout(format!(
-            "Text '{}' still present after {:?}",
-            text, self.timeout
-        )))
+        Err(DuskError::Timeout(
+            "Visible text remained until the deadline".into(),
+        ))
     }
 
     /// Wait until URL matches
@@ -125,10 +125,9 @@ impl<'a> Wait<'a> {
             sleep(self.poll_interval).await;
         }
 
-        Err(DuskError::Timeout(format!(
-            "URL did not match '{}' after {:?}",
-            expected, self.timeout
-        )))
+        Err(DuskError::Timeout(
+            "URL did not match before the deadline".into(),
+        ))
     }
 
     /// Wait until URL contains
@@ -143,10 +142,9 @@ impl<'a> Wait<'a> {
             sleep(self.poll_interval).await;
         }
 
-        Err(DuskError::Timeout(format!(
-            "URL did not contain '{}' after {:?}",
-            text, self.timeout
-        )))
+        Err(DuskError::Timeout(
+            "URL did not contain expected text before the deadline".into(),
+        ))
     }
 
     /// Wait for page load

@@ -1,0 +1,15 @@
+use rf::data::sea_orm::{ConnectionTrait, DatabaseTransaction};
+
+pub struct DatabaseSeeder;
+
+impl DatabaseSeeder {
+    pub async fn run(db: &DatabaseTransaction) -> anyhow::Result<()> {
+        db.execute_unprepared(
+            "INSERT INTO posts (title)
+             SELECT 'Welcome to RustForge'
+             WHERE NOT EXISTS (SELECT 1 FROM posts WHERE title = 'Welcome to RustForge')",
+        )
+        .await?;
+        Ok(())
+    }
+}

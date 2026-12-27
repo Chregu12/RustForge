@@ -124,6 +124,8 @@
 //! ```
 
 pub mod authorizable;
+#[cfg(feature = "axum")]
+pub mod axum;
 pub mod error;
 pub mod gate;
 pub mod gates;
@@ -133,6 +135,110 @@ pub mod policies;
 pub mod policy;
 
 pub use authorizable::Authorizable;
-pub use error::{AuthorizationError, AuthorizationResult};
+pub use error::{AuthorizationError, AuthorizationResult, Decision};
 pub use gate::Gate;
 pub use policy::Policy;
+
+/// Require the exact authorization checked by the handler's configured route layer.
+///
+/// ```
+/// use rf_authorization::{authorize, axum::AuthorizedGate};
+///
+/// #[authorize(gate = "settings", using = allowed)]
+/// async fn settings(allowed: AuthorizedGate<u64>) -> String {
+///     allowed.user().to_string()
+/// }
+/// ```
+///
+/// A verified account alone does not prove authorization for an ability.
+///
+/// ```compile_fail
+/// use rf_authorization::{authorize, axum::Authenticated};
+///
+/// #[authorize(gate = "settings", using = account)]
+/// async fn settings(account: Authenticated<u64>) -> String {
+///     account.user().to_string()
+/// }
+/// ```
+///
+/// The declared proof must be a handler argument.
+///
+/// ```compile_fail
+/// use rf_authorization::{authorize, axum::AuthorizedGate};
+///
+/// #[authorize(gate = "settings", using = wrong_name)]
+/// async fn settings(allowed: AuthorizedGate<u64>) -> String {
+///     allowed.user().to_string()
+/// }
+/// ```
+///
+/// Policy actions are checked against the typed policy ability enum.
+///
+/// ```compile_fail
+/// use rf_authorization::{authorize, axum::AuthorizedModel};
+///
+/// #[authorize(policy = Updtae, using = document)]
+/// async fn update(document: AuthorizedModel<u64, String>) -> String {
+///     document.model().clone()
+/// }
+/// ```
+#[cfg(all(feature = "axum", feature = "macros"))]
+pub use rf_macros::authorize;
+
+/// Declare a policy on the model it protects.
+///
+/// The policy must implement [`policies::Policy`] for that exact model.
+/// The compiler rejects a second policy declaration on the same model.
+///
+/// ```
+/// use rf_authorization::{policies::{HasPolicy, Policy}, use_policy};
+///
+/// #[use_policy(DocumentPolicy)]
+/// struct Document;
+///
+/// struct Account;
+/// struct DocumentPolicy;
+/// impl Policy<Document> for DocumentPolicy {
+///     type User = Account;
+/// }
+///
+/// fn check_binding<M: HasPolicy<Policy = DocumentPolicy>>() {}
+/// check_binding::<Document>();
+/// ```
+///
+/// A policy that authorizes a different model cannot be attached.
+///
+/// ```compile_fail
+/// use rf_authorization::{policies::Policy, use_policy};
+///
+/// struct Note;
+/// struct NotePolicy;
+/// impl Policy<Note> for NotePolicy {
+///     type User = ();
+/// }
+///
+/// #[use_policy(NotePolicy)]
+/// struct Invoice;
+/// ```
+///
+/// A second declaration is also a compile error.
+///
+/// ```compile_fail
+/// use rf_authorization::{policies::Policy, use_policy};
+///
+/// #[use_policy(FirstPolicy)]
+/// #[use_policy(SecondPolicy)]
+/// struct Document;
+///
+/// struct FirstPolicy;
+/// impl Policy<Document> for FirstPolicy {
+///     type User = ();
+/// }
+///
+/// struct SecondPolicy;
+/// impl Policy<Document> for SecondPolicy {
+///     type User = ();
+/// }
+/// ```
+#[cfg(feature = "macros")]
+pub use rf_macros::use_policy;

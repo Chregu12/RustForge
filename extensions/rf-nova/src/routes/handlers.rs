@@ -2,11 +2,11 @@
 //!
 //! Handles all HTTP requests for the Nova admin panel.
 
-use crate::Nova;
 use crate::routes::api::{
     ApiResponse, ConfigResponse, DashboardInfo, DashboardListResponse, ResourceInfo,
     ResourceListResponse,
 };
+use crate::Nova;
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,

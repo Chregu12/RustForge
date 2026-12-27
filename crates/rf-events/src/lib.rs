@@ -4,9 +4,12 @@
 
 pub mod event_manager;
 pub mod facade;
+mod fake;
+pub mod typed;
 
-pub use event_manager::{EventManager, GLOBAL_EVENT, EventListenerFn};
+pub use event_manager::{EventListenerFn, EventManager, GLOBAL_EVENT};
 pub use facade::EventFacade;
+pub use fake::EventFake;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -93,8 +96,9 @@ pub trait EventListenerFor<E: Event>: Send + Sync + 'static {
 }
 
 /// Event dispatcher
+#[derive(Clone)]
 pub struct EventDispatcher {
-    listeners: Arc<RwLock<HashMap<TypeId, Vec<Box<dyn EventListener>>>>>,
+    listeners: Arc<RwLock<HashMap<TypeId, Vec<Arc<dyn EventListener>>>>>,
 }
 
 impl EventDispatcher {
@@ -110,30 +114,25 @@ impl EventDispatcher {
         let mut listeners = self.listeners.write().await;
         let type_id = TypeId::of::<E>();
 
-        let boxed: Box<dyn EventListener> = Box::new(TypedListener::new(listener));
-
-        listeners
-            .entry(type_id)
-            .or_default()
-            .push(boxed);
-
-        // Sort by priority (descending)
-        if let Some(list) = listeners.get_mut(&type_id) {
-            list.sort_by_key(|l| std::cmp::Reverse(l.priority()));
-        }
+        let registered = listeners.entry(type_id).or_default();
+        registered.push(Arc::new(TypedListener::new(listener)));
+        registered.sort_by_key(|listener| std::cmp::Reverse(listener.priority()));
     }
 
     /// Dispatch an event
     pub async fn dispatch<E: Event>(&self, event: E) -> EventResult<()> {
-        let listeners = self.listeners.read().await;
-        let type_id = TypeId::of::<E>();
-
-        if let Some(list) = listeners.get(&type_id) {
-            for listener in list {
-                listener.handle(&event as &(dyn Any + Send + Sync)).await?;
-            }
+        // A listener can dispatch another event or register a listener. Hold
+        // the dispatcher lock only while capturing the current recipients.
+        let listeners = self
+            .listeners
+            .read()
+            .await
+            .get(&TypeId::of::<E>())
+            .cloned()
+            .unwrap_or_default();
+        for listener in listeners {
+            listener.handle(&event as &(dyn Any + Send + Sync)).await?;
         }
-
         Ok(())
     }
 
@@ -187,7 +186,8 @@ mod tests {
 
     #[async_trait]
     impl EventListenerFor<TestEvent> for TestListener {
-        async fn handle(&self, _event: &TestEvent) -> EventResult<()> {
+        async fn handle(&self, event: &TestEvent) -> EventResult<()> {
+            assert_eq!(event.message, "test");
             let mut called = self.called.write().await;
             *called = true;
             Ok(())

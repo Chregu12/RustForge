@@ -598,3 +598,146 @@ mod tests {
             .is_err());
     }
 }
+
+/// A date comparison boundary, resolved against an explicit calendar date,
+/// another input field, or a relative offset measured from the supplied clock.
+#[derive(Clone, Debug)]
+pub enum DateBoundary {
+    Fixed(DateTime<Utc>),
+    Field(String),
+    RelativeDays { days: i64, now: DateTime<Utc> },
+}
+
+impl DateBoundary {
+    pub fn relative_days(days: i64) -> Self {
+        Self::RelativeDays {
+            days,
+            now: Utc::now(),
+        }
+    }
+
+    fn resolve(&self, field: &str, data: &HashMap<String, Value>) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Fixed(value) => Some(*value),
+            Self::Field(other) => crate::field_path::associated_value(data, field, other)
+                .and_then(DateRule::parse_date),
+            Self::RelativeDays { days, now } => now
+                .date_naive()
+                .and_hms_opt(0, 0, 0)?
+                .and_utc()
+                .checked_add_signed(chrono::Duration::try_days(*days)?),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DateOrder {
+    After,
+    AfterOrEqual,
+    Before,
+    BeforeOrEqual,
+    Equal,
+}
+
+/// Compare RFC3339 values, calendar dates or Unix timestamps with an explicit boundary.
+#[derive(Clone, Debug)]
+pub struct DateComparisonRule {
+    pub order: DateOrder,
+    pub boundary: DateBoundary,
+}
+
+#[async_trait]
+impl Rule for DateComparisonRule {
+    fn name(&self) -> &str {
+        match self.order {
+            DateOrder::After => "after",
+            DateOrder::AfterOrEqual => "after_or_equal",
+            DateOrder::Before => "before",
+            DateOrder::BeforeOrEqual => "before_or_equal",
+            DateOrder::Equal => "date_equals",
+        }
+    }
+
+    async fn validate(&self, value: &Value, data: &HashMap<String, Value>) -> RuleResult {
+        self.validate_field("", Some(value), data).await
+    }
+
+    async fn validate_field(
+        &self,
+        field: &str,
+        value: Option<&Value>,
+        data: &HashMap<String, Value>,
+    ) -> RuleResult {
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let Some((date, boundary)) =
+            DateRule::parse_date(value).zip(self.boundary.resolve(field, data))
+        else {
+            return Err(self.message());
+        };
+        let valid = match self.order {
+            DateOrder::After => date > boundary,
+            DateOrder::AfterOrEqual => date >= boundary,
+            DateOrder::Before => date < boundary,
+            DateOrder::BeforeOrEqual => date <= boundary,
+            DateOrder::Equal => date == boundary,
+        };
+        valid.then_some(()).ok_or_else(|| self.message())
+    }
+
+    fn message(&self) -> String {
+        format!("This date failed the {} comparison", self.name())
+    }
+}
+
+/// Validate a name against the bundled IANA time zone database.
+#[derive(Clone, Debug, Default)]
+pub struct TimezoneRule {
+    prefixes: Vec<String>,
+}
+
+impl TimezoneRule {
+    /// Restrict to a set of IANA areas such as `Europe` or `America`.
+    pub fn regions(mut self, areas: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.prefixes = areas.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+#[async_trait]
+impl Rule for TimezoneRule {
+    fn name(&self) -> &str {
+        "timezone"
+    }
+
+    async fn validate(&self, value: &Value, _: &HashMap<String, Value>) -> RuleResult {
+        value
+            .as_str()
+            .is_some_and(|zone| {
+                (self.prefixes.is_empty()
+                    || zone
+                        .split_once('/')
+                        .is_some_and(|(prefix, _)| self.prefixes.iter().any(|area| area == prefix)))
+                    && jiff::tz::db().get(zone).is_ok()
+            })
+            .then_some(())
+            .ok_or_else(|| self.message())
+    }
+
+    async fn validate_field(
+        &self,
+        _: &str,
+        value: Option<&Value>,
+        data: &HashMap<String, Value>,
+    ) -> RuleResult {
+        match value {
+            Some(value) => self.validate(value, data).await,
+            None => Ok(()),
+        }
+    }
+
+    fn message(&self) -> String {
+        "This field must name an allowed IANA time zone".to_owned()
+    }
+}

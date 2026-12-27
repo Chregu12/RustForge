@@ -12,7 +12,7 @@ use super::connection::{Connection, ConnectionId, ConnectionMetadata};
 use super::message::WebSocketMessage;
 
 /// Optionen für Broadcasting
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BroadcastOptions {
     /// Sende nur an spezifische Connections
     pub only_to: Option<Vec<ConnectionId>>,
@@ -20,16 +20,6 @@ pub struct BroadcastOptions {
     pub exclude: Option<Vec<ConnectionId>>,
     /// Sende nur an Connections in einem bestimmten Channel
     pub channel: Option<String>,
-}
-
-impl Default for BroadcastOptions {
-    fn default() -> Self {
-        Self {
-            only_to: None,
-            exclude: None,
-            channel: None,
-        }
-    }
 }
 
 impl BroadcastOptions {

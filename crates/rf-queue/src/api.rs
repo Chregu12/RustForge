@@ -15,7 +15,7 @@
 use crate::error::QueueResult;
 use crate::facade::shared_bridge;
 use crate::job::{Job, JobMetadata};
-use crate::queue::Queue;
+use crate::queue::{JobOutcome, JobReservation, Queue};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,6 +28,11 @@ impl QueueFacade {
     /// Create new queue facade
     pub fn new(queue: Arc<dyn Queue>) -> Self {
         Self { queue }
+    }
+
+    /// Process-local discard count when this connection discards dispatches.
+    pub fn discarded_jobs(&self) -> Option<u64> {
+        self.queue.discarded_jobs()
     }
 
     /// Push a job to the queue (synchronous API)
@@ -94,6 +99,19 @@ impl QueueFacade {
         let queue_ref = Arc::clone(&self.queue);
         let queue_name = queue.to_string();
         shared_bridge().block_on(async move { queue_ref.reserve(&queue_name).await })
+    }
+
+    /// Reserve the next job together with its processing receipt.
+    pub fn reserve_job(&self, queue: &str) -> QueueResult<Option<JobReservation>> {
+        let queue_ref = Arc::clone(&self.queue);
+        let queue_name = queue.to_string();
+        shared_bridge().block_on(async move { queue_ref.reserve_job(&queue_name).await })
+    }
+
+    /// Record the outcome for a reservation returned by `reserve_job`.
+    pub fn finish_job(&self, reservation: JobReservation, outcome: JobOutcome) -> QueueResult<()> {
+        let queue = Arc::clone(&self.queue);
+        shared_bridge().block_on(async move { queue.finish_job(reservation, outcome).await })
     }
 
     /// Mark a job as completed (synchronous API)
@@ -284,10 +302,19 @@ mod tests {
             let facade = QueueFacade::new(Arc::clone(&q));
 
             // Free-fn dispatch() from inside the runtime.
-            let dispatched = dispatch(Arc::clone(&q), TestJob { message: "a".into() }).is_ok();
+            let dispatched = dispatch(
+                Arc::clone(&q),
+                TestJob {
+                    message: "a".into(),
+                },
+            )
+            .is_ok();
 
             // Facade push() from inside the runtime.
-            let metadata = JobMetadata::new(&TestJob { message: "b".into() }).unwrap();
+            let metadata = JobMetadata::new(&TestJob {
+                message: "b".into(),
+            })
+            .unwrap();
             let pushed = facade.push(metadata).is_ok();
 
             let size = facade.size("default").unwrap();

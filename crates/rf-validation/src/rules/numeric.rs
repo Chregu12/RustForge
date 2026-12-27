@@ -3,7 +3,10 @@
 //! Provides validation rules for numeric values including integer/float validation,
 //! range checking, digit counting, and sign validation.
 
-use crate::validator::{Rule, RuleResult};
+use crate::{
+    derive_support::{digits, number},
+    validator::{Rule, RuleResult},
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -103,7 +106,7 @@ impl Rule for NumericRule {
         if value.is_number() {
             Ok(())
         } else if let Some(s) = value.as_str() {
-            if s.parse::<f64>().is_ok() {
+            if number(s).is_some() {
                 Ok(())
             } else {
                 Err(self.message())
@@ -164,6 +167,12 @@ impl Rule for MinRule {
         }
     }
 
+    fn message_parameters(&self, _: &Value) -> serde_json::Map<String, Value> {
+        [("min".into(), serde_json::Value::from(self.min))]
+            .into_iter()
+            .collect()
+    }
+
     fn message(&self) -> String {
         format!("This field must be at least {}", self.min)
     }
@@ -209,6 +218,12 @@ impl Rule for MaxRule {
                 self.max, kind, size
             ))
         }
+    }
+
+    fn message_parameters(&self, _: &Value) -> serde_json::Map<String, Value> {
+        [("max".into(), serde_json::Value::from(self.max))]
+            .into_iter()
+            .collect()
     }
 
     fn message(&self) -> String {
@@ -257,8 +272,7 @@ impl Rule for BetweenRule {
         } else if let Some(n) = value.as_u64() {
             n as f64
         } else if let Some(s) = value.as_str() {
-            s.parse::<f64>()
-                .map_err(|_| "Value must be a number".to_string())?
+            number(s).ok_or_else(|| "Value must be a number".to_string())?
         } else {
             return Err("Value must be a number".to_string());
         };
@@ -271,6 +285,15 @@ impl Rule for BetweenRule {
                 self.min, self.max, num
             ))
         }
+    }
+
+    fn message_parameters(&self, _: &Value) -> serde_json::Map<String, Value> {
+        [
+            ("min".into(), serde_json::Value::from(self.min)),
+            ("max".into(), serde_json::Value::from(self.max)),
+        ]
+        .into_iter()
+        .collect()
     }
 
     fn message(&self) -> String {
@@ -322,15 +345,10 @@ impl Rule for DigitsRule {
             return Err("Value must be a number or string".to_string());
         };
 
-        let digit_count = str_val.chars().filter(|c| c.is_ascii_digit()).count();
-
-        if digit_count == self.digits {
+        if digits(&str_val, self.digits, self.digits) {
             Ok(())
         } else {
-            Err(format!(
-                "This field must have exactly {} digits (currently {})",
-                self.digits, digit_count
-            ))
+            Err(self.message())
         }
     }
 
@@ -380,15 +398,10 @@ impl Rule for DigitsBetweenRule {
             return Err("Value must be a number or string".to_string());
         };
 
-        let digit_count = str_val.chars().filter(|c| c.is_ascii_digit()).count();
-
-        if digit_count >= self.min && digit_count <= self.max {
+        if digits(&str_val, self.min, self.max) {
             Ok(())
         } else {
-            Err(format!(
-                "This field must have between {} and {} digits (currently {})",
-                self.min, self.max, digit_count
-            ))
+            Err(self.message())
         }
     }
 
@@ -433,8 +446,7 @@ impl Rule for PositiveRule {
         } else if let Some(n) = value.as_u64() {
             n as f64
         } else if let Some(s) = value.as_str() {
-            s.parse::<f64>()
-                .map_err(|_| "Value must be a number".to_string())?
+            number(s).ok_or_else(|| "Value must be a number".to_string())?
         } else {
             return Err("Value must be a number".to_string());
         };
@@ -478,8 +490,7 @@ impl Rule for NegativeRule {
         } else if let Some(n) = value.as_i64() {
             n as f64
         } else if let Some(s) = value.as_str() {
-            s.parse::<f64>()
-                .map_err(|_| "Value must be a number".to_string())?
+            number(s).ok_or_else(|| "Value must be a number".to_string())?
         } else {
             return Err("Value must be a number".to_string());
         };
@@ -539,12 +550,21 @@ mod tests {
         assert!(rule.validate(&json!("25"), &HashMap::new()).await.is_err());
 
         let rule3 = MinRule::new(3);
-        assert!(rule3.validate(&json!("Alice"), &HashMap::new()).await.is_ok());
+        assert!(rule3
+            .validate(&json!("Alice"), &HashMap::new())
+            .await
+            .is_ok());
         assert!(rule3.validate(&json!("Al"), &HashMap::new()).await.is_err());
 
         // Array -> element count.
-        assert!(rule3.validate(&json!([1, 2, 3]), &HashMap::new()).await.is_ok());
-        assert!(rule3.validate(&json!([1, 2]), &HashMap::new()).await.is_err());
+        assert!(rule3
+            .validate(&json!([1, 2, 3]), &HashMap::new())
+            .await
+            .is_ok());
+        assert!(rule3
+            .validate(&json!([1, 2]), &HashMap::new())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -557,12 +577,24 @@ mod tests {
 
         // String -> character length.
         let rule5 = MaxRule::new(5);
-        assert!(rule5.validate(&json!("Alice"), &HashMap::new()).await.is_ok());
-        assert!(rule5.validate(&json!("Alexander"), &HashMap::new()).await.is_err());
+        assert!(rule5
+            .validate(&json!("Alice"), &HashMap::new())
+            .await
+            .is_ok());
+        assert!(rule5
+            .validate(&json!("Alexander"), &HashMap::new())
+            .await
+            .is_err());
 
         // Array -> element count.
-        assert!(rule5.validate(&json!([1, 2, 3]), &HashMap::new()).await.is_ok());
-        assert!(rule5.validate(&json!([1, 2, 3, 4, 5, 6]), &HashMap::new()).await.is_err());
+        assert!(rule5
+            .validate(&json!([1, 2, 3]), &HashMap::new())
+            .await
+            .is_ok());
+        assert!(rule5
+            .validate(&json!([1, 2, 3, 4, 5, 6]), &HashMap::new())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -629,5 +661,28 @@ mod tests {
         assert!(rule.validate(&json!(-100), &HashMap::new()).await.is_ok());
         assert!(rule.validate(&json!(0), &HashMap::new()).await.is_err());
         assert!(rule.validate(&json!(1), &HashMap::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn digit_counts_reject_separators_and_numeric_rules_reject_non_finite_values() {
+        let data = HashMap::new();
+        for value in [
+            json!("12a3"),
+            json!("+123"),
+            json!(-123),
+            json!("1.23"),
+            json!(" 123"),
+        ] {
+            assert!(DigitsRule::new(3).validate(&value, &data).await.is_err());
+            assert!(DigitsBetweenRule::new(2, 4)
+                .validate(&value, &data)
+                .await
+                .is_err());
+        }
+        for value in [json!("NaN"), json!("inf"), json!("-inf"), json!("1e9999")] {
+            assert!(NumericRule.validate(&value, &data).await.is_err());
+            assert!(PositiveRule.validate(&value, &data).await.is_err());
+            assert!(NegativeRule.validate(&value, &data).await.is_err());
+        }
     }
 }

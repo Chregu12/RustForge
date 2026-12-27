@@ -16,6 +16,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, RwLock};
 
@@ -40,28 +41,58 @@ pub trait UserProvider: Send + Sync {
         self.retrieve_by_credentials(&serde_json::json!({ "id": id }))
     }
 
+    /// Opt into login-time password changes using this policy.
+    ///
+    /// The verified old hash may use any supported algorithm. Implement
+    /// `replace_password_hash` to persist a new hash atomically.
+    fn rehash_with(&self) -> Option<PasswordHasher> {
+        None
+    }
+
+    /// Replace the hash only if this account still has the expected credentials.
+    /// Return false after a concurrent credential change. Applications may
+    /// additionally check their account revision or eligibility in this operation.
+    fn replace_password_hash(
+        &self,
+        _record: &Value,
+        _expected: &str,
+        _replacement: &str,
+    ) -> Result<bool, String> {
+        Err("Provider does not support password replacement".into())
+    }
+
     /// Name of the field in the returned record holding the (hashed) password.
     fn password_field(&self) -> &str {
         "password"
     }
 }
 
-/// The mutable per-request authentication state.
 #[derive(Default)]
-struct AuthState {
-    /// Currently authenticated user (as JSON).
-    current_user: Option<Value>,
-    /// Remember-me flag.
+struct GuardState {
+    user: Option<Value>,
     via_remember: bool,
-    /// Current guard name (`None` == the default "web").
-    guard: Option<String>,
-    /// Per-scope provider override; falls back to [`DEFAULT_PROVIDER`] when `None`.
     provider: Option<Arc<dyn UserProvider>>,
 }
 
+/// The mutable per-request authentication state.
+#[derive(Default)]
+struct AuthState {
+    selected: Option<String>,
+    guards: HashMap<String, GuardState>,
+}
+
 impl AuthState {
-    fn guard_name(&self) -> String {
-        self.guard.clone().unwrap_or_else(|| "web".to_string())
+    fn guard_name(&self) -> &str {
+        self.selected.as_deref().unwrap_or("web")
+    }
+
+    fn current_guard(&self) -> Option<&GuardState> {
+        self.guards.get(self.guard_name())
+    }
+
+    fn current_guard_mut(&mut self) -> &mut GuardState {
+        let guard = self.guard_name().to_owned();
+        self.guards.entry(guard).or_default()
     }
 }
 
@@ -70,10 +101,9 @@ tokio::task_local! {
     static AUTH_STATE: RefCell<AuthState>;
 }
 
-/// Process-global default [`UserProvider`], set once at startup via
-/// `Auth::set_provider`. Per-request scopes with no override fall back to this.
-static DEFAULT_PROVIDER: Lazy<RwLock<Option<Arc<dyn UserProvider>>>> =
-    Lazy::new(|| RwLock::new(None));
+/// Application-wide providers, configured during startup by guard name.
+static DEFAULT_PROVIDERS: Lazy<RwLock<HashMap<String, Arc<dyn UserProvider>>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Run `f` against the active per-request auth state.
 ///
@@ -118,7 +148,44 @@ pub async fn with_auth_scope<F, R>(fut: F) -> R
 where
     F: Future<Output = R>,
 {
-    AUTH_STATE.scope(RefCell::new(AuthState::default()), fut).await
+    AUTH_STATE
+        .scope(RefCell::new(AuthState::default()), fut)
+        .await
+}
+
+/// Expose an account already verified by trusted application middleware for
+/// the duration of its downstream future. This does not write browser sessions.
+///
+/// # Panics
+///
+/// Panics if polled outside an auth scope.
+pub async fn with_verified_auth_user<F, R>(user: Value, future: F) -> R
+where
+    F: Future<Output = R>,
+{
+    struct RestoreIdentity(String, Option<Value>, bool);
+
+    impl Drop for RestoreIdentity {
+        fn drop(&mut self) {
+            let _ = AUTH_STATE.try_with(|cell| {
+                let mut state = cell.borrow_mut();
+                let guard = state.guards.entry(std::mem::take(&mut self.0)).or_default();
+                guard.user = self.1.take();
+                guard.via_remember = self.2;
+            });
+        }
+    }
+
+    let _restore = with_state(|state| {
+        let name = state.guard_name().to_owned();
+        let guard = state.current_guard_mut();
+        RestoreIdentity(
+            name,
+            guard.user.replace(user),
+            std::mem::take(&mut guard.via_remember),
+        )
+    });
+    future.await
 }
 
 /// Synchronous variant of [`with_auth_scope`] for non-async contexts (tests, CLI).
@@ -126,7 +193,7 @@ pub fn with_auth_scope_sync<R>(f: impl FnOnce() -> R) -> R {
     AUTH_STATE.sync_scope(RefCell::new(AuthState::default()), f)
 }
 
-/// Authentication manager — a thin proxy over the active [`AuthState`] scope.
+/// Authentication manager — a thin proxy over the active `AuthState` scope.
 ///
 /// It carries no state itself; all reads/writes go to the per-request task-local
 /// scope (or the process-global fallback outside a scope).
@@ -143,33 +210,67 @@ impl AuthManager {
     /// request/test scope this sets the scope-local provider; at app startup (no
     /// scope) it sets the process-global default that every request inherits.
     pub fn set_provider(&self, provider: Arc<dyn UserProvider>) {
-        if in_auth_scope() {
-            with_state(|s| s.provider = Some(provider));
+        let guard = if in_auth_scope() {
+            self.guard_name()
         } else {
-            *DEFAULT_PROVIDER.write().unwrap() = Some(provider);
+            "web".into()
+        };
+        self.set_provider_for(&guard, provider);
+    }
+
+    pub(crate) fn set_provider_for(&self, guard: &str, provider: Arc<dyn UserProvider>) {
+        if in_auth_scope() {
+            with_state(|s| s.guards.entry(guard.into()).or_default().provider = Some(provider));
+        } else {
+            DEFAULT_PROVIDERS
+                .write()
+                .unwrap()
+                .insert(guard.into(), provider);
         }
     }
 
-    /// The provider that applies to the current scope (override, else the default).
+    /// The provider for the currently selected guard.
     fn active_provider(&self) -> Option<Arc<dyn UserProvider>> {
-        with_state(|s| s.provider.clone())
-            .or_else(|| DEFAULT_PROVIDER.read().unwrap().clone())
+        with_state(|s| {
+            s.current_guard()
+                .and_then(|guard| guard.provider.clone())
+                .or_else(|| {
+                    DEFAULT_PROVIDERS
+                        .read()
+                        .unwrap()
+                        .get(s.guard_name())
+                        .cloned()
+                })
+        })
+    }
+
+    pub(crate) fn using_guard<T>(&self, guard: &str, run: impl FnOnce() -> T) -> T {
+        struct RestoreSelection(Option<String>);
+        impl Drop for RestoreSelection {
+            fn drop(&mut self) {
+                with_state(|state| state.selected = self.0.take());
+            }
+        }
+        let _restore =
+            RestoreSelection(with_state(|state| state.selected.replace(guard.to_owned())));
+        run()
     }
 
     /// Check if a user is authenticated in the current scope.
     pub fn check(&self) -> bool {
-        with_state(|s| s.current_user.is_some())
+        with_state(|s| s.current_guard().is_some_and(|guard| guard.user.is_some()))
     }
 
     /// Check if the current scope has no authenticated user.
     pub fn guest(&self) -> bool {
-        with_state(|s| s.current_user.is_none())
+        !self.check()
     }
 
     /// Get the currently authenticated user.
     pub fn user<T: for<'de> Deserialize<'de>>(&self) -> Option<T> {
         with_state(|s| {
-            s.current_user
+            s.current_guard()?
+                .user
                 .as_ref()
                 .and_then(|user| serde_json::from_value(user.clone()).ok())
         })
@@ -178,7 +279,8 @@ impl AuthManager {
     /// Get the ID of the currently authenticated user.
     pub fn id(&self) -> Option<u64> {
         with_state(|s| {
-            s.current_user
+            s.current_guard()?
+                .user
                 .as_ref()
                 .and_then(|user| user.get("id").and_then(|id| id.as_u64()))
         })
@@ -189,20 +291,17 @@ impl AuthManager {
         let user_json =
             serde_json::to_value(user).map_err(|e| format!("Failed to serialize user: {}", e))?;
         with_state(|s| {
-            s.current_user = Some(user_json);
-            s.via_remember = false;
+            let guard = s.current_guard_mut();
+            guard.user = Some(user_json);
+            guard.via_remember = false;
         });
         Ok(())
     }
 
     /// Login a user with a remember-me flag.
-    pub fn login_with_remember<T: Serialize>(
-        &self,
-        user: T,
-        remember: bool,
-    ) -> Result<(), String> {
+    pub fn login_with_remember<T: Serialize>(&self, user: T, remember: bool) -> Result<(), String> {
         self.login(user)?;
-        with_state(|s| s.via_remember = remember);
+        with_state(|s| s.current_guard_mut().via_remember = remember);
         Ok(())
     }
 
@@ -232,8 +331,9 @@ impl AuthManager {
             obj.remove(provider.password_field());
         }
         with_state(|s| {
-            s.current_user = Some(user);
-            s.via_remember = remember;
+            let guard = s.current_guard_mut();
+            guard.user = Some(user);
+            guard.via_remember = remember;
         });
         Ok(true)
     }
@@ -241,8 +341,9 @@ impl AuthManager {
     /// Logout the current scope's user.
     pub fn logout(&self) {
         with_state(|s| {
-            s.current_user = None;
-            s.via_remember = false;
+            let guard = s.current_guard_mut();
+            guard.user = None;
+            guard.via_remember = false;
         });
     }
 
@@ -272,17 +373,34 @@ impl AuthManager {
             None => return Ok(false),
         };
 
-        let hash = match record.get(provider.password_field()).and_then(Value::as_str) {
+        let hash = match record
+            .get(provider.password_field())
+            .and_then(Value::as_str)
+        {
             Some(h) => h.to_string(),
             None => return Ok(false),
         };
 
-        let verified = PasswordHasher::default()
+        let upgrade = provider.rehash_with();
+        let hasher = upgrade.as_ref().cloned().unwrap_or_default();
+        let verified = hasher
             .verify(&password, &hash)
-            .map_err(|e| format!("Password verification failed: {}", e))?;
-
+            .map_err(|error| format!("Password verification failed: {error}"))?;
         if !verified {
             return Ok(false);
+        }
+        if let Some(hasher) = upgrade {
+            let needs_rehash = hasher
+                .needs_rehash(&hash)
+                .map_err(|error| format!("Password rehash policy failed: {error}"))?;
+            if needs_rehash {
+                let new_hash = hasher
+                    .hash(&password)
+                    .map_err(|error| format!("Password rehash failed: {error}"))?;
+                if !provider.replace_password_hash(&record, &hash, &new_hash)? {
+                    return Ok(false);
+                }
+            }
         }
 
         // Log the user in, but never keep the password hash in the session state.
@@ -291,31 +409,32 @@ impl AuthManager {
             obj.remove(provider.password_field());
         }
         with_state(|s| {
-            s.current_user = Some(user);
-            s.via_remember = false;
+            let guard = s.current_guard_mut();
+            guard.user = Some(user);
+            guard.via_remember = false;
         });
         Ok(true)
     }
 
     /// Whether the current user was authenticated via remember-me.
     pub fn via_remember(&self) -> bool {
-        with_state(|s| s.via_remember)
+        with_state(|s| s.current_guard().is_some_and(|guard| guard.via_remember))
     }
 
     /// The current guard name.
     pub fn guard_name(&self) -> String {
-        with_state(|s| s.guard_name())
+        with_state(|s| s.guard_name().to_owned())
     }
 
     /// Set the current guard.
     pub fn set_guard(&self, guard: String) {
-        with_state(|s| s.guard = Some(guard));
+        with_state(|s| s.selected = Some(guard));
     }
 
     /// Check if the current user has a specific role.
     pub fn has_role(&self, role: &str) -> bool {
         with_state(|s| {
-            if let Some(user) = &s.current_user {
+            if let Some(user) = s.current_guard().and_then(|guard| guard.user.as_ref()) {
                 if let Some(roles) = user.get("roles").and_then(|r| r.as_array()) {
                     return roles.iter().any(|r| r.as_str() == Some(role));
                 }
@@ -388,6 +507,52 @@ mod tests {
             email: "test@example.com".to_string(),
             password_hash: hash,
         })
+    }
+
+    #[test]
+    fn successful_authentication_upgrades_password_hash_when_provider_opts_in() {
+        struct UpgradingProvider(std::sync::Mutex<String>);
+
+        impl UserProvider for UpgradingProvider {
+            fn retrieve_by_credentials(&self, _: &Value) -> Option<Value> {
+                Some(serde_json::json!({"id": 1, "password": &*self.0.lock().unwrap()}))
+            }
+
+            fn rehash_with(&self) -> Option<PasswordHasher> {
+                Some(PasswordHasher::argon2id(64, 1, 1).unwrap())
+            }
+
+            fn replace_password_hash(
+                &self,
+                _: &Value,
+                expected: &str,
+                replacement: &str,
+            ) -> Result<bool, String> {
+                let mut hash = self.0.lock().unwrap();
+                if *hash != expected {
+                    return Ok(false);
+                }
+                *hash = replacement.into();
+                Ok(true)
+            }
+        }
+
+        with_auth_scope_sync(|| {
+            let old = PasswordHasher::bcrypt(4).unwrap().hash("fixture").unwrap();
+            let provider = Arc::new(UpgradingProvider(std::sync::Mutex::new(old.clone())));
+            let manager = AuthManager;
+            manager.set_provider(provider.clone());
+            assert!(!manager
+                .attempt(serde_json::json!({"password": "wrong"}))
+                .unwrap());
+            assert_eq!(*provider.0.lock().unwrap(), old);
+            assert!(manager
+                .attempt(serde_json::json!({"password": "fixture"}))
+                .unwrap());
+            let new = provider.0.lock().unwrap().clone();
+            assert!(!provider.rehash_with().unwrap().needs_rehash(&new).unwrap());
+            assert!(manager.user::<Value>().unwrap().get("password").is_none());
+        });
     }
 
     #[test]
@@ -495,7 +660,8 @@ mod tests {
         // Two concurrent request scopes must not see each other's user.
         let a = with_auth_scope(async {
             let m = AuthManager;
-            m.login(serde_json::json!({"id": 1, "name": "Alice"})).unwrap();
+            m.login(serde_json::json!({"id": 1, "name": "Alice"}))
+                .unwrap();
             // yield so the other task interleaves while we're "logged in"
             tokio::task::yield_now().await;
             (m.check(), m.id())
@@ -508,6 +674,9 @@ mod tests {
         });
         let ((a_check, a_id), (b_check, b_id)) = tokio::join!(a, b);
         assert!(a_check && a_id == Some(1), "scope A keeps its own user");
-        assert!(!b_check && b_id.is_none(), "scope B is NOT authenticated by A's login");
+        assert!(
+            !b_check && b_id.is_none(),
+            "scope B is NOT authenticated by A's login"
+        );
     }
 }

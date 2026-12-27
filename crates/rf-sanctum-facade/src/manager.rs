@@ -6,9 +6,8 @@ use sea_orm::DatabaseConnection;
 use std::sync::{Arc, RwLock};
 
 /// Global Sanctum manager instance
-pub static GLOBAL_SANCTUM: Lazy<Arc<RwLock<SanctumManager>>> = Lazy::new(|| {
-    Arc::new(RwLock::new(SanctumManager::new()))
-});
+pub static GLOBAL_SANCTUM: Lazy<Arc<RwLock<SanctumManager>>> =
+    Lazy::new(|| Arc::new(RwLock::new(SanctumManager::new())));
 
 /// Sanctum manager that holds the current authentication state
 #[derive(Debug)]
@@ -45,7 +44,12 @@ impl SanctumManager {
     }
 
     /// Set the current access token (called by middleware)
-    pub fn set_current_token(&mut self, token: PersonalAccessToken, user_id: i64, tokenable_type: String) {
+    pub fn set_current_token(
+        &mut self,
+        token: PersonalAccessToken,
+        user_id: i64,
+        tokenable_type: String,
+    ) {
         self.current_token = Some(token);
         self.current_user_id = Some(user_id);
         self.current_tokenable_type = Some(tokenable_type);

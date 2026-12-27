@@ -15,6 +15,9 @@ pub struct Model {
     /// Access token ID
     pub access_token_id: String,
 
+    /// Stable ID of the grant across rotations.
+    pub family_id: Option<String>,
+
     /// Is this token revoked?
     pub revoked: bool,
 
@@ -57,7 +60,7 @@ impl Model {
 
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
-        self.expires_at < Utc::now()
+        self.expires_at <= Utc::now()
     }
 
     /// Check if token is valid (not expired and not revoked)
@@ -81,6 +84,7 @@ mod tests {
         let valid_token = Model {
             id: "test".to_string(),
             access_token_id: "access_test".to_string(),
+            family_id: Some("family_test".to_string()),
             revoked: false,
             expires_at: Utc::now() + chrono::Duration::days(30),
             created_at: Utc::now(),

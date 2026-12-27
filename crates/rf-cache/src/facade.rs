@@ -82,6 +82,31 @@ impl IntoTtl for Duration {
 pub struct Cache;
 
 impl Cache {
+    /// Use the default cache through the active request or job's memo.
+    pub fn memo() -> CacheResult<crate::MemoizedCache> {
+        crate::MemoizedCache::default_store()
+    }
+
+    /// Use the async cache trait with the same current-scope memo.
+    pub fn memo_async() -> CacheResult<crate::AsyncMemoizedCache> {
+        Self::memo().map(crate::MemoizedCache::into_async)
+    }
+
+    /// Connect and register one named Redis store during boot.
+    ///
+    /// Replicas that share a cache must use the same Redis database, namespace
+    /// and store name. A registered name cannot be replaced.
+    #[cfg(feature = "redis-backend")]
+    pub fn register_redis_store(name: &str, url: &str, namespace: &str) -> CacheResult<()> {
+        crate::named_store::register(name, url, namespace)
+    }
+
+    /// Select a registered Redis store explicitly.
+    #[cfg(feature = "redis-backend")]
+    pub fn store(name: &str) -> CacheResult<crate::CacheStore> {
+        crate::named_store::lookup(name)
+    }
+
     /// Get a value from cache
     ///
     /// # Examples
@@ -243,11 +268,7 @@ impl Cache {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn remember<T, F, Fut, TTL: IntoTtl>(
-        key: &str,
-        ttl: TTL,
-        f: F,
-    ) -> CacheResult<T>
+    pub fn remember<T, F, Fut, TTL: IntoTtl>(key: &str, ttl: TTL, f: F) -> CacheResult<T>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
         F: FnOnce() -> Fut + Send,
@@ -271,10 +292,7 @@ impl Cache {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn remember_forever<T, F, Fut>(
-        key: &str,
-        f: F,
-    ) -> CacheResult<T>
+    pub fn remember_forever<T, F, Fut>(key: &str, f: F) -> CacheResult<T>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
         F: FnOnce() -> Fut + Send,

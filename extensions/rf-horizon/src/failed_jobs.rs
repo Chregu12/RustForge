@@ -392,7 +392,9 @@ mod tests {
         let handler = FailedJobHandler::new();
 
         handler
-            .record(FailedJob::new("emails", "Job1", "{}", "Error").with_tags(["billing", "urgent"]))
+            .record(
+                FailedJob::new("emails", "Job1", "{}", "Error").with_tags(["billing", "urgent"]),
+            )
             .await;
         handler
             .record(FailedJob::new("emails", "Job2", "{}", "Error").with_tags(["billing"]))

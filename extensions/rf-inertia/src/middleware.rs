@@ -16,151 +16,235 @@ use crate::{
     response::{InertiaResponse, PendingInertia},
 };
 use axum::{
-    extract::Request,
-    http::{HeaderValue, StatusCode},
+    extract::{OriginalUri, Request},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use std::sync::Arc;
 use tower::{Layer, Service};
 
-/// Inertia middleware — used with [`axum::middleware::from_fn_with_state`].
-///
-/// For the idiomatic Tower-layer API use [`InertiaMiddlewareLayer`] instead.
+/// Handler-based Inertia middleware, for use with
+/// [`axum::middleware::from_fn_with_state`]. For a Tower layer, use
+/// [`InertiaMiddlewareLayer`].
 #[derive(Clone)]
 pub struct InertiaMiddleware {
     config: Arc<InertiaConfig>,
     shared_props: Arc<SharedProps>,
+    head_html: Arc<str>,
+    json_bootstrap: bool,
+    renderer: Option<Arc<crate::ssr::SsrClient>>,
 }
 
 impl InertiaMiddleware {
-    /// Create a new Inertia middleware
     pub fn new(config: InertiaConfig) -> Self {
-        Self {
+        let ssr = config.ssr_enabled.then(|| {
+            config
+                .ssr_url
+                .as_ref()
+                .map_or_else(crate::ssr::SsrConfig::default, |url| {
+                    crate::ssr::SsrConfig::new(url.clone())
+                })
+        });
+        let middleware = Self {
             config: Arc::new(config),
             shared_props: Arc::new(SharedProps::new()),
+            head_html: Arc::from(""),
+            json_bootstrap: false,
+            renderer: None,
+        };
+        match ssr {
+            Some(ssr) => middleware.with_ssr(ssr),
+            None => middleware,
         }
     }
 
-    /// Create a Tower middleware layer (preferred API).
     pub fn layer(config: InertiaConfig) -> InertiaMiddlewareLayer {
         InertiaMiddlewareLayer::new(config)
     }
 
-    /// Access shared props so you can add global data before the server starts.
     pub fn shared_props(&self) -> &SharedProps {
         &self.shared_props
     }
 
-    /// Access the configuration.
     pub fn config(&self) -> &InertiaConfig {
         &self.config
     }
 
-    /// Handle an incoming request (for use with `axum::middleware::from_fn`).
-    pub async fn handle(&self, req: Request, next: Next) -> Response {
-        let is_inertia_request = InertiaResponse::is_inertia_request(req.headers());
-        let req_uri = req.uri().to_string();
-
-        // Version-mismatch check: only for Inertia XHR requests.
-        if is_inertia_request {
-            if let Some(version) = req.headers().get("X-Inertia-Version") {
-                if let Ok(req_version) = version.to_str() {
-                    let current_version = self.config.get_version();
-                    if req_version != current_version {
-                        // Inertia.js protocol: 409 + X-Inertia-Location triggers a hard reload.
-                        // The client IGNORES the standard `Location` header on 409 responses.
-                        return (
-                            StatusCode::CONFLICT,
-                            [("X-Inertia-Location", req_uri)],
-                        )
-                            .into_response();
-                    }
-                }
-            }
-        }
-
-        let response = next.run(req).await;
-
-        // If the handler returned an `Inertia` value, finalize the response here
-        // where we have request context.
-        if let Some(pending) = response
-            .extensions()
-            .get::<PendingInertia>()
-            .cloned()
-        {
-            return self.finalize_inertia(pending, is_inertia_request, req_uri).await;
-        }
-
-        // Non-Inertia response: pass through without modification.
-        response
+    /// Add trusted application-owned HTML to Inertia browser responses.
+    /// Validated Vite manifest tags can be passed here.
+    pub fn with_head_html(mut self, html: impl Into<Arc<str>>) -> Self {
+        self.head_html = html.into();
+        self
     }
 
-    async fn finalize_inertia(
-        &self,
-        pending: PendingInertia,
-        is_inertia_request: bool,
-        req_uri: String,
-    ) -> Response {
-        // Shared props are the base; handler props override on collision.
-        let shared = self.shared_props.all().await;
-        let merged_props = shared.merge(pending.inertia_response.props.clone());
+    /// Render the initial page object in the JSON script required by Inertia 3.
+    pub fn with_json_bootstrap(mut self) -> Self {
+        self.json_bootstrap = true;
+        self
+    }
 
-        let url = pending.explicit_url.unwrap_or(req_uri);
+    /// Enable the Inertia 3 renderer for document requests. Rendering failures
+    /// fall back to the browser bootstrap. Enable the `ssr` Cargo feature.
+    pub fn with_ssr(mut self, configuration: crate::ssr::SsrConfig) -> Self {
+        self.json_bootstrap = true;
+        self.renderer = Some(Arc::new(crate::ssr::SsrClient::new(configuration)));
+        self
+    }
+
+    pub async fn handle(&self, req: Request, next: Next) -> Response {
+        let page = PageRequest::from_request(&req);
+        self.finish(page, next.run(req).await).await
+    }
+
+    async fn finish(&self, page: PageRequest, mut response: Response) -> Response {
+        let Some(pending) = response.extensions_mut().remove::<PendingInertia>() else {
+            // Following a PUT, PATCH or DELETE redirect must use GET.
+            if page.inertia
+                && response.status() == StatusCode::FOUND
+                && matches!(page.method, Method::PUT | Method::PATCH | Method::DELETE)
+            {
+                *response.status_mut() = StatusCode::SEE_OTHER;
+                append_vary(response.headers_mut());
+            }
+            return response;
+        };
+
         let version = self.config.get_version();
+        let stale = page.inertia
+            && page.method == Method::GET
+            && page
+                .headers
+                .get("X-Inertia-Version")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|client| client != version);
+        if stale {
+            let mut response =
+                (StatusCode::CONFLICT, [("X-Inertia-Location", page.url)]).into_response();
+            response
+                .headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            append_vary(response.headers_mut());
+            return response;
+        }
 
-        let final_inertia = InertiaResponse {
-            props: merged_props,
-            url,
+        let shared = self.shared_props.all().await;
+        let props = shared.merge(pending.inertia_response.props);
+        let inertia = InertiaResponse {
+            props,
+            url: pending.explicit_url.unwrap_or(page.url),
             version,
             ..pending.inertia_response
         };
 
-        if is_inertia_request {
-            let mut r = final_inertia.into_json_response();
-            r.headers_mut()
+        let mut rendered = if page.inertia {
+            let inertia =
+                if InertiaResponse::matches_partial_component(&page.headers, &inertia.component) {
+                    inertia.filter_partial_props(&page.headers)
+                } else {
+                    inertia
+                };
+            let mut json = inertia.into_json_response();
+            json.headers_mut()
                 .insert("X-Inertia", HeaderValue::from_static("true"));
-            r
+            json
         } else {
-            final_inertia
-                .into_html_response(&self.config.root_view)
-                .unwrap_or_else(|e| {
-                    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-                })
+            let rendered = match &self.renderer {
+                Some(renderer) => renderer.render(&inertia).await.ok(),
+                None => None,
+            };
+            let shell = if let Some(rendered) = rendered {
+                Ok(inertia.into_server_html(&self.config.root_view, &self.head_html, rendered))
+            } else if self.json_bootstrap {
+                inertia.into_html_with_json_bootstrap(&self.config.root_view, &self.head_html)
+            } else {
+                inertia.into_html_with_head(&self.config.root_view, &self.head_html)
+            };
+            match shell {
+                Ok(html) => html,
+                Err(_) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Failed to render Inertia page",
+                    )
+                        .into_response()
+                }
+            }
+        };
+        let (mut original, _) = response.into_parts();
+        original.headers.remove(header::CONTENT_TYPE);
+        original.headers.remove(header::CONTENT_LENGTH);
+        original.headers.remove(header::CONTENT_ENCODING);
+        rendered.headers_mut().extend(original.headers);
+        rendered.extensions_mut().extend(original.extensions);
+        *rendered.status_mut() = original.status;
+        append_vary(rendered.headers_mut());
+        rendered
+    }
+}
+
+fn append_vary(headers: &mut HeaderMap) {
+    headers.append(header::VARY, HeaderValue::from_static(
+        "X-Inertia, X-Inertia-Version, X-Inertia-Partial-Component, X-Inertia-Partial-Data, X-Inertia-Partial-Except",
+    ));
+}
+
+struct PageRequest {
+    inertia: bool,
+    headers: HeaderMap,
+    method: Method,
+    url: String,
+}
+
+impl PageRequest {
+    fn from_request(request: &Request) -> Self {
+        let uri = request
+            .extensions()
+            .get::<OriginalUri>()
+            .map_or_else(|| request.uri(), |uri| &uri.0);
+        // The response only carries the public path and query, even behind a
+        // proxy or when the request uses an absolute-form target.
+        let url = uri.path_and_query().map_or("/", |target| target.as_str());
+        let url = if url.starts_with("//") || url.contains('\\') {
+            "/"
+        } else {
+            url
+        }
+        .to_owned();
+        Self {
+            inertia: InertiaResponse::is_inertia_request(request.headers()),
+            headers: request.headers().clone(),
+            method: request.method().clone(),
+            url,
         }
     }
 }
 
-/// Tower layer for the Inertia middleware.
-///
-/// # Example
-///
-/// ```rust,ignore
-/// let layer = InertiaMiddlewareLayer::new(config);
-/// layer.shared_props().add("user", current_user).await;
-///
-/// let app = Router::new()
-///     .route("/", get(index))
-///     .layer(layer);
-/// ```
+/// Tower layer for Inertia responses.
 #[derive(Clone)]
-pub struct InertiaMiddlewareLayer {
-    config: Arc<InertiaConfig>,
-    shared_props: Arc<SharedProps>,
-}
+pub struct InertiaMiddlewareLayer(InertiaMiddleware);
 
 impl InertiaMiddlewareLayer {
-    /// Create a new layer.
     pub fn new(config: InertiaConfig) -> Self {
-        Self {
-            config: Arc::new(config),
-            shared_props: Arc::new(SharedProps::new()),
-        }
+        Self(InertiaMiddleware::new(config))
     }
 
-    /// Access shared props to add global data before the server starts.
     pub fn shared_props(&self) -> &SharedProps {
-        &self.shared_props
+        self.0.shared_props()
+    }
+
+    /// Add trusted manifest tags to the HTML shell. JSON responses carry
+    /// the page object and are never wrapped in HTML.
+    pub fn with_head_html(self, html: impl Into<Arc<str>>) -> Self {
+        Self(self.0.with_head_html(html))
+    }
+    /// Enable Inertia 3's JSON script bootstrap for HTML visits.
+    pub fn with_json_bootstrap(self) -> Self {
+        Self(self.0.with_json_bootstrap())
+    }
+    /// Use a trusted SSR renderer for HTML document requests.
+    pub fn with_ssr(self, configuration: crate::ssr::SsrConfig) -> Self {
+        Self(self.0.with_ssr(configuration))
     }
 }
 
@@ -170,18 +254,15 @@ impl<S> Layer<S> for InertiaMiddlewareLayer {
     fn layer(&self, inner: S) -> Self::Service {
         InertiaMiddlewareService {
             inner,
-            config: self.config.clone(),
-            shared_props: self.shared_props.clone(),
+            middleware: self.0.clone(),
         }
     }
 }
 
-/// Inertia middleware service (produced by [`InertiaMiddlewareLayer`]).
 #[derive(Clone)]
 pub struct InertiaMiddlewareService<S> {
     inner: S,
-    config: Arc<InertiaConfig>,
-    shared_props: Arc<SharedProps>,
+    middleware: InertiaMiddleware,
 }
 
 impl<S> Service<Request> for InertiaMiddlewareService<S>
@@ -203,73 +284,12 @@ where
     }
 
     fn call(&mut self, req: Request) -> Self::Future {
-        let inner = self.inner.clone();
-        let mut inner = std::mem::replace(&mut self.inner, inner);
-        let config = self.config.clone();
-        let shared_props = self.shared_props.clone();
-
+        let page = PageRequest::from_request(&req);
+        let response = self.inner.call(req);
+        let middleware = self.middleware.clone();
         Box::pin(async move {
-            // Capture request metadata before the request is consumed.
-            let is_inertia_request = InertiaResponse::is_inertia_request(req.headers());
-            let req_uri = req.uri().to_string();
-
-            // Version-mismatch check: only for Inertia XHR requests.
-            if is_inertia_request {
-                if let Some(version) = req.headers().get("X-Inertia-Version") {
-                    if let Ok(req_version) = version.to_str() {
-                        let current_version = config.get_version();
-                        if req_version != current_version {
-                            // Inertia.js protocol: 409 + X-Inertia-Location triggers a hard reload.
-                            // The client IGNORES the standard `Location` header on 409 responses.
-                            return Ok((
-                                StatusCode::CONFLICT,
-                                [("X-Inertia-Location", req_uri)],
-                            )
-                                .into_response());
-                        }
-                    }
-                }
-            }
-
-            let response = inner.call(req).await?;
-
-            // If the handler returned an `Inertia` value, it placed a `PendingInertia`
-            // marker in the response extensions.  Finalize the response here where we
-            // have the request context (XHR vs browser, URL, config version, shared props).
-            if let Some(pending) = response.extensions().get::<PendingInertia>().cloned() {
-                // Shared props are the base; handler props override on collision.
-                let shared = shared_props.all().await;
-                let merged_props = shared.merge(pending.inertia_response.props.clone());
-
-                let url = pending.explicit_url.unwrap_or(req_uri);
-                let version = config.get_version();
-
-                let final_inertia = InertiaResponse {
-                    props: merged_props,
-                    url,
-                    version,
-                    ..pending.inertia_response
-                };
-
-                return Ok(if is_inertia_request {
-                    // XHR: JSON payload + X-Inertia: true response header.
-                    let mut r = final_inertia.into_json_response();
-                    r.headers_mut()
-                        .insert("X-Inertia", HeaderValue::from_static("true"));
-                    r
-                } else {
-                    // Browser: full HTML page with embedded JSON.
-                    final_inertia
-                        .into_html_response(&config.root_view)
-                        .unwrap_or_else(|e| {
-                            (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
-                        })
-                });
-            }
-
-            // Non-Inertia response: pass through without modification.
-            // Do NOT add X-Inertia headers to responses that are not Inertia pages.
-            Ok(response)
+            let response = response.await?;
+            Ok(middleware.finish(page, response).await)
         })
     }
 }

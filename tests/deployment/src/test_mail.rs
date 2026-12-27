@@ -2,11 +2,10 @@
 
 #[cfg(test)]
 mod tests {
+    use rf_mail::markdown::{button, markdown_to_text, panel, render_markdown, table};
     use rf_mail::{
-        Address, Attachment, MailBuilder, Mail, MessageBuilder,
-        MailConfig, MemoryMailer, Mailer,
+        Address, Attachment, Mail, MailBuilder, MailConfig, Mailer, MemoryMailer, MessageBuilder,
     };
-    use rf_mail::markdown::{render_markdown, markdown_to_text, button, panel, table};
 
     // ── Address ──────────────────────────────────────────────────
 
@@ -24,7 +23,11 @@ mod tests {
     #[test]
     fn attachment_from_data() {
         let data = b"Hello, World!".to_vec();
-        let att = Attachment::from_data(data.clone(), "hello.txt".to_string(), "text/plain".to_string());
+        let att = Attachment::from_data(
+            data.clone(),
+            "hello.txt".to_string(),
+            "text/plain".to_string(),
+        );
         assert_eq!(att.size(), data.len());
     }
 
@@ -115,10 +118,7 @@ mod tests {
 
     #[test]
     fn mail_config_log() {
-        let config = MailConfig::log(
-            Address::new("app@example.com"),
-            "/tmp/mail.log".into(),
-        );
+        let config = MailConfig::log(Address::new("app@example.com"), "/tmp/mail.log".into());
         assert!(config.validate().is_ok());
     }
 

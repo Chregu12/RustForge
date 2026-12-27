@@ -41,11 +41,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Generated service and repository skeletons report errors until the application
+implements their operations. The generic test skeleton contains ignored tests
+to enable after adding application assertions.
+
 ## Code Generators
 
 ### Model Generator
 
-Generate a complete model with fields, timestamps, and tests:
+Generate a model with fields and timestamps. The template adds constructor assertions for fields with built-in sample values. It keeps custom field type expressions as Rust source.
 
 ```rust
 scaffold.generate_model("User", &ModelOptions {
@@ -95,7 +99,7 @@ impl User {
 
 ### Controller Generator
 
-Generate simple or resource controllers:
+Generate simple example handlers or a resource-controller skeleton. Resource handlers return HTTP 501 until the application implements the operations.
 
 ```rust
 // Simple controller
@@ -115,13 +119,19 @@ scaffold.generate_migration("create_users_table").await?;
 
 ### Service Generator
 
-Generate service classes:
+Generate a service skeleton whose execution reports an error until the application implements it.
 
 ```rust
 scaffold.generate_service("AuthenticationService").await?;
 ```
 
 ## Naming Convention Utilities
+
+Project and component names start with an ASCII letter and may contain ASCII
+letters, digits, underscores, and hyphens. Component names must also produce
+valid Rust identifiers and portable filenames. Model fields use Rust identifiers
+with distinct names when compared without case. The output directory may
+contain spaces and Unicode. Existing project directories are preserved.
 
 rf-scaffold includes powerful naming convention utilities:
 

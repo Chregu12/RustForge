@@ -144,7 +144,6 @@ impl CacheWatcher {
             json!({
                 "operation": info.operation,
                 "key": info.key,
-                "value": info.value,
                 "ttl": info.ttl,
                 "driver": info.driver,
                 "tags": info.tags,

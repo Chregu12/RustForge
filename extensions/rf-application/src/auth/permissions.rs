@@ -5,7 +5,9 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, Value};
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, QueryResult, Statement, Value,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -126,7 +128,8 @@ impl PermissionService {
     ///
     /// Joins: `role_user` -> `permission_role` -> `permissions`.
     pub async fn get_user_permissions(&self, user_id: i64) -> Result<Vec<Permission>, AuthError> {
-        let sql = "SELECT DISTINCT p.id, p.name, p.slug, p.description, p.created_at, p.updated_at \
+        let sql =
+            "SELECT DISTINCT p.id, p.name, p.slug, p.description, p.created_at, p.updated_at \
                    FROM permissions p \
                    INNER JOIN permission_role pr ON pr.permission_id = p.id \
                    INNER JOIN role_user ru ON ru.role_id = pr.role_id \
@@ -134,7 +137,7 @@ impl PermissionService {
                    ORDER BY p.id";
         let rows = self
             .db
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 self.backend(),
                 sql,
                 [Value::BigInt(Some(user_id))],
@@ -155,7 +158,7 @@ impl PermissionService {
                    ORDER BY r.id";
         let rows = self
             .db
-            .query_all(Statement::from_sql_and_values(
+            .query_all_raw(Statement::from_sql_and_values(
                 self.backend(),
                 sql,
                 [Value::BigInt(Some(user_id))],
@@ -190,7 +193,7 @@ impl PermissionService {
             _ => "INSERT OR IGNORE INTO role_user (role_id, user_id) VALUES (?, ?)",
         };
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 self.backend(),
                 sql,
                 [Value::BigInt(Some(role_id)), Value::BigInt(Some(user_id))],
@@ -201,13 +204,9 @@ impl PermissionService {
     }
 
     /// Remove a role from a user.
-    pub async fn remove_role_from_user(
-        &self,
-        user_id: i64,
-        role_id: i64,
-    ) -> Result<(), AuthError> {
+    pub async fn remove_role_from_user(&self, user_id: i64, role_id: i64) -> Result<(), AuthError> {
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 self.backend(),
                 "DELETE FROM role_user WHERE role_id = ? AND user_id = ?",
                 [Value::BigInt(Some(role_id)), Value::BigInt(Some(user_id))],
@@ -230,7 +229,7 @@ impl PermissionService {
             _ => "INSERT OR IGNORE INTO permission_role (permission_id, role_id) VALUES (?, ?)",
         };
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 self.backend(),
                 sql,
                 [
@@ -250,7 +249,7 @@ impl PermissionService {
         permission_id: i64,
     ) -> Result<(), AuthError> {
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 self.backend(),
                 "DELETE FROM permission_role WHERE permission_id = ? AND role_id = ?",
                 [
@@ -315,14 +314,14 @@ impl PermissionService {
         now: DateTime<Utc>,
     ) -> Result<i64, AuthError> {
         let values = [
-            Value::String(Some(Box::new(name.to_string()))),
-            Value::String(Some(Box::new(slug.to_string()))),
+            Value::String(Some(name.to_string())),
+            Value::String(Some(slug.to_string())),
             match description {
-                Some(d) => Value::String(Some(Box::new(d.clone()))),
+                Some(d) => Value::String(Some(d.clone())),
                 None => Value::String(None),
             },
-            Value::ChronoDateTimeUtc(Some(Box::new(now))),
-            Value::ChronoDateTimeUtc(Some(Box::new(now))),
+            Value::ChronoDateTimeUtc(Some(now)),
+            Value::ChronoDateTimeUtc(Some(now)),
         ];
         if self.backend() == DatabaseBackend::Postgres {
             let sql = format!(
@@ -331,7 +330,7 @@ impl PermissionService {
             );
             let row = self
                 .db
-                .query_one(Statement::from_sql_and_values(self.backend(), sql, values))
+                .query_one_raw(Statement::from_sql_and_values(self.backend(), sql, values))
                 .await
                 .map_err(db_err)?
                 .ok_or_else(|| AuthError::Internal("insert returned no id".into()))?;
@@ -343,7 +342,7 @@ impl PermissionService {
             );
             let res = self
                 .db
-                .execute(Statement::from_sql_and_values(self.backend(), sql, values))
+                .execute_raw(Statement::from_sql_and_values(self.backend(), sql, values))
                 .await
                 .map_err(db_err)?;
             Ok(res.last_insert_id() as i64)
@@ -357,11 +356,11 @@ impl PermissionService {
     ) -> Result<Option<Permission>, AuthError> {
         let row = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 self.backend(),
                 "SELECT id, name, slug, description, created_at, updated_at \
                  FROM permissions WHERE slug = ? LIMIT 1",
-                [Value::String(Some(Box::new(slug.to_string())))],
+                [Value::String(Some(slug.to_string()))],
             ))
             .await
             .map_err(db_err)?;
@@ -372,11 +371,11 @@ impl PermissionService {
     pub async fn find_role_by_slug(&self, slug: &str) -> Result<Option<Role>, AuthError> {
         let row = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 self.backend(),
                 "SELECT id, name, slug, description, created_at, updated_at \
                  FROM roles WHERE slug = ? LIMIT 1",
-                [Value::String(Some(Box::new(slug.to_string())))],
+                [Value::String(Some(slug.to_string()))],
             ))
             .await
             .map_err(db_err)?;
@@ -387,7 +386,7 @@ impl PermissionService {
     pub async fn get_all_permissions(&self) -> Result<Vec<Permission>, AuthError> {
         let rows = self
             .db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 self.backend(),
                 "SELECT id, name, slug, description, created_at, updated_at \
                  FROM permissions ORDER BY id"
@@ -402,7 +401,7 @@ impl PermissionService {
     pub async fn get_all_roles(&self) -> Result<Vec<Role>, AuthError> {
         let rows = self
             .db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 self.backend(),
                 "SELECT id, name, slug, description, created_at, updated_at \
                  FROM roles ORDER BY id"
@@ -443,7 +442,9 @@ fn row_to_permission(row: &QueryResult) -> Result<Permission, AuthError> {
         id: row.try_get("", "id").map_err(db_err)?,
         name: row.try_get("", "name").map_err(db_err)?,
         slug: row.try_get("", "slug").map_err(db_err)?,
-        description: row.try_get::<Option<String>>("", "description").unwrap_or(None),
+        description: row
+            .try_get::<Option<String>>("", "description")
+            .unwrap_or(None),
         created_at: get_timestamp(row, "created_at"),
         updated_at: get_timestamp(row, "updated_at"),
     })
@@ -454,7 +455,9 @@ fn row_to_role(row: &QueryResult) -> Result<Role, AuthError> {
         id: row.try_get("", "id").map_err(db_err)?,
         name: row.try_get("", "name").map_err(db_err)?,
         slug: row.try_get("", "slug").map_err(db_err)?,
-        description: row.try_get::<Option<String>>("", "description").unwrap_or(None),
+        description: row
+            .try_get::<Option<String>>("", "description")
+            .unwrap_or(None),
         created_at: get_timestamp(row, "created_at"),
         updated_at: get_timestamp(row, "updated_at"),
     })

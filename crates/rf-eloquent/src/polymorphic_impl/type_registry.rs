@@ -6,13 +6,13 @@
 use super::polymorphic::{PolymorphicError, PolymorphicResult};
 use async_trait::async_trait;
 use lazy_static::lazy_static;
+use parking_lot::RwLock;
 use sea_orm::DatabaseConnection;
 use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 /// Type alias for the resolver function
 /// Takes (id, db) and returns a boxed Any containing the resolved model
@@ -46,14 +46,14 @@ pub trait TypeResolver: Send + Sync {
 
 /// Global type registry for polymorphic relationships
 pub struct TypeRegistry {
-    resolvers: Arc<RwLock<HashMap<String, ResolverFn>>>,
+    resolvers: RwLock<HashMap<String, ResolverFn>>,
 }
 
 impl TypeRegistry {
     /// Create a new empty type registry
     pub fn new() -> Self {
         Self {
-            resolvers: Arc::new(RwLock::new(HashMap::new())),
+            resolvers: RwLock::new(HashMap::new()),
         }
     }
 
@@ -87,8 +87,10 @@ impl TypeRegistry {
         let type_name = type_name.into();
         let resolver_fn: ResolverFn = Arc::new(move |id, db| Box::pin(resolver(id, db)));
 
-        let mut resolvers = self.resolvers.write().await;
-        resolvers.insert(type_name, resolver_fn);
+        // Dropping a replaced callback can drop user-owned state. Release the
+        // registry guard before that user code can run.
+        let previous = self.resolvers.write().insert(type_name, resolver_fn);
+        drop(previous);
     }
 
     /// Register a simple model type (with a find_by_id method)
@@ -100,17 +102,14 @@ impl TypeRegistry {
         F: Fn(i64, Arc<DatabaseConnection>) -> Fut + Send + Sync + Clone + 'static,
         Fut: Future<Output = PolymorphicResult<T>> + Send + 'static,
     {
-        let type_name = type_name.into();
-        let resolver_fn: ResolverFn = Arc::new(move |id, db| {
+        self.register(type_name, move |id, db| {
             let finder = finder.clone();
-            Box::pin(async move {
+            async move {
                 let model = finder(id, db).await?;
                 Ok(Box::new(model) as Box<dyn Any + Send + Sync>)
-            })
-        });
-
-        let mut resolvers = self.resolvers.write().await;
-        resolvers.insert(type_name, resolver_fn);
+            }
+        })
+        .await;
     }
 }
 
@@ -128,29 +127,24 @@ impl TypeResolver for TypeRegistry {
         id: i64,
         db: Arc<DatabaseConnection>,
     ) -> PolymorphicResult<Box<dyn Any + Send + Sync>> {
-        let resolvers = self.resolvers.read().await;
-        let resolver = resolvers
+        let resolver = self
+            .resolvers
+            .read()
             .get(type_name)
+            .cloned()
             .ok_or_else(|| PolymorphicError::TypeNotRegistered(type_name.to_string()))?;
-
-        // Clone the Arc to use outside the lock
-        let resolver = Arc::clone(resolver);
-        drop(resolvers); // Release the read lock
 
         resolver(id, db).await
     }
 
-    fn has_type(&self, _type_name: &str) -> bool {
-        // Note: This is synchronous, so we can't use async read
-        // In practice, this should be checked during registration
-        // For now, we'll return true and let resolve handle the error
-        true
+    fn has_type(&self, type_name: &str) -> bool {
+        self.resolvers.read().contains_key(type_name)
     }
 
     fn registered_types(&self) -> Vec<String> {
-        // Note: This is synchronous, so we can't use async read
-        // Return empty vec for now - this is mainly for debugging
-        Vec::new()
+        let mut names: Vec<_> = self.resolvers.read().keys().cloned().collect();
+        names.sort_unstable();
+        names
     }
 }
 
@@ -190,10 +184,11 @@ lazy_static! {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn test_type_registry_new() {
+    #[test]
+    fn test_type_registry_new() {
         let registry = TypeRegistry::new();
-        assert!(registry.resolvers.read().await.is_empty());
+        assert!(!registry.has_type("Post"));
+        assert!(registry.registered_types().is_empty());
     }
 
     #[tokio::test]
@@ -207,8 +202,9 @@ mod tests {
             })
             .await;
 
-        let resolvers = registry.resolvers.read().await;
-        assert!(resolvers.contains_key("TestModel"));
+        assert!(registry.has_type("TestModel"));
+        assert!(!registry.has_type("testmodel"));
+        assert_eq!(registry.registered_types(), ["TestModel"]);
     }
 
     #[tokio::test]
@@ -267,9 +263,64 @@ mod tests {
             })
             .await;
 
-        let resolvers = registry.resolvers.read().await;
-        assert_eq!(resolvers.len(), 2);
-        assert!(resolvers.contains_key("Post"));
-        assert!(resolvers.contains_key("Video"));
+        assert!(registry.has_type("Post"));
+        assert!(registry.has_type("Video"));
+        assert_eq!(registry.registered_types(), ["Post", "Video"]);
+    }
+
+    #[tokio::test]
+    async fn suspended_resolution_does_not_block_reads_or_registration() {
+        use std::time::Duration;
+        use tokio::{sync::Notify, time::timeout};
+
+        let registry = Arc::new(TypeRegistry::new());
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let callback_registry = Arc::downgrade(&registry);
+        let entered_callback = entered.clone();
+        let release_callback = release.clone();
+        registry
+            .register_simple("Post", move |id, _| {
+                let callback_registry = callback_registry.clone();
+                let entered = entered_callback.clone();
+                let release = release_callback.clone();
+                async move {
+                    // Calling application code with a registry guard could
+                    // deadlock registration from within a resolver.
+                    callback_registry
+                        .upgrade()
+                        .unwrap()
+                        .register_simple("Video", |id, _| async move { Ok(id) })
+                        .await;
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(format!("original-{id}"))
+                }
+            })
+            .await;
+
+        let db = Arc::new(DatabaseConnection::default());
+        let reader_registry = registry.clone();
+        let reader_db = db.clone();
+        let in_flight =
+            tokio::spawn(async move { reader_registry.resolve("Post", 7, reader_db).await });
+        timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        assert!(registry.has_type("Post"));
+        assert_eq!(registry.registered_types(), ["Post", "Video"]);
+
+        registry
+            .register_simple("Post", |id, _| async move { Ok(format!("new-{id}")) })
+            .await;
+        let current = registry.resolve("Post", 9, db).await.unwrap();
+        assert_eq!(current.downcast_ref::<String>().unwrap(), "new-9");
+        release.notify_one();
+        let original = timeout(Duration::from_secs(5), in_flight)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.downcast_ref::<String>().unwrap(), "original-7");
     }
 }

@@ -50,7 +50,7 @@ pub struct TestDatabaseConfig {
 impl Default for TestDatabaseConfig {
     fn default() -> Self {
         Self {
-            url: std::env::var("DATABASE_URL").unwrap_or_else(|_| "sqlite::memory:".to_string()),
+            url: "sqlite::memory:".to_string(),
             auto_migrate: true,
             auto_seed: false,
             use_transactions: true,
@@ -58,117 +58,208 @@ impl Default for TestDatabaseConfig {
     }
 }
 
-/// Test database wrapper
-///
-/// Provides utilities for setting up and tearing down test databases.
-/// Supports automatic migrations, seeding, and transaction management.
-///
-/// # Example
-///
-/// ```rust
-/// use rf_testing::TestDatabase;
-///
-/// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// let test_db = TestDatabase::new().await?;
-/// test_db.migrate().await?;
-///
-/// // Run your tests...
-///
-/// test_db.cleanup().await?;
-/// # Ok(())
-/// # }
-/// ```
+/// Disposable in-memory SQLite database and optional schema/seed recipes.
+/// Connections obtained before a reset are closed when the new database is ready.
 pub struct TestDatabase {
     config: TestDatabaseConfig,
-    connection_string: String,
+    #[cfg(feature = "orm")]
+    database: tokio::sync::RwLock<Option<sea_orm::DatabaseConnection>>,
+    #[cfg(feature = "orm")]
+    migrations: Vec<String>,
+    #[cfg(feature = "orm")]
+    seed: Vec<String>,
+}
+
+#[cfg(not(feature = "orm"))]
+fn orm_required() -> DatabaseTestError {
+    DatabaseTestError::SetupError("Enable the orm feature for executable database testing".into())
 }
 
 impl TestDatabase {
-    /// Create a new test database with default configuration
     pub async fn new() -> Result<Self, DatabaseTestError> {
         Self::with_config(TestDatabaseConfig::default()).await
     }
 
-    /// Create a new test database with custom configuration
     pub async fn with_config(config: TestDatabaseConfig) -> Result<Self, DatabaseTestError> {
-        let connection_string = config.url.clone();
-
-        let test_db = Self {
-            config,
-            connection_string,
-        };
-
-        if test_db.config.auto_migrate {
-            test_db.migrate().await?;
-        }
-
-        if test_db.config.auto_seed {
-            test_db.seed().await?;
-        }
-
-        Ok(test_db)
+        Self::with_sql(config, &[], &[]).await
     }
 
-    /// Run database migrations
+    /// Initialize a private database from SQL statements in declaration order.
+    pub async fn with_sql(
+        config: TestDatabaseConfig,
+        migrations: &[&str],
+        seed: &[&str],
+    ) -> Result<Self, DatabaseTestError> {
+        #[cfg(feature = "orm")]
+        {
+            if config.url != "sqlite::memory:" {
+                return Err(DatabaseTestError::SetupError(
+                    "TestDatabase requires private sqlite::memory:".into(),
+                ));
+            }
+            let database = Self {
+                config,
+                database: tokio::sync::RwLock::new(None),
+                migrations: migrations.iter().map(|sql| (*sql).to_owned()).collect(),
+                seed: seed.iter().map(|sql| (*sql).to_owned()).collect(),
+            };
+            database.refresh().await?;
+            Ok(database)
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = (config, migrations, seed);
+            Err(orm_required())
+        }
+    }
+
+    #[cfg(feature = "orm")]
+    pub async fn connection(&self) -> Result<sea_orm::DatabaseConnection, DatabaseTestError> {
+        self.database
+            .read()
+            .await
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| DatabaseTestError::SetupError("Test database is closed".into()))
+    }
+
+    /// Open a rollback-on-drop guard for a transaction-enabled fixture.
+    #[cfg(feature = "orm")]
+    pub async fn transaction(&self) -> Result<TransactionGuard, DatabaseTestError> {
+        if !self.config.use_transactions {
+            return Err(DatabaseTestError::SetupError(
+                "Transactions disabled for this fixture".into(),
+            ));
+        }
+        TransactionGuard::begin(&self.connection().await?).await
+    }
+
     pub async fn migrate(&self) -> Result<(), DatabaseTestError> {
-        println!("Running migrations...");
-        // Implementation would depend on your ORM (SeaORM, SQLx, etc.)
-        // This is a placeholder
-        Ok(())
+        #[cfg(feature = "orm")]
+        {
+            apply_sql(&self.connection().await?, &self.migrations).await
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            Err(orm_required())
+        }
     }
 
-    /// Seed the database
     pub async fn seed(&self) -> Result<(), DatabaseTestError> {
-        println!("Seeding database...");
-        // Implementation would call your seeders
-        Ok(())
+        #[cfg(feature = "orm")]
+        {
+            apply_sql(&self.connection().await?, &self.seed).await
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            Err(orm_required())
+        }
     }
 
-    /// Refresh the database (rollback and re-run migrations)
     pub async fn refresh(&self) -> Result<(), DatabaseTestError> {
-        println!("Refreshing database...");
-        self.rollback_all().await?;
-        self.migrate().await?;
-        Ok(())
+        #[cfg(feature = "orm")]
+        {
+            self.replace(true).await
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            Err(orm_required())
+        }
     }
 
-    /// Rollback all migrations
     pub async fn rollback_all(&self) -> Result<(), DatabaseTestError> {
-        println!("Rolling back migrations...");
-        // Implementation would depend on your ORM
-        Ok(())
+        #[cfg(feature = "orm")]
+        {
+            self.replace(false).await
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            Err(orm_required())
+        }
     }
 
-    /// Clean up the test database
     pub async fn cleanup(&self) -> Result<(), DatabaseTestError> {
-        println!("Cleaning up test database...");
+        #[cfg(feature = "orm")]
+        {
+            if let Some(db) = self.database.write().await.take() {
+                close_database(db).await?;
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            Err(orm_required())
+        }
+    }
+
+    #[cfg(feature = "orm")]
+    async fn replace(&self, prepare: bool) -> Result<(), DatabaseTestError> {
+        let mut current = self.database.write().await;
+        let next = connect_sqlite("sqlite::memory:").await?;
+        if prepare && self.config.auto_migrate {
+            apply_sql(&next, &self.migrations).await?;
+        }
+        if prepare && self.config.auto_seed {
+            apply_sql(&next, &self.seed).await?;
+        }
+        if let Some(old) = current.replace(next) {
+            close_database(old).await?;
+        }
         Ok(())
     }
 
-    /// Get the connection string
     pub fn connection_string(&self) -> &str {
-        &self.connection_string
+        &self.config.url
     }
 
-    /// Get the configuration
     pub fn config(&self) -> &TestDatabaseConfig {
         &self.config
     }
 }
 
-/// Refresh the database (drop all tables and re-run migrations)
-///
-/// This is useful for ensuring a clean state between test runs.
+#[cfg(feature = "orm")]
+async fn connect_sqlite(url: &str) -> Result<sea_orm::DatabaseConnection, DatabaseTestError> {
+    let mut options = sea_orm::ConnectOptions::new(url);
+    options.max_connections(1).sqlx_logging(false);
+    sea_orm::Database::connect(options).await.map_err(|_| {
+        DatabaseTestError::ConnectionError("Could not open SQLite test database".into())
+    })
+}
+
+#[cfg(feature = "orm")]
+async fn close_database(db: sea_orm::DatabaseConnection) -> Result<(), DatabaseTestError> {
+    db.close()
+        .await
+        .map_err(|_| DatabaseTestError::ConnectionError("Could not close test database".into()))
+}
+
+#[cfg(feature = "orm")]
+async fn apply_sql(
+    db: &sea_orm::DatabaseConnection,
+    statements: &[String],
+) -> Result<(), DatabaseTestError> {
+    use sea_orm::{ConnectionTrait, TransactionTrait};
+    let transaction = db.begin().await.map_err(|_| {
+        DatabaseTestError::TransactionError("Could not start setup transaction".into())
+    })?;
+    for (index, statement) in statements.iter().enumerate() {
+        transaction
+            .execute_unprepared(statement)
+            .await
+            .map_err(|_| {
+                DatabaseTestError::SetupError(format!("Setup statement {} failed", index + 1))
+            })?;
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|_| DatabaseTestError::TransactionError("Could not commit setup".into()))
+}
+
+/// Clear application rows in an explicitly supplied SQLite fixture file.
+/// This preserves its schema. Use `TestDatabase::refresh` to rebuild a private fixture.
 pub async fn refresh_database(database_url: &str) -> Result<(), DatabaseTestError> {
-    let config = TestDatabaseConfig {
-        url: database_url.to_string(),
-        ..Default::default()
-    };
-
-    let test_db = TestDatabase::with_config(config).await?;
-    test_db.refresh().await?;
-
-    Ok(())
+    helpers::truncate_all_tables(database_url).await
 }
 
 /// Macro to create a test with database setup
@@ -219,124 +310,148 @@ macro_rules! test_with_db_cleanup {
     };
 }
 
-/// Transaction guard for automatic rollback
-///
-/// When dropped, automatically rolls back the transaction.
-/// Useful for ensuring test isolation.
-pub struct TransactionGuard {
-    rolled_back: bool,
-}
+/// A real SeaORM transaction. Dropping an uncommitted guard rolls it back.
+#[cfg(feature = "orm")]
+pub struct TransactionGuard(sea_orm::DatabaseTransaction);
 
+#[cfg(feature = "orm")]
 impl TransactionGuard {
-    /// Create a new transaction guard
-    pub fn new() -> Self {
-        Self { rolled_back: false }
+    pub async fn begin(db: &sea_orm::DatabaseConnection) -> Result<Self, DatabaseTestError> {
+        use sea_orm::TransactionTrait;
+        db.begin().await.map(Self).map_err(|_| transaction_error())
     }
 
-    /// Commit the transaction (prevents rollback on drop)
-    pub fn commit(mut self) {
-        self.rolled_back = true;
+    pub fn connection(&self) -> &sea_orm::DatabaseTransaction {
+        &self.0
     }
 
-    /// Rollback the transaction explicitly
-    pub async fn rollback(&mut self) -> Result<(), DatabaseTestError> {
-        if !self.rolled_back {
-            self.rolled_back = true;
-            // Perform rollback
-            Ok(())
-        } else {
-            Ok(())
-        }
+    pub async fn commit(self) -> Result<(), DatabaseTestError> {
+        self.0.commit().await.map_err(|_| transaction_error())
+    }
+
+    pub async fn rollback(self) -> Result<(), DatabaseTestError> {
+        self.0.rollback().await.map_err(|_| transaction_error())
     }
 }
 
-impl Default for TransactionGuard {
-    fn default() -> Self {
-        Self::new()
-    }
+#[cfg(feature = "orm")]
+fn transaction_error() -> DatabaseTestError {
+    DatabaseTestError::TransactionError("Database test transaction failed".into())
 }
 
-impl Drop for TransactionGuard {
-    fn drop(&mut self) {
-        if !self.rolled_back {
-            // Rollback on drop
-            println!("Rolling back transaction...");
-        }
-    }
-}
-
-/// Database test helper functions
 pub mod helpers {
     use super::*;
 
-    /// Truncate all tables in the database
-    pub async fn truncate_all_tables(_database_url: &str) -> Result<(), DatabaseTestError> {
-        println!("Truncating all tables");
-        // Implementation would depend on your database
-        Ok(())
+    #[cfg(feature = "orm")]
+    async fn open_fixture(url: &str) -> Result<sea_orm::DatabaseConnection, DatabaseTestError> {
+        if !url.strip_prefix("sqlite://").is_some_and(|path| {
+            !path.is_empty()
+                && !path.starts_with("//")
+                && !path.contains(":memory:")
+                && !path.contains(['?', '#', '%', '\\'])
+                && !path.starts_with("file:")
+        }) {
+            return Err(DatabaseTestError::SetupError(
+                "Provide an existing local SQLite fixture URL without options".into(),
+            ));
+        }
+        connect_sqlite(&format!("{url}?mode=rw")).await
     }
 
-    /// Clear specific table
-    pub async fn truncate_table(
-        _database_url: &str,
-        table_name: &str,
-    ) -> Result<(), DatabaseTestError> {
-        println!("Truncating table: {}", table_name);
-        // Implementation would depend on your database
-        Ok(())
+    pub async fn truncate_all_tables(url: &str) -> Result<(), DatabaseTestError> {
+        #[cfg(feature = "orm")]
+        {
+            use sea_orm::{
+                sea_query::{Alias, Query},
+                ConnectionTrait,
+            };
+            let db = open_fixture(url).await?;
+            let transaction = TransactionGuard::begin(&db).await?;
+            let db = transaction.connection();
+            db.execute_unprepared("PRAGMA defer_foreign_keys = ON")
+                .await
+                .map_err(|_| transaction_error())?;
+            let tables = db.query_all_raw(sea_orm::Statement::from_string(
+                sea_orm::DatabaseBackend::Sqlite,
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+            )).await.map_err(|_| transaction_error())?;
+            for table in tables {
+                let name: String = table.try_get("", "name").map_err(|_| transaction_error())?;
+                db.execute_raw(
+                    db.get_database_backend()
+                        .build(Query::delete().from_table(Alias::new(name))),
+                )
+                .await
+                .map_err(|_| transaction_error())?;
+            }
+            transaction.commit().await
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = url;
+            Err(orm_required())
+        }
     }
 
-    /// Get table row count
-    pub async fn get_row_count(
-        _database_url: &str,
-        table_name: &str,
-    ) -> Result<i64, DatabaseTestError> {
-        println!("Getting row count for table: {}", table_name);
-        // Implementation would depend on your database
-        Ok(0)
+    pub async fn truncate_table(url: &str, table: &str) -> Result<(), DatabaseTestError> {
+        #[cfg(feature = "orm")]
+        {
+            use sea_orm::{
+                sea_query::{Alias, Query},
+                ConnectionTrait,
+            };
+            let db = open_fixture(url).await?;
+            db.execute_raw(
+                db.get_database_backend()
+                    .build(Query::delete().from_table(Alias::new(table))),
+            )
+            .await
+            .map_err(|_| DatabaseTestError::QueryError("Could not clear fixture table".into()))?;
+            Ok(())
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = (url, table);
+            Err(orm_required())
+        }
     }
 
-    /// Check if table exists
-    pub async fn table_exists(
-        _database_url: &str,
-        table_name: &str,
-    ) -> Result<bool, DatabaseTestError> {
-        println!("Checking if table exists: {}", table_name);
-        // Implementation would depend on your database
-        Ok(false)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_database_config_default() {
-        let config = TestDatabaseConfig::default();
-        assert!(config.auto_migrate);
-        assert!(!config.auto_seed);
-        assert!(config.use_transactions);
+    pub async fn get_row_count(url: &str, table: &str) -> Result<i64, DatabaseTestError> {
+        #[cfg(feature = "orm")]
+        {
+            let count = query::count_where(&open_fixture(url).await?, table, &[]).await?;
+            i64::try_from(count)
+                .map_err(|_| DatabaseTestError::QueryError("Invalid row count".into()))
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = (url, table);
+            Err(orm_required())
+        }
     }
 
-    #[tokio::test]
-    async fn test_database_creation() {
-        let result = TestDatabase::new().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_transaction_guard() {
-        let guard = TransactionGuard::new();
-        drop(guard);
-        // Should rollback on drop
-    }
-
-    #[tokio::test]
-    async fn test_transaction_guard_commit() {
-        let guard = TransactionGuard::new();
-        guard.commit();
-        // Should not rollback
+    pub async fn table_exists(url: &str, table: &str) -> Result<bool, DatabaseTestError> {
+        #[cfg(feature = "orm")]
+        {
+            use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+            let db = open_fixture(url).await?;
+            let row = db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Sqlite,
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
+                    [table.into()],
+                ))
+                .await
+                .map_err(|_| {
+                    DatabaseTestError::QueryError("Could not inspect fixture schema".into())
+                })?;
+            Ok(row.is_some())
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = (url, table);
+            Err(orm_required())
+        }
     }
 }
 
@@ -350,112 +465,125 @@ mod tests {
 pub mod assertions {
     use super::*;
 
-    /// Assert that a record exists in the database matching the given conditions
-    ///
-    /// This is a low-level function. Consider using the `assert_database_has!` macro instead.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let mut conditions = HashMap::new();
-    /// conditions.insert("email".to_string(), json!("test@example.com"));
-    /// conditions.insert("active".to_string(), json!(true));
-    ///
-    /// assert_database_has_raw("users", conditions).await?;
-    /// ```
+    #[cfg(feature = "orm")]
+    tokio::task_local! {
+        static CONNECTION: sea_orm::DatabaseConnection;
+    }
+
+    /// Enable the legacy assertion macros for queries on a selected test
+    /// database. Prefer `database::query` for assertions on transactions.
+    #[cfg(feature = "orm")]
+    pub async fn with_connection<F: std::future::Future>(
+        db: sea_orm::DatabaseConnection,
+        operations: F,
+    ) -> F::Output {
+        CONNECTION.scope(db, operations).await
+    }
+
+    fn missing_connection() -> DatabaseTestError {
+        DatabaseTestError::SetupError(
+            "Database assertions require orm and an explicit connection".into(),
+        )
+    }
+
+    #[cfg(feature = "orm")]
+    fn connection() -> Result<sea_orm::DatabaseConnection, DatabaseTestError> {
+        CONNECTION
+            .try_with(Clone::clone)
+            .map_err(|_| missing_connection())
+    }
+
+    #[cfg(feature = "orm")]
+    fn fields(
+        conditions: &HashMap<String, serde_json::Value>,
+    ) -> Result<Vec<(&str, sea_orm::Value)>, DatabaseTestError> {
+        use serde_json::Value;
+        conditions
+            .iter()
+            .map(|(name, value)| {
+                let value = match value {
+                    Value::Null => sea_orm::Value::String(None),
+                    Value::Bool(value) => (*value).into(),
+                    Value::String(value) => value.clone().into(),
+                    Value::Number(value) if value.is_i64() => value.as_i64().unwrap().into(),
+                    Value::Number(value) if value.is_f64() => value.as_f64().unwrap().into(),
+                    _ => {
+                        return Err(DatabaseTestError::QueryError(
+                            "Unsupported assertion field type".into(),
+                        ))
+                    }
+                };
+                Ok((name.as_str(), value))
+            })
+            .collect()
+    }
+
     pub async fn assert_database_has_raw(
         table: &str,
         conditions: HashMap<String, serde_json::Value>,
     ) -> Result<(), DatabaseTestError> {
-        if conditions.is_empty() {
-            return Err(DatabaseTestError::AssertionFailed(
-                "No conditions provided for assertion".to_string(),
-            ));
+        #[cfg(feature = "orm")]
+        {
+            super::query::assert_has(&connection()?, table, &fields(&conditions)?).await
         }
-
-        // Build condition string for display
-        let conditions_str = conditions
-            .iter()
-            .map(|(k, v)| format!("{} = {}", k, v))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        // In a real implementation, this would query the database
-        // For now, we'll simulate the check
-        println!(
-            "Asserting database has record in '{}' where {}",
-            table, conditions_str
-        );
-
-        // Placeholder: Return error to show what a failure would look like
-        // In real implementation, perform actual database query
-        Ok(())
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = (table, conditions);
+            Err(missing_connection())
+        }
     }
 
-    /// Assert that no record exists in the database matching the given conditions
-    ///
-    /// This is a low-level function. Consider using the `assert_database_missing!` macro instead.
     pub async fn assert_database_missing_raw(
         table: &str,
         conditions: HashMap<String, serde_json::Value>,
     ) -> Result<(), DatabaseTestError> {
-        // Try to find the record
-        match assert_database_has_raw(table, conditions.clone()).await {
-            Ok(_) => {
-                // Record was found, but we expected it to be missing
-                let conditions_str = conditions
-                    .iter()
-                    .map(|(k, v)| format!("{} = {}", k, v))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-
-                Err(DatabaseTestError::AssertionFailed(format!(
-                    "Failed asserting that table '{}' does not contain record where {}",
-                    table, conditions_str
-                )))
-            }
-            Err(DatabaseTestError::QueryError(_)) => {
-                // Record not found - this is what we want
-                Ok(())
-            }
-            Err(e) => Err(e),
+        #[cfg(feature = "orm")]
+        {
+            super::query::assert_missing(&connection()?, table, &fields(&conditions)?).await
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = (table, conditions);
+            Err(missing_connection())
         }
     }
 
-    /// Assert that a table has exactly the expected number of rows
-    ///
-    /// This is a low-level function. Consider using the `assert_database_count!` macro instead.
     pub async fn assert_database_count_raw(
         table: &str,
         expected: usize,
     ) -> Result<(), DatabaseTestError> {
-        // Placeholder implementation
-        println!("Asserting table '{}' has exactly {} rows", table, expected);
-
-        // In real implementation:
-        // let count = query("SELECT COUNT(*) FROM ?").bind(table).fetch_one();
-        // if count != expected { return Err(...) }
-
-        Ok(())
+        #[cfg(feature = "orm")]
+        {
+            super::query::assert_count(&connection()?, table, expected as u64).await
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = (table, expected);
+            Err(missing_connection())
+        }
     }
 
-    /// Assert that a table is empty
-    ///
-    /// This is a low-level function. Consider using the `assert_database_empty!` macro instead.
     pub async fn assert_database_empty_raw(table: &str) -> Result<(), DatabaseTestError> {
         assert_database_count_raw(table, 0).await
     }
 
-    /// Assert that a table contains at least one row
     pub async fn assert_database_not_empty_raw(table: &str) -> Result<(), DatabaseTestError> {
-        // Placeholder implementation
-        println!("Asserting table '{}' is not empty", table);
-        Ok(())
+        #[cfg(feature = "orm")]
+        {
+            if super::query::count_where(&connection()?, table, &[]).await? == 0 {
+                return Err(DatabaseTestError::AssertionFailed(
+                    "Expected a nonempty database table".into(),
+                ));
+            }
+            Ok(())
+        }
+        #[cfg(not(feature = "orm"))]
+        {
+            let _ = table;
+            Err(missing_connection())
+        }
     }
 
-    /// Assert that a specific record exists by comparing partial data
-    ///
-    /// This allows for flexible matching where only specified fields are checked.
     pub async fn assert_database_has_partial(
         table: &str,
         conditions: HashMap<String, serde_json::Value>,
@@ -543,4 +671,110 @@ macro_rules! assert_database_empty {
     ($table:expr) => {{
         $crate::database::assertions::assert_database_empty_raw($table).await
     }};
+}
+
+/// Run a test against a real connection transaction, always rolling it back.
+/// Run migrations before entering, and pass the supplied transaction to every
+/// query in the test. SeaORM rolls back if the test future is dropped or panics.
+#[cfg(feature = "orm")]
+pub async fn with_rollback<T, E>(
+    db: &sea_orm::DatabaseConnection,
+    test: impl for<'a> FnOnce(
+        &'a sea_orm::DatabaseTransaction,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, E>> + Send + 'a>,
+    >,
+) -> Result<Result<T, E>, DatabaseTestError> {
+    use sea_orm::TransactionTrait;
+    let transaction = db
+        .begin()
+        .await
+        .map_err(|error| DatabaseTestError::TransactionError(error.to_string()))?;
+    let outcome = test(&transaction).await;
+    transaction
+        .rollback()
+        .await
+        .map_err(|error| DatabaseTestError::TransactionError(error.to_string()))?;
+    Ok(outcome)
+}
+
+/// Database assertions against a connection or the transaction provided
+/// by `with_rollback`. Values are bound and table/column names quoted.
+#[cfg(feature = "orm")]
+pub mod query {
+    use super::DatabaseTestError;
+    use sea_orm::{
+        sea_query::{Alias, Expr, ExprTrait, Func, Query},
+        ConnectionTrait, Value,
+    };
+
+    pub async fn assert_count(
+        db: &impl ConnectionTrait,
+        table: &str,
+        expected: u64,
+    ) -> Result<(), DatabaseTestError> {
+        let count = count_where(db, table, &[]).await?;
+        if count != expected {
+            return Err(DatabaseTestError::AssertionFailed(format!(
+                "Expected {expected} database rows, got {count}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub async fn assert_has(
+        db: &impl ConnectionTrait,
+        table: &str,
+        fields: &[(&str, Value)],
+    ) -> Result<(), DatabaseTestError> {
+        if fields.is_empty() || count_where(db, table, fields).await? == 0 {
+            return Err(DatabaseTestError::AssertionFailed(
+                "Expected a matching database row".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn assert_missing(
+        db: &impl ConnectionTrait,
+        table: &str,
+        fields: &[(&str, Value)],
+    ) -> Result<(), DatabaseTestError> {
+        if fields.is_empty() || count_where(db, table, fields).await? != 0 {
+            return Err(DatabaseTestError::AssertionFailed(
+                "Unexpected matching database row".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn count_where(
+        db: &impl ConnectionTrait,
+        table: &str,
+        fields: &[(&str, Value)],
+    ) -> Result<u64, DatabaseTestError> {
+        let mut query = Query::select();
+        query
+            .from(Alias::new(table))
+            .expr_as(Func::count(Expr::cust("*")), Alias::new("count"));
+        for (column, value) in fields {
+            let column = Expr::col(Alias::new(*column));
+            if *value == value.as_null() {
+                query.and_where(column.is_null());
+            } else {
+                query.and_where(column.eq(value.clone()));
+            }
+        }
+        let stmt = db.get_database_backend().build(&query);
+        let result = db
+            .query_one_raw(stmt)
+            .await
+            .map_err(|_| DatabaseTestError::QueryError("Could not count database rows".into()))?
+            .ok_or_else(|| DatabaseTestError::QueryError("Missing database count".into()))?;
+        let count: i64 = result
+            .try_get("", "count")
+            .map_err(|_| DatabaseTestError::QueryError("Invalid database count".into()))?;
+        u64::try_from(count)
+            .map_err(|_| DatabaseTestError::QueryError("Invalid database count".into()))
+    }
 }

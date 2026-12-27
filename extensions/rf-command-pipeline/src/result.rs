@@ -19,7 +19,12 @@ pub struct CommandResult {
 
 impl CommandResult {
     /// Create a successful result
-    pub fn success(command: impl Into<String>, args: Vec<String>, output: String, duration: Duration) -> Self {
+    pub fn success(
+        command: impl Into<String>,
+        args: Vec<String>,
+        output: String,
+        duration: Duration,
+    ) -> Self {
         Self {
             command: command.into(),
             args,
@@ -119,7 +124,8 @@ mod tests {
 
     #[test]
     fn test_command_result_success() {
-        let result = CommandResult::success("test", vec![], "output".to_string(), Duration::from_secs(1));
+        let result =
+            CommandResult::success("test", vec![], "output".to_string(), Duration::from_secs(1));
         assert!(result.success);
         assert_eq!(result.output, "output");
         assert!(result.error.is_none());
@@ -127,7 +133,8 @@ mod tests {
 
     #[test]
     fn test_command_result_failure() {
-        let result = CommandResult::failure("test", vec![], "error".to_string(), Duration::from_secs(1));
+        let result =
+            CommandResult::failure("test", vec![], "error".to_string(), Duration::from_secs(1));
         assert!(!result.success);
         assert_eq!(result.error, Some("error".to_string()));
     }
@@ -137,11 +144,21 @@ mod tests {
         let mut summary = ExecutionSummary::new();
         assert_eq!(summary.total, 0);
 
-        summary.add_result(CommandResult::success("cmd1", vec![], "ok".to_string(), Duration::from_secs(1)));
+        summary.add_result(CommandResult::success(
+            "cmd1",
+            vec![],
+            "ok".to_string(),
+            Duration::from_secs(1),
+        ));
         assert_eq!(summary.total, 1);
         assert_eq!(summary.succeeded, 1);
 
-        summary.add_result(CommandResult::failure("cmd2", vec![], "err".to_string(), Duration::from_secs(1)));
+        summary.add_result(CommandResult::failure(
+            "cmd2",
+            vec![],
+            "err".to_string(),
+            Duration::from_secs(1),
+        ));
         assert_eq!(summary.total, 2);
         assert_eq!(summary.failed, 1);
 
@@ -155,8 +172,18 @@ mod tests {
     #[test]
     fn test_failed_commands() {
         let mut summary = ExecutionSummary::new();
-        summary.add_result(CommandResult::success("cmd1", vec![], "ok".to_string(), Duration::from_secs(1)));
-        summary.add_result(CommandResult::failure("cmd2", vec![], "err".to_string(), Duration::from_secs(1)));
+        summary.add_result(CommandResult::success(
+            "cmd1",
+            vec![],
+            "ok".to_string(),
+            Duration::from_secs(1),
+        ));
+        summary.add_result(CommandResult::failure(
+            "cmd2",
+            vec![],
+            "err".to_string(),
+            Duration::from_secs(1),
+        ));
 
         let failed = summary.failed_commands();
         assert_eq!(failed.len(), 1);

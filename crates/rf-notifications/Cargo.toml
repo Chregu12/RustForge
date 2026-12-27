@@ -5,6 +5,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+rf-tls = { path = "../rf-tls", optional = true }
 async-trait = "0.1"
 tokio = { version = "1.0", features = ["sync", "macros"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -13,22 +14,25 @@ thiserror = "1.0"
 chrono = { version = "0.4", features = ["serde"] }
 handlebars = "5.0"
 uuid = { version = "1.0", features = ["v4", "serde"] }
-sea-orm = { version = "1.1", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "macros", "with-chrono", "with-uuid", "with-json"], optional = true }
+sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "macros", "with-chrono", "with-uuid", "with-json"], optional = true }
 reqwest = { version = "0.12", features = ["json"], optional = true }
 
 # Internal dependencies
 rf-mail = { path = "../rf-mail", optional = true }
+rf-queue = { path = "../rf-queue", features = ["database"], optional = true }
+sha2 = { version = "0.11", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.0", features = ["full", "test-util"] }
-sea-orm = { version = "1.1", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "macros", "mock"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["runtime-tokio-rustls", "sqlx-sqlite", "sqlx-postgres", "macros", "mock"] }
 
 [features]
 default = []
 mail = ["rf-mail"]
 database = ["sea-orm"]
-sms = ["reqwest"]
-slack = ["reqwest"]
+queue = ["database", "mail", "dep:rf-queue", "dep:sha2"]
+sms = ["reqwest", "rf-tls/reqwest"]
+slack = ["reqwest", "rf-tls/reqwest"]
 full = ["mail", "database", "sms", "slack"]
 
 [package.metadata.rustforge]

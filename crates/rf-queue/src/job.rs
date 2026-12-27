@@ -1,7 +1,8 @@
 //! Job trait and types
 
-use crate::error::QueueError;
+use crate::error::{QueueError, QueueResult};
 use crate::queue::Queue;
+use crate::EnqueuePolicy;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -43,6 +44,18 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
     /// Execute the job
     async fn handle(&self) -> Result<(), QueueError>;
 
+    /// Serialize the durable payload. Derived jobs can remove eager relation
+    /// paths first when configured with `without_relations`.
+    fn serialize_payload(&self) -> QueueResult<Vec<u8>> {
+        serialize_job_payload(self)
+    }
+
+    /// Acknowledge delivery when a requested model no longer exists or is
+    /// outside the worker's authorized query scope.
+    fn delete_when_missing_models(&self) -> bool {
+        false
+    }
+
     /// Get the job type identifier
     fn job_type(&self) -> &'static str;
 
@@ -51,14 +64,103 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
         3
     }
 
+    /// A total attempt budget. Zero allows up to the largest supported count.
+    /// `None` keeps the queue driver's existing retries policy.
+    fn tries(&self) -> Option<u32> {
+        None
+    }
+
+    /// Maximum number of unhandled errors independently of the attempt budget.
+    fn max_exceptions(&self) -> Option<u32> {
+        None
+    }
+
+    /// Include attempts interrupted by process termination in the exception budget.
+    fn count_crashes_as_exceptions(&self) -> bool {
+        false
+    }
+
+    /// Relative retry deadline, measured from dispatch.
+    fn retry_for(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Absolute retry deadline. Takes precedence over a relative deadline.
+    fn retry_until(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        None
+    }
+
+    /// Default delay applied when no dispatch-time delay overrides it.
+    fn dispatch_delay(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// Suppress concurrent dispatches of the same concrete job type and key.
+    fn unique_for(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Distinguish unique jobs by a stable domain identifier.
+    fn unique_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Permit new unique jobs once this one starts processing.
+    fn unique_until_processing(&self) -> bool {
+        false
+    }
+
+    /// Delay execution until no newer job of this type and key supersedes it.
+    fn debounce_for(&self) -> Option<Duration> {
+        None
+    }
+
+    /// Distinguish unrelated debounce groups with a stable domain identifier.
+    fn debounce_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Retry delays in seconds, starting with the first retry.
+    ///
+    /// The final delay repeats for subsequent retries. An empty sequence uses
+    /// the queue driver's default delay.
+    fn backoff(&self) -> Vec<u64> {
+        Vec::new()
+    }
+
     /// Timeout for job execution
     fn timeout(&self) -> Duration {
         Duration::from_secs(60)
     }
 
+    /// Whether a worker deadline immediately fails this job, even if retries remain.
+    fn fail_on_timeout(&self) -> bool {
+        false
+    }
+
+    /// Connection selected by handle-free dispatch, ahead of default routes.
+    fn connection(&self) -> Option<&str> {
+        None
+    }
+
     /// Queue name (default: "default")
     fn queue(&self) -> &str {
         "default"
+    }
+
+    /// Groups used by the global facade when this type has no concrete route.
+    fn routing_groups(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Message group for queue drivers that support ordered groups.
+    fn message_group(&self) -> Option<&str> {
+        None
+    }
+
+    /// Stable provider deduplication key for the current job.
+    fn deduplication_id(&self) -> Option<String> {
+        None
     }
 
     /// Job priority (higher = more important)
@@ -102,7 +204,17 @@ pub trait Job: Send + Sync + Serialize + for<'de> Deserialize<'de> {
         Self: Sized,
     {
         let metadata = JobMetadata::new(self)?;
-        crate::facade::push_to_default(metadata)
+        crate::facade::push_to_default(metadata, self.routing_groups(), self.connection())
+    }
+
+    /// Queue this job when the current DB facade transaction commits.
+    /// Check the receipt after the transaction returns.
+    #[cfg(feature = "after-commit")]
+    fn dispatch_after_commit(&self) -> Result<crate::CommitDispatch, QueueError>
+    where
+        Self: Sized,
+    {
+        crate::after_commit::schedule(self)
     }
 }
 
@@ -152,6 +264,10 @@ pub struct JobMetadata {
     /// Unique job ID
     pub id: String,
 
+    /// Original job ID when the driver exposes a separate receipt ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_id: Option<String>,
+
     /// Job type identifier
     pub job_type: String,
 
@@ -168,6 +284,15 @@ pub struct JobMetadata {
     #[serde(default)]
     pub handler_key: String,
 
+    /// Optional request correlation. Legacy jobs have no trace ID.
+    /// Never use this value to authenticate a job or select a tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<uuid::Uuid>,
+
+    /// Opt-in diagnostic scalars. Never infer user permissions from metadata.
+    #[serde(default, skip_serializing_if = "rf_core::ContextSnapshot::is_empty")]
+    pub context: rf_core::ContextSnapshot,
+
     /// Serialized job data
     pub data: Vec<u8>,
 
@@ -180,11 +305,56 @@ pub struct JobMetadata {
     /// Maximum retry attempts
     pub max_retries: u32,
 
+    /// Total attempt limit when explicitly declared by the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
+
+    /// Maximum number of unhandled exceptions, regardless of total attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_exceptions: Option<u32>,
+
+    /// Include previous attempts with a start marker but no recorded outcome.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub count_crashes_as_exceptions: bool,
+
+    /// Explicit retry delays in seconds. Empty uses the queue driver's default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backoff_secs: Vec<u64>,
+
+    /// Optional uniqueness or debounce policy enforced atomically at enqueue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueue_policy: Option<EnqueuePolicy>,
+
+    /// Provider message group. Older jobs fall back to the queue default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_group: Option<String>,
+
+    /// Provider deduplication ID. Older jobs fall back to their logical ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deduplication_id: Option<String>,
+
     /// Job priority
     pub priority: i32,
 
     /// Timeout in seconds
     pub timeout_secs: u64,
+
+    /// Treat a worker timeout as terminal without using the retry budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fail_on_timeout: bool,
+
+    /// Acknowledge jobs whose authorized model restoration reports a missing row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delete_when_missing_models: bool,
+
+    /// Absolute retry deadline, shared by all deliveries of this job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_until: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// One-delivery override used by `Queue::release_job`.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub release_after: Option<Duration>,
 
     /// When the job was created
     pub created_at: chrono::DateTime<chrono::Utc>,
@@ -199,31 +369,169 @@ pub struct JobMetadata {
 impl JobMetadata {
     /// Create new job metadata
     pub fn new<J: Job>(job: &J) -> Result<Self, QueueError> {
-        let data =
-            serde_json::to_vec(job).map_err(|e| QueueError::SerializationError(e.to_string()))?;
+        let data = job.serialize_payload()?;
 
-        Ok(Self {
+        let created_at = chrono::Utc::now();
+        let retry_until = match job.retry_until() {
+            Some(deadline) => Some(deadline),
+            None => job
+                .retry_for()
+                .map(|duration| checked_deadline(created_at, duration))
+                .transpose()?,
+        };
+        let tries = job.tries();
+        let max_attempts = tries.filter(|count| *count > 0 && retry_until.is_none());
+        let backend_budget = match (tries, retry_until) {
+            (Some(0), _) | (_, Some(_)) => u32::MAX,
+            (Some(tries), None) => tries,
+            (None, None) => job.max_retries(),
+        };
+        let delay = job.dispatch_delay();
+        let execute_at = (!delay.is_zero())
+            .then(|| checked_deadline(created_at, delay))
+            .transpose()?;
+
+        let enqueue_policy = match (job.unique_for(), job.debounce_for()) {
+            (Some(_), Some(_)) => {
+                return Err(QueueError::ConfigError(
+                    "Choose either unique_for or debounce_for for a job".into(),
+                ))
+            }
+            (Some(duration), None) => Some(EnqueuePolicy::Unique {
+                key: job.unique_id().unwrap_or_default(),
+                seconds: duration.as_secs(),
+                until_processing: job.unique_until_processing(),
+            }),
+            (None, Some(duration)) => Some(EnqueuePolicy::Debounce {
+                key: job.debounce_id().unwrap_or_default(),
+                seconds: duration.as_secs(),
+            }),
+            (None, None) => None,
+        };
+        if let Some(policy) = &enqueue_policy {
+            policy.validate()?;
+        }
+
+        let metadata = Self {
             id: uuid::Uuid::new_v4().to_string(),
+            dispatch_id: None,
             job_type: job.job_type().to_string(),
             handler_key: std::any::type_name::<J>().to_string(),
+            trace_id: rf_core::current_trace_id(),
+            context: rf_core::Context::snapshot(),
             data,
             queue: job.queue().to_string(),
             attempts: 0,
-            max_retries: job.max_retries(),
+            max_retries: backend_budget,
+            max_attempts,
+            max_exceptions: job.max_exceptions().filter(|limit| *limit > 0),
+            count_crashes_as_exceptions: job.count_crashes_as_exceptions(),
+            backoff_secs: job.backoff(),
+            enqueue_policy,
+            message_group: job.message_group().map(str::to_owned),
+            deduplication_id: job.deduplication_id(),
             priority: job.priority(),
             timeout_secs: job.timeout().as_secs(),
-            created_at: chrono::Utc::now(),
-            execute_at: None,
+            fail_on_timeout: job.fail_on_timeout(),
+            delete_when_missing_models: job.delete_when_missing_models(),
+            retry_until,
+            release_after: None,
+            created_at,
+            execute_at,
             last_error: None,
-        })
+        };
+        metadata.validate_backoff()?;
+        Ok(metadata)
     }
 
     /// Create delayed job metadata
     pub fn new_delayed<J: Job>(job: &J, delay: Duration) -> Result<Self, QueueError> {
         let mut metadata = Self::new(job)?;
-        metadata.execute_at = Some(chrono::Utc::now() + chrono::Duration::from_std(delay)
-            .map_err(|e| QueueError::SerializationError(format!("Invalid delay duration: {}", e)))?);
+        metadata.execute_at = Some(checked_deadline(metadata.created_at, delay)?);
         Ok(metadata)
+    }
+
+    pub(crate) fn prepare_enqueue_policy(&mut self) -> QueueResult<()> {
+        if let Some(policy) = &self.enqueue_policy {
+            policy.validate()?;
+        }
+        if self.execute_at.is_none() {
+            if let Some(EnqueuePolicy::Debounce { seconds, .. }) = &self.enqueue_policy {
+                self.execute_at = Some(checked_deadline(
+                    chrono::Utc::now(),
+                    Duration::from_secs(*seconds),
+                )?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_unrestricted_enqueue(&self) -> QueueResult<()> {
+        if self.enqueue_policy.is_some() {
+            Err(QueueError::ConfigError(
+                "This queue driver does not support atomic uniqueness or debounce policies".into(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Override the group at the dispatch site.
+    pub fn on_group(mut self, group: impl Into<String>) -> Self {
+        self.message_group = Some(group.into());
+        self
+    }
+
+    /// Override the deduplication key at the dispatch site.
+    pub fn with_deduplicator(mut self, deduplicate: impl FnOnce() -> String) -> Self {
+        self.deduplication_id = Some(deduplicate());
+        self
+    }
+
+    /// Get the configured delay after a one-based processing attempt.
+    ///
+    /// This returns `None` when the job uses the queue driver's default.
+    pub fn retry_backoff(&self, attempt: u32) -> Option<Duration> {
+        if self.release_after.is_some() {
+            return self.release_after;
+        }
+        let index = attempt.saturating_sub(1) as usize;
+        self.backoff_secs
+            .get(index)
+            .or_else(|| self.backoff_secs.last())
+            .copied()
+            .map(Duration::from_secs)
+    }
+
+    pub(crate) fn validate_backoff(&self) -> Result<(), QueueError> {
+        self.max_retry_deadline().map(drop)
+    }
+
+    pub(crate) fn max_retry_deadline(
+        &self,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, QueueError> {
+        self.backoff_secs
+            .iter()
+            .copied()
+            .max()
+            .map(|seconds| retry_deadline(Duration::from_secs(seconds)))
+            .transpose()
+    }
+
+    pub(crate) fn configured_retry_at(
+        &self,
+        attempt: u32,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, QueueError> {
+        self.retry_backoff(attempt).map(retry_deadline).transpose()
+    }
+
+    pub(crate) fn apply_backoff(&mut self, attempt: u32) -> Result<(), QueueError> {
+        self.validate_backoff()?;
+        if let Some(execute_at) = self.configured_retry_at(attempt)? {
+            self.execute_at = Some(execute_at);
+        }
+        self.release_after = None;
+        Ok(())
     }
 
     /// Check if job should be executed now
@@ -242,7 +550,7 @@ impl JobMetadata {
 
     /// Mark attempt
     pub fn mark_attempt(&mut self) {
-        self.attempts += 1;
+        self.attempts = self.attempts.saturating_add(1);
     }
 
     /// Mark error
@@ -265,6 +573,42 @@ impl JobMetadata {
     pub fn from_bytes(data: &[u8]) -> Result<Self, QueueError> {
         serde_json::from_slice(data).map_err(|e| QueueError::DeserializationError(e.to_string()))
     }
+}
+
+#[doc(hidden)]
+pub fn serialize_job_payload<T: Serialize + ?Sized>(job: &T) -> QueueResult<Vec<u8>> {
+    serde_json::to_vec(job).map_err(|error| QueueError::SerializationError(error.to_string()))
+}
+
+fn checked_deadline(
+    start: chrono::DateTime<chrono::Utc>,
+    interval: Duration,
+) -> QueueResult<chrono::DateTime<chrono::Utc>> {
+    let interval = chrono::Duration::from_std(interval)
+        .map_err(|_| QueueError::ConfigError("Job duration is out of range".into()))?;
+    start
+        .checked_add_signed(interval)
+        .ok_or_else(|| QueueError::ConfigError("Job deadline is out of range".into()))
+}
+
+fn retry_deadline(delay: Duration) -> Result<chrono::DateTime<chrono::Utc>, QueueError> {
+    let invalid =
+        || QueueError::ConfigError("Job retry backoff is outside the supported date range".into());
+    let now = chrono::Utc::now();
+    if delay.is_zero() {
+        return Ok(now);
+    }
+    let delay = chrono::Duration::from_std(delay).map_err(|_| invalid())?;
+    let deadline = now.checked_add_signed(delay).ok_or_else(invalid)?;
+    // PostgreSQL stores microseconds. Round up to avoid losing the fractional
+    // part when the configured deadline is written to the database.
+    let nanos = deadline.timestamp_subsec_nanos() % 1_000;
+    if nanos == 0 {
+        return Ok(deadline);
+    }
+    deadline
+        .checked_add_signed(chrono::Duration::nanoseconds(i64::from(1_000 - nanos)))
+        .ok_or_else(invalid)
 }
 
 #[cfg(test)]

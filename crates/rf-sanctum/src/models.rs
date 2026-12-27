@@ -20,8 +20,8 @@ pub struct Model {
     pub expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    pub user_agent: Option<String>,      // Device/browser user agent
-    pub last_used_ip: Option<String>,    // Last IP address used
+    pub user_agent: Option<String>,   // Device/browser user agent
+    pub last_used_ip: Option<String>, // Last IP address used
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -83,7 +83,11 @@ impl Model {
     }
 
     /// Update last_used_at and last_used_ip
-    pub async fn touch_with_ip<C: ConnectionTrait>(&self, db: &C, ip: Option<String>) -> Result<(), DbErr> {
+    pub async fn touch_with_ip<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        ip: Option<String>,
+    ) -> Result<(), DbErr> {
         let mut active: ActiveModel = self.clone().into();
         active.last_used_at = Set(Some(Utc::now()));
         active.last_used_ip = Set(ip);

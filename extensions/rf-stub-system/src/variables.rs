@@ -40,10 +40,20 @@ impl CaseConverter {
 
     /// Get plural form (simple implementation)
     pub fn plural(s: &str) -> String {
-        if s.ends_with('y') && !s.ends_with("ay") && !s.ends_with("ey") && !s.ends_with("oy") && !s.ends_with("uy") {
+        if s.ends_with('y')
+            && !s.ends_with("ay")
+            && !s.ends_with("ey")
+            && !s.ends_with("oy")
+            && !s.ends_with("uy")
+        {
             let stem = s.strip_suffix('y').unwrap_or(s);
             format!("{}ies", stem)
-        } else if s.ends_with('s') || s.ends_with("sh") || s.ends_with("ch") || s.ends_with('x') || s.ends_with('z') {
+        } else if s.ends_with('s')
+            || s.ends_with("sh")
+            || s.ends_with("ch")
+            || s.ends_with('x')
+            || s.ends_with('z')
+        {
             format!("{}es", s)
         } else {
             format!("{}s", s)
@@ -152,7 +162,10 @@ mod tests {
         assert_eq!(CaseConverter::snake("UserProfile"), "user_profile");
         assert_eq!(CaseConverter::kebab("UserProfile"), "user-profile");
         assert_eq!(CaseConverter::camel("user_profile"), "userProfile");
-        assert_eq!(CaseConverter::screaming_snake("UserProfile"), "USER_PROFILE");
+        assert_eq!(
+            CaseConverter::screaming_snake("UserProfile"),
+            "USER_PROFILE"
+        );
         assert_eq!(CaseConverter::title("user_profile"), "User Profile");
     }
 
@@ -185,8 +198,7 @@ mod tests {
 
     #[test]
     fn test_variables_to_context() {
-        let vars = StubVariables::new("Post")
-            .with_custom("author", "admin");
+        let vars = StubVariables::new("Post").with_custom("author", "admin");
 
         let context = vars.to_context();
 

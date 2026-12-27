@@ -135,7 +135,9 @@ mod tests {
     async fn call(app: &axum::Router, req: Request<Body>) -> (axum::http::StatusCode, String) {
         let resp = app.clone().oneshot(req).await.unwrap();
         let status = resp.status();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -154,7 +156,11 @@ mod tests {
         let app = build_app();
 
         // POST /posts — validate! + create! persist a real row.
-        let (_, out) = call(&app, post_json("/posts", r#"{"title":"Hello","content":"World"}"#)).await;
+        let (_, out) = call(
+            &app,
+            post_json("/posts", r#"{"title":"Hello","content":"World"}"#),
+        )
+        .await;
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["title"], "Hello");
         let created_id = v["id"].as_i64().unwrap();
@@ -177,18 +183,40 @@ mod tests {
 
         // Invalid create (title too long) -> validate! rejects it.
         let long = "x".repeat(200);
-        let (_, out) =
-            call(&app, post_json("/posts", &format!(r#"{{"title":"{long}","content":"b"}}"#))).await;
-        assert!(out.contains("validation failed"), "expected validation failure, got: {out}");
+        let (_, out) = call(
+            &app,
+            post_json("/posts", &format!(r#"{{"title":"{long}","content":"b"}}"#)),
+        )
+        .await;
+        assert!(
+            out.contains("validation failed"),
+            "expected validation failure, got: {out}"
+        );
 
         // GET / — the `view` helper renders the real on-disk template, listing
         // the persisted post (proves `view` + `@foreach` work end to end).
-        let (status, html) =
-            call(&app, Request::builder().uri("/").body(Body::empty()).unwrap()).await;
-        assert_eq!(status, axum::http::StatusCode::OK, "home render failed: {html}");
-        assert!(html.contains("<h1>RustForge Blog</h1>"), "home html: {html}");
-        assert!(html.contains("Hello"), "home should list the post title, got: {html}");
-        assert!(html.contains(&format!("/posts/{created_id}")), "home should link the post: {html}");
+        let (status, html) = call(
+            &app,
+            Request::builder().uri("/").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::OK,
+            "home render failed: {html}"
+        );
+        assert!(
+            html.contains("<h1>RustForge Blog</h1>"),
+            "home html: {html}"
+        );
+        assert!(
+            html.contains("Hello"),
+            "home should list the post title, got: {html}"
+        );
+        assert!(
+            html.contains(&format!("/posts/{created_id}")),
+            "home should link the post: {html}"
+        );
 
         // POST /media/upload — the `file` global parses the multipart body that
         // `capture_request` staged (replacing the old manual `next_field` loop).
@@ -203,7 +231,10 @@ mod tests {
             Request::builder()
                 .method("POST")
                 .uri("/media/upload")
-                .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
                 .body(Body::from(body))
                 .unwrap(),
         )

@@ -8,10 +8,19 @@ license = "MIT"
 keywords = ["mcp", "ai", "llm", "anthropic", "claude"]
 categories = ["web-programming", "api-bindings"]
 
+[features]
+agent = ["dep:rf-ai", "dep:sqlx"]
+diagnostics = ["dep:sqlx"]
+
 [dependencies]
+toml_edit = "0.22"
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"], optional = true }
+rf-ai = { path = "../rf-ai", optional = true }
 # Async
-tokio = { version = "1.37", features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1.37", features = ["macros", "rt-multi-thread", "sync", "signal", "io-std", "io-util", "net", "time"] }
 async-trait = "0.1"
+futures = "0.3"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -33,6 +42,11 @@ base64 = "0.21"
 
 [dev-dependencies]
 tokio = { version = "1.37", features = ["full", "test-util"] }
+
+[[bin]]
+name = "rf-agent-kit"
+path = "src/bin/rf-agent-kit.rs"
+required-features = ["agent"]
 
 [package.metadata.rustforge]
 tier = "beta"

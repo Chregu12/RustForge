@@ -28,9 +28,7 @@ use axum::http::StatusCode;
 use rf::prelude::*;
 
 // The parent resource (belongsTo target). Backed by the real `authors` table.
-Model!(Author {
-    name: String,
-});
+Model!(Author { name: String });
 
 // The resource under test. `author_id` is the FK on the article row; the
 // `belongsTo author` relation resolves it against `authors.id`.
@@ -103,7 +101,13 @@ async fn update() -> impl axum::response::IntoResponse {
     let title: String = input("title").unwrap_or_default();
     let body: String = input("body").unwrap_or_default();
     let author_id: i64 = input("author_id").unwrap_or_default();
-    match update!(Article, id, title = title, body = body, author_id = author_id) {
+    match update!(
+        Article,
+        id,
+        title = title,
+        body = body,
+        author_id = author_id
+    ) {
         // `update_by_id` reports the number of affected rows: 0 => no such id.
         Ok(0) => json(serde_json::json!({ "error": "not found" })).status(StatusCode::NOT_FOUND),
         Ok(_) => match find!(Article, id) {
@@ -214,8 +218,7 @@ mod tests {
     async fn full_rest_lifecycle_is_real() {
         migrate();
         // One author to hang the belongsTo relation off of.
-        let author = create!(Author, name = "Ada Lovelace")
-            .expect("seed author");
+        let author = create!(Author, name = "Ada Lovelace").expect("seed author");
         let author_id = author["id"].as_i64().expect("author id");
         let app = build_app();
 
@@ -225,9 +228,7 @@ mod tests {
             json_req(
                 "POST",
                 "/articles",
-                &format!(
-                    r#"{{"title":"First","body":"Body one","author_id":{author_id}}}"#
-                ),
+                &format!(r#"{{"title":"First","body":"Body one","author_id":{author_id}}}"#),
             ),
         )
         .await;
@@ -266,9 +267,7 @@ mod tests {
             json_req(
                 "PUT",
                 &format!("/articles/{id}"),
-                &format!(
-                    r#"{{"title":"Edited","body":"Changed","author_id":{author_id}}}"#
-                ),
+                &format!(r#"{{"title":"Edited","body":"Changed","author_id":{author_id}}}"#),
             ),
         )
         .await;
@@ -286,9 +285,7 @@ mod tests {
             json_req(
                 "PUT",
                 &format!("/articles/{id}"),
-                &format!(
-                    r#"{{"title":"{long}","body":"Changed","author_id":{author_id}}}"#
-                ),
+                &format!(r#"{{"title":"{long}","body":"Changed","author_id":{author_id}}}"#),
             ),
         )
         .await;
@@ -319,10 +316,6 @@ mod tests {
 
         // 8. SHOW the deleted id -> 404 (it is really gone).
         let (status, _) = call(&app, get_req(&format!("/articles/{id}"))).await;
-        assert_eq!(
-            status,
-            StatusCode::NOT_FOUND,
-            "deleted row is gone -> 404"
-        );
+        assert_eq!(status, StatusCode::NOT_FOUND, "deleted row is gone -> 404");
     }
 }

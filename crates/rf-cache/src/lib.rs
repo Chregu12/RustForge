@@ -57,9 +57,13 @@ pub mod advanced;
 pub mod bridge;
 pub mod config;
 pub mod drivers;
+mod failover;
+pub use failover::{CacheFailedOver, FailoverCache};
 
 #[cfg(feature = "redis-backend")]
 pub mod redis;
+#[cfg(feature = "redis-backend")]
+mod redis_transport;
 
 /// Redis Pub/Sub for event-driven inter-service communication.
 #[cfg(feature = "redis-backend")]
@@ -68,12 +72,19 @@ pub mod pubsub;
 // Cache facade (Laravel-style static API)
 pub mod cache_manager;
 pub mod facade;
+mod memo;
+pub use memo::{with_memo_scope, with_memo_scope_sync, AsyncMemoizedCache, MemoizedCache};
 
 pub use config::{CacheBackend, CacheConfig, CacheConfigBuilder};
 
 // Re-export facade types (Laravel-style static API)
 pub use cache_manager::{CacheManager, GLOBAL_CACHE};
 pub use facade::{Cache as CacheFacade, IntoTtl};
+
+#[cfg(feature = "redis-backend")]
+mod named_store;
+#[cfg(feature = "redis-backend")]
+pub use named_store::CacheStore;
 
 // Re-export the sync-over-async bridge
 pub use bridge::{AsyncBridge, BridgedCache};
@@ -232,32 +243,29 @@ pub trait Cache: Send + Sync {
 }
 
 /// Cache entry with TTL
-#[derive(Clone)]
 struct CacheEntry {
     data: Vec<u8>,
     expires_at: std::time::Instant,
+    last_read: std::sync::atomic::AtomicU64,
 }
 
 impl CacheEntry {
-    fn new(data: Vec<u8>, ttl: Duration) -> Self {
-        Self {
+    fn new(data: Vec<u8>, ttl: Duration) -> CacheResult<Self> {
+        Ok(Self {
             data,
-            expires_at: std::time::Instant::now() + ttl,
-        }
+            expires_at: Self::expiry(ttl)?,
+            last_read: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn expiry(ttl: Duration) -> CacheResult<std::time::Instant> {
+        std::time::Instant::now()
+            .checked_add(ttl)
+            .ok_or_else(|| CacheError::Serialization("Cache TTL exceeds the clock range".into()))
     }
 
     fn is_expired(&self) -> bool {
-        std::time::Instant::now() > self.expires_at
-    }
-
-    /// Returns the remaining TTL; returns zero if already expired
-    fn remaining_ttl(&self) -> Duration {
-        let now = std::time::Instant::now();
-        if self.expires_at > now {
-            self.expires_at - now
-        } else {
-            Duration::ZERO
-        }
+        std::time::Instant::now() >= self.expires_at
     }
 }
 
@@ -268,11 +276,40 @@ pub struct MemoryCache {
     tags: Arc<RwLock<HashMap<String, HashSet<String>>>>,
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     stats: Arc<RwLock<CacheStats>>,
+    eviction: Option<Arc<Eviction>>,
+}
+
+struct Eviction {
+    capacity: usize,
+    time: std::sync::atomic::AtomicU64,
+}
+
+impl Eviction {
+    fn mark(&self, entry: &CacheEntry) {
+        use std::sync::atomic::Ordering::Relaxed;
+        entry
+            .last_read
+            .fetch_max(self.time.fetch_add(1, Relaxed), Relaxed);
+    }
 }
 
 impl MemoryCache {
-    /// Create new memory cache with background eviction
+    /// Create a memory cache with expiration but without a capacity limit.
     pub fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    /// Create a cache with at most `capacity` entries. When inserting after
+    /// reaching the limit, evict expired entries first, then the least
+    /// recently read or written entry. Intended for small, local caches.
+    pub fn with_capacity(capacity: std::num::NonZeroUsize) -> Self {
+        Self::new_inner(Some(Arc::new(Eviction {
+            capacity: capacity.get(),
+            time: std::sync::atomic::AtomicU64::new(1),
+        })))
+    }
+
+    fn new_inner(eviction: Option<Arc<Eviction>>) -> Self {
         let entries: Arc<RwLock<HashMap<String, CacheEntry>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let tags: Arc<RwLock<HashMap<String, HashSet<String>>>> =
@@ -284,27 +321,111 @@ impl MemoryCache {
         // Spawn a background task to evict expired entries every 60 seconds.
         // Only runs when called from within a Tokio runtime context.
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let entries_bg = Arc::clone(&entries);
-            let tags_bg = Arc::clone(&tags);
+            let entries_bg = Arc::downgrade(&entries);
+            let tags_bg = Arc::downgrade(&tags);
             handle.spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
-                    // Remove expired entries
-                    let mut entries = entries_bg.write().await;
-                    entries.retain(|_, v| !v.is_expired());
-                    // Clean up tag sets — remove keys that were evicted
-                    let active_keys: HashSet<String> = entries.keys().cloned().collect();
-                    drop(entries);
-                    let mut tags = tags_bg.write().await;
-                    for key_set in tags.values_mut() {
-                        key_set.retain(|k| active_keys.contains(k));
-                    }
-                    tags.retain(|_, v| !v.is_empty());
+                    let (Some(entries), Some(tags)) = (entries_bg.upgrade(), tags_bg.upgrade())
+                    else {
+                        return;
+                    };
+                    let mut entries = entries.write().await;
+                    entries.retain(|_, value| !value.is_expired());
+                    tags.write().await.retain(|_, keys| {
+                        keys.retain(|key| entries.contains_key(key));
+                        !keys.is_empty()
+                    });
                 }
             });
         }
 
-        Self { entries, tags, locks, stats }
+        Self {
+            entries,
+            tags,
+            locks,
+            stats,
+            eviction,
+        }
+    }
+
+    pub(crate) async fn set_serialized(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        ttl: Duration,
+    ) -> CacheResult<()> {
+        let entry = CacheEntry::new(data, ttl)?;
+        let mut entries = self.entries.write().await;
+        self.insert(&mut entries, key, entry).await;
+        drop(entries);
+        self.stats.write().await.sets += 1;
+        Ok(())
+    }
+
+    async fn insert(
+        &self,
+        entries: &mut HashMap<String, CacheEntry>,
+        key: &str,
+        entry: CacheEntry,
+    ) {
+        if let Some(eviction) = &self.eviction {
+            eviction.mark(&entry);
+            if !entries.contains_key(key) && entries.len() >= eviction.capacity {
+                entries.retain(|_, value| !value.is_expired());
+                if entries.len() >= eviction.capacity {
+                    let oldest = entries
+                        .iter()
+                        .min_by_key(|(_, entry)| {
+                            entry.last_read.load(std::sync::atomic::Ordering::Relaxed)
+                        })
+                        .map(|(key, _)| key.clone());
+                    if let Some(oldest) = oldest {
+                        entries.remove(&oldest);
+                    }
+                }
+                self.tags.write().await.retain(|_, keys| {
+                    keys.retain(|key| entries.contains_key(key));
+                    !keys.is_empty()
+                });
+            }
+        }
+        entries.insert(key.to_string(), entry);
+    }
+
+    pub(crate) async fn get_serialized(&self, key: &str) -> CacheResult<Option<Vec<u8>>> {
+        let entries = self.entries.read().await;
+        let data = match entries.get(key) {
+            Some(entry) if entry.is_expired() => {
+                drop(entries);
+                let mut entries = self.entries.write().await;
+                match entries.get(key) {
+                    Some(entry) if entry.is_expired() => {
+                        entries.remove(key);
+                        for keys in self.tags.write().await.values_mut() {
+                            keys.remove(key);
+                        }
+                        self.stats.write().await.deletes += 1;
+                        None
+                    }
+                    current => current.map(|entry| self.read_entry(entry)),
+                }
+            }
+            current => current.map(|entry| self.read_entry(entry)),
+        };
+        if data.is_some() {
+            self.stats.write().await.hits += 1;
+        } else {
+            self.stats.write().await.misses += 1;
+        }
+        Ok(data)
+    }
+
+    fn read_entry(&self, entry: &CacheEntry) -> Vec<u8> {
+        if let Some(eviction) = &self.eviction {
+            eviction.mark(entry);
+        }
+        entry.data.clone()
     }
 
     /// Get cache statistics
@@ -365,6 +486,10 @@ impl MemoryCache {
     }
 
     async fn add_tag(&self, tag: &str, key: &str) {
+        let entries = self.entries.read().await;
+        if !entries.contains_key(key) {
+            return;
+        }
         let mut tags = self.tags.write().await;
         tags.entry(tag.to_string())
             .or_insert_with(HashSet::new)
@@ -399,24 +524,13 @@ impl Default for MemoryCache {
 #[async_trait]
 impl Cache for MemoryCache {
     async fn get<T: DeserializeOwned + Send>(&self, key: &str) -> CacheResult<Option<T>> {
-        let entries = self.entries.read().await;
-
-        if let Some(entry) = entries.get(key) {
-            if entry.is_expired() {
-                drop(entries);
-                self.delete(key).await?;
-                self.stats.write().await.misses += 1;
-                return Ok(None);
-            }
-
-            let value = serde_json::from_slice(&entry.data)
-                .map_err(|e| CacheError::Deserialization(e.to_string()))?;
-            self.stats.write().await.hits += 1;
-            Ok(Some(value))
-        } else {
-            self.stats.write().await.misses += 1;
-            Ok(None)
-        }
+        self.get_serialized(key)
+            .await?
+            .map(|data| {
+                serde_json::from_slice(&data)
+                    .map_err(|error| CacheError::Deserialization(error.to_string()))
+            })
+            .transpose()
     }
 
     async fn set<T: Serialize + Sync>(
@@ -427,26 +541,20 @@ impl Cache for MemoryCache {
     ) -> CacheResult<()> {
         let data =
             serde_json::to_vec(value).map_err(|e| CacheError::Serialization(e.to_string()))?;
-
-        let entry = CacheEntry::new(data, ttl);
-
-        let mut entries = self.entries.write().await;
-        entries.insert(key.to_string(), entry);
-        self.stats.write().await.sets += 1;
-
-        Ok(())
+        self.set_serialized(key, data, ttl).await
     }
 
     async fn delete(&self, key: &str) -> CacheResult<()> {
         let mut entries = self.entries.write().await;
         entries.remove(key);
-        drop(entries);
         // Remove key from all tag sets to prevent dangling references
         let mut tags = self.tags.write().await;
-        for keys in tags.values_mut() {
+        tags.retain(|_, keys| {
             keys.remove(key);
-        }
+            !keys.is_empty()
+        });
         drop(tags);
+        drop(entries);
         self.stats.write().await.deletes += 1;
         Ok(())
     }
@@ -468,20 +576,35 @@ impl Cache for MemoryCache {
         Ok(())
     }
 
-    /// Override to preserve the original TTL of an existing entry
+    /// Atomically increment the value and preserve its original TTL.
     async fn increment(&self, key: &str, amount: i64) -> CacheResult<i64> {
-        let remaining = {
-            let entries = self.entries.read().await;
-            entries
-                .get(key)
-                .filter(|e| !e.is_expired())
-                .map(|e| e.remaining_ttl())
+        let mut entries = self.entries.write().await;
+        let existing = entries.get_mut(key).filter(|entry| !entry.is_expired());
+        let original = match existing.as_ref() {
+            Some(entry) => serde_json::from_slice::<i64>(&entry.data)
+                .map_err(|error| CacheError::Deserialization(error.to_string()))?,
+            None => 0,
         };
-        let current: i64 = self.get(key).await?.unwrap_or(0);
-        let new_val = current + amount;
-        let ttl = remaining.unwrap_or(Duration::from_secs(86400));
-        self.set(key, &new_val, ttl).await?;
-        Ok(new_val)
+        let next = original
+            .checked_add(amount)
+            .ok_or_else(|| CacheError::Serialization("Cache integer overflow".into()))?;
+        let bytes = next.to_string().into_bytes();
+        if let Some(entry) = existing {
+            entry.data = bytes;
+            if let Some(eviction) = &self.eviction {
+                eviction.mark(entry);
+            }
+        } else {
+            self.insert(
+                &mut entries,
+                key,
+                CacheEntry::new(bytes, Duration::from_secs(86400))?,
+            )
+            .await;
+        }
+        drop(entries);
+        self.stats.write().await.sets += 1;
+        Ok(next)
     }
 
     /// Extend an existing, non-expired entry's expiration to `now + ttl`
@@ -492,7 +615,7 @@ impl Cache for MemoryCache {
             if entry.is_expired() {
                 return Ok(false);
             }
-            entry.expires_at = std::time::Instant::now() + ttl;
+            entry.expires_at = CacheEntry::expiry(ttl)?;
             Ok(true)
         } else {
             Ok(false)
@@ -745,7 +868,10 @@ mod tests {
     #[tokio::test]
     async fn test_touch_missing_key() {
         let cache = MemoryCache::new();
-        let touched = cache.touch("missing", Duration::from_secs(60)).await.unwrap();
+        let touched = cache
+            .touch("missing", Duration::from_secs(60))
+            .await
+            .unwrap();
         assert!(!touched);
     }
 

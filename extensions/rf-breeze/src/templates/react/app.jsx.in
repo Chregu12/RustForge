@@ -1,0 +1,7 @@
+import 'vite/modulepreload-polyfill';
+import './app.css';
+import { createInertiaApp } from '@inertiajs/react';
+import AccountPage from './AccountPage.jsx';
+
+const pages = { Dashboard: AccountPage, Profile: AccountPage };
+createInertiaApp({ resolve: (name) => pages[name], progress: false });

@@ -65,6 +65,15 @@ impl PolicyRegistry {
             .insert(type_id, Arc::new(Arc::new(policy) as Arc<dyn Policy<U, R>>));
     }
 
+    /// Clone the registered policy without holding the registry lock across an await.
+    /// A policy for a different principal type cannot authorize this request.
+    pub fn resolve<U: 'static, R: 'static>(&self) -> Option<Arc<dyn Policy<U, R>>> {
+        self.policies
+            .get(&TypeId::of::<R>())?
+            .downcast_ref::<Arc<dyn Policy<U, R>>>()
+            .cloned()
+    }
+
     /// Check if a user can perform an action on a resource
     ///
     /// # Arguments
@@ -291,10 +300,7 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct Comment {
-        id: i64,
-        post_id: i64,
         user_id: i64,
-        content: String,
     }
 
     struct CommentPolicy;
@@ -361,12 +367,7 @@ mod tests {
             published: true,
         };
 
-        let comment = Comment {
-            id: 1,
-            post_id: 1,
-            user_id: 1,
-            content: "Great post!".to_string(),
-        };
+        let comment = Comment { user_id: 1 };
 
         assert!(registry.check(&user, "update", &post).await);
         assert!(registry.check(&user, "update", &comment).await);

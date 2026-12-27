@@ -489,8 +489,7 @@ mod tests {
     /// A checker WITH a passing probe closure must remain Healthy.
     #[tokio::test]
     async fn test_checker_with_passing_probe_is_healthy() {
-        let db = DatabaseHealthChecker::new("postgres")
-            .with_check(|| async { Ok(()) });
+        let db = DatabaseHealthChecker::new("postgres").with_check(|| async { Ok(()) });
         let result = db.check().await;
         assert_eq!(result.status, HealthState::Healthy);
     }

@@ -1,8 +1,8 @@
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use rf_plugins::{CommandError, QueueJob, QueuePort};
 use rf_jobs::{JobPayload, QueueManager};
+use rf_plugins::{CommandError, QueueJob, QueuePort};
 use tracing::info;
 
 #[derive(Clone, Default)]
@@ -39,8 +39,8 @@ impl RedisQueue {
 
     /// Create from environment variables (reads REDIS_URL)
     pub async fn from_env() -> Result<Self, CommandError> {
-        let redis_url = std::env::var("REDIS_URL")
-            .unwrap_or_else(|_| "redis://localhost:6379".to_string());
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
         let manager = QueueManager::new(&redis_url)
             .await
             .map_err(|e| CommandError::Message(format!("Failed to create queue manager: {}", e)))?;

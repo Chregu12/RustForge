@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 
 /// Configuration for a single OAuth2 provider
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProviderConfig {
     /// OAuth2 client ID
     pub client_id: String,
@@ -76,6 +76,12 @@ impl ProviderConfig {
     }
 }
 
+impl std::fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderConfig").finish_non_exhaustive()
+    }
+}
+
 /// Complete Socialite configuration
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SocialiteConfig {
@@ -116,7 +122,9 @@ impl SocialiteConfig {
             google: ProviderConfig::from_env("GOOGLE").ok(),
             github: ProviderConfig::from_env("GITHUB").ok(),
             facebook: ProviderConfig::from_env("FACEBOOK").ok(),
-            twitter: ProviderConfig::from_env("TWITTER").ok(),
+            twitter: ProviderConfig::from_env("TWITTER")
+                .ok()
+                .or_else(|| ProviderConfig::from_env("X").ok()),
         }
     }
 

@@ -1,13 +1,25 @@
 //! Authentication helpers
 
+use crate::headers::parse_header;
 use base64::Engine;
-use reqwest::header::{HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, AUTHORIZATION};
+use std::fmt;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum AuthType {
     Bearer(String),
     Basic { username: String, password: String },
     Custom { header: String, value: String },
+}
+
+impl fmt::Debug for AuthType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Bearer(_) => "Bearer([redacted])",
+            Self::Basic { .. } => "Basic([redacted])",
+            Self::Custom { .. } => "Custom([redacted])",
+        })
+    }
 }
 
 /// Authentication configuration
@@ -43,19 +55,19 @@ impl Auth {
         &self,
         request: reqwest::RequestBuilder,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
-        match &self.auth_type {
-            AuthType::Bearer(token) => Ok(request.bearer_auth(token)),
+        let (name, value) = match &self.auth_type {
+            AuthType::Bearer(token) => {
+                parse_header(AUTHORIZATION.as_str(), &format!("Bearer {token}"))?
+            }
             AuthType::Basic { username, password } => {
-                let credentials = format!("{}:{}", username, password);
-                let encoded =
-                    base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes());
-                let header_value = HeaderValue::from_str(&format!("Basic {}", encoded))?;
-                Ok(request.header(AUTHORIZATION, header_value))
+                let credentials = format!("{username}:{password}");
+                let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
+                parse_header(AUTHORIZATION.as_str(), &format!("Basic {encoded}"))?
             }
-            AuthType::Custom { header, value } => {
-                let header_value = HeaderValue::from_str(value)?;
-                Ok(request.header(header, header_value))
-            }
-        }
+            AuthType::Custom { header, value } => parse_header(header, value)?,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(name, value);
+        Ok(request.headers(headers))
     }
 }

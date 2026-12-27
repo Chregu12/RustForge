@@ -1,0 +1,10 @@
+import 'vite/modulepreload-polyfill';
+import './app.css';
+import { createInertiaApp } from '@inertiajs/vue3';
+import AccountPage from './AccountPage.vue';
+
+const pages = { Dashboard: AccountPage, Profile: AccountPage };
+createInertiaApp({
+  resolve: (name) => pages[name],
+  progress: false,
+});

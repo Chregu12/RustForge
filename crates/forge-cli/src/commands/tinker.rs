@@ -1,183 +1,125 @@
-//! Interactive REPL (tinker) command
-//!
-//! Provides an interactive Rust REPL for the application
+//! A local Rust console for standalone Forge applications.
+use anyhow::{bail, ensure, Context, Result};
+use std::{
+    fs,
+    io::{self, BufRead, IsTerminal, Write},
+    path::Path,
+    process::{Command, Stdio},
+};
 
-use anyhow::Result;
-use colored::*;
-use std::io::{self, Write};
+use super::{ensure_forge_project, project};
 
-use super::ensure_forge_project;
+/// Keep the program in a separate Cargo example. This uses the application's
+/// own toolchain, dependency resolution and features, including on Windows.
+/// Never replay earlier input. In particular a write is run exactly once.
+struct Session(tempfile::TempDir);
 
-/// Run the interactive REPL
-pub async fn run() -> Result<()> {
-    ensure_forge_project()?;
-
-    println!("{}", "RustForge Tinker".cyan().bold());
-    println!(
-        "{}",
-        format!("Version {}", env!("CARGO_PKG_VERSION")).bright_black()
-    );
-    println!();
-    println!("  {} Type 'help' for assistance", "ℹ".blue());
-    println!("  {} Type 'exit' or press Ctrl+D to quit", "ℹ".blue());
-    println!();
-
-    // Note: This is a simplified placeholder implementation
-    // In a real application, you would:
-    // 1. Use a proper REPL library like `evcxr_repl` or `rustyline`
-    // 2. Load the application context (models, services, etc.)
-    // 3. Provide code completion and syntax highlighting
-    // 4. Support multi-line input
-    // 5. Integrate with the application's database and services
-
-    // Example of what a full implementation might look like:
-    /*
-    use rustyline::error::ReadlineError;
-    use rustyline::{Editor, Config};
-
-    let config = Config::builder()
-        .history_ignore_space(true)
-        .completion_type(CompletionType::List)
-        .build();
-
-    let mut rl = Editor::<()>::with_config(config)?;
-
-    // Load history
-    let _ = rl.load_history(".forge_history");
-
-    loop {
-        let readline = rl.readline(">>> ");
-        match readline {
-            Ok(line) => {
-                rl.add_history_entry(line.as_str());
-
-                // Evaluate the Rust code
-                match evaluate(&line).await {
-                    Ok(result) => println!("{}", result),
-                    Err(e) => eprintln!("{} {}", "Error:".red().bold(), e),
-                }
-            }
-            Err(ReadlineError::Interrupted) => {
-                println!("CTRL-C");
-                break;
-            }
-            Err(ReadlineError::Eof) => {
-                println!("CTRL-D");
-                break;
-            }
-            Err(err) => {
-                eprintln!("{} {:?}", "Error:".red().bold(), err);
-                break;
-            }
+impl Session {
+    fn new() -> Result<Self> {
+        let examples = Path::new("examples");
+        match fs::create_dir(examples) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
         }
+        let dir = fs::symlink_metadata(examples)?;
+        ensure!(
+            dir.is_dir() && !dir.is_symlink(),
+            "expected examples to be a real directory"
+        );
+        Ok(Self(
+            tempfile::Builder::new()
+                .prefix("forge_tinker_")
+                .tempdir_in(examples)?,
+        ))
     }
 
-    // Save history
-    rl.save_history(".forge_history")?;
-    */
+    fn evaluate(&self, expression: &str) -> Result<()> {
+        ensure!(!expression.trim().is_empty(), "expected a Rust expression");
+        let folder = self.0.path();
+        let example = folder.file_name().context("missing example name")?;
+        let source =
+            include_str!("templates/new/tinker.rs.in").replace("/* expression */", expression);
+        fs::write(folder.join("main.rs"), source)?;
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let result = Command::new(cargo)
+            .args(["run", "--quiet", "--example"])
+            .arg(example)
+            .stdin(Stdio::null())
+            .status()
+            .context("starting Cargo for the Tinker expression")?;
+        ensure!(result.success(), "Rust expression failed with {result}");
+        Ok(())
+    }
+}
 
-    // Simplified REPL loop for placeholder
+pub async fn run() -> Result<()> {
+    run_with_expression(None)
+}
+
+pub fn run_with_expression(expression: Option<&str>) -> Result<()> {
+    ensure_forge_project()?;
+    ensure!(
+        project::has_runner("console-runner")?,
+        "Tinker requires an application with the Forge console runner"
+    );
+    let session = Session::new()?;
+    if let Some(expression) = expression {
+        return session.evaluate(expression);
+    }
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal();
+    if interactive {
+        println!("Forge Tinker. Run trusted Rust only. Each input uses a fresh process.");
+        println!("Use .help for commands or .exit to leave.");
+    }
+    let mut input = stdin.lock().lines();
+    let mut failed = false;
     loop {
-        print!("{} ", ">>>".green().bold());
-        io::stdout().flush()?;
-
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-
-        let input = input.trim();
-
-        if input.is_empty() {
-            continue;
+        if interactive {
+            print!(">>> ");
+            io::stdout().flush()?;
         }
-
-        match input {
-            "exit" | "quit" | ".exit" | ".quit" => {
-                println!("Goodbye!");
-                break;
-            }
-            "help" | ".help" => {
-                print_help();
+        let Some(line) = input.next().transpose()? else {
+            break;
+        };
+        let result = match line.trim() {
+            "" => continue,
+            ".exit" | ".quit" | "exit" | "quit" => break,
+            ".help" | "help" => {
+                println!("Use app, models, rf and the database connection db. Await is supported.");
+                println!("For example, try app::HEALTH or models::post::Post::list(&db).await?");
+                println!(
+                    ".routes lists routes. .models lists model modules. .exit ends the session."
+                );
+                continue;
             }
             ".models" => {
-                print_models();
+                let mut entries = Vec::new();
+                for entry in fs::read_dir("src/models")? {
+                    let path = entry?.path();
+                    if path.is_file() && path.extension().is_some_and(|s| s == "rs") {
+                        if let Some(stem) = path.file_stem().filter(|s| *s != "mod") {
+                            entries.push(stem.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+                entries.sort();
+                for module in entries {
+                    println!("models::{module}");
+                }
+                continue;
             }
-            ".clear" => {
-                print!("\x1B[2J\x1B[1;1H"); // Clear screen
-            }
-            _ => {
-                // Placeholder: Show that we received the input
-                println!("{} Evaluating: {}", "→".cyan(), input.yellow());
-                println!("{} REPL evaluation not yet implemented", "ℹ".blue());
-                println!();
-                println!(
-                    "  {} This is a placeholder. In a full implementation, this would:",
-                    "ℹ".blue()
-                );
-                println!("    - Parse and compile your Rust code");
-                println!("    - Execute it in the application context");
-                println!("    - Display the result");
-                println!();
-                println!("  {} Example usage (when fully implemented):", "ℹ".blue());
-                println!(
-                    "    >>> {}",
-                    "let user = User::find(1).await?".bright_black()
-                );
-                println!("    >>> {}", "user.name".bright_black());
-                println!(
-                    "    >>> {}",
-                    r#"Post::where("published", true).count().await?"#.bright_black()
-                );
-            }
+            ".routes" => project::invoke("--forge-console", ["route", "list"], false),
+            expression => session.evaluate(expression),
+        };
+        if let Err(error) = result {
+            failed = true;
+            eprintln!("{error:#}");
         }
     }
-
-    Ok(())
-}
-
-fn print_help() {
-    println!();
-    println!("{}", "Available Commands:".cyan().bold());
-    println!();
-    println!("  {}         Show this help message", "help".yellow());
-    println!("  {}         Exit the REPL", "exit".yellow());
-    println!("  {}       Clear the screen", ".clear".yellow());
-    println!("  {}      List available models", ".models".yellow());
-    println!();
-    println!("{}", "REPL Features:".cyan().bold());
-    println!();
-    println!("  • Execute Rust code interactively");
-    println!("  • Access application models and services");
-    println!("  • Query the database");
-    println!("  • Test code snippets");
-    println!();
-}
-
-fn print_models() {
-    println!();
-    println!("{}", "Available Models:".cyan().bold());
-    println!();
-
-    // Example models (would load from actual application)
-    let models = vec![
-        ("User", "Represents a user in the system"),
-        ("Post", "Represents a blog post"),
-        ("Comment", "Represents a comment on a post"),
-    ];
-
-    for (name, description) in models {
-        println!("  {} - {}", name.yellow(), description.bright_black());
+    if failed && !interactive {
+        bail!("one or more Tinker inputs failed");
     }
-
-    println!();
-    println!(
-        "  {} Use: {}",
-        "ℹ".blue(),
-        "Model::find(id).await?".bright_black()
-    );
-    println!(
-        "  {} Use: {}",
-        "ℹ".blue(),
-        r#"Model::where("field", value).first().await?"#.bright_black()
-    );
-    println!();
+    Ok(())
 }

@@ -1,7 +1,8 @@
 //! Screenshot functionality
 
-use crate::DuskResult;
-use std::path::PathBuf;
+use crate::{DuskError, DuskResult};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
 
 /// Screenshot configuration
 #[derive(Debug, Clone)]
@@ -55,26 +56,37 @@ impl Screenshot {
     }
 
     /// Compare with a baseline screenshot
-    pub fn compare_with_baseline(&self, baseline_path: &PathBuf) -> DuskResult<ScreenshotComparison> {
-        if !baseline_path.exists() {
-            return Ok(ScreenshotComparison::NoBaseline);
+    pub fn compare_with_baseline(&self, baseline_path: &Path) -> DuskResult<ScreenshotComparison> {
+        let baseline_data = match std::fs::read(baseline_path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ScreenshotComparison::NoBaseline)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let actual = image_pixels(&self.data)?;
+        let baseline = image_pixels(&baseline_data)?;
+        if actual.dimensions() != baseline.dimensions() {
+            return Ok(ScreenshotComparison::Different {
+                difference_percent: 100.0,
+            });
         }
-
-        let baseline_data = std::fs::read(baseline_path)?;
-
-        if self.data == baseline_data {
+        let changed = actual
+            .pixels()
+            .zip(baseline.pixels())
+            .filter(|(left, right)| left != right)
+            .count();
+        if changed == 0 {
             return Ok(ScreenshotComparison::Match);
         }
-
-        // For more sophisticated comparison, you'd use image processing
-        // This is a simple byte comparison
+        let pixels = f64::from(actual.width()) * f64::from(actual.height());
         Ok(ScreenshotComparison::Different {
-            difference_percent: calculate_difference(&self.data, &baseline_data),
+            difference_percent: changed as f64 * 100.0 / pixels,
         })
     }
 
     /// Update the baseline with this screenshot
-    pub fn update_baseline(&self, baseline_path: &PathBuf) -> DuskResult<()> {
+    pub fn update_baseline(&self, baseline_path: &Path) -> DuskResult<()> {
         if let Some(parent) = baseline_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -99,20 +111,25 @@ impl ScreenshotComparison {
     pub fn matches_within(&self, tolerance: f64) -> bool {
         match self {
             ScreenshotComparison::Match => true,
-            ScreenshotComparison::Different { difference_percent } => *difference_percent <= tolerance,
+            ScreenshotComparison::Different { difference_percent } => {
+                *difference_percent <= tolerance
+            }
             ScreenshotComparison::NoBaseline => false,
         }
     }
 }
 
-/// Calculate difference percentage between two images
-fn calculate_difference(a: &[u8], b: &[u8]) -> f64 {
-    if a.len() != b.len() {
-        return 100.0;
-    }
-
-    let different_bytes = a.iter().zip(b.iter()).filter(|(x, y)| x != y).count();
-    (different_bytes as f64 / a.len() as f64) * 100.0
+fn image_pixels(bytes: &[u8]) -> DuskResult<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader
+        .decode()
+        .map(|image| image.to_rgba8())
+        .map_err(|_| DuskError::ScreenshotError("Could not decode screenshot".into()))
 }
 
 /// Screenshot assertion macros
@@ -144,4 +161,30 @@ macro_rules! assert_screenshot {
             $crate::screenshot::ScreenshotComparison::Match => {}
         }
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn png(color: [u8; 4]) -> Vec<u8> {
+        let mut image = image::RgbaImage::new(2, 1);
+        image.put_pixel(0, 0, image::Rgba(color));
+        let mut output = Cursor::new(Vec::new());
+        image
+            .write_to(&mut output, image::ImageFormat::Png)
+            .unwrap();
+        output.into_inner()
+    }
+
+    #[test]
+    fn screenshot_tolerance_measures_changed_pixels() {
+        let directory = tempfile::tempdir().unwrap();
+        let baseline = directory.path().join("baseline.png");
+        std::fs::write(&baseline, png([1, 2, 3, 255])).unwrap();
+        let current = Screenshot::new(png([0, 0, 0, 255]), "fixture", baseline.clone());
+        let comparison = current.compare_with_baseline(&baseline).unwrap();
+        assert!(comparison.matches_within(50.0));
+        assert!(!comparison.matches_within(49.9));
+    }
 }

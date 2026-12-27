@@ -8,8 +8,18 @@
 //! - Migration trait for defining up/down operations
 //! - Automatic migration tracking in database
 //! - Batch-based rollback support
-//! - Fresh migrations (drop all and re-run)
+//! - Refresh tracked migrations with their down operations and re-run
 //! - Migration status reporting
+//!
+//! PostgreSQL and SQLite serialize migration operations on the same schema.
+//! Each callback and its history write use a savepoint. A reported failure
+//! stops the batch, leaving earlier successful entries available for rollback
+//! or a later retry. Use the supplied context for schema operations so changes
+//! stay on the same database transaction. MySQL can implicitly commit DDL and
+//! therefore cannot offer the same rollback guarantees. Run only one MySQL
+//! migrator per database at a time. A callback failure can leave completed DDL
+//! without a history entry (or leave an entry after a partially completed down
+//! callback). Inspect and reconcile the schema before retrying.
 //!
 //! ## Example
 //!
@@ -59,20 +69,94 @@
 //! ```
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult,
+    IsolationLevel, QueryResult, SqliteTransactionMode, Statement, TransactionOptions,
+    TransactionTrait,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use thiserror::Error;
 
-use crate::schema_builder::Schema;
+use crate::schema_builder::{Blueprint, Schema};
+
+mod wipe;
+pub use wipe::{WipeOptions, WipeTarget};
+
+enum MigrationConnection {
+    Pool(Arc<DatabaseConnection>),
+    Transaction(DatabaseTransaction),
+}
+
+// The context owns a savepoint during a migration and can also be constructed
+// with a plain pool by users of the existing SchemaContext constructor.
+#[async_trait]
+impl ConnectionTrait for MigrationConnection {
+    fn get_database_backend(&self) -> DbBackend {
+        match self {
+            Self::Pool(db) => db.get_database_backend(),
+            Self::Transaction(tx) => tx.get_database_backend(),
+        }
+    }
+
+    async fn execute_raw(&self, statement: Statement) -> Result<ExecResult, DbErr> {
+        match self {
+            Self::Pool(db) => db.execute_raw(statement).await,
+            Self::Transaction(tx) => tx.execute_raw(statement).await,
+        }
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        match self {
+            Self::Pool(db) => db.execute_unprepared(sql).await,
+            Self::Transaction(tx) => tx.execute_unprepared(sql).await,
+        }
+    }
+
+    async fn query_one_raw(&self, statement: Statement) -> Result<Option<QueryResult>, DbErr> {
+        match self {
+            Self::Pool(db) => db.query_one_raw(statement).await,
+            Self::Transaction(tx) => tx.query_one_raw(statement).await,
+        }
+    }
+
+    async fn query_all_raw(&self, statement: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        match self {
+            Self::Pool(db) => db.query_all_raw(statement).await,
+            Self::Transaction(tx) => tx.query_all_raw(statement).await,
+        }
+    }
+}
+
+impl MigrationConnection {
+    async fn migration(&self) -> MigrationResult<SchemaContext> {
+        let connection = match self {
+            Self::Pool(db) => Self::Pool(Arc::clone(db)),
+            Self::Transaction(tx) => Self::Transaction(tx.begin().await?),
+        };
+        Ok(SchemaContext { connection })
+    }
+
+    async fn finish<T>(self, result: MigrationResult<T>) -> MigrationResult<T> {
+        if let Self::Transaction(tx) = self {
+            if result.is_ok() {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+        }
+        result
+    }
+}
 
 /// Schema context for migrations
 ///
 /// Provides access to schema operations within migrations
 pub struct SchemaContext {
-    schema: Schema,
+    connection: MigrationConnection,
 }
 
 impl SchemaContext {
@@ -80,12 +164,19 @@ impl SchemaContext {
     ///
     /// Sets up schema with the given database connection
     pub async fn new(db: Arc<DatabaseConnection>) -> Self {
-        // Set global connection for any static usage
         Schema::set_connection(Arc::clone(&db)).await;
-        // Create instance for direct usage
         Self {
-            schema: Schema::new(db),
+            connection: MigrationConnection::Pool(db),
         }
+    }
+
+    /// Access the active database connection for data changes in a migration.
+    ///
+    /// On PostgreSQL and SQLite this uses the same savepoint as the schema
+    /// operations and migration history. Finish transactions through the
+    /// migrator so data and migration history commit together.
+    pub fn connection(&self) -> &impl ConnectionTrait {
+        &self.connection
     }
 
     /// Create a table
@@ -105,27 +196,27 @@ impl SchemaContext {
     /// ```
     pub async fn create<F>(&self, table_name: &str, callback: F) -> Result<(), crate::DbError>
     where
-        F: FnOnce(&mut crate::schema_builder::Blueprint),
+        F: FnOnce(&mut Blueprint),
     {
-        self.schema.create(table_name, callback).await
+        Schema::create_on(&self.connection, table_name, callback).await
     }
 
     /// Modify an existing table
     pub async fn table<F>(&self, table_name: &str, callback: F) -> Result<(), crate::DbError>
     where
-        F: FnOnce(&mut crate::schema_builder::Blueprint),
+        F: FnOnce(&mut Blueprint),
     {
-        self.schema.table(table_name, callback).await
+        Schema::table_on(&self.connection, table_name, callback).await
     }
 
     /// Drop a table
     pub async fn drop(&self, table_name: &str) -> Result<(), crate::DbError> {
-        self.schema.drop(table_name).await
+        Schema::drop_on(&self.connection, table_name, false).await
     }
 
     /// Drop a table if it exists
     pub async fn drop_if_exists(&self, table_name: &str) -> Result<(), crate::DbError> {
-        self.schema.drop_if_exists(table_name).await
+        Schema::drop_on(&self.connection, table_name, true).await
     }
 }
 
@@ -284,11 +375,9 @@ impl fmt::Display for MigrationStatus {
 /// Migration tracking record
 #[derive(Debug, Clone)]
 struct MigrationRecord {
-    #[allow(dead_code)]
-    pub id: i64,
-    pub migration: String,
-    pub batch: i64,
-    pub executed_at: DateTime<Utc>,
+    migration: String,
+    batch: usize,
+    executed_at: Option<DateTime<Utc>>,
 }
 
 /// Migration manager
@@ -330,381 +419,385 @@ impl Migrator {
         self.migrations.extend(migrations);
     }
 
-    /// Ensure the migrations table exists
-    async fn ensure_migrations_table(&self) -> MigrationResult<()> {
-        let backend = self.db.get_database_backend();
+    async fn with_history<T>(
+        &self,
+        operation: impl AsyncFnOnce(&MigrationConnection) -> MigrationResult<T>,
+    ) -> MigrationResult<T> {
+        self.with_migration_connection(async |db| {
+            Self::ensure_migrations_table(db).await?;
+            operation(db).await
+        })
+        .await
+    }
 
-        let create_table_sql = match backend {
+    async fn with_migration_connection<T>(
+        &self,
+        operation: impl AsyncFnOnce(&MigrationConnection) -> MigrationResult<T>,
+    ) -> MigrationResult<T> {
+        let mut names = HashSet::new();
+        for migration in &self.migrations {
+            if !names.insert(migration.name()) {
+                return Err(MigrationError::InvalidState(format!(
+                    "Duplicate migration name '{}'",
+                    migration.name()
+                )));
+            }
+        }
+
+        let connection = match self.db.get_database_backend() {
             DbBackend::Postgres => {
-                r#"
-                CREATE TABLE IF NOT EXISTS migrations (
-                    id SERIAL PRIMARY KEY,
-                    migration VARCHAR(255) NOT NULL UNIQUE,
-                    batch INTEGER NOT NULL,
-                    executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                let tx = self
+                    .db
+                    .begin_with_config(Some(IsolationLevel::ReadCommitted), None)
+                    .await?;
+                // Lock before creating or reading a potentially brand-new ledger.
+                tx.execute_unprepared(
+                    "SELECT pg_advisory_xact_lock(1945471091, hashtext(current_schema()))",
                 )
-                "#
+                .await?;
+                MigrationConnection::Transaction(tx)
             }
-            DbBackend::MySql => {
-                r#"
-                CREATE TABLE IF NOT EXISTS migrations (
-                    id INTEGER PRIMARY KEY AUTO_INCREMENT,
-                    migration VARCHAR(255) NOT NULL UNIQUE,
-                    batch INTEGER NOT NULL,
-                    executed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-                "#
-            }
-            DbBackend::Sqlite => {
-                r#"
-                CREATE TABLE IF NOT EXISTS migrations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    migration TEXT NOT NULL UNIQUE,
-                    batch INTEGER NOT NULL,
-                    executed_at TEXT DEFAULT CURRENT_TIMESTAMP
-                )
-                "#
+            DbBackend::Sqlite => MigrationConnection::Transaction(
+                self.db
+                    .begin_with_options(TransactionOptions {
+                        sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                        ..Default::default()
+                    })
+                    .await?,
+            ),
+            // MySQL DDL can implicitly commit a transaction and destroy savepoints.
+            DbBackend::MySql => MigrationConnection::Pool(Arc::clone(&self.db)),
+            _ => {
+                return Err(MigrationError::InvalidState(
+                    "Unsupported database backend".into(),
+                ));
             }
         };
 
-        self.db
-            .execute(Statement::from_string(backend, create_table_sql))
-            .await?;
+        let result = operation(&connection).await;
+        connection.finish(result).await
+    }
 
+    async fn ensure_migrations_table(db: &impl ConnectionTrait) -> MigrationResult<()> {
+        let backend = db.get_database_backend();
+        let (id, migration, timestamp) = match backend {
+            DbBackend::Postgres => ("SERIAL PRIMARY KEY", "VARCHAR(255)", "TIMESTAMP"),
+            DbBackend::MySql => (
+                "INTEGER PRIMARY KEY AUTO_INCREMENT",
+                "VARCHAR(255)",
+                "TIMESTAMP",
+            ),
+            DbBackend::Sqlite => ("INTEGER PRIMARY KEY AUTOINCREMENT", "TEXT", "TEXT"),
+            _ => {
+                return Err(MigrationError::InvalidState(
+                    "Unsupported database backend".into(),
+                ));
+            }
+        };
+        db.execute_unprepared(&format!(
+            "CREATE TABLE IF NOT EXISTS migrations (
+                id {id},
+                migration {migration} NOT NULL UNIQUE,
+                batch INTEGER NOT NULL,
+                executed_at {timestamp} DEFAULT CURRENT_TIMESTAMP
+            )"
+        ))
+        .await?;
         Ok(())
     }
 
-    /// Get all executed migrations from the database
-    async fn get_executed_migrations(&self) -> MigrationResult<Vec<MigrationRecord>> {
-        let backend = self.db.get_database_backend();
-        let query = Statement::from_string(
-            backend,
-            "SELECT id, migration, batch, executed_at FROM migrations ORDER BY id",
-        );
-
-        let results = self.db.query_all(query).await?;
-
-        let mut records = Vec::new();
-        for row in results {
-            let id: i64 = row.try_get("", "id")?;
-            let migration: String = row.try_get("", "migration")?;
-            let batch: i64 = row.try_get("", "batch")?;
-
-            // Handle different timestamp formats across databases
-            let executed_at = if let Ok(dt) = row.try_get::<DateTime<Utc>>("", "executed_at") {
-                dt
-            } else if let Ok(s) = row.try_get::<String>("", "executed_at") {
-                DateTime::parse_from_rfc3339(&s)
-                    .or_else(|_| DateTime::parse_from_str(&s, "%Y-%m-%d %H:%M:%S"))
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now())
-            } else {
-                Utc::now()
-            };
-
-            records.push(MigrationRecord {
-                id,
-                migration,
-                batch,
-                executed_at,
-            });
-        }
-
-        Ok(records)
-    }
-
-    /// Get the next batch number
-    async fn get_next_batch(&self) -> MigrationResult<usize> {
-        let backend = self.db.get_database_backend();
-        let query =
-            Statement::from_string(backend, "SELECT MAX(batch) as max_batch FROM migrations");
-
-        let result = self.db.query_one(query).await?;
-
-        if let Some(row) = result {
-            let max_batch: Option<i64> = row.try_get("", "max_batch").ok();
-            Ok(max_batch.map(|b| b as usize + 1).unwrap_or(1))
+    async fn history(db: &impl ConnectionTrait) -> MigrationResult<Vec<MigrationRecord>> {
+        let backend = db.get_database_backend();
+        let sql = if backend == DbBackend::MySql {
+            // The driver exposes TIMESTAMP in the session time zone. MySQL
+            // reads its stored instant directly through UNIX_TIMESTAMP.
+            "SELECT migration, batch, CAST(UNIX_TIMESTAMP(executed_at) AS SIGNED) AS executed_at
+             FROM migrations ORDER BY batch, id"
         } else {
-            Ok(1)
-        }
-    }
-
-    /// Record a migration execution
-    async fn record_migration(&self, name: &str, batch: usize) -> MigrationResult<()> {
-        let backend = self.db.get_database_backend();
-
-        let insert_sql = match backend {
-            DbBackend::Postgres | DbBackend::MySql => {
-                format!(
-                    "INSERT INTO migrations (migration, batch) VALUES ('{}', {})",
-                    name, batch
-                )
-            }
-            DbBackend::Sqlite => {
-                format!(
-                    "INSERT INTO migrations (migration, batch, executed_at) VALUES ('{}', {}, datetime('now'))",
-                    name, batch
-                )
-            }
+            "SELECT migration, batch, executed_at FROM migrations ORDER BY batch, id"
         };
-
-        self.db
-            .execute(Statement::from_string(backend, insert_sql))
+        let rows = db
+            .query_all_raw(Statement::from_string(backend, sql))
             .await?;
+        rows.into_iter()
+            .map(|row| {
+                let migration = row.try_get("", "migration")?;
+                let stored_batch = match backend {
+                    DbBackend::Sqlite => row.try_get::<i64>("", "batch")?,
+                    _ => i64::from(row.try_get::<i32>("", "batch")?),
+                };
+                let batch = i32::try_from(stored_batch)
+                    .ok()
+                    .filter(|&value| value > 0)
+                    .ok_or_else(|| {
+                        MigrationError::InvalidState(format!(
+                            "Migration '{migration}' has an invalid batch ({stored_batch})"
+                        ))
+                    })?;
+                let executed_at = if backend == DbBackend::MySql {
+                    row.try_get::<Option<i64>>("", "executed_at")?
+                        .map(|seconds| {
+                            DateTime::from_timestamp(seconds, 0).ok_or_else(|| {
+                                MigrationError::InvalidState(format!(
+                                    "Migration '{migration}' has an invalid execution time"
+                                ))
+                            })
+                        })
+                        .transpose()?
+                } else {
+                    row.try_get::<Option<NaiveDateTime>>("", "executed_at")?
+                        .map(|time| time.and_utc())
+                };
+                Ok(MigrationRecord {
+                    migration,
+                    batch: batch as usize,
+                    executed_at,
+                })
+            })
+            .collect()
+    }
 
+    async fn record_migration(
+        db: &impl ConnectionTrait,
+        name: &str,
+        batch: i32,
+    ) -> MigrationResult<()> {
+        let backend = db.get_database_backend();
+        let mut values = vec![name.into(), batch.into()];
+        let sql = match backend {
+            DbBackend::MySql => {
+                // Let the server encode the instant for its session time zone.
+                "INSERT INTO migrations (migration, batch, executed_at) VALUES (?, ?, CURRENT_TIMESTAMP)"
+            }
+            DbBackend::Postgres => {
+                "INSERT INTO migrations (migration, batch, executed_at) VALUES ($1, $2, $3)"
+            }
+            _ => "INSERT INTO migrations (migration, batch, executed_at) VALUES (?, ?, ?)",
+        };
+        if backend != DbBackend::MySql {
+            values.push(Utc::now().naive_utc().into());
+        }
+        let inserted = db
+            .execute_raw(Statement::from_sql_and_values(backend, sql, values))
+            .await?;
+        if inserted.rows_affected() != 1 {
+            return Err(MigrationError::InvalidState(format!(
+                "Could not record migration '{name}' in history"
+            )));
+        }
         Ok(())
     }
 
-    /// Remove a migration record
-    async fn remove_migration(&self, name: &str) -> MigrationResult<()> {
-        let backend = self.db.get_database_backend();
-        let escaped_name = name.replace('\'', "''");
-        let delete_sql = format!("DELETE FROM migrations WHERE migration = '{}'", escaped_name);
-
-        self.db
-            .execute(Statement::from_string(backend, delete_sql))
+    async fn remove_migration(db: &impl ConnectionTrait, name: &str) -> MigrationResult<()> {
+        let backend = db.get_database_backend();
+        let sql = if backend == DbBackend::Postgres {
+            "DELETE FROM migrations WHERE migration = $1"
+        } else {
+            "DELETE FROM migrations WHERE migration = ?"
+        };
+        let deleted = db
+            .execute_raw(Statement::from_sql_and_values(backend, sql, [name.into()]))
             .await?;
-
+        if deleted.rows_affected() != 1 {
+            return Err(MigrationError::InvalidState(format!(
+                "Could not remove migration '{name}' from history"
+            )));
+        }
         Ok(())
     }
 
-    /// Run all pending migrations
+    /// Run all pending migrations in registration order in a single batch.
     ///
-    /// Executes all migrations that haven't been run yet in a single batch.
-    ///
-    /// # Returns
-    ///
-    /// `BatchResult` containing the results of the migration run
+    /// Returns the completed entries and stops on the first callback or history
+    /// error. On PostgreSQL and SQLite the failing entry leaves no schema or
+    /// history changes.
     pub async fn run(&self) -> MigrationResult<BatchResult> {
-        self.ensure_migrations_table().await?;
+        self.with_history(async |db| {
+            let executed = Self::history(db).await?;
+            self.run_pending(db, &executed).await
+        })
+        .await
+    }
 
-        let executed = self.get_executed_migrations().await?;
-        let executed_names: Vec<String> = executed.iter().map(|r| r.migration.clone()).collect();
-
-        let batch = self.get_next_batch().await?;
+    async fn run_pending(
+        &self,
+        db: &MigrationConnection,
+        executed: &[MigrationRecord],
+    ) -> MigrationResult<BatchResult> {
+        let batch = executed.last().map_or(1, |record| record.batch + 1);
         let mut result = BatchResult::new(batch);
+        let executed_names: HashSet<_> = executed
+            .iter()
+            .map(|record| record.migration.as_str())
+            .collect();
 
         for migration in &self.migrations {
             let name = migration.name();
-
-            if executed_names.contains(&name.to_string()) {
-                continue; // Skip already executed migrations
+            if executed_names.contains(name) {
+                continue;
             }
 
-            let schema_ctx = SchemaContext::new(self.db.clone()).await;
-            match migration.up(&schema_ctx).await {
-                Ok(_) => match self.record_migration(name, batch).await {
-                    Ok(_) => {
-                        result.add_success(name.to_string());
-                        tracing::info!("Migration '{}' executed successfully", name);
-                    }
-                    Err(e) => {
-                        let error = format!("Failed to record migration: {}", e);
-                        result.add_failure(name.to_string(), error.clone());
-                        tracing::error!("Failed to record migration '{}': {}", name, e);
-                    }
-                },
-                Err(e) => {
-                    let error = e.to_string();
-                    result.add_failure(name.to_string(), error.clone());
-                    tracing::error!("Migration '{}' failed: {}", name, error);
-                    break; // Stop on first error
-                }
+            let batch_id = i32::try_from(batch).map_err(|_| {
+                MigrationError::InvalidState("Migration batch exceeds INTEGER".into())
+            })?;
+            let schema = db.migration().await?;
+            let change = async {
+                migration.up(&schema).await?;
+                Self::record_migration(&schema.connection, name, batch_id).await
+            }
+            .await;
+            if !Self::complete_migration(schema, change, &mut result, name).await? {
+                break;
             }
         }
-
         Ok(result)
     }
 
-    /// Rollback migrations
+    /// Roll back the latest N existing batches, in reverse application order.
     ///
-    /// Rolls back the last N batches of migrations.
-    ///
-    /// # Arguments
-    ///
-    /// * `steps` - Number of batches to rollback (None = rollback last batch)
+    /// None selects the latest batch, and zero selects no batches. The count
+    /// refers to batches, even when history has gaps after an explicit rollback.
     pub async fn rollback(&self, steps: Option<usize>) -> MigrationResult<BatchResult> {
-        self.ensure_migrations_table().await?;
-
-        let executed = self.get_executed_migrations().await?;
-
-        if executed.is_empty() {
-            return Err(MigrationError::NoMigrationsToRollback);
-        }
-
-        // Determine which batches to rollback
-        let max_batch = executed.iter().map(|r| r.batch).max().unwrap_or(0);
-        let steps = steps.unwrap_or(1);
-        let min_batch = (max_batch - steps as i64 + 1).max(1);
-
-        let to_rollback: Vec<_> = executed
-            .into_iter()
-            .filter(|r| r.batch >= min_batch)
-            .collect();
-
-        let mut result = BatchResult::new(max_batch as usize);
-
-        // Rollback in reverse order
-        for record in to_rollback.iter().rev() {
-            let migration = self
-                .migrations
-                .iter()
-                .find(|m| m.name() == record.migration)
-                .ok_or_else(|| MigrationError::NotFound(record.migration.clone()))?;
-
-            let schema_ctx = SchemaContext::new(self.db.clone()).await;
-            match migration.down(&schema_ctx).await {
-                Ok(_) => match self.remove_migration(&record.migration).await {
-                    Ok(_) => {
-                        result.add_success(record.migration.clone());
-                        tracing::info!("Migration '{}' rolled back successfully", record.migration);
-                    }
-                    Err(e) => {
-                        let error = format!("Failed to remove migration record: {}", e);
-                        result.add_failure(record.migration.clone(), error.clone());
-                        tracing::error!(
-                            "Failed to remove migration record '{}': {}",
-                            record.migration,
-                            e
-                        );
-                    }
-                },
-                Err(e) => {
-                    let error = e.to_string();
-                    result.add_failure(record.migration.clone(), error.clone());
-                    tracing::error!(
-                        "Migration '{}' rollback failed: {}",
-                        record.migration,
-                        error
-                    );
-                    break; // Stop on first error
-                }
-            }
-        }
-
-        Ok(result)
-    }
-
-    /// Rollback a specific batch
-    ///
-    /// # Arguments
-    ///
-    /// * `batch` - The batch number to rollback
-    pub async fn rollback_batch(&self, batch: usize) -> MigrationResult<BatchResult> {
-        self.ensure_migrations_table().await?;
-
-        let executed = self.get_executed_migrations().await?;
-
-        let to_rollback: Vec<_> = executed
-            .into_iter()
-            .filter(|r| r.batch == batch as i64)
-            .collect();
-
-        if to_rollback.is_empty() {
-            return Err(MigrationError::InvalidState(format!(
-                "No migrations found in batch {}",
-                batch
-            )));
-        }
-
-        let mut result = BatchResult::new(batch);
-
-        // Rollback in reverse order
-        for record in to_rollback.iter().rev() {
-            let migration = self
-                .migrations
-                .iter()
-                .find(|m| m.name() == record.migration)
-                .ok_or_else(|| MigrationError::NotFound(record.migration.clone()))?;
-
-            let schema_ctx = SchemaContext::new(self.db.clone()).await;
-            match migration.down(&schema_ctx).await {
-                Ok(_) => match self.remove_migration(&record.migration).await {
-                    Ok(_) => {
-                        result.add_success(record.migration.clone());
-                        tracing::info!("Migration '{}' rolled back successfully", record.migration);
-                    }
-                    Err(e) => {
-                        let error = format!("Failed to remove migration record: {}", e);
-                        result.add_failure(record.migration.clone(), error);
-                    }
-                },
-                Err(e) => {
-                    let error = e.to_string();
-                    result.add_failure(record.migration.clone(), error);
-                    break;
-                }
-            }
-        }
-
-        Ok(result)
-    }
-
-    /// Fresh migration - rollback all and re-run
-    ///
-    /// Rolls back all migrations and then re-runs them from scratch.
-    /// Useful for development environments.
-    pub async fn fresh(&self) -> MigrationResult<BatchResult> {
-        self.ensure_migrations_table().await?;
-
-        let executed = self.get_executed_migrations().await?;
-
-        // Rollback all migrations
-        if !executed.is_empty() {
-            let _rollback_result = BatchResult::new(0);
-
-            for record in executed.iter().rev() {
-                let migration = self
-                    .migrations
+        self.with_history(async |db| {
+            let executed = Self::history(db).await?;
+            let Some(last) = executed.last() else {
+                return Err(MigrationError::NoMigrationsToRollback);
+            };
+            let batches: BTreeSet<_> = executed.iter().map(|record| record.batch).collect();
+            let selected: HashSet<_> = batches.into_iter().rev().take(steps.unwrap_or(1)).collect();
+            self.rollback_records(
+                db,
+                last.batch,
+                executed
                     .iter()
-                    .find(|m| m.name() == record.migration)
-                    .ok_or_else(|| MigrationError::NotFound(record.migration.clone()))?;
-
-                let schema_ctx = SchemaContext::new(self.db.clone()).await;
-                if let Err(e) = migration.down(&schema_ctx).await {
-                    tracing::warn!("Failed to rollback migration '{}': {}", record.migration, e);
-                    // Continue anyway
-                }
-
-                let _ = self.remove_migration(&record.migration).await;
-            }
-        }
-
-        // Re-run all migrations
-        self.run().await
+                    .filter(|record| selected.contains(&record.batch)),
+            )
+            .await
+        })
+        .await
     }
 
-    /// Get migration status
+    /// Roll back exactly the specified batch.
     ///
-    /// Returns the status of all migrations (executed and pending).
-    pub async fn status(&self) -> MigrationResult<Vec<MigrationStatus>> {
-        self.ensure_migrations_table().await?;
+    /// Later batches remain applied. If they depend on the selected batch, the
+    /// database can reject the down operation and leave its history intact.
+    pub async fn rollback_batch(&self, batch: usize) -> MigrationResult<BatchResult> {
+        self.with_history(async |db| {
+            let executed = Self::history(db).await?;
+            let selected = executed.iter().filter(|record| record.batch == batch);
+            if selected.clone().next().is_none() {
+                return Err(MigrationError::InvalidState(format!(
+                    "No migrations found in batch {batch}"
+                )));
+            }
+            self.rollback_records(db, batch, selected).await
+        })
+        .await
+    }
 
-        let executed = self.get_executed_migrations().await?;
-
-        let mut statuses = Vec::new();
-
-        for migration in &self.migrations {
-            let name = migration.name().to_string();
-
-            if let Some(record) = executed.iter().find(|r| r.migration == name) {
-                statuses.push(MigrationStatus {
-                    name,
-                    executed: true,
-                    batch: Some(record.batch as usize),
-                    executed_at: Some(record.executed_at),
-                });
-            } else {
-                statuses.push(MigrationStatus {
-                    name,
-                    executed: false,
-                    batch: None,
-                    executed_at: None,
-                });
+    async fn rollback_records<'a>(
+        &self,
+        db: &MigrationConnection,
+        batch: usize,
+        records: impl DoubleEndedIterator<Item = &'a MigrationRecord> + Send,
+    ) -> MigrationResult<BatchResult> {
+        // Resolve the entire requested range before changing any schema.
+        let migrations = records
+            .rev()
+            .map(|record| {
+                self.migrations
+                    .iter()
+                    .find(|migration| migration.name() == record.migration)
+                    .ok_or_else(|| MigrationError::NotFound(record.migration.clone()))
+            })
+            .collect::<MigrationResult<Vec<_>>>()?;
+        let mut result = BatchResult::new(batch);
+        for migration in migrations {
+            let name = migration.name();
+            let schema = db.migration().await?;
+            let change = async {
+                migration.down(&schema).await?;
+                Self::remove_migration(&schema.connection, name).await
+            }
+            .await;
+            if !Self::complete_migration(schema, change, &mut result, name).await? {
+                break;
             }
         }
+        Ok(result)
+    }
 
-        Ok(statuses)
+    async fn complete_migration(
+        schema: SchemaContext,
+        change: MigrationResult<()>,
+        result: &mut BatchResult,
+        name: &str,
+    ) -> MigrationResult<bool> {
+        // A callback or ledger error goes into the batch report. A savepoint
+        // commit/rollback error instead aborts the enclosing database operation.
+        if let MigrationConnection::Transaction(tx) = schema.connection {
+            if change.is_ok() {
+                tx.commit().await?;
+            } else {
+                tx.rollback().await?;
+            }
+        }
+        match change {
+            Ok(()) => {
+                result.add_success(name.to_owned());
+                tracing::info!(migration = name, "Migration completed");
+                Ok(true)
+            }
+            Err(error) => {
+                tracing::error!(migration = name, %error, "Migration failed");
+                result.add_failure(name.to_owned(), error.to_string());
+                Ok(false)
+            }
+        }
+    }
+
+    /// Roll back all tracked migrations and run them again (a refresh).
+    ///
+    /// This existing API invokes each down operation and retains any tables
+    /// outside the migration history. PostgreSQL and SQLite undo the entire
+    /// refresh if any operation fails.
+    pub async fn fresh(&self) -> MigrationResult<BatchResult> {
+        self.with_history(async |db| {
+            let executed = Self::history(db).await?;
+            let rollback = self.rollback_records(db, 0, executed.iter()).await?;
+            if let Some((migration, error)) = rollback.failed.into_iter().next() {
+                return Err(MigrationError::ExecutionFailed { migration, error });
+            }
+
+            let mut reapply = self.run_pending(db, &[]).await?;
+            if let Some((migration, error)) = reapply.failed.pop() {
+                return Err(MigrationError::ExecutionFailed { migration, error });
+            }
+            Ok(reapply)
+        })
+        .await
+    }
+
+    /// Get the migration history for each registered migration.
+    pub async fn status(&self) -> MigrationResult<Vec<MigrationStatus>> {
+        self.with_history(async |db| {
+            let executed = Self::history(db).await?;
+            Ok(self
+                .migrations
+                .iter()
+                .map(|migration| {
+                    let name = migration.name().to_owned();
+                    let record = executed.iter().find(|record| record.migration == name);
+                    MigrationStatus {
+                        name,
+                        executed: record.is_some(),
+                        batch: record.map(|record| record.batch),
+                        executed_at: record.and_then(|record| record.executed_at),
+                    }
+                })
+                .collect())
+        })
+        .await
     }
 
     /// Get database connection
@@ -826,10 +919,10 @@ mod tests {
         let migrator = Migrator::new(db);
 
         // Should not fail
-        migrator.ensure_migrations_table().await.unwrap();
+        assert!(migrator.status().await.unwrap().is_empty());
 
         // Should be idempotent
-        migrator.ensure_migrations_table().await.unwrap();
+        assert!(migrator.status().await.unwrap().is_empty());
     }
 
     #[tokio::test]

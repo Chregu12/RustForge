@@ -3,10 +3,57 @@
 //! Policies provide a clean way to organize authorization logic around models.
 //! Each policy corresponds to a model and defines abilities like view, create, update, delete.
 
-use crate::error::{AuthorizationError, AuthorizationResult};
+use crate::{AuthorizationError, AuthorizationResult, Decision};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+/// A built-in policy action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyAbility {
+    ViewAny,
+    View,
+    Create,
+    Update,
+    Delete,
+    Restore,
+    ForceDelete,
+}
+
+impl PolicyAbility {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ViewAny => "viewAny",
+            Self::View => "view",
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::Restore => "restore",
+            Self::ForceDelete => "forceDelete",
+        }
+    }
+
+    pub(crate) const fn requires_model(self) -> bool {
+        !matches!(self, Self::ViewAny | Self::Create)
+    }
+}
+
+impl TryFrom<&str> for PolicyAbility {
+    type Error = AuthorizationError;
+
+    fn try_from(ability: &str) -> AuthorizationResult<Self> {
+        match ability {
+            "viewAny" => Ok(Self::ViewAny),
+            "view" => Ok(Self::View),
+            "create" => Ok(Self::Create),
+            "update" => Ok(Self::Update),
+            "delete" => Ok(Self::Delete),
+            "restore" => Ok(Self::Restore),
+            "forceDelete" => Ok(Self::ForceDelete),
+            _ => Err(AuthorizationError::InvalidAbility(ability.to_owned())),
+        }
+    }
+}
 
 /// Trait for defining policies on models
 ///
@@ -62,12 +109,12 @@ pub trait Policy<T>: Send + Sync {
 
     /// Check if user can view any instances of this model
     fn view_any(&self, _user: Option<&Self::User>) -> bool {
-        true
+        false
     }
 
     /// Check if user can view this specific model instance
     fn view(&self, _user: Option<&Self::User>, _model: &T) -> bool {
-        true
+        false
     }
 
     /// Check if user can create new instances
@@ -94,6 +141,72 @@ pub trait Policy<T>: Send + Sync {
     fn force_delete(&self, _user: &Self::User, _model: &T) -> bool {
         false
     }
+
+    /// Decide a recognized action before consulting its policy method.
+    fn before(
+        &self,
+        _user: &Self::User,
+        _ability: PolicyAbility,
+        _model: Option<&T>,
+    ) -> Option<Decision> {
+        None
+    }
+
+    /// Decide an action, or defer to the after hook with `None`.
+    /// By default, dispatches to the existing boolean policy methods.
+    fn decide(
+        &self,
+        user: &Self::User,
+        ability: PolicyAbility,
+        model: Option<&T>,
+    ) -> Option<Decision> {
+        let allowed = match ability {
+            PolicyAbility::ViewAny => self.view_any(Some(user)),
+            PolicyAbility::View => model.is_some_and(|item| self.view(Some(user), item)),
+            PolicyAbility::Create => self.create(user),
+            PolicyAbility::Update => model.is_some_and(|item| self.update(user, item)),
+            PolicyAbility::Delete => model.is_some_and(|item| self.delete(user, item)),
+            PolicyAbility::Restore => model.is_some_and(|item| self.restore(user, item)),
+            PolicyAbility::ForceDelete => model.is_some_and(|item| self.force_delete(user, item)),
+        };
+        Some(allowed.into())
+    }
+
+    /// Observe the outcome and fill in an undecided result.
+    fn after(
+        &self,
+        _user: &Self::User,
+        _ability: PolicyAbility,
+        _model: Option<&T>,
+        _result: Option<Decision>,
+    ) -> Option<Decision> {
+        None
+    }
+}
+
+/// Associates a model with the policy that authorizes that model.
+pub trait HasPolicy: Sized + 'static {
+    /// A policy whose model type is exactly `Self`.
+    type Policy: Policy<Self> + 'static;
+}
+
+/// The principal type associated with a model's declared policy.
+pub type PolicyUser<M> = <<M as HasPolicy>::Policy as Policy<M>>::User;
+
+pub(crate) fn inspect_policy<T, U>(
+    policy: &(impl Policy<T, User = U> + ?Sized),
+    user: &U,
+    ability: PolicyAbility,
+    model: Option<&T>,
+) -> Decision {
+    if ability.requires_model() && model.is_none() {
+        return Decision::Deny;
+    }
+    let result = policy
+        .before(user, ability, model)
+        .or_else(|| policy.decide(user, ability, model));
+    let fallback = policy.after(user, ability, model, result);
+    result.or(fallback).unwrap_or(Decision::Deny)
 }
 
 /// Registry for managing policies
@@ -127,8 +240,10 @@ pub trait Policy<T>: Send + Sync {
 /// assert!(registry.authorize(&user, "update", Some(&post)).is_ok());
 /// ```
 pub struct PolicyRegistry {
-    policies: Arc<Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>>,
+    policies: Arc<Mutex<Policies>>,
 }
+
+type Policies = HashMap<(TypeId, TypeId), Box<dyn Any + Send + Sync>>;
 
 impl PolicyRegistry {
     /// Create a new policy registry
@@ -164,7 +279,7 @@ impl PolicyRegistry {
             Box::new(Arc::new(policy) as Arc<dyn Policy<T, User = P::User>>);
 
         let mut policies = self.policies.lock().unwrap();
-        policies.insert(type_id, boxed);
+        policies.insert((type_id, TypeId::of::<P::User>()), boxed);
 
         tracing::debug!("Registered policy for type: {:?}", type_id);
     }
@@ -172,15 +287,23 @@ impl PolicyRegistry {
     /// Check if a policy is registered for a type
     pub fn has<T: 'static>(&self) -> bool {
         let type_id = TypeId::of::<T>();
-        let policies = self.policies.lock().unwrap();
-        policies.contains_key(&type_id)
+        self.policies
+            .lock()
+            .is_ok_and(|policies| policies.keys().any(|(model, _)| *model == type_id))
     }
 
-    /// Remove a policy
+    /// Check whether this exact model and user type pair has a policy.
+    pub fn has_for<T: 'static, U: 'static>(&self) -> bool {
+        self.policies
+            .lock()
+            .is_ok_and(|policies| policies.contains_key(&(TypeId::of::<T>(), TypeId::of::<U>())))
+    }
+
+    /// Remove all policies for this model type.
     pub fn forget<T: 'static>(&mut self) {
         let type_id = TypeId::of::<T>();
         let mut policies = self.policies.lock().unwrap();
-        policies.remove(&type_id);
+        policies.retain(|(model, _), _| *model != type_id);
     }
 
     /// Authorize an action or return an error
@@ -227,63 +350,50 @@ impl PolicyRegistry {
         T: 'static,
         U: 'static,
     {
-        if self.check(user, action, model)? {
-            Ok(())
-        } else {
-            Err(AuthorizationError::Forbidden(format!(
-                "User not authorized to {} this resource",
-                action
-            )))
-        }
+        self.inspect(user, action, model)?.authorize(action)
     }
 
-    /// Check if a user can perform an action
-    ///
-    /// Returns `true` if allowed, `false` if denied.
-    ///
-    /// # Errors
-    ///
-    /// Returns `AuthorizationError::PolicyNotFound` if no policy is registered.
-    pub fn check<T, U>(
+    /// Check a named policy action using the existing boolean API.
+    pub fn check<T: 'static, U: 'static>(
         &self,
         user: &U,
         action: &str,
         model: Option<&T>,
-    ) -> AuthorizationResult<bool>
-    where
-        T: 'static,
-        U: 'static,
-    {
-        let type_id = TypeId::of::<T>();
+    ) -> AuthorizationResult<bool> {
+        Ok(self.inspect(user, action, model)?.is_allowed())
+    }
 
-        let policies = self.policies.lock().unwrap();
+    /// Resolve a named action and return the complete authorization outcome.
+    pub fn inspect<T: 'static, U: 'static>(
+        &self,
+        user: &U,
+        action: &str,
+        model: Option<&T>,
+    ) -> AuthorizationResult<Decision> {
+        self.inspect_ability(user, PolicyAbility::try_from(action)?, model)
+    }
 
-        let policy_box = policies.get(&type_id).ok_or_else(|| {
-            AuthorizationError::PolicyNotFound(format!("No policy for type: {:?}", type_id))
+    /// Authorize a typed action against an optional loaded model.
+    pub fn inspect_ability<T: 'static, U: 'static>(
+        &self,
+        user: &U,
+        ability: PolicyAbility,
+        model: Option<&T>,
+    ) -> AuthorizationResult<Decision> {
+        let key = (TypeId::of::<T>(), TypeId::of::<U>());
+        let policies = self.policies.lock().map_err(|_| {
+            AuthorizationError::PolicyNotFound("Policy registry unavailable".to_owned())
         })?;
+        let policy = policies
+            .get(&key)
+            .and_then(|entry| entry.downcast_ref::<Arc<dyn Policy<T, User = U>>>())
+            .cloned()
+            .ok_or_else(|| {
+                AuthorizationError::PolicyNotFound(format!("No policy for types {key:?}"))
+            })?;
+        drop(policies);
 
-        // Downcast to the specific policy type
-        let policy = policy_box
-            .downcast_ref::<Arc<dyn Policy<T, User = U>>>()
-            .ok_or_else(|| AuthorizationError::PolicyNotFound("Type mismatch".to_string()))?;
-
-        let allowed = match action {
-            "viewAny" => policy.view_any(Some(user)),
-            "view" => model.map(|m| policy.view(Some(user), m)).unwrap_or(false),
-            "create" => policy.create(user),
-            "update" => model.map(|m| policy.update(user, m)).unwrap_or(false),
-            "delete" => model.map(|m| policy.delete(user, m)).unwrap_or(false),
-            "restore" => model.map(|m| policy.restore(user, m)).unwrap_or(false),
-            "forceDelete" => model.map(|m| policy.force_delete(user, m)).unwrap_or(false),
-            _ => {
-                return Err(AuthorizationError::InvalidAbility(format!(
-                    "Unknown action: {}",
-                    action
-                )))
-            }
-        };
-
-        Ok(allowed)
+        Ok(inspect_policy(policy.as_ref(), user, ability, model))
     }
 
     /// Check if a user can perform an action (returns bool, doesn't throw)
@@ -332,7 +442,6 @@ mod tests {
     }
 
     struct TestPost {
-        id: i64,
         author_id: i64,
         published: bool,
     }
@@ -381,7 +490,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 1,
             published: true,
         };
@@ -404,7 +512,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 2,
             published: true,
         };
@@ -438,12 +545,10 @@ mod tests {
             is_admin: false,
         };
         let published_post = TestPost {
-            id: 1,
             author_id: 2,
             published: true,
         };
         let unpublished_post = TestPost {
-            id: 2,
             author_id: 2,
             published: false,
         };
@@ -462,7 +567,6 @@ mod tests {
             is_admin: false,
         };
         let own_unpublished = TestPost {
-            id: 1,
             author_id: 1,
             published: false,
         };
@@ -479,7 +583,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 1,
             published: true,
         };
@@ -506,7 +609,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 2,
             published: true,
         };
@@ -546,7 +648,6 @@ mod tests {
             is_admin: false,
         };
         let post = TestPost {
-            id: 1,
             author_id: 1,
             published: true,
         };

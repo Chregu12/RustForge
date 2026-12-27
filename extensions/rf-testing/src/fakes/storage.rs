@@ -478,7 +478,8 @@ mod tests {
     #[test]
     fn test_disk_selection() {
         let fake = StorageFake::new();
-        fake.disk("local").put("file1.txt", b"local content".to_vec());
+        fake.disk("local")
+            .put("file1.txt", b"local content".to_vec());
         fake.disk("s3").put("file1.txt", b"s3 content".to_vec());
 
         assert_eq!(

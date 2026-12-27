@@ -1,50 +1,53 @@
-//! rf-mcp - Laravel MCP-style AI integration for RustForge
+//! Laravel-style Model Context Protocol server and client for RustForge.
 //!
-//! Model Context Protocol (MCP) integration for connecting AI assistants
-//! to external data sources and tools.
+//! Mount an isolated server on Axum or start it over stdio for a local editor.
+//! The agent feature exposes a remote tool allowlist to the RustForge AI SDK.
 //!
 //! # Example
 //!
-//! ```rust,ignore
-//! use rf_mcp::{Mcp, Tool, Resource, Prompt};
+//! ```no_run
+//! use rf_mcp::{McpConfig, McpResult, McpServer, ToolBuilder};
+//! use serde_json::json;
 //!
-//! // Register a tool
-//! Mcp::tool("search_users", |input: SearchInput| async {
-//!     // Search users logic
-//!     Ok(SearchResult { users: vec![] })
-//! });
-//!
-//! // Register a resource
-//! Mcp::resource("user://{id}", |uri| async {
-//!     // Fetch user resource
-//!     Ok(Resource::text("User data..."))
-//! });
-//!
-//! // Register a prompt template
-//! Mcp::prompt("summarize", |args| {
-//!     Prompt::new("Summarize the following: {content}")
-//!         .with_arg("content", args.get("content"))
-//! });
-//!
-//! // Start MCP server
-//! Mcp::serve().await;
+//! # async fn serve() -> McpResult<()> {
+//! let server = McpServer::isolated(McpConfig::new("inventory"));
+//! server.tools().register(
+//!     ToolBuilder::new("warehouse_hours", |_| {
+//!         Box::pin(async { Ok(json!({"opens":"09:00","closes":"18:00"})) })
+//!     })
+//!     .description("Read the warehouse opening hours")
+//!     .build(),
+//! );
+//! server.run().await
+//! # }
 //! ```
 
+mod access;
+#[cfg(feature = "agent")]
+pub mod agent;
+pub mod boost;
+mod client;
 mod config;
+#[cfg(feature = "diagnostics")]
+pub mod diagnostics;
 mod errors;
+mod http;
 mod prompt;
 mod resource;
 mod server;
 mod tool;
 mod transport;
 
+pub use access::{current_principal, McpAccess};
+pub use client::{McpClient, RemoteTool, RemoteToolResult};
 pub use config::{get_config, set_config, McpConfig};
 pub use errors::{McpError, McpResult};
+pub use http::HttpOptions;
 pub use prompt::{Prompt, PromptBuilder, PromptMessage, PromptRegistry};
 pub use resource::{Resource, ResourceBuilder, ResourceContent, ResourceRegistry};
-pub use server::McpServer;
+pub use server::{McpServer, PROTOCOL_VERSION};
 pub use tool::{Tool, ToolBuilder, ToolInput, ToolRegistry, ToolResult};
-pub use transport::{StdioTransport, Transport};
+pub use transport::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, StdioTransport, Transport};
 
 use std::future::Future;
 use std::pin::Pin;
@@ -120,7 +123,9 @@ impl SimpleToolBuilder {
     /// Set the handler and get a full tool builder
     pub fn handler<F>(self, handler: F) -> ToolBuilder
     where
-        F: Fn(serde_json::Value) -> Pin<Box<dyn Future<Output = McpResult<serde_json::Value>> + Send>>
+        F: Fn(
+                serde_json::Value,
+            ) -> Pin<Box<dyn Future<Output = McpResult<serde_json::Value>> + Send>>
             + Send
             + Sync
             + 'static,

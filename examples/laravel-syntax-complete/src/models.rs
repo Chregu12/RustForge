@@ -1,7 +1,7 @@
 #![allow(dead_code)] // demonstration code showcasing the framework API, not every item is exercised
 //! Laravel-style Models (Demo without actual DB connection)
 //!
-//! In a real application, you would use #[model] macro which requires:
+//! In a real application, you would use the `#[model]` macro which requires:
 //! - Models in separate modules to avoid Relation enum conflicts
 //! - rf crate with DB facade for static query methods
 

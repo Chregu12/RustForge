@@ -25,7 +25,9 @@ impl LogMailer {
     fn format_message(mail: &Mail) -> String {
         let mut output = String::new();
 
-        output.push_str("================================================================================\n");
+        output.push_str(
+            "================================================================================\n",
+        );
         output.push_str(&format!("Message ID: {}\n", mail.id));
         output.push_str(&format!(
             "From: {} <{}>\n",
@@ -119,14 +121,8 @@ impl Mailer for LogMailer {
         file.flush().await?;
 
         tracing::info!(
-            "Email logged to {:?}: {} -> {}",
-            self.log_path,
-            mail.from.email,
-            mail.to
-                .iter()
-                .map(|a| a.email.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            recipients = mail.recipient_count(),
+            "Email captured by log transport"
         );
 
         Ok(())

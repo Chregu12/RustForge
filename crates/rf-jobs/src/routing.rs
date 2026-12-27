@@ -2,7 +2,7 @@
 //!
 //! Laravel-13-style "queue routing" lets an application centrally assign a job
 //! *type* to a specific queue (and optionally a connection), instead of each
-//! job hardcoding its queue via [`Job::queue`](crate::Job::queue).
+//! job hardcoding its queue via [`crate::Job::queue`].
 //!
 //! Routes are keyed by [`std::any::type_name`], the same key used by
 //! [`JobPayload`](crate::JobPayload) for its `job_type`, so a registered route
@@ -19,8 +19,7 @@ pub struct QueueRoute {
     /// Queue name the job type should be dispatched to.
     pub queue: String,
 
-    /// Optional connection name. Connection routing is not yet representable by
-    /// [`QueueManager`](crate::QueueManager); see the TODO in `queue.rs`.
+    /// Redis connection registered on the dispatching [`QueueManager`](crate::QueueManager).
     pub connection: Option<String>,
 }
 
@@ -36,7 +35,9 @@ fn routes() -> &'static RwLock<HashMap<String, QueueRoute>> {
 /// The registry is process-global. Register routes once during application
 /// boot, then dispatch jobs normally — [`QueueManager::dispatch`](crate::QueueManager::dispatch)
 /// resolves the route by the job's type name before falling back to
-/// [`Job::queue`](crate::Job::queue).
+/// [`crate::Job::queue`]. An explicit queue name overrides the route's queue.
+/// A manager bound using [`QueueManager::for_connection`](crate::QueueManager::for_connection)
+/// uses its selected connection for all dispatches.
 pub struct JobRouter;
 
 impl JobRouter {
@@ -100,12 +101,13 @@ impl JobRouter {
 
     /// Remove all registered routes (primarily for tests).
     pub fn clear() {
-        routes()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        routes().write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
+
+// Queue and routing tests mutate the same process-global registry.
+#[cfg(test)]
+pub(crate) static ROUTE_TEST_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -114,11 +116,6 @@ mod tests {
     use crate::{JobContext, JobResult};
     use async_trait::async_trait;
     use serde::{Deserialize, Serialize};
-    use std::sync::Mutex;
-
-    /// Serializes every test that mutates the process-global route registry to
-    /// prevent flaky cross-test races.
-    static ROUTE_TEST_GUARD: Mutex<()> = Mutex::new(());
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct RoutedJob {
@@ -146,7 +143,7 @@ mod tests {
 
     #[test]
     fn test_route_resolves_by_type_name() {
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ROUTE_TEST_GUARD.blocking_lock();
         JobRouter::clear();
 
         JobRouter::route::<RoutedJob>("emails");
@@ -163,7 +160,7 @@ mod tests {
 
     #[test]
     fn test_route_key_matches_payload_job_type() {
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ROUTE_TEST_GUARD.blocking_lock();
         JobRouter::clear();
 
         JobRouter::route::<RoutedJob>("emails");
@@ -175,7 +172,7 @@ mod tests {
 
     #[test]
     fn test_route_to_records_connection() {
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ROUTE_TEST_GUARD.blocking_lock();
         JobRouter::clear();
 
         JobRouter::route_to::<RoutedJob>("emails", "redis-secondary");
@@ -187,7 +184,7 @@ mod tests {
 
     #[test]
     fn test_resolve_unregistered_returns_none() {
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ROUTE_TEST_GUARD.blocking_lock();
         JobRouter::clear();
 
         assert!(JobRouter::resolve(std::any::type_name::<UnroutedJob>()).is_none());
@@ -195,7 +192,7 @@ mod tests {
 
     #[test]
     fn test_route_type_string_keyed() {
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ROUTE_TEST_GUARD.blocking_lock();
         JobRouter::clear();
 
         JobRouter::route_type("my::Custom::Job", "custom", Some("conn".to_string()));
@@ -209,7 +206,7 @@ mod tests {
 
     #[test]
     fn test_clear_empties_registry() {
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ROUTE_TEST_GUARD.blocking_lock();
         JobRouter::clear();
         JobRouter::route::<RoutedJob>("emails");
         JobRouter::route::<UnroutedJob>("other");
@@ -223,7 +220,7 @@ mod tests {
     fn test_distinct_types_do_not_collide() {
         // Non-tautological alignment check: two different job types must produce
         // two different registry keys, and each payload resolves to its own route.
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ROUTE_TEST_GUARD.blocking_lock();
         JobRouter::clear();
 
         JobRouter::route::<RoutedJob>("queue-a");
@@ -247,7 +244,7 @@ mod tests {
 
     #[test]
     fn test_route_overwrites_previous() {
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ROUTE_TEST_GUARD.blocking_lock();
         JobRouter::clear();
         JobRouter::route::<RoutedJob>("first");
         JobRouter::route::<RoutedJob>("second");
@@ -255,50 +252,5 @@ mod tests {
             JobRouter::resolve(type_name::<RoutedJob>()).unwrap().queue,
             "second"
         );
-    }
-
-    /// Mirrors `QueueManager::resolve_queue` precedence (route > Job::queue
-    /// default) using only the public router API, since `resolve_queue` is
-    /// private and the real `dispatch` path requires a Redis connection.
-    fn resolve_queue_for<J: Job>(job: &J) -> String {
-        match JobRouter::resolve(type_name::<J>()) {
-            Some(route) => route.queue,
-            None => job.queue().to_string(),
-        }
-    }
-
-    #[test]
-    fn test_resolve_queue_precedence_route_over_default() {
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        JobRouter::clear();
-
-        // RoutedJob::queue() defaults to "default".
-        let job = RoutedJob { value: 1 };
-        assert_eq!(job.queue(), "default");
-        assert_eq!(resolve_queue_for(&job), "default");
-
-        // After routing, the route wins over the default.
-        JobRouter::route::<RoutedJob>("routed-queue");
-        assert_eq!(resolve_queue_for(&job), "routed-queue");
-    }
-
-    #[test]
-    fn test_dispatch_to_overrides_route() {
-        // `dispatch_to(job, queue)` bypasses resolve_queue entirely and always
-        // uses the explicit queue. We assert the explicit queue is independent of
-        // any registered route (the override semantic).
-        let _guard = ROUTE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        JobRouter::clear();
-        JobRouter::route::<RoutedJob>("routed-queue");
-
-        // The resolved queue would be "routed-queue"...
-        let job = RoutedJob { value: 1 };
-        assert_eq!(resolve_queue_for(&job), "routed-queue");
-        // ...but an explicit target is what dispatch_to forwards verbatim.
-        let explicit = "explicit-queue";
-        assert_ne!(explicit, resolve_queue_for(&job));
-        // Sanity: payload is independent of the explicit target queue.
-        let payload = JobPayload::new(job).unwrap();
-        assert_eq!(payload.job_type, type_name::<RoutedJob>());
     }
 }

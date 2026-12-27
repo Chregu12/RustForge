@@ -199,7 +199,7 @@ impl<'a> AdvancedMigrationBuilder<'a> {
         }
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -230,13 +230,23 @@ impl<'a> AdvancedMigrationBuilder<'a> {
             DbBackend::MySql => {
                 format!("ALTER TABLE {} DROP FOREIGN KEY {}", table, constraint_name)
             }
-            DbBackend::Postgres | DbBackend::Sqlite => {
+            DbBackend::Postgres => {
                 format!("ALTER TABLE {} DROP CONSTRAINT {}", table, constraint_name)
+            }
+            DbBackend::Sqlite => {
+                return Err(AdvancedMigrationError::UnsupportedOperation(
+                    "SQLite requires rebuilding the table to drop a foreign key".into(),
+                ));
+            }
+            _ => {
+                return Err(AdvancedMigrationError::UnsupportedOperation(
+                    "Unsupported database backend".into(),
+                ))
             }
         };
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -285,7 +295,7 @@ impl<'a> AdvancedMigrationBuilder<'a> {
         );
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -321,7 +331,7 @@ impl<'a> AdvancedMigrationBuilder<'a> {
         );
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -351,10 +361,15 @@ impl<'a> AdvancedMigrationBuilder<'a> {
             DbBackend::Postgres | DbBackend::Sqlite => {
                 format!("DROP INDEX {}", index_name)
             }
+            _ => {
+                return Err(AdvancedMigrationError::UnsupportedOperation(
+                    "Unsupported database backend".into(),
+                ))
+            }
         };
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -410,7 +425,7 @@ impl<'a> AdvancedMigrationBuilder<'a> {
         );
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -431,13 +446,19 @@ impl<'a> AdvancedMigrationBuilder<'a> {
             DbBackend::MySql => {
                 format!("ALTER TABLE {} DROP INDEX {}", table, constraint_name)
             }
-            DbBackend::Postgres | DbBackend::Sqlite => {
+            DbBackend::Postgres => {
                 format!("ALTER TABLE {} DROP CONSTRAINT {}", table, constraint_name)
+            }
+            DbBackend::Sqlite => format!("DROP INDEX {}", constraint_name),
+            _ => {
+                return Err(AdvancedMigrationError::UnsupportedOperation(
+                    "Unsupported database backend".into(),
+                ))
             }
         };
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -476,7 +497,7 @@ impl<'a> AdvancedMigrationBuilder<'a> {
         );
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -496,7 +517,7 @@ impl<'a> AdvancedMigrationBuilder<'a> {
         let sql = format!("ALTER TABLE {} DROP CONSTRAINT {}", table, constraint_name);
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -530,7 +551,7 @@ impl<'a> AdvancedMigrationBuilder<'a> {
         );
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -554,10 +575,15 @@ impl<'a> AdvancedMigrationBuilder<'a> {
                     "SQLite does not support dropping primary keys".to_string(),
                 ));
             }
+            _ => {
+                return Err(AdvancedMigrationError::UnsupportedOperation(
+                    "Unsupported database backend".into(),
+                ))
+            }
         };
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -584,10 +610,15 @@ impl<'a> AdvancedMigrationBuilder<'a> {
             DbBackend::Sqlite => {
                 format!("ALTER TABLE {} RENAME TO {}", old_name, new_name)
             }
+            _ => {
+                return Err(AdvancedMigrationError::UnsupportedOperation(
+                    "Unsupported database backend".into(),
+                ))
+            }
         };
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -632,10 +663,15 @@ impl<'a> AdvancedMigrationBuilder<'a> {
                     table, old_name, new_name
                 )
             }
+            _ => {
+                return Err(AdvancedMigrationError::UnsupportedOperation(
+                    "Unsupported database backend".into(),
+                ))
+            }
         };
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())
@@ -651,7 +687,7 @@ impl<'a> AdvancedMigrationBuilder<'a> {
         let sql = format!("ALTER TABLE {} DROP COLUMN {}", table, column);
 
         self.db
-            .execute(Statement::from_string(self.backend(), sql))
+            .execute_raw(Statement::from_string(self.backend(), sql))
             .await?;
 
         Ok(())

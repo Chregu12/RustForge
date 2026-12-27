@@ -9,6 +9,7 @@
 //!
 //! - **50+ Built-in Rules**: Email, URL, length, range, regex, date, database, and more
 //! - **Axum Integration**: ValidatedJson extractor with automatic validation
+//! - **Live JSON Validation**: Precognition middleware for validation-only requests
 //! - **Field-Level Errors**: Detailed error messages per field
 //! - **Custom Messages**: Override default error messages
 //! - **Conditional Rules**: RequiredIf, RequiredWith, Same, Different, etc.
@@ -136,9 +137,20 @@
 //! }
 //! ```
 
+#[cfg(feature = "browser-forms")]
+mod browser_form;
+#[doc(hidden)]
+pub mod derive_support;
+#[cfg(feature = "browser-forms")]
+pub use browser_form::{
+    BrowserFormConfig, BrowserFormConfigError, BrowserFormFeedback, BrowserFormRequest,
+    BrowserValidated,
+};
 pub mod error;
 pub mod extractor;
+mod field_path;
 pub mod form_request;
+pub mod precognition;
 pub mod rules;
 pub mod validator;
 pub mod validators;
@@ -146,13 +158,21 @@ pub mod validators;
 // Re-export main types
 pub use error::{FieldError, ValidationErrors};
 // Byte-size helpers for the file/image size DSL (`max(mb(5))`, `min(kb(1))`).
-pub use rules::file::{kb, mb};
 pub use extractor::{ValidatedJson, ValidationRejection};
 pub use form_request::{
     FormRequest, FormRequestError, FormRequestResult, MessagesBuilder, RulesBuilder, Validated,
     ValidationMessages, ValidationRules,
 };
-pub use validator::{rules_from_spec, FieldSpec, Rule, RuleResult, ValidatedData, Validator};
+pub use precognition::{
+    precognitive_files, precognitive_form_data, precognitive_form_request, precognitive_json,
+    precognitive_json_nested, precognitive_multipart, precognitive_uploads, FilePreviewRule,
+    FilePreviewRules, UploadPreviewRules, MULTIPART_JSON_FIELD, PRECOGNITION_CLIENT_JS,
+};
+pub use rules::file::{kb, mb};
+pub use validator::{
+    rules_from_spec, FieldSpec, Rule, RuleResult, SubmitOnlyRule, ValidatedData,
+    ValidationModifier, Validator,
+};
 
 // Re-export validator traits and derive macro from external crate
 pub use ::validator::Validate;
@@ -182,9 +202,22 @@ pub mod prelude {
             FormRequest, FormRequestError, FormRequestResult, MessagesBuilder, RulesBuilder,
             Validated, ValidationMessages, ValidationRules,
         },
+        precognition::{
+            precognitive_files, precognitive_form_data, precognitive_form_request,
+            precognitive_json, precognitive_json_nested, precognitive_multipart,
+            precognitive_uploads, FilePreviewRule, FilePreviewRules, UploadPreviewRules,
+        },
         rules,
-        validator::{rules_from_spec, FieldSpec, Rule, RuleResult, ValidatedData, Validator},
+        validator::{
+            rules_from_spec, FieldSpec, Rule, RuleResult, SubmitOnlyRule, ValidatedData,
+            ValidationModifier, Validator,
+        },
         validators,
+    };
+    #[cfg(feature = "browser-forms")]
+    pub use crate::{
+        BrowserFormConfig, BrowserFormConfigError, BrowserFormFeedback, BrowserFormRequest,
+        BrowserValidated,
     };
     pub use ::validator::Validate;
 

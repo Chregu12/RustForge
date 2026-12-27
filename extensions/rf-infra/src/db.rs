@@ -64,7 +64,7 @@ async fn ensure_postgres_database(url: &str) -> Result<(), ConnectionError> {
         format!(r#"CREATE DATABASE "{}""#, escaped_name),
     );
 
-    match admin_conn.execute(statement).await {
+    match admin_conn.execute_raw(statement).await {
         Ok(_) => Ok(()),
         Err(err) if database_already_exists(&err) => Ok(()),
         Err(err) => Err(ConnectionError::CreateDatabaseFailed(err)),

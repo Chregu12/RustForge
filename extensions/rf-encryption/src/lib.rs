@@ -23,6 +23,6 @@ mod casting;
 mod encryptor;
 
 pub use casting::{Encrypted, EncryptedField};
-pub use encryptor::{Cipher, EncryptionError, Encryptor};
+pub use encryptor::{Cipher, EncryptionError, Encryptor, KeyRing};
 
 pub type Result<T> = std::result::Result<T, EncryptionError>;

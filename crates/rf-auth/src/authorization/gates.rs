@@ -308,8 +308,8 @@ mod tests {
         let gate: Gate<TestUser> = Gate::new();
 
         gate.define("edit-posts", |user| {
-            let permissions = user.permissions.clone();
-            async move { permissions.iter().any(|p| p == "edit_posts") }
+            let allowed = user.id > 0 && user.has_permission("edit_posts");
+            async move { allowed }
         });
 
         let editor = TestUser {

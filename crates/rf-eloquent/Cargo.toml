@@ -60,6 +60,8 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 # 
 [features]
 default = []
+mongodb = ["rf-orm/mongodb"]
+sqlserver = ["rf-orm/sqlserver"]
 # AES-256-GCM encrypted attribute casting (pulls in rf-encryption, which is beta).
 # Required to use `CastType::Encrypted` with actual cryptography.
 encryption = ["dep:rf-encryption"]

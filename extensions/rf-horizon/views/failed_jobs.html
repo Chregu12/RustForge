@@ -112,7 +112,7 @@
             <h1>Failed Jobs</h1>
             <div class="nav-links">
                 <a href="/horizon" class="nav-link">Dashboard</a>
-                <a href="/horizon/jobs" class="nav-link">Jobs</a>
+                <a href="/horizon/jobs" class="nav-link">Ready Jobs</a>
                 <a href="/horizon/failed" class="nav-link active">Failed Jobs</a>
             </div>
         </div>
@@ -124,180 +124,143 @@
             </div>
 
             <div class="batch-actions" id="batch-actions" style="display: none;">
-                <button class="btn btn-success" onclick="batchRetry()">Retry Selected</button>
-                <button class="btn btn-danger" onclick="batchDelete()">Delete Selected</button>
+                <button class="btn btn-success" onclick="batchAction('retry')">Retry Selected</button>
+                <button class="btn btn-danger" onclick="batchAction('delete')">Forget Selected</button>
                 <span style="color: #718096; margin-left: auto;">
                     <span id="selected-count">0</span> selected
                 </span>
             </div>
 
+            <p id="request-status" role="status"></p>
             <div id="failed-jobs-container">
                 <div class="empty-state">Loading failed jobs...</div>
             </div>
+            <p id="page-status" role="status"></p>
+            <button id="previous" type="button" class="btn" disabled>Previous</button>
+            <button id="next" type="button" class="btn" disabled>Next</button>
         </div>
     </div>
 
     <script>
-        let selectedJobs = new Set();
+        const selectedJobs = new Set();
+        const container = document.getElementById('failed-jobs-container');
+        const count = document.getElementById('failed-count');
+        const feedback = document.getElementById('request-status');
+        const intent = { 'X-RustForge-Horizon-Intent': 'write' };
+        const pageStatus = document.getElementById('page-status');
+        const previous = document.getElementById('previous');
+        const next = document.getElementById('next');
+        let page = 1;
+        let requestId = 0;
 
-        async function loadFailedJobs() {
-            try {
-                const res = await fetch('/horizon/api/failed');
-                const data = await res.json();
-                renderFailedJobs(data.jobs);
-                document.getElementById('failed-count').textContent = data.total;
-            } catch (error) {
-                console.error('Error loading failed jobs:', error);
-                document.getElementById('failed-jobs-container').innerHTML =
-                    `<div class="empty-state">Error loading failed jobs: ${error.message}</div>`;
-            }
-        }
-
-        function renderFailedJobs(jobs) {
-            const container = document.getElementById('failed-jobs-container');
-
-            if (jobs.length === 0) {
-                container.innerHTML = `
-                    <div class="empty-state">
-                        <h3>No failed jobs</h3>
-                        <p>All jobs are running successfully!</p>
-                    </div>
-                `;
-                return;
-            }
-
-            container.innerHTML = jobs.map(job => `
-                <div class="failed-job">
-                    <div class="failed-job-header">
-                        <div style="flex: 1;">
-                            <div style="display: flex; align-items: center; gap: 1rem;">
-                                <input type="checkbox" class="checkbox" onchange="toggleSelection('${job.id}')" ${selectedJobs.has(job.id) ? 'checked' : ''}>
-                                <div class="failed-job-title">${job.job_type.split('::').pop()}</div>
-                            </div>
-                            <div class="failed-job-meta">
-                                Queue: ${job.queue} • Failed: ${formatDate(job.failed_at)} • ID: ${job.id.substring(0, 8)}...
-                            </div>
-                        </div>
-                        <div class="job-actions">
-                            <button class="btn btn-success" onclick="retryJob('${job.id}')">Retry</button>
-                            <button class="btn btn-danger" onclick="deleteJob('${job.id}')">Delete</button>
-                        </div>
-                    </div>
-                    <div class="failed-job-error">
-                        <strong>Error:</strong> ${job.error}
-                    </div>
-                    <details style="margin-top: 1rem;">
-                        <summary style="cursor: pointer; color: #667eea; font-weight: 600;">View Payload</summary>
-                        <pre style="margin-top: 1rem; padding: 1rem; background: white; border-radius: 6px; overflow-x: auto;">${JSON.stringify(job.payload, null, 2)}</pre>
-                    </details>
-                </div>
-            `).join('');
-
-            updateBatchActions();
-        }
-
-        function toggleSelection(jobId) {
-            if (selectedJobs.has(jobId)) {
-                selectedJobs.delete(jobId);
-            } else {
-                selectedJobs.add(jobId);
-            }
-            updateBatchActions();
+        function element(tag, className, text) {
+            const item = document.createElement(tag);
+            item.className = className;
+            if (text !== undefined) item.textContent = text;
+            return item;
         }
 
         function updateBatchActions() {
-            const batchActions = document.getElementById('batch-actions');
-            const selectedCount = document.getElementById('selected-count');
-
-            if (selectedJobs.size > 0) {
-                batchActions.style.display = 'flex';
-                selectedCount.textContent = selectedJobs.size;
-            } else {
-                batchActions.style.display = 'none';
-            }
+            document.getElementById('batch-actions').style.display = selectedJobs.size ? 'flex' : 'none';
+            document.getElementById('selected-count').textContent = selectedJobs.size;
         }
 
-        async function retryJob(jobId) {
-            if (!confirm('Are you sure you want to retry this job?')) return;
+        function failedJob(job) {
+            const row = element('div', 'failed-job');
+            const checkbox = element('input', 'checkbox');
+            checkbox.type = 'checkbox';
+            checkbox.checked = selectedJobs.has(job.id);
+            checkbox.setAttribute('aria-label', `Select job ${job.id}`);
+            checkbox.addEventListener('change', () => {
+                if (checkbox.checked) selectedJobs.add(job.id);
+                else selectedJobs.delete(job.id);
+                updateBatchActions();
+            });
+            const retry = element('button', 'btn btn-success', 'Retry');
+            retry.type = 'button';
+            retry.addEventListener('click', () => jobAction(job.id, 'retry'));
+            const forget = element('button', 'btn btn-danger', 'Forget');
+            forget.type = 'button';
+            forget.addEventListener('click', () => jobAction(job.id, 'delete'));
+            const header = element('div', 'failed-job-header');
+            header.append(checkbox, element('strong', 'failed-job-title', job.job_type), retry, forget);
+            row.append(header, element('div', 'failed-job-meta', `${job.queue} · ${job.failed_at} · ${job.id}`));
+            return row;
+        }
 
+        async function loadFailedJobs() {
+            const id = ++requestId;
+            previous.disabled = true;
+            next.disabled = true;
             try {
-                const res = await fetch(`/horizon/api/failed/${jobId}/retry`, { method: 'POST' });
+                const query = new URLSearchParams({ page, per_page: 20 });
+                const res = await fetch('/horizon/api/failed?' + query);
+                if (!res.ok) throw new Error('Failed jobs unavailable');
                 const data = await res.json();
-
-                if (data.success) {
-                    alert('Job queued for retry');
-                    loadFailedJobs();
+                if (id !== requestId) return;
+                if (page > 1 && page > data.total_pages) {
+                    page = Math.max(1, data.total_pages);
+                    return loadFailedJobs();
                 }
-            } catch (error) {
-                alert('Error retrying job: ' + error.message);
+                page = data.page;
+                const ids = new Set(data.jobs.map(job => job.id));
+                for (const id of selectedJobs) {
+                    if (!ids.has(id)) selectedJobs.delete(id);
+                }
+                const rows = data.jobs.map(failedJob);
+                container.replaceChildren(...(rows.length ? rows : [element('div', 'empty-state', 'No failed jobs')]));
+                count.textContent = data.total;
+                pageStatus.textContent = `Page ${page} of ${Math.max(data.total_pages, 1)}`;
+                previous.disabled = page <= 1;
+                next.disabled = page >= data.total_pages;
+            } catch {
+                if (id !== requestId) return;
+                selectedJobs.clear();
+                container.replaceChildren(element('div', 'empty-state', 'Failed jobs unavailable'));
+                count.textContent = '—';
+                pageStatus.textContent = '';
+            }
+            updateBatchActions();
+        }
+
+        async function jobAction(jobId, action) {
+            const retrying = action === 'retry';
+            if (!confirm(retrying ? 'Retry this job?' : 'Forget this failed job?')) return;
+            try {
+                const path = `/horizon/api/failed/${encodeURIComponent(jobId)}`;
+                const res = await fetch(retrying ? path + '/retry' : path, {
+                    method: retrying ? 'POST' : 'DELETE', headers: intent
+                });
+                feedback.textContent = res.ok ? (retrying ? 'Job queued for retry' : 'Failed job removed') : 'Job operation failed';
+                await loadFailedJobs();
+            } catch {
+                feedback.textContent = 'Job operation failed';
             }
         }
 
-        async function deleteJob(jobId) {
-            if (!confirm('Are you sure you want to delete this job?')) return;
-
+        async function batchAction(action) {
+            const retrying = action === 'retry';
+            if (selectedJobs.size === 0 || !confirm(`${retrying ? 'Retry' : 'Forget'} ${selectedJobs.size} job(s)?`)) return;
             try {
-                const res = await fetch(`/horizon/api/failed/${jobId}`, { method: 'DELETE' });
-                const data = await res.json();
-
-                if (data.success) {
-                    alert('Job deleted');
-                    loadFailedJobs();
-                }
-            } catch (error) {
-                alert('Error deleting job: ' + error.message);
-            }
-        }
-
-        async function batchRetry() {
-            if (selectedJobs.size === 0) return;
-            if (!confirm(`Are you sure you want to retry ${selectedJobs.size} job(s)?`)) return;
-
-            try {
-                const res = await fetch('/horizon/api/failed/batch-retry', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                const res = await fetch(`/horizon/api/failed/batch-${action}`, {
+                    method: retrying ? 'POST' : 'DELETE',
+                    headers: { ...intent, 'Content-Type': 'application/json' },
                     body: JSON.stringify({ job_ids: Array.from(selectedJobs) })
                 });
                 const data = await res.json();
-
-                alert(`${data.retried} job(s) queued for retry`);
-                selectedJobs.clear();
-                loadFailedJobs();
-            } catch (error) {
-                alert('Error retrying jobs: ' + error.message);
+                const applied = retrying ? data.retried : data.deleted;
+                feedback.textContent = Number.isInteger(applied) && Number.isInteger(data.errors)
+                    ? `${applied} ${retrying ? 'queued for retry' : 'removed'}, ${data.errors} failed`
+                    : 'Batch operation failed';
+                await loadFailedJobs();
+            } catch {
+                feedback.textContent = 'Batch operation failed';
             }
         }
 
-        async function batchDelete() {
-            if (selectedJobs.size === 0) return;
-            if (!confirm(`Are you sure you want to delete ${selectedJobs.size} job(s)?`)) return;
-
-            try {
-                const res = await fetch('/horizon/api/failed/batch-delete', {
-                    method: 'DELETE',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ job_ids: Array.from(selectedJobs) })
-                });
-                const data = await res.json();
-
-                alert(`${data.deleted} job(s) deleted`);
-                selectedJobs.clear();
-                loadFailedJobs();
-            } catch (error) {
-                alert('Error deleting jobs: ' + error.message);
-            }
-        }
-
-        function formatDate(dateString) {
-            const date = new Date(dateString);
-            return date.toLocaleString();
-        }
-
-        // Load failed jobs on page load
+        previous.addEventListener('click', () => { selectedJobs.clear(); page -= 1; loadFailedJobs(); });
+        next.addEventListener('click', () => { selectedJobs.clear(); page += 1; loadFailedJobs(); });
         loadFailedJobs();
-
-        // Auto-refresh every 10 seconds
         setInterval(loadFailedJobs, 10000);
     </script>
 </body>

@@ -32,16 +32,16 @@
 //! }
 //! ```
 
-mod stub;
-mod manager;
 mod context;
-mod variables;
 mod error;
+mod manager;
 mod publisher;
+mod stub;
+mod variables;
 
-pub use stub::{Stub, StubType};
-pub use manager::StubManager;
 pub use context::StubContext;
-pub use variables::{StubVariables, CaseConverter};
-pub use error::{StubError, Result};
+pub use error::{Result, StubError};
+pub use manager::StubManager;
 pub use publisher::StubPublisher;
+pub use stub::{Stub, StubType};
+pub use variables::{CaseConverter, StubVariables};

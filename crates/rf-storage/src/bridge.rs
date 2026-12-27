@@ -3,10 +3,9 @@
 //! ## Why this exists
 //!
 //! The synchronous storage surface ([`crate::StorageFacade`], `Storage::put`/`get`
-//! on a blocking caller) needs to reach *async* drivers — most importantly the
-//! [`crate::S3Storage`] backend, whose every operation is `async` and depends on
-//! the Tokio reactor to drive network I/O. Bridging sync → async naively is a
-//! well-known footgun:
+//! on a blocking caller) needs to reach *async* drivers. The optional S3 driver
+//! also relies on the Tokio reactor for network I/O. Directly blocking on these
+//! futures can cause problems:
 //!
 //! - Calling [`tokio::runtime::Runtime::block_on`] from a thread that is *already*
 //!   running inside a Tokio runtime panics with
@@ -52,8 +51,8 @@ pub use rf_async_bridge::AsyncBridge;
 /// A **synchronous** view over any async [`Storage`] driver, executed through an
 /// [`AsyncBridge`].
 ///
-/// This is how an async driver such as [`crate::S3Storage`] is exposed behind a
-/// blocking, `.await`-free API without risking the sync-over-async deadlocks
+/// This exposes async storage drivers behind a blocking, `.await`-free API
+/// without risking the sync-over-async deadlocks
 /// described on [`AsyncBridge`]. The wrapped driver is held in an [`Arc`] so each
 /// call can hand an owned, `'static` future to the worker thread (the driver
 /// itself does not need to be `Clone`).
@@ -61,8 +60,7 @@ pub use rf_async_bridge::AsyncBridge;
 /// ```rust
 /// use rf_storage::{bridge::BridgedStorage, MemoryStorage};
 ///
-/// // Works over the async in-memory driver with no external services — the same
-/// // code path used for the S3 driver behind [`BridgedStorage::connect_s3`].
+/// // The bridge also works with the in-memory driver.
 /// let storage = BridgedStorage::new(MemoryStorage::new());
 /// storage.put("k.txt", b"v".to_vec()).unwrap();
 /// assert!(storage.exists("k.txt").unwrap());
@@ -164,18 +162,14 @@ impl BridgedStorage {
     }
 }
 
+#[cfg(feature = "s3")]
 impl BridgedStorage {
     /// Construct an **S3-backed** storage and expose it behind the **sync** API,
     /// driving the async client construction and all operations through the bridge.
     ///
-    /// This is the config-gated S3 wiring: it requires real S3/MinIO credentials
-    /// and an endpoint/region in [`crate::S3Config`]. Building the client here does
-    /// not perform network I/O, but the returned handle's `put`/`get`/`delete`/
-    /// `exists` calls talk to a live bucket — so an **end-to-end test needs a
-    /// running S3 or MinIO** (see `crates/rf-storage/src/s3.rs` tests, which skip
-    /// when `127.0.0.1:9000` is unreachable). The offline deadlock-safety of the
-    /// bridge itself is proven against the async `MemoryStorage` driver in this
-    /// module's tests and in the sandbox probe.
+    /// Available with the `s3` feature. Supply the credentials and region in
+    /// [`crate::S3Config`]. Set an endpoint when using an S3-compatible service
+    /// such as MinIO. Storage operations use the configured bucket.
     ///
     /// ```no_run
     /// use rf_storage::{bridge::BridgedStorage, S3Config};
@@ -184,7 +178,7 @@ impl BridgedStorage {
     /// let cfg = S3Config {
     ///     bucket: "my-bucket".into(),
     ///     region: "us-east-1".into(),
-    ///     endpoint: Some("http://localhost:9000".into()),
+    ///     endpoint: Some("http://127.0.0.1:9000".into()),
     ///     access_key: "minioadmin".into(),
     ///     secret_key: "minioadmin".into(),
     ///     path_style: true,

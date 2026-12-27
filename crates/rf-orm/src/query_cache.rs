@@ -44,7 +44,7 @@
 //! ```
 
 use async_trait::async_trait;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, QueryTrait, Statement};
+use sea_orm::{DatabaseConnection, DbErr, QueryTrait, Statement};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -211,19 +211,24 @@ impl QueryFingerprint {
 #[async_trait]
 pub trait QueryCacheStore: Send + Sync {
     async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
-    async fn set_bytes(&self, key: &str, value: &[u8], ttl: Option<Duration>) -> Result<(), String>;
+    async fn set_bytes(&self, key: &str, value: &[u8], ttl: Option<Duration>)
+        -> Result<(), String>;
 }
+
+type CachedRows = std::collections::HashMap<String, (Vec<u8>, std::time::Instant)>;
 
 /// In-memory query cache store (default)
 pub struct InMemoryQueryCacheStore {
-    entries: std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<String, (Vec<u8>, std::time::Instant)>>>,
+    entries: std::sync::Arc<tokio::sync::RwLock<CachedRows>>,
     default_ttl: Duration,
 }
 
 impl InMemoryQueryCacheStore {
     pub fn new(default_ttl: Duration) -> Self {
         Self {
-            entries: std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            entries: std::sync::Arc::new(
+                tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            ),
             default_ttl,
         }
     }
@@ -241,7 +246,12 @@ impl QueryCacheStore for InMemoryQueryCacheStore {
         }
     }
 
-    async fn set_bytes(&self, key: &str, value: &[u8], ttl: Option<Duration>) -> Result<(), String> {
+    async fn set_bytes(
+        &self,
+        key: &str,
+        value: &[u8],
+        ttl: Option<Duration>,
+    ) -> Result<(), String> {
         let ttl = ttl.unwrap_or(self.default_ttl);
         let expires_at = std::time::Instant::now() + ttl;
         let mut entries = self.entries.write().await;
@@ -290,18 +300,16 @@ impl QueryCache {
         let key = fingerprint.to_cache_key(&self.config.key_prefix);
 
         match self.store.get_bytes(&key).await {
-            Ok(Some(data)) => {
-                match serde_json::from_slice(&data) {
-                    Ok(value) => {
-                        if self.config.enable_stats {
-                            self.stats.write().hits += 1;
-                        }
-                        tracing::debug!("Query cache HIT for key: {}", key);
-                        Ok(Some(value))
+            Ok(Some(data)) => match serde_json::from_slice(&data) {
+                Ok(value) => {
+                    if self.config.enable_stats {
+                        self.stats.write().hits += 1;
                     }
-                    Err(e) => Err(QueryCacheError::SerializationError(e)),
+                    tracing::debug!("Query cache HIT for key: {}", key);
+                    Ok(Some(value))
                 }
-            }
+                Err(e) => Err(QueryCacheError::SerializationError(e)),
+            },
             Ok(None) => {
                 if self.config.enable_stats {
                     self.stats.write().misses += 1;
@@ -502,10 +510,11 @@ mod tests {
 
     #[test]
     fn test_query_cache_stats() {
-        let mut stats = QueryCacheStats::default();
-
-        stats.hits = 80;
-        stats.misses = 20;
+        let stats = QueryCacheStats {
+            hits: 80,
+            misses: 20,
+            ..Default::default()
+        };
 
         assert_eq!(stats.hit_rate(), 0.8);
         assert_eq!(stats.total_operations(), 100);

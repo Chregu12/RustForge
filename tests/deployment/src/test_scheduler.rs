@@ -2,8 +2,8 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_scheduler::{Scheduler, Task, TaskBuilder};
     use async_trait::async_trait;
+    use rf_scheduler::{Scheduler, Task, TaskBuilder};
 
     struct CleanupTask;
 
@@ -40,7 +40,10 @@ mod tests {
     #[tokio::test]
     async fn scheduler_schedule_cron() {
         let scheduler = Scheduler::new();
-        scheduler.schedule("0 * * * *", CleanupTask).await.expect("schedule");
+        scheduler
+            .schedule("0 * * * *", CleanupTask)
+            .await
+            .expect("schedule");
         assert_eq!(scheduler.task_count().await, 1);
     }
 
@@ -61,7 +64,10 @@ mod tests {
     #[tokio::test]
     async fn scheduler_every_minutes() {
         let scheduler = Scheduler::new();
-        scheduler.every_minutes(5, CleanupTask).await.expect("every 5m");
+        scheduler
+            .every_minutes(5, CleanupTask)
+            .await
+            .expect("every 5m");
         assert_eq!(scheduler.task_count().await, 1);
     }
 

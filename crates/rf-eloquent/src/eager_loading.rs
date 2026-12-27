@@ -1,32 +1,35 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
-//! # Eager Loading System
+//! Load related rows for a filtered SeaORM query or an existing slice of models.
 //!
-//! Prevents N+1 query problems by loading related models in advance.
-//! Supports nested relationships and conditional loading.
+//! A request-scoped [EagerLoader] maps names to typed [RelationshipLoader]s.
+//! Register relations for each parent model in the path. The loader validates
+//! paths before querying and merges common prefixes. Each [EagerLoadable] model
+//! receives a boxed `Vec<Related>` per requested relationship, including an
+//! empty vector when nothing matched.
 //!
-//! ## Example Usage
+//! `register_has_many` applies a foreign-key predicate. Choose
+//! `register_has_many_where` to add a condition such as tenant membership.
+//! Share loaders across requests only when their scope is also shared.
 //!
 //! ```rust,no_run
-//! use rf_eloquent::prelude::*;
+//! use rf_eloquent::{EagerLoadResult, EagerLoadable, EagerLoader, WithEagerLoad};
+//! use sea_orm::{ColumnTrait, EntityTrait, Select, Value};
 //!
-//! // `EagerLoadBuilder` wraps any query value and records the relations to load.
-//! // Here we use a placeholder query type to demonstrate the fluent API.
-//! let query = "users";
-//!
-//! // Load a single relationship (and a nested one)
-//! let builder = EagerLoadBuilder::new(query)
-//!     .with("posts")
-//!     .with("posts.comments");
-//!
-//! // Load multiple relationships at once
-//! let builder = EagerLoadBuilder::new(query)
-//!     .with_all(&["posts", "profile", "roles"]);
-//!
-//! // Conditional eager loading (constraint application is implementation-specific)
-//! let builder = EagerLoadBuilder::new(query)
-//!     .with_where("posts");
-//!
-//! assert_eq!(builder.relations().len(), 1);
+//! async fn visible<P, C>(
+//!     loader: &mut EagerLoader,
+//!     query: Select<P>,
+//!     parent: C::Column,
+//!     published: C::Column,
+//! ) -> EagerLoadResult<Vec<P::Model>>
+//! where
+//!     P: EntityTrait,
+//!     P::Model: EagerLoadable,
+//!     <P::Model as EagerLoadable>::PrimaryKey: Into<Value>,
+//!     C: EntityTrait,
+//!     C::Model: Sync,
+//! {
+//!     loader.register_has_many_where::<P::Model, C>("published", parent, published.eq(true))?;
+//!     query.with("published").all(loader).await
+//! }
 //! ```
 
 use async_trait::async_trait;
@@ -126,18 +129,15 @@ impl EagerLoadRelation {
 
     /// Parse a dot-notation path into nested relations
     pub fn from_path(path: &str) -> Self {
-        let parts: Vec<&str> = path.split('.').collect();
+        let parts: Vec<&str> = path.splitn(33, '.').collect();
         Self::from_parts(&parts)
     }
 
     fn from_parts(parts: &[&str]) -> Self {
-        if parts.is_empty() {
-            return Self::new("");
-        }
-
-        let mut relation = Self::new(parts[0]);
-        if parts.len() > 1 {
-            relation = relation.with_nested(Self::from_parts(&parts[1..]));
+        let mut parts = parts.iter().rev();
+        let mut relation = Self::new(*parts.next().unwrap_or(&""));
+        for name in parts {
+            relation = Self::new(*name).with_nested(relation);
         }
         relation
     }
@@ -156,12 +156,13 @@ pub trait WithEagerLoad: Sized {
         EagerLoadBuilder::new(self).with_all(relations)
     }
 
-    /// Eagerly load a relationship with constraints
-    /// Note: Constraint application is implementation-specific
+    /// Load a named scope previously registered with the loader.
     fn with_where(self, relation: &str) -> EagerLoadBuilder<Self> {
         EagerLoadBuilder::new(self).with_where(relation)
     }
 }
+
+impl<E: sea_orm::EntityTrait> WithEagerLoad for sea_orm::Select<E> {}
 
 /// Builder for eager loading relationships
 pub struct EagerLoadBuilder<T> {
@@ -192,8 +193,7 @@ impl<T> EagerLoadBuilder<T> {
         self
     }
 
-    /// Add a relationship with a query constraint
-    /// Note: Constraint application is implementation-specific
+    /// Select a registered relationship. Register its constraints on the loader.
     pub fn with_where(mut self, relation: &str) -> Self {
         self.relations.push(EagerLoadRelation::from_path(relation));
         self
@@ -210,121 +210,17 @@ impl<T> EagerLoadBuilder<T> {
     }
 }
 
-/// Eager loader that manages loading related models
-pub struct EagerLoader {
-    db: DatabaseConnection,
-    loaded: Arc<DashMap<String, Vec<u8>>>, // Cache for loaded relations
-}
+mod registry;
+pub use registry::EagerLoader;
+pub(crate) use registry::{Counts, LoadOptions};
 
-impl EagerLoader {
-    /// Create a new eager loader
-    pub fn new(db: DatabaseConnection) -> Self {
-        Self {
-            db,
-            loaded: Arc::new(DashMap::new()),
-        }
-    }
-
-    /// Load relationships for a collection of models
-    pub async fn load<M>(
-        &self,
-        models: &mut [M],
-        relations: &[EagerLoadRelation],
-    ) -> EagerLoadResult<()>
-    where
-        M: ModelTrait + EagerLoadable,
-    {
-        for relation in relations {
-            self.load_relation(models, relation).await?;
-        }
-        Ok(())
-    }
-
-    /// Load a single relationship
-    /// This is a generic implementation that requires models to implement EagerLoadable trait
-    async fn load_relation<M>(
-        &self,
-        models: &mut [M],
-        relation: &EagerLoadRelation,
-    ) -> EagerLoadResult<()>
-    where
-        M: ModelTrait + EagerLoadable,
-    {
-        if models.is_empty() {
-            return Ok(());
-        }
-
-        // Extract primary key values from parent models
-        let parent_ids: Vec<M::PrimaryKey> = models.iter().map(|m| m.primary_key()).collect();
-
-        tracing::debug!(
-            "Loading relation '{}' for {} parent models",
-            relation.name,
-            parent_ids.len()
-        );
-
-        // Note: Actual loading requires type-specific implementation
-        // The caller should use a RelationshipLoader implementation
-        // This method serves as a template showing the pattern:
-        //
-        // 1. Extract parent IDs (done above)
-        // 2. Load ALL related models in ONE query using IN clause
-        //    Example SQL: SELECT * FROM posts WHERE user_id IN (1, 2, 3, ...)
-        // 3. Group related models by foreign key
-        // 4. Attach grouped models to each parent
-        // 5. Recursively load nested relations if any
-
-        // Load nested relations if specified
-        if !relation.nested.is_empty() {
-            for nested in &relation.nested {
-                // To load nested relations, we would need to:
-                // 1. Get the already-loaded related models from parents
-                // 2. Recursively call load_relation on them
-                tracing::debug!(
-                    "Nested relation '{}' will be loaded after parent relation",
-                    nested.name
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Extract primary key values from models
-    /// This is a helper method for concrete implementations
-    fn extract_primary_keys<M>(&self, models: &[M]) -> Vec<M::PrimaryKey>
-    where
-        M: ModelTrait + EagerLoadable,
-    {
-        models.iter().map(|m| m.primary_key()).collect()
-    }
-
-    /// Check for circular dependencies in eager load paths
-    pub fn check_circular(&self, relations: &[EagerLoadRelation]) -> EagerLoadResult<()> {
-        let mut visited = Vec::new();
-        for relation in relations {
-            self.check_circular_recursive(relation, &mut visited)?;
-        }
-        Ok(())
-    }
-
-    fn check_circular_recursive(
-        &self,
-        relation: &EagerLoadRelation,
-        visited: &mut Vec<String>,
-    ) -> EagerLoadResult<()> {
-        if visited.contains(&relation.name) {
-            return Err(EagerLoadError::CircularDependency(relation.name.clone()));
-        }
-
-        visited.push(relation.name.clone());
-
-        for nested in &relation.nested {
-            self.check_circular_recursive(nested, visited)?;
-        }
-
-        visited.pop();
-        Ok(())
+impl<E: sea_orm::EntityTrait> EagerLoadBuilder<sea_orm::Select<E>>
+where
+    E::Model: EagerLoadable + Sync,
+{
+    /// Execute the caller's filtered base query and attach registered relationships.
+    pub async fn all(self, loader: &EagerLoader) -> EagerLoadResult<Vec<E::Model>> {
+        loader.load_query(self.query, &self.relations).await
     }
 }
 

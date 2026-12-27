@@ -2,11 +2,12 @@
 
 use crate::channels::NotificationChannel;
 use crate::entities::{notification, prelude::*};
+use crate::messages::DatabaseNotification;
 use crate::{Notifiable, Notification, NotificationError, NotificationResult};
 use async_trait::async_trait;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, Set,
+    sea_query::Expr, ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait,
+    QueryFilter, QueryOrder, Select, Set,
 };
 use uuid::Uuid;
 
@@ -26,72 +27,109 @@ impl DatabaseChannel {
         &self,
         user_id: i64,
     ) -> NotificationResult<Vec<notification::Model>> {
-        Ok(NotificationEntity::find()
-            .filter(notification::Column::NotifiableId.eq(user_id))
-            .filter(notification::Column::NotifiableType.eq("User"))
-            .order_by_desc(notification::Column::CreatedAt)
-            .all(&self.db)
-            .await?)
+        Ok(for_user(user_id).all(&self.db).await?)
     }
 
-    /// Get unread notifications
+    /// Get unread notifications for a user, newest first.
     pub async fn get_unread_notifications(
         &self,
         user_id: i64,
     ) -> NotificationResult<Vec<notification::Model>> {
-        Ok(NotificationEntity::find()
-            .filter(notification::Column::NotifiableId.eq(user_id))
-            .filter(notification::Column::NotifiableType.eq("User"))
+        Ok(for_user(user_id)
             .filter(notification::Column::ReadAt.is_null())
-            .order_by_desc(notification::Column::CreatedAt)
             .all(&self.db)
             .await?)
     }
 
-    /// Mark notification as read
+    /// Get previously read notifications for a user, newest first.
+    pub async fn get_read_notifications(
+        &self,
+        user_id: i64,
+    ) -> NotificationResult<Vec<notification::Model>> {
+        Ok(for_user(user_id)
+            .filter(notification::Column::ReadAt.is_not_null())
+            .all(&self.db)
+            .await?)
+    }
+
+    /// Mark a user's notification as read and preserve its original read time.
+    ///
+    /// Unknown IDs and IDs owned by another recipient both return "Notification not found".
+    /// Pass the application's authenticated user ID.
+    pub async fn mark_as_read_for(
+        &self,
+        user_id: i64,
+        notification_id: Uuid,
+    ) -> NotificationResult<notification::Model> {
+        self.mark_read(user_scope(user_id).add(notification::Column::Id.eq(notification_id)))
+            .await
+    }
+
+    /// Mark a notification as read by ID for trusted administrative callers.
+    ///
+    /// For user-facing requests, use [`Self::mark_as_read_for`] to enforce ownership.
     pub async fn mark_as_read(
         &self,
         notification_id: Uuid,
     ) -> NotificationResult<notification::Model> {
-        let notification = NotificationEntity::find_by_id(notification_id)
-            .one(&self.db)
-            .await?
-            .ok_or_else(|| NotificationError::SendError("Notification not found".to_string()))?;
-
-        let mut notification: notification::ActiveModel = notification.into();
-        notification.read_at = Set(Some(
-            sea_orm::prelude::DateTimeUtc::from(chrono::Utc::now()),
-        ));
-
-        Ok(notification.update(&self.db).await?)
+        self.mark_read(Condition::all().add(notification::Column::Id.eq(notification_id)))
+            .await
     }
 
-    /// Mark all notifications as read for a user
-    pub async fn mark_all_as_read(&self, user_id: i64) -> NotificationResult<()> {
-        let notifications = self.get_unread_notifications(user_id).await?;
+    async fn mark_read(&self, scope: Condition) -> NotificationResult<notification::Model> {
+        self.update_unread(scope.clone()).await?;
+        NotificationEntity::find()
+            .filter(scope)
+            .one(&self.db)
+            .await?
+            .ok_or_else(|| NotificationError::SendError("Notification not found".to_string()))
+    }
 
-        for notification in notifications {
-            let mut notification: notification::ActiveModel = notification.into();
-            notification.read_at = Set(Some(sea_orm::prelude::DateTimeUtc::from(
-                chrono::Utc::now(),
-            )));
-            notification.update(&self.db).await?;
-        }
-
+    async fn update_unread(&self, scope: Condition) -> NotificationResult<()> {
+        NotificationEntity::update_many()
+            .col_expr(
+                notification::Column::ReadAt,
+                Expr::value(chrono::Utc::now()),
+            )
+            .filter(scope)
+            .filter(notification::Column::ReadAt.is_null())
+            .exec(&self.db)
+            .await?;
         Ok(())
     }
 
-    /// Get unread count
+    /// Mark all of a user's unread notifications as read in one update.
+    pub async fn mark_all_as_read(&self, user_id: i64) -> NotificationResult<()> {
+        self.update_unread(user_scope(user_id)).await
+    }
+
+    /// Count a user's unread notifications.
     pub async fn unread_count(&self, user_id: i64) -> NotificationResult<u64> {
         Ok(NotificationEntity::find()
-            .filter(notification::Column::NotifiableId.eq(user_id))
-            .filter(notification::Column::NotifiableType.eq("User"))
+            .filter(user_scope(user_id))
             .filter(notification::Column::ReadAt.is_null())
             .count(&self.db)
             .await?)
     }
 
-    /// Delete notification
+    /// Delete a user's notification, reporting whether an owned row was deleted.
+    ///
+    /// Pass the application's authenticated user ID. Unknown and foreign IDs return `false`.
+    pub async fn delete_for(
+        &self,
+        user_id: i64,
+        notification_id: Uuid,
+    ) -> NotificationResult<bool> {
+        let result = NotificationEntity::delete_by_id(notification_id)
+            .filter(user_scope(user_id))
+            .exec(&self.db)
+            .await?;
+        Ok(result.rows_affected != 0)
+    }
+
+    /// Delete a notification by ID for trusted administrative callers.
+    ///
+    /// For user-facing requests, use [`Self::delete_for`] to enforce ownership.
     pub async fn delete(&self, notification_id: Uuid) -> NotificationResult<()> {
         NotificationEntity::delete_by_id(notification_id)
             .exec(&self.db)
@@ -99,15 +137,27 @@ impl DatabaseChannel {
         Ok(())
     }
 
-    /// Delete all notifications for a user
+    /// Delete all notifications for a user.
     pub async fn delete_all(&self, user_id: i64) -> NotificationResult<()> {
         NotificationEntity::delete_many()
-            .filter(notification::Column::NotifiableId.eq(user_id))
-            .filter(notification::Column::NotifiableType.eq("User"))
+            .filter(user_scope(user_id))
             .exec(&self.db)
             .await?;
         Ok(())
     }
+}
+
+fn for_user(user_id: i64) -> Select<NotificationEntity> {
+    NotificationEntity::find()
+        .filter(user_scope(user_id))
+        .order_by_desc(notification::Column::CreatedAt)
+        .order_by_desc(notification::Column::Id)
+}
+
+fn user_scope(user_id: i64) -> Condition {
+    Condition::all()
+        .add(notification::Column::NotifiableId.eq(user_id))
+        .add(notification::Column::NotifiableType.eq("User"))
 }
 
 #[async_trait]
@@ -117,44 +167,60 @@ impl NotificationChannel for DatabaseChannel {
         notification: &dyn Notification,
         notifiable: &dyn Notifiable,
     ) -> NotificationResult<()> {
-        // Get database notification from notification
-        let db_notification = notification.to_database().await.ok_or_else(|| {
-            NotificationError::ChannelError("No database notification provided".to_string())
-        })?;
+        let delivery = DatabaseDelivery::prepare(notification, notifiable).await?;
+        NotificationEntity::insert(delivery.into_model(Uuid::new_v4()))
+            .exec_without_returning(&self.db)
+            .await?;
+        Ok(())
+    }
+}
 
-        // Get notifiable ID
-        let notifiable_id = notifiable
+#[cfg_attr(feature = "queue", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct DatabaseDelivery {
+    kind: String,
+    recipient_id: i64,
+    message: DatabaseNotification,
+}
+
+impl DatabaseDelivery {
+    pub(crate) async fn prepare(
+        notification: &dyn Notification,
+        notifiable: &dyn Notifiable,
+    ) -> NotificationResult<Self> {
+        let recipient_id = notifiable
             .route_notification_for_database()
             .ok_or_else(|| NotificationError::RoutingError("No user ID found".to_string()))?;
+        let message = notification.to_database().await.ok_or_else(|| {
+            NotificationError::ChannelError("No database notification provided".to_string())
+        })?;
+        Ok(Self {
+            kind: notification.database_type().to_owned(),
+            recipient_id,
+            message,
+        })
+    }
 
-        // Create active model
-        let active_model = notification::ActiveModel {
-            id: Set(uuid::Uuid::new_v4()),
-            r#type: Set(std::any::type_name_of_val(notification).to_string()),
-            notifiable_id: Set(notifiable_id),
-            notifiable_type: Set("User".to_string()),
+    pub(crate) fn into_model(self, id: Uuid) -> notification::ActiveModel {
+        notification::ActiveModel {
+            id: Set(id),
+            r#type: Set(self.kind),
+            notifiable_id: Set(self.recipient_id),
+            notifiable_type: Set("User".to_owned()),
             data: Set(serde_json::json!({
-                "title": db_notification.title,
-                "message": db_notification.message,
-                "data": db_notification.data,
+                "title": self.message.title,
+                "message": self.message.message,
+                "data": self.message.data,
             })),
             read_at: Set(None),
-            created_at: Set(sea_orm::prelude::DateTimeUtc::from(chrono::Utc::now())),
-        };
-
-        // Insert into database
-        active_model.insert(&self.db).await?;
-
-        Ok(())
+            created_at: Set(chrono::Utc::now()),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::DatabaseNotification;
     use sea_orm::{DbBackend, MockDatabase, MockExecResult};
-    use uuid::Uuid;
 
     struct TestUser {
         id: i64,
@@ -185,24 +251,11 @@ mod tests {
 
     #[tokio::test]
     async fn test_database_channel_send() {
-        // Create mock database. `ActiveModel::insert` execs the INSERT and then
-        // reloads the row via a SELECT, so the mock must supply both an exec
-        // result and the returned model row.
-        let returned = notification::Model {
-            id: Uuid::new_v4(),
-            r#type: "dyn Notification".to_string(),
-            notifiable_id: 1,
-            notifiable_type: "User".to_string(),
-            data: serde_json::json!({"title": "Test"}),
-            read_at: None,
-            created_at: sea_orm::prelude::DateTimeUtc::from(chrono::Utc::now()),
-        };
         let db = MockDatabase::new(DbBackend::Postgres)
             .append_exec_results([MockExecResult {
                 last_insert_id: 1,
                 rows_affected: 1,
             }])
-            .append_query_results([vec![returned]])
             .into_connection();
 
         let channel = DatabaseChannel::new(db);

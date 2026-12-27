@@ -1,0 +1,214 @@
+# Local, stateful rehearsal. scripts/staging.py supplies absolute secret paths,
+# the project name and an immutable local app image ID.
+x-runtime: &runtime
+  read_only: true
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777
+  logging:
+    driver: local
+    options:
+      max-size: 8m
+      max-file: "3"
+
+services:
+  app:
+    <<: *runtime
+    image: ${RF_STAGE_IMAGE:?}
+    pull_policy: never
+    networks: [ingress, data, delivery]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      smtp:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      HOST: 0.0.0.0
+      PORT: "3000"
+      RF_STORAGE_ROOT: /var/lib/rustforge
+      RF_TLS_CERT_FILE: /run/secrets/app_cert
+      RF_TLS_KEY_FILE: /run/secrets/app_key
+      JWT_SECRET_FILE: /run/secrets/jwt
+      DATABASE_URL_FILE: /run/secrets/db_url
+      PGOPTIONS: "-c statement_timeout=15s -c lock_timeout=5s"
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_ENCRYPTION: starttls
+      SMTP_CA_FILE: /run/secrets/ca
+      SMTP_USER: rustforge
+      SMTP_PASS_FILE: /run/secrets/smtp
+      MAIL_FROM: staging@rustforge.test
+    volumes:
+      - uploads:/var/lib/rustforge
+    secrets: [jwt, db_url, ca, smtp, app_cert, app_key]
+    healthcheck:
+      test: [CMD, rf-transport, get, --ca, /run/secrets/ca]
+      interval: 5s
+      timeout: 9s
+      retries: 8
+      start_period: 20s
+    stop_grace_period: 40s
+    mem_limit: 512m
+    cpus: 2.0
+    pids_limit: 128
+
+  postgres:
+    image: &postgres_image postgres:18-trixie@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+    # Compose file secrets keep the source file's owner. Give the database
+    # account a private copy of its TLS key on a per-container tmpfs.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        install -d -m 700 -o postgres -g postgres /run/pg-tls/server
+        install -m 600 -o postgres -g postgres /run/secrets/pg_key /run/pg-tls/server/tls.key
+        exec docker-entrypoint.sh postgres \
+          -c hba_file=/etc/postgresql/pg_hba.conf \
+          -c ssl=on -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=MLKEM768 \
+          -c ssl_key_file=/run/pg-tls/server/tls.key -c ssl_cert_file=/run/secrets/pg_cert
+    tmpfs:
+      - /run/pg-tls:rw,nosuid,nodev,noexec,size=1m,mode=0755
+    networks: [data]
+    environment:
+      POSTGRES_DB: rustforge
+      POSTGRES_PASSWORD_FILE: /run/secrets/admin
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    secrets: [admin, db_user, pg_cert, pg_key, ca]
+    volumes:
+      - postgres-data:/var/lib/postgresql
+      - ./pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./init-db.sql:/docker-entrypoint-initdb.d/10-rustforge.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'test "$(cat /proc/1/comm)" = postgres && psql -h /var/run/postgresql -U rf_app -d rustforge -X -w -q -c "SELECT 1" >/dev/null']
+      interval: 3s
+      timeout: 3s
+      retries: 12
+      # A first boot runs initdb, provisioning and an orderly restart.
+      start_period: 150s
+    restart: unless-stopped
+    mem_limit: 512m
+    shm_size: 128m
+    cpus: 1.5
+
+  mailpit:
+    <<: *runtime
+    image: axllent/mailpit:v1.30@sha256:d5ecbb067db3705fa953d79e1b7f81ef84038df67aba6c52825d8c02a1ea748a
+    user: "10002:10002"
+    networks: [delivery]
+    environment:
+      MP_DISABLE_VERSION_CHECK: "true"
+      MP_MAX_MESSAGES: "100"
+      MP_SMTP_AUTH_FILE: /run/secrets/smtp_auth
+      # Both unencrypted listeners stay on loopback in the shared namespace.
+      MP_UI_BIND_ADDR: 127.0.0.1:8025
+      MP_SMTP_BIND_ADDR: 127.0.0.1:1026
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+    secrets: [smtp_auth]
+    mem_limit: 160m
+    cpus: 0.5
+
+  smtp:
+    <<: *runtime
+    image: ${RF_STAGE_IMAGE:?}
+    pull_policy: never
+    network_mode: service:mailpit
+    depends_on:
+      mailpit:
+        condition: service_healthy
+        restart: true
+    entrypoint: [rf-transport, relay, --smtp-starttls, --cert, /run/secrets/smtp_cert,
+                 --key, /run/secrets/smtp_key, --listen, "0.0.0.0:1025",
+                 --target, "127.0.0.1:1026"]
+    secrets: [ca, smtp_cert, smtp_key]
+    healthcheck:
+      test: [CMD, rf-transport, smtp-health, --ca, /run/secrets/ca]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 8s
+    mem_limit: 96m
+    cpus: 0.5
+    pids_limit: 64
+
+  # One-shot, unprivileged OpenSSL peer for independent handshake checks.
+  # It has only the public CA and shares the application's network namespace.
+  tls-probe:
+    <<: *runtime
+    profiles: [verification]
+    image: *postgres_image
+    pull_policy: never
+    restart: "no"
+    user: "10003:10003"
+    entrypoint: [openssl]
+    network_mode: service:app
+    secrets: [ca]
+    mem_limit: 96m
+    cpus: 0.5
+    pids_limit: 32
+
+  edge:
+    <<: *runtime
+    image: nginx:1.29.7-alpine@sha256:e7257f1ef28ba17cf7c248cb8ccf6f0c6e0228ab9c315c152f9c203cd34cf6d1
+    user: "101:101"
+    entrypoint: [nginx, -g, "daemon off;"]
+    networks: [front, ingress]
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${RF_STAGE_PORT:?}:8443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    secrets: [ca, edge_cert, edge_key]
+    mem_limit: 96m
+    cpus: 1.0
+    stop_signal: SIGQUIT
+
+volumes:
+  postgres-data:
+  uploads:
+
+networks:
+  front: {}
+  ingress:
+    internal: true
+  data:
+    internal: true
+  delivery:
+    internal: true
+
+secrets:
+  admin:
+    file: "${RF_STAGE_DIR:?}/admin"
+  db_user:
+    file: "${RF_STAGE_DIR:?}/db-user"
+  db_url:
+    file: "${RF_STAGE_DIR:?}/db-url"
+  jwt:
+    file: "${RF_STAGE_DIR:?}/jwt"
+  smtp:
+    file: "${RF_STAGE_DIR:?}/smtp"
+  smtp_auth:
+    file: "${RF_STAGE_DIR:?}/smtp-auth"
+  ca:
+    file: "${RF_STAGE_DIR:?}/ca.pem"
+  edge_cert:
+    file: "${RF_STAGE_DIR:?}/edge.pem"
+  edge_key:
+    file: "${RF_STAGE_DIR:?}/edge.key"
+  smtp_cert:
+    file: "${RF_STAGE_DIR:?}/smtp.pem"
+  smtp_key:
+    file: "${RF_STAGE_DIR:?}/smtp.key"
+  app_cert:
+    file: "${RF_STAGE_DIR:?}/app.pem"
+  app_key:
+    file: "${RF_STAGE_DIR:?}/app.key"
+  pg_cert:
+    file: "${RF_STAGE_DIR:?}/postgres.pem"
+  pg_key:
+    file: "${RF_STAGE_DIR:?}/postgres.key"

@@ -37,22 +37,168 @@
 //! # }
 //! ```
 
+use crate::redis_transport::RedisTransport;
 #[cfg(feature = "redis-backend")]
 use crate::{Cache, CacheError, CacheResult};
 #[cfg(feature = "redis-backend")]
 use async_trait::async_trait;
 #[cfg(feature = "redis-backend")]
-use deadpool_redis::{Config, Pool, Runtime};
+use deadpool_redis::{Config, Runtime};
+#[cfg(any(test, feature = "redis-cluster"))]
+use redis::ConnectionAddr;
 #[cfg(feature = "redis-backend")]
-use redis::AsyncCommands;
+use redis::{AsyncCommands, ConnectionInfo};
 #[cfg(feature = "redis-backend")]
 use serde::{de::DeserializeOwned, Serialize};
 #[cfg(feature = "redis-backend")]
-use std::sync::Arc;
-#[cfg(feature = "redis-backend")]
 use std::time::Duration;
-#[cfg(feature = "redis-backend")]
-use tokio::sync::Mutex;
+
+// Apply the same validation to pooled connections and subscription sockets.
+// Never include the URL in diagnostics because it can contain credentials.
+pub(crate) fn connection_info(url: &str) -> CacheResult<ConnectionInfo> {
+    rf_tls::redis::connection_info(url)
+        .map_err(|_| CacheError::Backend("Invalid Redis URL or pure ML-KEM TLS policy".into()))
+}
+
+const LEASE_MILLIS: i64 = 10_000;
+
+fn redis_error(error: impl std::fmt::Display) -> CacheError {
+    CacheError::Backend(error.to_string())
+}
+
+fn decode<T: DeserializeOwned>(data: Option<Vec<u8>>) -> CacheResult<Option<T>> {
+    data.map(|bytes| {
+        serde_json::from_slice(&bytes).map_err(|e| CacheError::Deserialization(e.to_string()))
+    })
+    .transpose()
+}
+
+fn ttl_ms(ttl: Duration) -> CacheResult<i64> {
+    i64::try_from(ttl.as_nanos().div_ceil(1_000_000))
+        .map_err(|_| CacheError::Backend("Redis TTL out of range".into()))
+}
+
+// Every lease has an independent owner token. A slow or cancelled task must
+// neither release its successor's lease nor overwrite its computed value.
+struct RedisLease {
+    pool: RedisTransport,
+    key: String,
+    token: String,
+    finished: bool,
+}
+
+impl RedisLease {
+    async fn acquire(pool: &RedisTransport, key: &str) -> CacheResult<Option<Self>> {
+        let token = format!("{:032x}", rand::random::<u128>());
+        let mut conn = pool.get().await.map_err(redis_error)?;
+        let acquired: Option<String> = redis::cmd("SET")
+            .arg(key)
+            .arg(&token)
+            .arg("NX")
+            .arg("PX")
+            .arg(LEASE_MILLIS)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_error)?;
+        Ok(acquired.map(|_| Self {
+            pool: pool.clone(),
+            key: key.into(),
+            token,
+            finished: false,
+        }))
+    }
+
+    async fn renew(&self) -> CacheResult<()> {
+        let mut conn = self.pool.get().await.map_err(redis_error)?;
+        let renewed: bool = redis::cmd("EVAL")
+            .arg(
+                "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+                  return redis.call('PEXPIRE', KEYS[1], ARGV[2])",
+            )
+            .arg(1)
+            .arg(&self.key)
+            .arg(&self.token)
+            .arg(LEASE_MILLIS)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_error)?;
+        renewed.then_some(()).ok_or_else(Self::lost)
+    }
+
+    fn lost() -> CacheError {
+        CacheError::Backend("Lost ownership of Redis cache lock".into())
+    }
+
+    async fn publish<T: Serialize>(
+        &mut self,
+        key: &str,
+        value: &T,
+        ttl: Duration,
+    ) -> CacheResult<()> {
+        let bytes =
+            serde_json::to_vec(value).map_err(|e| CacheError::Serialization(e.to_string()))?;
+        let mut conn = self.pool.get().await.map_err(redis_error)?;
+        let published: bool = redis::cmd("EVAL")
+            .arg(
+                "if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+                  if tonumber(ARGV[3]) > 0 then
+                    redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3])
+                  end
+                  redis.call('DEL', KEYS[1])
+                  return 1",
+            )
+            .arg(2)
+            .arg(&self.key)
+            .arg(key)
+            .arg(&self.token)
+            .arg(bytes)
+            .arg(ttl_ms(ttl)?)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_error)?;
+        self.finished = true;
+        published.then_some(()).ok_or_else(Self::lost)
+    }
+
+    async fn release_token(pool: &RedisTransport, key: &str, token: &str) -> CacheResult<()> {
+        let mut conn = pool.get().await.map_err(redis_error)?;
+        redis::cmd("EVAL")
+            .arg(
+                "if redis.call('GET', KEYS[1]) == ARGV[1] then
+                      return redis.call('DEL', KEYS[1])
+                  end
+                  return 0",
+            )
+            .arg(1)
+            .arg(key)
+            .arg(token)
+            .query_async::<i64>(&mut conn)
+            .await
+            .map_err(redis_error)?;
+        Ok(())
+    }
+
+    async fn release(&mut self) -> CacheResult<()> {
+        Self::release_token(&self.pool, &self.key, &self.token).await?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for RedisLease {
+    fn drop(&mut self) {
+        // Async cancellation can interrupt either the callback or Redis I/O.
+        // The finite lease also covers a process crash or a stopped runtime.
+        if !self.finished {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let (pool, key, token) = (self.pool.clone(), self.key.clone(), self.token.clone());
+                handle.spawn(async move {
+                    let _ = Self::release_token(&pool, &key, &token).await;
+                });
+            }
+        }
+    }
+}
 
 #[cfg(feature = "redis-backend")]
 /// Redis cache backend
@@ -61,11 +207,8 @@ use tokio::sync::Mutex;
 /// Supports distributed caching, tagging, and advanced features.
 #[derive(Clone)]
 pub struct RedisCache {
-    pool: Pool,
+    pool: RedisTransport,
     prefix: String,
-    // Reserved for per-key in-process lock coordination; constructed but not yet read.
-    #[allow(dead_code)]
-    locks: Arc<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 #[cfg(feature = "redis-backend")]
@@ -87,27 +230,154 @@ impl RedisCache {
     /// # }
     /// ```
     pub async fn new(redis_url: &str, prefix: &str) -> CacheResult<Self> {
-        let cfg = Config::from_url(redis_url);
+        let cache = Self::connect_lazy(redis_url, prefix)?;
+        let mut conn = cache.pool.get().await.map_err(redis_error)?;
+        redis::cmd("PING")
+            .query_async::<String>(&mut conn)
+            .await
+            .map_err(redis_error)?;
+        Ok(cache)
+    }
+
+    /// Configure the pool without requiring Redis to be online at startup.
+    /// The first operation establishes the connection.
+    pub fn connect_lazy(redis_url: &str, prefix: &str) -> CacheResult<Self> {
+        let cfg = Config::from_connection_info(connection_info(redis_url)?);
         let pool = cfg
             .create_pool(Some(Runtime::Tokio1))
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
+            .map_err(redis_error)?;
+        Ok(Self {
+            pool: RedisTransport::Standalone(pool),
+            prefix: prefix.to_owned(),
+        })
+    }
 
-        // Test connection
-        let mut conn = pool
+    /// Connect to a Redis Cluster using seeds with primary-only routing.
+    /// The namespace uses one hash slot to keep tags, leases and flushes
+    /// together. Use separate application namespaces to spread distinct caches.
+    #[cfg(feature = "redis-cluster")]
+    pub async fn connect_cluster(seeds: &[&str], namespace: &str) -> CacheResult<Self> {
+        use std::fmt::Write;
+
+        if seeds.is_empty() || namespace.is_empty() {
+            return Err(CacheError::Backend(
+                "Cluster cache requires a namespace and at least one seed".into(),
+            ));
+        }
+        let nodes = seeds
+            .iter()
+            .map(|seed| connection_info(seed))
+            .collect::<CacheResult<Vec<_>>>()?;
+        let use_tls = matches!(nodes[0].addr, ConnectionAddr::TcpTls { .. });
+        if nodes.iter().any(|node| {
+            node.redis.db != 0 || matches!(node.addr, ConnectionAddr::TcpTls { .. }) != use_tls
+        }) {
+            return Err(CacheError::Backend(
+                "Redis Cluster requires one transport mode and database zero".into(),
+            ));
+        }
+        let client = redis::cluster::ClusterClient::builder(nodes)
+            .connection_timeout(Duration::from_secs(2))
+            .response_timeout(Duration::from_secs(2))
+            .build()
+            .map_err(|_| CacheError::Backend("Invalid Redis Cluster configuration".into()))?;
+        let connection = client
+            .get_async_generic_connection::<rf_tls::redis::ClusterNode>()
+            .await
+            .map_err(|_| CacheError::Backend("Could not connect to Redis Cluster".into()))?;
+
+        // Encode the namespace so user-provided braces cannot change the slot.
+        let mut prefix = String::from("rf-cache:{");
+        for byte in namespace.bytes() {
+            write!(&mut prefix, "{byte:02x}").expect("writing to a string cannot fail");
+        }
+        prefix.push('}');
+        Ok(Self {
+            pool: RedisTransport::Cluster(connection),
+            prefix,
+        })
+    }
+
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    pub(crate) async fn set_serialized(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        ttl: Duration,
+    ) -> CacheResult<()> {
+        let mut conn = self.pool.get().await.map_err(redis_error)?;
+        let key = self.cache_key(key);
+        if ttl.is_zero() {
+            conn.del::<_, ()>(&key).await.map_err(redis_error)?;
+        } else {
+            conn.pset_ex::<_, _, ()>(&key, data, ttl_ms(ttl)? as u64)
+                .await
+                .map_err(redis_error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn add_serialized(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        ttl: Duration,
+    ) -> CacheResult<bool> {
+        if ttl.is_zero() {
+            return Ok(false);
+        }
+        let mut conn = self.pool.get().await.map_err(redis_error)?;
+        let result: Option<String> = redis::cmd("SET")
+            .arg(self.cache_key(key))
+            .arg(data)
+            .arg("NX")
+            .arg("PX")
+            .arg(ttl_ms(ttl)?)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_error)?;
+        Ok(result.is_some())
+    }
+
+    pub(crate) async fn get_serialized(&self, key: &str) -> CacheResult<Option<Vec<u8>>> {
+        let mut conn = self
+            .pool
             .get()
             .await
             .map_err(|e| CacheError::Backend(e.to_string()))?;
 
-        redis::cmd("PING")
-            .query_async::<String>(&mut conn)
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
+        let cache_key = self.cache_key(key);
 
-        Ok(Self {
-            pool,
-            prefix: prefix.to_string(),
-            locks: Arc::new(Mutex::new(std::collections::HashMap::new())),
-        })
+        conn.get(&cache_key).await.map_err(redis_error)
+    }
+
+    pub(crate) async fn increment_serialized(&self, key: &str, amount: i64) -> CacheResult<i64> {
+        let mut conn = self.pool.get().await.map_err(redis_error)?;
+        redis::cmd("INCRBY")
+            .arg(self.cache_key(key))
+            .arg(amount)
+            .query_async(&mut conn)
+            .await
+            .map_err(redis_error)
+    }
+
+    pub(crate) async fn pull<T: DeserializeOwned + Send>(
+        &self,
+        key: &str,
+    ) -> CacheResult<Option<T>> {
+        let mut conn = self.pool.get().await.map_err(redis_error)?;
+        // Use an atomic script so Redis versions before GETDEL are also supported.
+        let data: Option<Vec<u8>> = redis::Script::new(
+            "local value = redis.call('GET', KEYS[1]); if value then redis.call('DEL', KEYS[1]); end; return value",
+        )
+        .key(self.cache_key(key))
+        .invoke_async(&mut conn)
+        .await
+        .map_err(redis_error)?;
+        decode(data)
     }
 
     /// Get cache key with prefix
@@ -148,108 +418,45 @@ impl RedisCache {
         F: FnOnce() -> Fut + Send,
         Fut: std::future::Future<Output = CacheResult<T>> + Send,
     {
-        Box::pin(self.remember_with_lock_impl(key, ttl, f, 0)).await
-    }
-
-    /// Internal implementation with recursion counter
-    fn remember_with_lock_impl<'a, T, F, Fut>(
-        &'a self,
-        key: &'a str,
-        ttl: Duration,
-        f: F,
-        retry_count: u32,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CacheResult<T>> + Send + 'a>>
-    where
-        T: Serialize + DeserializeOwned + Send + Sync + 'static,
-        F: FnOnce() -> Fut + Send + 'a,
-        Fut: std::future::Future<Output = CacheResult<T>> + Send + 'a,
-    {
-        Box::pin(async move {
-            // Prevent infinite recursion
-            if retry_count > 10 {
-                return Err(CacheError::Backend(
-                    "Max retry count exceeded in remember_with_lock".to_string(),
-                ));
-            }
-
-            // Check cache first
+        let lock_key = self.lock_key(key);
+        let mut delay = Duration::from_millis(10);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut lease = loop {
             if let Some(value) = self.get(key).await? {
                 return Ok(value);
             }
-
-            // Try to acquire distributed lock
-            let lock_key = self.lock_key(key);
-            let lock_acquired = self
-                .acquire_lock(&lock_key, Duration::from_secs(10))
-                .await?;
-
-            if lock_acquired {
-                // We got the lock, double-check cache and compute if needed
-                if let Some(value) = self.get(key).await? {
-                    self.release_lock(&lock_key).await?;
-                    return Ok(value);
-                }
-
-                // Compute value
-                let value = f().await?;
-                self.set(key, &value, ttl).await?;
-
-                // Release lock
-                self.release_lock(&lock_key).await?;
-
-                Ok(value)
-            } else {
-                // Someone else has the lock, wait and check again
-                tokio::time::sleep(Duration::from_millis(100)).await;
-
-                // Try to get cached value (should be there now)
-                if let Some(value) = self.get(key).await? {
-                    Ok(value)
-                } else {
-                    // Still not there, return error to avoid recursion issues
-                    Err(CacheError::Backend(
-                        "Cache value not available after waiting for lock".to_string(),
-                    ))
-                }
+            if let Some(lease) = RedisLease::acquire(&self.pool, &lock_key).await? {
+                break lease;
             }
-        })
-    }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(CacheError::Backend(
+                    "Timed out waiting for Redis cache lock".into(),
+                ));
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(125));
+        };
+        if let Some(value) = self.get(key).await? {
+            lease.release().await?;
+            return Ok(value);
+        }
 
-    /// Acquire distributed lock
-    async fn acquire_lock(&self, lock_key: &str, ttl: Duration) -> CacheResult<bool> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-        let result: bool = redis::cmd("SET")
-            .arg(lock_key)
-            .arg("1")
-            .arg("NX") // Only set if not exists
-            .arg("EX")
-            .arg(ttl.as_secs())
-            .query_async(&mut conn)
-            .await
-            .unwrap_or(false);
-
-        Ok(result)
-    }
-
-    /// Release distributed lock
-    async fn release_lock(&self, lock_key: &str) -> CacheResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-        let _: () = conn
-            .del(lock_key)
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-        Ok(())
+        let compute = f();
+        tokio::pin!(compute);
+        let value = loop {
+            tokio::select! {
+                result = &mut compute => match result {
+                    Ok(value) => break value,
+                    Err(error) => {
+                        lease.release().await?;
+                        return Err(error);
+                    }
+                },
+                _ = tokio::time::sleep(Duration::from_secs(3)) => lease.renew().await?,
+            }
+        };
+        lease.publish(&self.cache_key(key), &value, ttl).await?;
+        Ok(value)
     }
 
     /// Add key to tag
@@ -309,26 +516,7 @@ impl RedisCache {
 #[async_trait]
 impl Cache for RedisCache {
     async fn get<T: DeserializeOwned + Send>(&self, key: &str) -> CacheResult<Option<T>> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-        let cache_key = self.cache_key(key);
-
-        let data: Option<Vec<u8>> = conn
-            .get(&cache_key)
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-        if let Some(bytes) = data {
-            let value = serde_json::from_slice(&bytes)
-                .map_err(|e| CacheError::Deserialization(e.to_string()))?;
-            Ok(Some(value))
-        } else {
-            Ok(None)
-        }
+        decode(self.get_serialized(key).await?)
     }
 
     async fn set<T: Serialize + Sync>(
@@ -337,23 +525,9 @@ impl Cache for RedisCache {
         value: &T,
         ttl: Duration,
     ) -> CacheResult<()> {
-        let mut conn = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-        let cache_key = self.cache_key(key);
-
         let data =
             serde_json::to_vec(value).map_err(|e| CacheError::Serialization(e.to_string()))?;
-
-        let _: () = conn
-            .set_ex(&cache_key, data, ttl.as_secs())
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-        Ok(())
+        self.set_serialized(key, data, ttl).await
     }
 
     async fn delete(&self, key: &str) -> CacheResult<()> {
@@ -390,6 +564,17 @@ impl Cache for RedisCache {
         Ok(exists)
     }
 
+    async fn increment(&self, key: &str, amount: i64) -> CacheResult<i64> {
+        let mut conn = self.pool.get().await?;
+        // Preserve the existing TTL and apply the Cache trait's one-day
+        // default only to a newly created counter. Return the decimal
+        // value as a string so Lua's numbers never round a large i64.
+        redis::Script::new(
+            "local existed = redis.call('EXISTS', KEYS[1]);              redis.call('INCRBY', KEYS[1], ARGV[1]);              if existed == 0 then redis.call('PEXPIRE', KEYS[1], 86400000) end;              return redis.call('GET', KEYS[1]);"
+        )
+        .key(self.cache_key(key)).arg(amount).invoke_async(&mut conn).await.map_err(redis_error)
+    }
+
     async fn touch(&self, key: &str, ttl: Duration) -> CacheResult<bool> {
         let mut conn = self
             .pool
@@ -402,7 +587,7 @@ impl Cache for RedisCache {
         // PEXPIRE returns 1 if the timeout was set, 0 if the key does not exist.
         let updated: i64 = redis::cmd("PEXPIRE")
             .arg(&cache_key)
-            .arg(ttl.as_millis() as u64)
+            .arg(ttl_ms(ttl)?)
             .query_async(&mut conn)
             .await
             .map_err(|e| CacheError::Backend(e.to_string()))?;
@@ -417,19 +602,28 @@ impl Cache for RedisCache {
             .await
             .map_err(|e| CacheError::Backend(e.to_string()))?;
 
-        // Get all keys with our prefix
-        let pattern = format!("{}:*", self.prefix);
-        let keys: Vec<String> = conn
-            .keys(&pattern)
-            .await
-            .map_err(|e| CacheError::Backend(e.to_string()))?;
-
-        // Delete all keys
-        if !keys.is_empty() {
-            let _: () = conn
-                .del(&keys)
+        // Escape Redis glob syntax so a literal prefix cannot flush other tenants.
+        let mut pattern = String::new();
+        for ch in self.prefix.chars() {
+            if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+                pattern.push('\\');
+            }
+            pattern.push(ch);
+        }
+        pattern.push_str(":*");
+        let mut cursor = 0_u64;
+        loop {
+            let (next, keys) = conn
+                .scan(cursor, &pattern, &self.prefix)
                 .await
-                .map_err(|e| CacheError::Backend(e.to_string()))?;
+                .map_err(redis_error)?;
+            if !keys.is_empty() {
+                conn.del::<_, ()>(&keys).await.map_err(redis_error)?;
+            }
+            cursor = next;
+            if cursor == 0 {
+                break;
+            }
         }
 
         Ok(())
@@ -481,36 +675,45 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    async fn redis_available() -> bool {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        match redis::Client::open(redis_url.as_str()) {
-            Ok(client) => match client.get_multiplexed_async_connection().await {
-                Ok(mut conn) => {
-                    redis::cmd("PING")
-                        .query_async::<String>(&mut conn)
-                        .await
-                        .is_ok()
-                }
-                Err(_) => false,
-            },
-            Err(_) => false,
-        }
+    #[test]
+    fn redis_transport_rejects_insecure_urls_and_redacts_credentials() {
+        let url = "rediss://user:secretvalue@localhost:6379/4#insecure";
+        let error = connection_info(url).unwrap_err().to_string();
+        assert!(!error.contains("secretvalue"));
+        assert!(connection_info("redis://localhost:6379/4").is_ok());
+        let invalid = connection_info("bad://user:secretvalue@localhost")
+            .unwrap_err()
+            .to_string();
+        assert!(!invalid.contains("secretvalue"));
+    }
+
+    #[test]
+    fn redis_tls_connects_with_verification_and_selected_database() {
+        let info = connection_info("rediss://example.test:6380/4").unwrap();
+        assert!(matches!(
+            info.addr,
+            ConnectionAddr::TcpTls {
+                insecure: false,
+                port: 6380,
+                ..
+            }
+        ));
+        assert_eq!(info.redis.db, 4);
+    }
+
+    async fn connect(prefix: &str) -> RedisCache {
+        let url = std::env::var("RF_CACHE_TEST_REDIS_URL")
+            .expect("set RF_CACHE_TEST_REDIS_URL to an isolated Redis instance");
+        RedisCache::new(&url, prefix).await.unwrap()
     }
 
     async fn create_test_cache() -> RedisCache {
-        let redis_url =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://localhost:6379".to_string());
-        RedisCache::new(&redis_url, "test").await.unwrap()
+        connect(&format!("rf-cache-test-{:032x}", rand::random::<u128>())).await
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
     async fn test_redis_basic_operations() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_basic_operations: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
         let cache = create_test_cache().await;
         cache.flush().await.unwrap();
 
@@ -529,14 +732,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
     async fn test_redis_distributed_cache() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_distributed_cache: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
         let cache1 = create_test_cache().await;
-        let cache2 = create_test_cache().await;
+        let cache2 = connect(&cache1.prefix).await;
 
         cache1.flush().await.unwrap();
 
@@ -549,15 +748,12 @@ mod tests {
         // Get from cache2 (different instance)
         let value: Option<String> = cache2.get("shared").await.unwrap();
         assert_eq!(value, Some("value".to_string()));
+        cache1.flush().await.unwrap();
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
     async fn test_redis_ttl_expiration() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_ttl_expiration: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
         let cache = create_test_cache().await;
         cache.flush().await.unwrap();
 
@@ -576,12 +772,8 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
     async fn test_redis_tags() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_tags: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
         let cache = create_test_cache().await;
         cache.flush().await.unwrap();
 
@@ -605,15 +797,12 @@ mod tests {
 
         let value: Option<String> = cache.get("user:2:profile").await.unwrap();
         assert_eq!(value, None);
+        cache.flush().await.unwrap();
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
     async fn test_redis_remember_with_lock() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_redis_remember_with_lock: Redis not available");
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
         let cache = create_test_cache().await;
         cache.flush().await.unwrap();
 
@@ -628,50 +817,99 @@ mod tests {
         assert_eq!(value, "computed");
 
         // Second call should use cached value (no delay)
-        let start = std::time::Instant::now();
         let value: String = cache
             .remember_with_lock("expensive", Duration::from_secs(60), || async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                Ok("new_value".to_string())
+                panic!("cache hit must not recompute the value")
             })
             .await
             .unwrap();
 
-        let elapsed = start.elapsed();
         assert_eq!(value, "computed");
-        assert!(elapsed < Duration::from_millis(50)); // Should be fast (cached)
+        cache.flush().await.unwrap();
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
     async fn test_redis_concurrent_stampede_prevention() {
-        if !redis_available().await {
-            eprintln!(
-                "⏭️  Skipping test_redis_concurrent_stampede_prevention: Redis not available"
-            );
-            eprintln!("   Start services with: ./scripts/test-env-up.sh");
-            return;
-        }
-        let cache = Arc::new(create_test_cache().await);
-        cache.flush().await.unwrap();
-
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache = create_test_cache().await;
+        let counter = Arc::new(AtomicUsize::new(0));
         let mut handles = vec![];
-
-        for _ in 0..5 {
-            let cache = cache.clone();
-            let handle = tokio::spawn(async move {
-                cache
+        for _ in 0..8 {
+            let instance = connect(&cache.prefix).await;
+            let counter = counter.clone();
+            handles.push(tokio::spawn(async move {
+                instance
                     .remember_with_lock("expensive", Duration::from_secs(60), || async {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        Ok::<_, CacheError>("computed".to_string())
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        Ok("computed".to_string())
                     })
                     .await
-            });
-            handles.push(handle);
+            }));
         }
-
         for handle in handles {
-            let result = handle.await.unwrap().unwrap();
-            assert_eq!(result, "computed");
+            assert_eq!(handle.await.unwrap().unwrap(), "computed");
         }
+        assert_eq!(counter.load(Ordering::SeqCst), 1);
+        cache.flush().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL"]
+    async fn test_redis_lock_ownership_and_recovery() {
+        let cache = create_test_cache().await;
+        let lock_key = cache.lock_key("counter");
+        let key = cache.cache_key("counter");
+        let mut stale = RedisLease::acquire(&cache.pool, &lock_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut conn = cache.pool.get().await.unwrap();
+        conn.del::<_, ()>(&lock_key).await.unwrap();
+        let mut current = RedisLease::acquire(&cache.pool, &lock_key)
+            .await
+            .unwrap()
+            .unwrap();
+        let ttl = Duration::from_secs(60);
+        assert!(stale.renew().await.is_err());
+        assert!(stale.publish(&key, &123, ttl).await.is_err());
+        stale.release().await.unwrap();
+        current.renew().await.unwrap();
+        current.publish(&key, &456, ttl).await.unwrap();
+        assert_eq!(cache.get::<u32>("counter").await.unwrap(), Some(456));
+
+        let result: CacheResult<u32> = cache
+            .remember_with_lock("failed", ttl, || async {
+                Err(CacheError::Backend("expected error".into()))
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(!conn
+            .exists::<_, bool>(cache.lock_key("failed"))
+            .await
+            .unwrap());
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let other = cache.clone();
+        let task = tokio::spawn(async move {
+            other
+                .remember_with_lock("aborted", ttl, || async {
+                    ready.send(()).unwrap();
+                    std::future::pending::<CacheResult<u32>>().await
+                })
+                .await
+        });
+        waiting.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let recovered = tokio::time::timeout(
+            Duration::from_secs(3),
+            cache.remember_with_lock("aborted", ttl, || async { Ok(42_u32) }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(recovered, 42);
+        cache.flush().await.unwrap();
     }
 }

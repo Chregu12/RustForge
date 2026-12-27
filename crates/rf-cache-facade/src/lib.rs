@@ -24,6 +24,9 @@
 // One source of truth: the real Cache facade + global manager live in `rf-cache`.
 pub use rf_cache::cache_manager::{CacheManager, GLOBAL_CACHE};
 pub use rf_cache::facade::{Cache, IntoTtl};
+#[cfg(feature = "redis-backend")]
+pub use rf_cache::CacheStore;
+pub use rf_cache::{with_memo_scope, with_memo_scope_sync, AsyncMemoizedCache, MemoizedCache};
 
 // Re-export commonly used types from rf-cache (kept for API stability).
 pub use rf_cache::{CacheError, CacheResult, MemoryCache, TaggedCache};

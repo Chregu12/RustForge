@@ -3,9 +3,11 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 /// Job trait for batch execution
@@ -44,7 +46,7 @@ impl BatchProgress {
         if self.total_jobs == 0 {
             return 1.0;
         }
-        let completed = self.total_jobs - self.pending_jobs;
+        let completed = self.total_jobs.saturating_sub(self.pending_jobs);
         completed as f64 / self.total_jobs as f64
     }
 
@@ -65,7 +67,7 @@ pub struct Batch {
     id: String,
     name: String,
     jobs: Vec<Arc<dyn Job>>,
-    progress: Arc<RwLock<BatchProgress>>,
+    created_at: DateTime<Utc>,
     then_callback: Option<ThenCallback>,
     catch_callback: Option<CatchCallback>,
 }
@@ -73,57 +75,25 @@ pub struct Batch {
 impl Batch {
     /// Create a new batch with a name
     pub fn new(name: impl Into<String>) -> Self {
-        let batch_id = Uuid::new_v4().to_string();
-        let name = name.into();
-
-        let progress = BatchProgress {
-            batch_id: batch_id.clone(),
-            name: name.clone(),
-            total_jobs: 0,
-            pending_jobs: 0,
-            failed_jobs: 0,
-            status: BatchStatus::Pending,
-            created_at: Utc::now(),
-            finished_at: None,
-        };
-
         Self {
-            id: batch_id,
-            name,
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
             jobs: Vec::new(),
-            progress: Arc::new(RwLock::new(progress)),
+            created_at: Utc::now(),
             then_callback: None,
             catch_callback: None,
         }
     }
 
-    /// Add jobs to the batch
+    /// Replace all jobs. Building a batch does not require a Tokio runtime.
     pub fn jobs(mut self, jobs: Vec<Arc<dyn Job>>) -> Self {
-        let job_count = jobs.len();
         self.jobs = jobs;
-
-        // Update progress
-        let progress = Arc::clone(&self.progress);
-        tokio::spawn(async move {
-            let mut p = progress.write().await;
-            p.total_jobs = job_count;
-            p.pending_jobs = job_count;
-        });
-
         self
     }
 
-    /// Add a single job
+    /// Append a single job.
     pub fn add_job(mut self, job: Arc<dyn Job>) -> Self {
         self.jobs.push(job);
-
-        let progress = Arc::clone(&self.progress);
-        tokio::spawn(async move {
-            let mut p = progress.write().await;
-            p.total_jobs += 1;
-            p.pending_jobs += 1;
-        });
-
         self
     }
 
@@ -145,67 +115,70 @@ impl Batch {
         self
     }
 
-    /// Dispatch the batch for execution
+    /// Dispatch the batch. The final job list is the only source of the
+    /// counters. No asynchronous builder update can overwrite completed work.
     pub async fn dispatch(self) -> Result<BatchHandle> {
-        let progress = Arc::clone(&self.progress);
-
-        // Update status to processing
-        {
-            let mut p = progress.write().await;
-            p.status = BatchStatus::Processing;
-        }
-
-        // Execute jobs
-        let jobs = self.jobs;
-        let then_callback = self.then_callback;
-        let catch_callback = self.catch_callback;
-        let progress_clone = Arc::clone(&progress);
-
+        let progress = BatchProgress {
+            batch_id: self.id.clone(),
+            name: self.name,
+            total_jobs: self.jobs.len(),
+            pending_jobs: self.jobs.len(),
+            failed_jobs: 0,
+            status: BatchStatus::Processing,
+            created_at: self.created_at,
+            finished_at: None,
+        };
+        let (updates, receiver) = watch::channel(progress);
+        let publisher = Publisher(updates);
         tokio::spawn(async move {
-            let mut has_failures = false;
-
-            for job in jobs {
-                let job_name = job.name();
-
-                match job.handle().await {
-                    Ok(_) => {
-                        // Decrement pending jobs
-                        let mut p = progress_clone.write().await;
-                        p.pending_jobs = p.pending_jobs.saturating_sub(1);
+            for job in self.jobs {
+                let result = AssertUnwindSafe(async {
+                    let name = job.name();
+                    job.handle()
+                        .await
+                        .map_err(|error| format!("{name}: {error}"))
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err("Job panicked".to_owned()));
+                publisher.0.send_modify(|progress| {
+                    progress.pending_jobs -= 1;
+                    if result.is_err() {
+                        progress.failed_jobs += 1;
                     }
-                    Err(e) => {
-                        has_failures = true;
-                        let mut p = progress_clone.write().await;
-                        p.pending_jobs = p.pending_jobs.saturating_sub(1);
-                        p.failed_jobs += 1;
-
-                        // Call catch callback if set
-                        if let Some(ref callback) = catch_callback {
-                            callback(&p, &format!("{}: {}", job_name, e));
-                        }
+                });
+                if let (Err(message), Some(callback)) = (result, &self.catch_callback) {
+                    // User code must never run while a progress lock is held.
+                    let snapshot = publisher.0.borrow().clone();
+                    if catch_unwind(AssertUnwindSafe(|| callback(&snapshot, &message))).is_err() {
+                        // A reporting failure must not strand the rest of the batch.
+                        eprintln!(
+                            "Horizon failure callback panicked for batch {}",
+                            snapshot.batch_id
+                        );
                     }
                 }
             }
-
-            // Finalize batch
-            let mut p = progress_clone.write().await;
-            p.finished_at = Some(Utc::now());
-
-            if has_failures {
-                p.status = BatchStatus::Failed;
+            let mut final_state = publisher.0.borrow().clone();
+            final_state.finished_at = Some(Utc::now());
+            final_state.status = if final_state.failed_jobs > 0 {
+                BatchStatus::Failed
             } else {
-                p.status = BatchStatus::Completed;
-
-                // Call then callback if all succeeded
-                if let Some(ref callback) = then_callback {
-                    callback(&p);
+                BatchStatus::Completed
+            };
+            if let (BatchStatus::Completed, Some(callback)) =
+                (&final_state.status, self.then_callback)
+            {
+                if catch_unwind(AssertUnwindSafe(|| callback(&final_state))).is_err() {
+                    final_state.status = BatchStatus::Failed;
                 }
             }
+            publisher.0.send_replace(final_state);
         });
 
         Ok(BatchHandle {
             id: self.id,
-            progress,
+            progress: receiver,
         })
     }
 
@@ -220,11 +193,28 @@ impl Batch {
     }
 }
 
+/// Mark an interrupted dispatch terminal even if its runtime is shut down
+/// before the worker's first poll.
+struct Publisher(watch::Sender<BatchProgress>);
+
+impl Drop for Publisher {
+    fn drop(&mut self) {
+        self.0.send_if_modified(|progress| {
+            if progress.is_finished() {
+                return false;
+            }
+            progress.status = BatchStatus::Cancelled;
+            progress.finished_at = Some(Utc::now());
+            true
+        });
+    }
+}
+
 /// Handle to a dispatched batch for querying status
 #[derive(Clone)]
 pub struct BatchHandle {
     id: String,
-    progress: Arc<RwLock<BatchProgress>>,
+    progress: watch::Receiver<BatchProgress>,
 }
 
 impl BatchHandle {
@@ -235,27 +225,30 @@ impl BatchHandle {
 
     /// Get current progress (0.0 to 1.0)
     pub async fn progress(&self) -> f64 {
-        self.progress.read().await.progress()
+        self.progress.borrow().progress()
     }
 
     /// Get full progress information
     pub async fn status(&self) -> BatchProgress {
-        self.progress.read().await.clone()
+        self.progress.borrow().clone()
     }
 
     /// Check if batch is finished
     pub async fn is_finished(&self) -> bool {
-        self.progress.read().await.is_finished()
+        self.progress.borrow().is_finished()
     }
 
     /// Wait for batch to complete
     pub async fn wait(&self) -> BatchProgress {
+        let mut receiver = self.progress.clone();
         loop {
-            let progress = self.progress.read().await.clone();
-            if progress.is_finished() {
-                return progress;
+            let snapshot = receiver.borrow_and_update().clone();
+            if snapshot.is_finished() {
+                return snapshot;
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+            if receiver.changed().await.is_err() {
+                return receiver.borrow().clone();
+            }
         }
     }
 }
@@ -272,7 +265,6 @@ mod tests {
     #[async_trait]
     impl Job for TestJob {
         async fn handle(&self) -> Result<()> {
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
             if self.should_fail {
                 anyhow::bail!("Job failed intentionally");
             }
@@ -340,36 +332,105 @@ mod tests {
         assert_eq!(result.failed_jobs, 1);
     }
 
-    #[tokio::test]
-    async fn test_batch_progress_tracking() {
-        let jobs: Vec<Arc<dyn Job>> = vec![
-            Arc::new(TestJob {
-                name: "job1".to_string(),
-                should_fail: false,
-            }),
-            Arc::new(TestJob {
-                name: "job2".to_string(),
-                should_fail: false,
-            }),
-            Arc::new(TestJob {
-                name: "job3".to_string(),
-                should_fail: false,
-            }),
-        ];
+    #[derive(Default)]
+    struct PausedJob {
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
+    }
 
+    #[async_trait]
+    impl Job for PausedJob {
+        async fn handle(&self) -> Result<()> {
+            self.entered.notify_one();
+            self.resume.notified().await;
+            Ok(())
+        }
+
+        fn name(&self) -> String {
+            "paused".into()
+        }
+    }
+
+    fn fast_job() -> Arc<dyn Job> {
+        Arc::new(TestJob {
+            name: "fast".into(),
+            should_fail: false,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_batch_progress_tracking() {
+        let paused = Arc::new(PausedJob::default());
         let handle = Batch::new("progress-batch")
-            .jobs(jobs)
+            .add_job(fast_job())
+            .jobs(vec![fast_job(), paused.clone()])
+            .add_job(fast_job())
             .dispatch()
             .await
             .unwrap();
-
-        // Wait a bit and check progress
-        tokio::time::sleep(tokio::time::Duration::from_millis(15)).await;
-        let progress = handle.progress().await;
-        assert!(progress > 0.0 && progress <= 1.0);
-
-        let result = handle.wait().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            paused.entered.notified(),
+        )
+        .await
+        .unwrap();
+        let mid = handle.status().await;
+        assert_eq!((mid.total_jobs, mid.pending_jobs), (3, 2));
+        assert_eq!(handle.progress().await, 1.0 / 3.0);
+        assert_eq!(mid.status, BatchStatus::Processing);
+        paused.resume.notify_one();
+        let other = handle.clone();
+        let (result, second) = tokio::join!(handle.wait(), other.wait());
+        assert_eq!(result.status, BatchStatus::Completed);
+        assert_eq!(result.pending_jobs, 0);
         assert_eq!(result.progress(), 1.0);
+        assert_eq!(result.finished_at, second.finished_at);
+    }
+
+    #[test]
+    fn building_outside_runtime_and_cancelling_a_worker_are_safe() {
+        let batch = Batch::new("cancelled").add_job(Arc::new(PausedJob::default()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.block_on(batch.dispatch()).unwrap();
+        drop(runtime);
+        let result = futures::executor::block_on(handle.wait());
+        assert_eq!(result.status, BatchStatus::Cancelled);
+        assert!(result.finished_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn job_and_callback_panics_do_not_leave_waiters_stuck() {
+        struct Panic;
+        #[async_trait]
+        impl Job for Panic {
+            async fn handle(&self) -> Result<()> {
+                panic!("intentional job failure")
+            }
+            fn name(&self) -> String {
+                "panic".into()
+            }
+        }
+        let failed = Batch::new("failure")
+            .jobs(vec![Arc::new(Panic), fast_job()])
+            .catch(|_, _| panic!("intentional callback failure"))
+            .dispatch()
+            .await
+            .unwrap()
+            .wait()
+            .await;
+        assert_eq!(failed.status, BatchStatus::Failed);
+        assert_eq!((failed.pending_jobs, failed.failed_jobs), (0, 1));
+        let callback = Batch::new("empty")
+            .then(|_| panic!("intentional callback failure"))
+            .dispatch()
+            .await
+            .unwrap()
+            .wait()
+            .await;
+        assert_eq!(callback.status, BatchStatus::Failed);
+        assert_eq!(callback.progress(), 1.0);
     }
 
     #[tokio::test]

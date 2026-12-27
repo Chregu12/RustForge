@@ -51,8 +51,8 @@ static DEFAULT_BROADCASTER: OnceLock<Arc<MemoryBroadcaster>> = OnceLock::new();
 /// Get a handle to the process-global default broadcaster.
 ///
 /// This is the same instance the [`Broadcast`] facade publishes through and that
-/// [`websocket_router_default`] serves, so you can pass it to any of the explicit
-/// `Arc`-taking APIs ([`crate::websocket_router`], [`BroadcastFacade::new`]) to
+/// [`crate::websocket_router_default`] serves, so you can pass it to any of the explicit
+/// `Arc`-taking APIs ([`crate::websocket_router`], [`crate::BroadcastFacade::new`]) to
 /// interoperate with the facade.
 pub fn default_broadcaster() -> Arc<MemoryBroadcaster> {
     Arc::clone(DEFAULT_BROADCASTER.get_or_init(|| Arc::new(MemoryBroadcaster::new())))
@@ -67,7 +67,7 @@ pub struct Broadcast;
 
 impl Broadcast {
     /// Get the process-global default broadcaster (for wiring an explicit
-    /// [`crate::websocket_router`] or [`BroadcastFacade`] to the same instance).
+    /// [`crate::websocket_router`] or [`crate::BroadcastFacade`] to the same instance).
     pub fn broadcaster() -> Arc<MemoryBroadcaster> {
         default_broadcaster()
     }
@@ -192,7 +192,10 @@ mod tests {
         // point at the same broadcaster.
         let a = default_broadcaster();
         let b = Broadcast::broadcaster();
-        assert!(Arc::ptr_eq(&a, &b), "global default broadcaster must be a single instance");
+        assert!(
+            Arc::ptr_eq(&a, &b),
+            "global default broadcaster must be a single instance"
+        );
     }
 
     // Single sequential test: the facade publishes through ONE process-global
@@ -226,7 +229,9 @@ mod tests {
             .event("thing.done")
             .with(json!({ "ok": true }))
             .unwrap();
-        let msg = rx.try_recv().expect("fluent builder should publish an event");
+        let msg = rx
+            .try_recv()
+            .expect("fluent builder should publish an event");
         assert_eq!(msg.event_name, "thing.done");
         assert!(msg.connections.contains(&"conn-facade-2".to_string()));
     }

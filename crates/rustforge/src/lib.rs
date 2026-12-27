@@ -449,6 +449,8 @@ pub use rf_auth_facade::Auth;
 /// # }
 /// ```
 pub use rf_cache_facade::Cache;
+#[cfg(feature = "cache-redis")]
+pub use rf_cache_facade::CacheStore;
 
 /// Database facade
 ///
@@ -503,7 +505,8 @@ pub use rf_storage_facade::Storage;
 /// use rustforge::Route;
 ///
 /// Route::get("/users", "UserController@index");
-/// Route::post("/users", "UserController@store");
+/// Route::registry().bind("UserController@index", || async { "users" });
+/// let router = Route::router().expect("missing controller binding");
 /// ```
 pub use rf_route_facade::Route;
 
@@ -848,8 +851,8 @@ pub mod sanctum {
 
 // Sanctum - Most common types at top level
 pub use rf_sanctum::{
-    Tokenable, SanctumAuth, SanctumError, PersonalAccessToken, NewToken,
-    TokenRepository as SanctumTokenRepository,
+    NewToken, PersonalAccessToken, SanctumAuth, SanctumError,
+    TokenRepository as SanctumTokenRepository, Tokenable,
 };
 
 // NOTE: Passport re-exports (PassportAuth, PassportConfig, etc.) have moved to

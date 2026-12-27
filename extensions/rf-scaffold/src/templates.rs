@@ -72,7 +72,7 @@ pub struct {{name}} {
 
 {{#each fields}}
     /// {{this.name}} field
-    pub {{this.name}}: {{this.field_type}},
+    pub {{this.name}}: {{{this.field_type}}},
 
 {{/each}}
     /// Created timestamp
@@ -84,7 +84,7 @@ pub struct {{name}} {
 
 impl {{name}} {
     /// Create a new {{name}}
-    pub fn new({{#each fields}}{{this.name}}: {{this.field_type}}{{#unless @last}}, {{/unless}}{{/each}}) -> Self {
+    pub fn new({{#each fields}}{{this.name}}: {{{this.field_type}}}{{#unless @last}}, {{/unless}}{{/each}}) -> Self {
         Self {
             id: 0,
 {{#each fields}}
@@ -101,16 +101,19 @@ impl {{name}} {
     }
 }
 
+{{#if has_test_values}}
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_new_{{snake_name}}() {
-        let {{snake_name}} = {{name}}::new({{#each fields}}{{#if (eq this.field_type "String")}}"test".to_string(){{/if}}{{#if (eq this.field_type "i32")}}42{{/if}}{{#if (eq this.field_type "i64")}}42{{/if}}{{#if (eq this.field_type "bool")}}true{{/if}}{{#unless @last}}, {{/unless}}{{/each}});
-        assert_eq!({{snake_name}}.id, 0);
-    }
+        let model = {{name}}::new({{#each fields}}{{{this.test_value}}}{{#unless @last}}, {{/unless}}{{/each}});
+        assert_eq!(model.id, 0);
+{{#each fields}}        assert_eq!(model.{{this.name}}, {{{this.test_value}}});
+{{/each}}    }
 }
+{{/if}}
 "#;
 
     const CONTROLLER_TEMPLATE: &'static str = r#"//! {{name}} controller
@@ -157,10 +160,13 @@ impl Default for {{name}} {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_new_controller() {
-        let controller = {{name}}::new();
-        // Add tests
+    #[tokio::test]
+    async fn show_includes_the_requested_id() {
+        let response = {{name}}::show(Path(42)).await.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(data["id"], 42);
     }
 }
 "#;
@@ -174,13 +180,12 @@ use axum::{
     response::IntoResponse,
 };
 use serde::Deserialize;
-use serde_json::json;
 
 /// Create {{model_name}} request
 #[derive(Debug, Deserialize)]
 pub struct Create{{model_name}}Request {
 {{#each fields}}
-    pub {{this.name}}: {{this.field_type}},
+    pub {{this.name}}: {{{this.field_type}}},
 {{/each}}
 }
 
@@ -188,7 +193,7 @@ pub struct Create{{model_name}}Request {
 #[derive(Debug, Deserialize)]
 pub struct Update{{model_name}}Request {
 {{#each fields}}
-    pub {{this.name}}: Option<{{this.field_type}}>,
+    pub {{this.name}}: Option<{{{this.field_type}}}>,
 {{/each}}
 }
 
@@ -196,48 +201,32 @@ pub struct Update{{model_name}}Request {
 pub struct {{name}};
 
 impl {{name}} {
-    /// List all {{plural_model}}
+    /// List all {{plural_model}}.
     pub async fn index() -> impl IntoResponse {
-        Json(json!({
-            "data": [],
-            "message": "List of {{plural_model}}"
-        }))
+        StatusCode::NOT_IMPLEMENTED
     }
 
-    /// Create new {{model_name}}
-    pub async fn store(
-        Json(payload): Json<Create{{model_name}}Request>
-    ) -> impl IntoResponse {
-        // TODO: Implement create logic
-        (StatusCode::CREATED, Json(json!({
-            "message": "{{model_name}} created"
-        })))
+    /// Create a {{model_name}}.
+    pub async fn store(Json(_payload): Json<Create{{model_name}}Request>) -> impl IntoResponse {
+        StatusCode::NOT_IMPLEMENTED
     }
 
-    /// Show specific {{model_name}}
-    pub async fn show(Path(id): Path<i64>) -> impl IntoResponse {
-        Json(json!({
-            "id": id,
-            "message": "Show {{model_name}}"
-        }))
+    /// Show a {{model_name}}.
+    pub async fn show(Path(_id): Path<i64>) -> impl IntoResponse {
+        StatusCode::NOT_IMPLEMENTED
     }
 
-    /// Update {{model_name}}
+    /// Update a {{model_name}}.
     pub async fn update(
-        Path(id): Path<i64>,
-        Json(payload): Json<Update{{model_name}}Request>
+        Path(_id): Path<i64>,
+        Json(_payload): Json<Update{{model_name}}Request>,
     ) -> impl IntoResponse {
-        Json(json!({
-            "id": id,
-            "message": "{{model_name}} updated"
-        }))
+        StatusCode::NOT_IMPLEMENTED
     }
 
-    /// Delete {{model_name}}
-    pub async fn destroy(Path(id): Path<i64>) -> impl IntoResponse {
-        (StatusCode::NO_CONTENT, Json(json!({
-            "message": "{{model_name}} deleted"
-        })))
+    /// Delete a {{model_name}}.
+    pub async fn destroy(Path(_id): Path<i64>) -> impl IntoResponse {
+        StatusCode::NOT_IMPLEMENTED
     }
 }
 
@@ -245,9 +234,17 @@ impl {{name}} {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_controller() {
-        // Add tests
+    #[tokio::test]
+    async fn scaffolded_handlers_report_unimplemented_operations() {
+        assert_eq!({{name}}::index().await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!({{name}}::show(Path(42)).await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!({{name}}::destroy(Path(42)).await.into_response().status(), StatusCode::NOT_IMPLEMENTED);
+{{#unless fields}}
+        let create = {{name}}::store(Json(Create{{model_name}}Request {})).await;
+        assert_eq!(create.into_response().status(), StatusCode::NOT_IMPLEMENTED);
+        let update = {{name}}::update(Path(42), Json(Update{{model_name}}Request {})).await;
+        assert_eq!(update.into_response().status(), StatusCode::NOT_IMPLEMENTED);
+{{/unless}}
     }
 }
 "#;
@@ -291,9 +288,9 @@ mod tests {
 -- Canonical RustForge plain-SQL migration.
 -- Runner: DB::statement(include_str!("up.sql")).expect("migration failed");
 
-CREATE TABLE IF NOT EXISTS {{table_sql_name}} (
+CREATE TABLE IF NOT EXISTS "{{table_sql_name}}" (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-{{#each fields}}    {{this.name}} {{this.sql_type}},
+{{#each fields}}    "{{this.name}}" {{this.sql_type}},
 {{/each}}    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
@@ -301,7 +298,7 @@ CREATE TABLE IF NOT EXISTS {{table_sql_name}} (
 
     /// Model migration down.sql — drops the table created in up.sql.
     const MIGRATION_MODEL_DOWN_TEMPLATE: &'static str = r#"-- Down migration: drop {{table_sql_name}} table
-DROP TABLE IF EXISTS {{table_sql_name}};
+DROP TABLE IF EXISTS "{{table_sql_name}}";
 "#;
 
     const SERVICE_TEMPLATE: &'static str = r#"//! {{name}} service
@@ -340,8 +337,7 @@ impl Default for {{name}} {
 #[async_trait]
 impl {{name}}Trait for {{name}} {
     async fn execute(&self) -> Result<()> {
-        // Implement service logic
-        Ok(())
+        anyhow::bail!("service execution is not implemented");
     }
 }
 
@@ -352,8 +348,8 @@ mod tests {
     #[tokio::test]
     async fn test_service_execute() {
         let service = {{name}}::new();
-        let result = service.execute().await;
-        assert!(result.is_ok());
+        let error = service.execute().await.unwrap_err();
+        assert_eq!(error.to_string(), "service execution is not implemented");
     }
 }
 "#;
@@ -368,16 +364,16 @@ use anyhow::Result;
 #[async_trait]
 pub trait {{name}}Trait: Send + Sync {
     /// Find by ID
-    async fn find_by_id(&self, id: i64) -> Result<Option<{{model_name}}>>;
+    async fn find_by_id(&self, id: i64) -> Result<Option<{{{model_type}}}>>;
 
     /// Find all
-    async fn find_all(&self) -> Result<Vec<{{model_name}}>>;
+    async fn find_all(&self) -> Result<Vec<{{{model_type}}}>>;
 
     /// Create
-    async fn create(&self, data: &{{model_name}}) -> Result<{{model_name}}>;
+    async fn create(&self, data: &{{{model_type}}}) -> Result<{{{model_type}}}>;
 
     /// Update
-    async fn update(&self, id: i64, data: &{{model_name}}) -> Result<{{model_name}}>;
+    async fn update(&self, id: i64, data: &{{{model_type}}}) -> Result<{{{model_type}}}>;
 
     /// Delete
     async fn delete(&self, id: i64) -> Result<()>;
@@ -405,29 +401,24 @@ impl Default for {{name}} {
 
 #[async_trait]
 impl {{name}}Trait for {{name}} {
-    async fn find_by_id(&self, id: i64) -> Result<Option<{{model_name}}>> {
-        // TODO: Implement database query
-        Ok(None)
+    async fn find_by_id(&self, _id: i64) -> Result<Option<{{{model_type}}}>> {
+        anyhow::bail!("repository read is not implemented");
     }
 
-    async fn find_all(&self) -> Result<Vec<{{model_name}}>> {
-        // TODO: Implement database query
-        Ok(vec![])
+    async fn find_all(&self) -> Result<Vec<{{{model_type}}}>> {
+        anyhow::bail!("repository list is not implemented");
     }
 
-    async fn create(&self, data: &{{model_name}}) -> Result<{{model_name}}> {
-        // TODO: Implement database insert
-        Ok(data.clone())
+    async fn create(&self, _data: &{{{model_type}}}) -> Result<{{{model_type}}}> {
+        anyhow::bail!("repository create is not implemented");
     }
 
-    async fn update(&self, id: i64, data: &{{model_name}}) -> Result<{{model_name}}> {
-        // TODO: Implement database update
-        Ok(data.clone())
+    async fn update(&self, _id: i64, _data: &{{{model_type}}}) -> Result<{{{model_type}}}> {
+        anyhow::bail!("repository update is not implemented");
     }
 
-    async fn delete(&self, id: i64) -> Result<()> {
-        // TODO: Implement database delete
-        Ok(())
+    async fn delete(&self, _id: i64) -> Result<()> {
+        anyhow::bail!("repository delete is not implemented");
     }
 }
 
@@ -438,30 +429,25 @@ mod tests {
     #[tokio::test]
     async fn test_repository() {
         let repo = {{name}}::new();
-        // Add tests
+        let error = repo.delete(42).await.unwrap_err();
+        assert_eq!(error.to_string(), "repository delete is not implemented");
+        assert!(repo.find_all().await.is_err());
     }
 }
 "#;
 
     const TEST_TEMPLATE: &'static str = r#"//! {{name}} tests
 
-use super::*;
+#[test]
+#[ignore = "add an application assertion before enabling this test"]
+fn test_{{snake_name}}() {
+    todo!("assert the application behavior");
+}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_{{snake_name}}() {
-        // TODO: Add test implementation
-        assert!(true);
-    }
-
-    #[tokio::test]
-    async fn test_{{snake_name}}_async() {
-        // TODO: Add async test implementation
-        assert!(true);
-    }
+#[tokio::test]
+#[ignore = "add an application assertion before enabling this test"]
+async fn test_{{snake_name}}_async() {
+    todo!("assert the asynchronous application behavior");
 }
 "#;
 }

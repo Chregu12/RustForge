@@ -99,15 +99,36 @@ impl Default for StdioTransport {
 #[async_trait]
 impl Transport for StdioTransport {
     async fn read(&mut self) -> McpResult<Option<JsonRpcRequest>> {
-        let mut line = String::new();
-        let bytes_read = self.stdin.read_line(&mut line).await?;
-
-        if bytes_read == 0 {
+        const MAX_FRAME: usize = 1_048_576;
+        let mut line = Vec::new();
+        let mut oversized = false;
+        loop {
+            let bytes = self.stdin.fill_buf().await?;
+            if bytes.is_empty() {
+                break;
+            }
+            let newline = bytes.iter().position(|byte| *byte == b'\n');
+            let length = newline.map_or(bytes.len(), |index| index + 1);
+            if !oversized && length <= MAX_FRAME - line.len() {
+                line.extend_from_slice(&bytes[..length]);
+            } else {
+                oversized = true;
+            }
+            self.stdin.consume(length);
+            if newline.is_some() {
+                break;
+            }
+        }
+        if oversized {
+            return Err(McpError::ProtocolError(
+                "stdio message exceeds size limit".into(),
+            ));
+        }
+        if line.is_empty() {
             return Ok(None);
         }
-
-        let request: JsonRpcRequest =
-            serde_json::from_str(&line).map_err(|e| McpError::ProtocolError(e.to_string()))?;
+        let request = serde_json::from_slice(&line)
+            .map_err(|error| McpError::ProtocolError(error.to_string()))?;
 
         Ok(Some(request))
     }

@@ -119,8 +119,10 @@ Model!(Task {
 // ---------------------------------------------------------------------------
 
 fn migrate() {
-    DB::statement("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)")
-        .expect("create users");
+    DB::statement(
+        "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+    )
+    .expect("create users");
     DB::statement(
         "CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, name TEXT, description TEXT)",
     )
@@ -202,11 +204,13 @@ fn require_auth() -> Option<axum::response::Response> {
 /// (Fully-qualified `std::result::Result` because `rf::prelude` re-exports its
 /// own single-parameter `Result<T, RustForgeError>` alias, which would otherwise
 /// shadow the standard two-parameter `Result` used here.)
-fn path_id() -> std::result::Result<i64, axum::response::Response> {
+fn path_id() -> std::result::Result<i64, Box<axum::response::Response>> {
     input::<i64>("id").ok_or_else(|| {
-        json(json!({ "error": "invalid id" }))
-            .status(StatusCode::BAD_REQUEST)
-            .into_response()
+        Box::new(
+            json(json!({ "error": "invalid id" }))
+                .status(StatusCode::BAD_REQUEST)
+                .into_response(),
+        )
     })
 }
 
@@ -238,7 +242,7 @@ async fn users_store(ValidatedJson(user): ValidatedJson<CreateUser>) -> impl Int
 async fn users_show() -> impl IntoResponse {
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     match User::with(&["tasks"]).r#where("id", id).get().await {
         Ok(mut rows) => match rows.pop() {
@@ -271,7 +275,7 @@ async fn projects_index() -> impl IntoResponse {
 async fn projects_show() -> impl IntoResponse {
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     match find!(Project, id) {
         Ok(Some(p)) => json(p).status(StatusCode::OK).into_response(),
@@ -290,9 +294,13 @@ async fn projects_show() -> impl IntoResponse {
 async fn projects_board() -> impl IntoResponse {
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
-    match Project::with(&["tasks.assignee"]).r#where("id", id).get().await {
+    match Project::with(&["tasks.assignee"])
+        .r#where("id", id)
+        .get()
+        .await
+    {
         Ok(mut rows) => match rows.pop() {
             Some(p) => json(p).status(StatusCode::OK).into_response(),
             None => json(json!({ "error": "not found" }))
@@ -310,7 +318,7 @@ async fn projects_board() -> impl IntoResponse {
 async fn projects_open() -> impl IntoResponse {
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     match Project::with(&["tasks"])
         .r#where("id", id)
@@ -338,7 +346,7 @@ async fn projects_open() -> impl IntoResponse {
 async fn projects_open_board() -> impl IntoResponse {
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     match Project::with(&["tasks.assignee"])
         .r#where("id", id)
@@ -386,7 +394,7 @@ async fn projects_update() -> impl IntoResponse {
     }
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if validate! { name: string.max(120), description: string }.is_err() {
         return json(json!({ "error": "validation failed" }))
@@ -418,7 +426,7 @@ async fn projects_destroy() -> impl IntoResponse {
     }
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     match delete!(Project, id) {
         Ok(0) => json(json!({ "error": "not found" }))
@@ -485,9 +493,13 @@ async fn tasks_search() -> impl IntoResponse {
 async fn tasks_show() -> impl IntoResponse {
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
-    match Task::with(&["project", "assignee"]).r#where("id", id).get().await {
+    match Task::with(&["project", "assignee"])
+        .r#where("id", id)
+        .get()
+        .await
+    {
         Ok(mut rows) => match rows.pop() {
             Some(t) => json(t).status(StatusCode::OK).into_response(),
             None => json(json!({ "error": "not found" }))
@@ -528,7 +540,7 @@ async fn tasks_update() -> impl IntoResponse {
     }
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     if validate! {
         title: string.max(120),
@@ -546,8 +558,14 @@ async fn tasks_update() -> impl IntoResponse {
     let status: String = input("status").unwrap_or_default();
     let project_id: i64 = input("project_id").unwrap_or_default();
     let user_id: i64 = input("user_id").unwrap_or_default();
-    match update!(Task, id, title = title, status = status, project_id = project_id, user_id = user_id)
-    {
+    match update!(
+        Task,
+        id,
+        title = title,
+        status = status,
+        project_id = project_id,
+        user_id = user_id
+    ) {
         Ok(0) => json(json!({ "error": "not found" }))
             .status(StatusCode::NOT_FOUND)
             .into_response(),
@@ -570,7 +588,7 @@ async fn tasks_destroy() -> impl IntoResponse {
     }
     let id = match path_id() {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     match delete!(Task, id) {
         Ok(0) => json(json!({ "error": "not found" }))
@@ -720,7 +738,12 @@ mod tests {
 
         let (status, _) = call(
             &app,
-            auth_json("POST", "/projects", r#"{"name":"Ghost","description":"z"}"#, 999_999),
+            auth_json(
+                "POST",
+                "/projects",
+                r#"{"name":"Ghost","description":"z"}"#,
+                999_999,
+            ),
         )
         .await;
         assert_eq!(
@@ -732,7 +755,12 @@ mod tests {
         // --- Edge #7: authenticated create -> 201 (create! against real DB).
         let (status, proj) = call(
             &app,
-            auth_json("POST", "/projects", r#"{"name":"Apollo","description":"moon"}"#, ada_id as u64),
+            auth_json(
+                "POST",
+                "/projects",
+                r#"{"name":"Apollo","description":"moon"}"#,
+                ada_id as u64,
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::CREATED, "auth create 201");
@@ -826,7 +854,11 @@ mod tests {
         let (status, ob) = call(&app, get_req(&format!("/projects/{project_id}/open-board"))).await;
         assert_eq!(status, StatusCode::OK);
         let ob_tasks = ob["tasks"].as_array().unwrap();
-        assert_eq!(ob_tasks.len(), 3, "combined nested+with_where: only open tasks");
+        assert_eq!(
+            ob_tasks.len(),
+            3,
+            "combined nested+with_where: only open tasks"
+        );
         for t in ob_tasks {
             assert_eq!(t["status"], "open", "constraint applied to first segment");
             assert!(
@@ -892,10 +924,19 @@ mod tests {
         //     `errors` map carrying User::email's CUSTOM @ message.
         let (status, body) = call(
             &app,
-            auth_json("POST", "/users", r#"{"name":"Bob","email":"not-an-email"}"#, ada_id as u64),
+            auth_json(
+                "POST",
+                "/users",
+                r#"{"name":"Bob","email":"not-an-email"}"#,
+                ada_id as u64,
+            ),
         )
         .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "ValidatedJson -> 422");
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "ValidatedJson -> 422"
+        );
         assert_eq!(
             body["errors"]["email"][0]["message"], "A valid email address is required",
             "422 body carries the custom @ message on the email field"

@@ -17,7 +17,7 @@ pub trait CollectionMethods<T>: Sized {
     /// Zip this collection with another.
     fn zip<U>(self, other: Vec<U>) -> Collection<(T, U)>;
 
-    /// Sum all items (requires T: Into<i64>).
+    /// Sum all items (requires `T: Into<i64>`).
     fn sum_i64(self) -> i64
     where
         T: Into<i64>;

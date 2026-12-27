@@ -157,7 +157,7 @@
 //! ```
 
 use crate::error::{DbError, DbResult};
-use sea_orm::DatabaseConnection;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -173,6 +173,17 @@ pub enum DatabaseType {
 }
 
 impl DatabaseType {
+    fn from_backend(backend: DbBackend) -> DbResult<Self> {
+        match backend {
+            DbBackend::Sqlite => Ok(Self::SQLite),
+            DbBackend::Postgres => Ok(Self::PostgreSQL),
+            DbBackend::MySql => Ok(Self::MySQL),
+            _ => Err(DbError::InvalidConfig(
+                "Unsupported schema database backend".into(),
+            )),
+        }
+    }
+
     /// Detect database type from connection URL
     pub fn from_url(url: &str) -> Self {
         if url.starts_with("sqlite") {
@@ -312,19 +323,22 @@ impl Schema {
         F: FnOnce(&mut Blueprint),
     {
         let conn = self.get_connection().await?;
+        Self::create_on(conn.as_ref(), table_name, callback).await
+    }
+
+    pub(crate) async fn create_on<F>(
+        conn: &impl ConnectionTrait,
+        table_name: &str,
+        callback: F,
+    ) -> DbResult<()>
+    where
+        F: FnOnce(&mut Blueprint),
+    {
         let mut blueprint = Blueprint::new(table_name.to_string());
         callback(&mut blueprint);
-
-        let sql = blueprint.to_create_sql(DatabaseType::SQLite)?;
-
-        sea_orm::ConnectionTrait::execute_unprepared(conn.as_ref(), &sql)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                query: sql.clone(),
-                source: e,
-            })?;
-
-        Ok(())
+        let sql =
+            blueprint.to_create_sql(DatabaseType::from_backend(conn.get_database_backend())?)?;
+        Self::execute_on(conn, sql).await
     }
 
     /// Modify an existing table
@@ -352,20 +366,23 @@ impl Schema {
         F: FnOnce(&mut Blueprint),
     {
         let conn = self.get_connection().await?;
+        Self::table_on(conn.as_ref(), table_name, callback).await
+    }
+
+    pub(crate) async fn table_on<F>(
+        conn: &impl ConnectionTrait,
+        table_name: &str,
+        callback: F,
+    ) -> DbResult<()>
+    where
+        F: FnOnce(&mut Blueprint),
+    {
         let mut blueprint = Blueprint::new(table_name.to_string());
         blueprint.is_create = false;
         callback(&mut blueprint);
-
-        let sql = blueprint.to_alter_sql(DatabaseType::SQLite)?;
-
-        sea_orm::ConnectionTrait::execute_unprepared(conn.as_ref(), &sql)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                query: sql.clone(),
-                source: e,
-            })?;
-
-        Ok(())
+        let sql =
+            blueprint.to_alter_sql(DatabaseType::from_backend(conn.get_database_backend())?)?;
+        Self::execute_on(conn, sql).await
     }
 
     /// Drop a table
@@ -386,16 +403,7 @@ impl Schema {
     /// ```
     pub async fn drop(&self, table_name: &str) -> DbResult<()> {
         let conn = self.get_connection().await?;
-        let sql = format!("DROP TABLE {}", table_name);
-
-        sea_orm::ConnectionTrait::execute_unprepared(conn.as_ref(), &sql)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                query: sql.clone(),
-                source: e,
-            })?;
-
-        Ok(())
+        Self::drop_on(conn.as_ref(), table_name, false).await
     }
 
     /// Drop a table if it exists
@@ -416,15 +424,22 @@ impl Schema {
     /// ```
     pub async fn drop_if_exists(&self, table_name: &str) -> DbResult<()> {
         let conn = self.get_connection().await?;
-        let sql = format!("DROP TABLE IF EXISTS {}", table_name);
+        Self::drop_on(conn.as_ref(), table_name, true).await
+    }
 
-        sea_orm::ConnectionTrait::execute_unprepared(conn.as_ref(), &sql)
+    pub(crate) async fn drop_on(
+        conn: &impl ConnectionTrait,
+        table_name: &str,
+        if_exists: bool,
+    ) -> DbResult<()> {
+        let condition = if if_exists { "IF EXISTS " } else { "" };
+        Self::execute_on(conn, format!("DROP TABLE {condition}{table_name}")).await
+    }
+
+    async fn execute_on(conn: &impl ConnectionTrait, sql: String) -> DbResult<()> {
+        conn.execute_unprepared(&sql)
             .await
-            .map_err(|e| DbError::QueryFailed {
-                query: sql.clone(),
-                source: e,
-            })?;
-
+            .map_err(|source| DbError::QueryFailed { query: sql, source })?;
         Ok(())
     }
 }
@@ -1200,13 +1215,14 @@ impl Column {
 
     /// Generate SQL for this column
     fn to_sql(&self, db_type: DatabaseType) -> String {
-        // For SQLite primary keys with autoincrement, use INTEGER type
-        let column_type_sql =
-            if self.primary_key && self.auto_increment && db_type == DatabaseType::SQLite {
-                "INTEGER".to_string()
-            } else {
-                self.column_type.to_sql(db_type)
-            };
+        let column_type_sql = match (db_type, self.primary_key && self.auto_increment) {
+            (DatabaseType::SQLite, true) => "INTEGER".to_owned(),
+            (DatabaseType::PostgreSQL, true) if self.column_type == ColumnType::Integer => {
+                "SERIAL".to_owned()
+            }
+            (DatabaseType::PostgreSQL, true) => "BIGSERIAL".to_owned(),
+            _ => self.column_type.to_sql(db_type),
+        };
 
         let mut sql = format!("{} {}", self.name, column_type_sql);
 
@@ -1295,6 +1311,7 @@ impl ColumnType {
             (ColumnType::JsonB, DatabaseType::PostgreSQL) => "JSONB".to_string(),
             (ColumnType::JsonB, _) => "TEXT".to_string(), // Fallback
             (ColumnType::Date, _) => "DATE".to_string(),
+            (ColumnType::DateTime, DatabaseType::PostgreSQL) => "TIMESTAMP".to_string(),
             (ColumnType::DateTime, _) => "DATETIME".to_string(),
             (ColumnType::Timestamp, DatabaseType::PostgreSQL) => "TIMESTAMP".to_string(),
             (ColumnType::Timestamp, _) => "DATETIME".to_string(),
@@ -1846,7 +1863,7 @@ mod tests {
     #[test]
     fn test_composite_index() {
         let mut blueprint = Blueprint::new("posts".to_string());
-        blueprint.index(&["user_id", "published"]);
+        blueprint.index(["user_id", "published"]);
 
         assert_eq!(blueprint.indexes.len(), 1);
         assert_eq!(blueprint.indexes[0].columns.len(), 2);
@@ -1857,7 +1874,7 @@ mod tests {
     #[test]
     fn test_composite_unique() {
         let mut blueprint = Blueprint::new("users".to_string());
-        blueprint.unique(&["tenant_id", "email"]);
+        blueprint.unique(["tenant_id", "email"]);
 
         assert_eq!(blueprint.indexes.len(), 1);
         assert!(blueprint.indexes[0].unique);

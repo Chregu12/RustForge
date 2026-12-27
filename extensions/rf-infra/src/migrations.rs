@@ -102,7 +102,7 @@ impl SeaOrmMigrationService {
             }
         };
 
-        conn.execute(Statement::from_string(backend, sql))
+        conn.execute_raw(Statement::from_string(backend, sql))
             .await
             .map_err(|err| CommandError::Other(err.into()))?;
         Ok(())
@@ -112,7 +112,7 @@ impl SeaOrmMigrationService {
         let backend = conn.get_database_backend();
         let query = format!("SELECT name FROM {MIGRATION_TABLE} ORDER BY applied_at ASC, name ASC");
         let rows = conn
-            .query_all(Statement::from_string(backend, query))
+            .query_all_raw(Statement::from_string(backend, query))
             .await
             .map_err(|err| CommandError::Other(err.into()))?;
 
@@ -210,14 +210,14 @@ impl MigrationPort for SeaOrmMigrationService {
 
         for migration in pending {
             let sql = migration.read_up()?;
-            txn.execute(Statement::from_string(backend, sql))
+            txn.execute_raw(Statement::from_string(backend, sql))
                 .await
                 .map_err(|err| CommandError::Other(err.into()))?;
 
-            txn.execute(Statement::from_sql_and_values(
+            txn.execute_raw(Statement::from_sql_and_values(
                 backend,
                 format!("INSERT INTO {MIGRATION_TABLE} (name) VALUES (?)"),
-                [SeaOrmValue::String(Some(Box::new(migration.name.clone())))],
+                [SeaOrmValue::String(Some(migration.name.clone()))],
             ))
             .await
             .map_err(|err| CommandError::Other(err.into()))?;
@@ -270,14 +270,14 @@ impl MigrationPort for SeaOrmMigrationService {
             .map_err(|err| CommandError::Other(err.into()))?;
 
         let sql = migration.read_down()?;
-        txn.execute(Statement::from_string(backend, sql))
+        txn.execute_raw(Statement::from_string(backend, sql))
             .await
             .map_err(|err| CommandError::Other(err.into()))?;
 
-        txn.execute(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             backend,
             format!("DELETE FROM {MIGRATION_TABLE} WHERE name = ?"),
-            [SeaOrmValue::String(Some(Box::new(migration.name.clone())))],
+            [SeaOrmValue::String(Some(migration.name.clone()))],
         ))
         .await
         .map_err(|err| CommandError::Other(err.into()))?;

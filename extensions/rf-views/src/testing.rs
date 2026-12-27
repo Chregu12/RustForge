@@ -139,10 +139,10 @@ pub fn create_test_engine_with_templates(templates: Vec<(&str, &str)>) -> ViewRe
     use tempfile::TempDir;
 
     let temp_dir = TempDir::new().map_err(|e| {
-        crate::error::ViewError::IoError(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("Failed to create temp dir: {}", e),
-        ))
+        crate::error::ViewError::IoError(std::io::Error::other(format!(
+            "Failed to create temp dir: {}",
+            e
+        )))
     })?;
 
     let views_path = temp_dir.path().join("views");

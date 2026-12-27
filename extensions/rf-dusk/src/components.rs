@@ -20,13 +20,16 @@ impl Modal {
 
     /// Wait for modal to be visible
     pub async fn wait_for_open(&self, browser: &Browser) -> DuskResult<&Self> {
-        browser.wait_for(&self.selector).await?;
+        browser.wait_for_visible(&self.selector).await?;
         Ok(self)
     }
 
     /// Close the modal
     pub async fn close(&self, browser: &Browser) -> DuskResult<&Self> {
-        let close_btn = format!("{} .close, {} [data-dismiss=modal]", self.selector, self.selector);
+        let close_btn = format!(
+            "{} .close, {} [data-dismiss=modal]",
+            self.selector, self.selector
+        );
         browser.click(&close_btn).await?;
         Ok(self)
     }
@@ -39,7 +42,7 @@ impl Modal {
 
     /// Assert modal is closed
     pub async fn assert_closed(&self, browser: &Browser) -> DuskResult<&Self> {
-        browser.assert_not_present(&self.selector).await?;
+        browser.assert_not_visible(&self.selector).await?;
         Ok(self)
     }
 }
@@ -61,15 +64,15 @@ impl Dropdown {
     /// Open the dropdown
     pub async fn open(&self, browser: &Browser) -> DuskResult<&Self> {
         browser.click(&self.trigger_selector).await?;
-        browser.wait_for(&self.menu_selector).await?;
+        browser.wait_for_visible(&self.menu_selector).await?;
         Ok(self)
     }
 
     /// Select an option
     pub async fn select(&self, browser: &Browser, option: &str) -> DuskResult<&Self> {
-        let option_selector = format!("{} [data-value='{}'], {} li:contains('{}')",
-            self.menu_selector, option, self.menu_selector, option);
-        browser.click(&option_selector).await?;
+        browser
+            .select_in_component(&self.menu_selector, option)
+            .await?;
         Ok(self)
     }
 
@@ -94,8 +97,10 @@ impl Form {
 
     /// Fill a text input
     pub async fn fill(&self, browser: &Browser, name: &str, value: &str) -> DuskResult<&Self> {
-        let input_selector = format!("{} [name='{}'], {} #{}",
-            self.selector, name, self.selector, name);
+        let input_selector = format!(
+            "{} [name='{}'], {} #{}",
+            self.selector, name, self.selector, name
+        );
         browser.clear_and_type(&input_selector, value).await?;
         Ok(self)
     }
@@ -116,8 +121,10 @@ impl Form {
 
     /// Submit the form
     pub async fn submit(&self, browser: &Browser) -> DuskResult<&Self> {
-        let submit_selector = format!("{} [type=submit], {} button:not([type])",
-            self.selector, self.selector);
+        let submit_selector = format!(
+            "{} [type=submit], {} button:not([type])",
+            self.selector, self.selector
+        );
         browser.click(&submit_selector).await?;
         Ok(self)
     }
@@ -168,7 +175,12 @@ impl Table {
     }
 
     /// Click row action
-    pub async fn click_row_action(&self, browser: &Browser, row: usize, action: &str) -> DuskResult<&Self> {
+    pub async fn click_row_action(
+        &self,
+        browser: &Browser,
+        row: usize,
+        action: &str,
+    ) -> DuskResult<&Self> {
         let action_selector = format!(
             "{} tbody tr:nth-child({}) [data-action='{}'], {} tbody tr:nth-child({}) .action-{}",
             self.selector, row, action, self.selector, row, action

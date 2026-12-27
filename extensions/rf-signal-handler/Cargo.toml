@@ -13,6 +13,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 signal-hook = "0.3"
+
+[target.'cfg(unix)'.dependencies]
 signal-hook-tokio = { version = "0.3", features = ["futures-v0_3"] }
 futures.workspace = true
 

@@ -1,6 +1,6 @@
 //! Axum HTTP handlers for the email verification flow.
 //!
-//! Mount these handlers with [`verification_routes`] (see `routes.rs`).
+//! Mount these handlers with [`super::verification_routes`].
 //!
 //! ## Endpoints
 //!
@@ -39,7 +39,7 @@ use crate::{
 };
 use axum::{
     extract::{Extension, Query},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Json},
 };
 use serde::{Deserialize, Serialize};
@@ -112,20 +112,19 @@ pub async fn send_verification(
         );
     }
 
-    // Build the verification URL.
-    let url = match state
-        .verification
-        .generate_url(&state.base_url, body.user_id, &body.email)
-    {
-        Ok(u) => u,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": e.to_string()})),
-            );
-        }
-    };
-
+    let url =
+        match state
+            .verification
+            .generate_router_url(&state.base_url, body.user_id, &body.email)
+        {
+            Ok(url) => url,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                );
+            }
+        };
     // Build and send the email.
     let mail = match build_verification_mail(&body.email, &url) {
         Ok(m) => m,
@@ -154,6 +153,7 @@ pub async fn send_verification(
 /// Validates the token from the verification link.
 ///
 /// On success returns HTTP **200** with the decoded `user_id` and `email`.
+/// The application persists the verification status for the matching account.
 ///
 /// # Errors
 ///
@@ -162,7 +162,7 @@ pub async fn verify_email(
     Extension(state): Extension<Arc<VerificationState>>,
     Query(params): Query<VerifyEmailQuery>,
 ) -> impl IntoResponse {
-    match state.verification.verify_token(&params.token) {
+    let (status, body) = match state.verification.verify_token(&params.token) {
         Ok(claims) => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -175,23 +175,27 @@ pub async fn verify_email(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({"error": e.to_string()})),
         ),
-    }
+    };
+    (
+        status,
+        [
+            (header::CACHE_CONTROL, "no-store"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body,
+    )
 }
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
-fn build_verification_mail(
-    to_email: &str,
-    verification_url: &str,
-) -> AuthResult<rf_mail::Mail> {
+fn build_verification_mail(to_email: &str, verification_url: &str) -> AuthResult<rf_mail::Mail> {
     let mail = rf_mail::MailBuilder::new()
         .from(rf_mail::Address::new("noreply@example.com"))
         .to(rf_mail::Address::new(to_email))
         .subject("Verify Your Email Address")
         .html(format!(
             r#"<p>Please <a href="{url}">click here</a> to verify your email address.</p>
-<p>Or copy this link: {url}</p>
-<p>This link expires in 24 hours.</p>"#,
+<p>Or copy this link: {url}</p>"#,
             url = verification_url
         ))
         .build()

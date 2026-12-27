@@ -100,6 +100,9 @@ where
     /// 1. The owner model to have {name}_type and {name}_id columns
     /// 2. The type to be registered in the GLOBAL_TYPE_REGISTRY
     ///
+    /// Pass the morph type and ID from the owner. Resolver errors, including
+    /// a reported missing parent, are returned to the caller.
+    ///
     /// # Example
     ///
     /// ```rust,no_run
@@ -121,10 +124,7 @@ where
         morph_type: &str,
         morph_id: i64,
     ) -> PolymorphicResult<Option<T>> {
-        // Resolve the type from the registry
-        let resolved = GLOBAL_TYPE_REGISTRY
-            .resolve(morph_type, morph_id, db)
-            .await?;
+        let resolved = self.get_dynamic(db, morph_type, morph_id).await?;
 
         // Downcast to the expected type
         match resolved.downcast::<T>() {

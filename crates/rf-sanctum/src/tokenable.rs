@@ -104,14 +104,15 @@ pub trait Tokenable: Send + Sync + Sized {
             .await
     }
 
-    /// Revoke a specific token
+    /// Revoke a specific token belonging to this account
     async fn revoke_token(
         &self,
         token_id: i64,
         db: &DatabaseConnection,
     ) -> Result<(), SanctumError> {
         let repo = TokenRepository::new(db);
-        repo.revoke(token_id).await
+        repo.revoke_for(Self::tokenable_type(), self.tokenable_id(), token_id)
+            .await
     }
 }
 

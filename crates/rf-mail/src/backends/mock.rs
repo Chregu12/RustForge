@@ -66,11 +66,7 @@ impl Mailer for MockMailer {
             return Err(MailError::SendFailed("Mock failure".into()));
         }
 
-        tracing::debug!(
-            to = ?mail.to,
-            subject = %mail.subject,
-            "Mock email sent"
-        );
+        tracing::debug!(recipients = mail.recipient_count(), "Mock email sent");
 
         Ok(())
     }

@@ -28,10 +28,11 @@ uuid.workspace = true
 tower-sessions.workspace = true
 jsonwebtoken.workspace = true
 lazy_static = "1.5"
-prometheus = "0.13"
+prometheus = { version = "0.14.0", default-features = false }
 smallvec.workspace = true
 rustc-hash.workspace = true
 colored = "2.1"
+subtle = "2.6"
 
 [dev-dependencies]
 axum.workspace = true

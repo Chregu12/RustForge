@@ -478,7 +478,7 @@ mod tests {
 
         for i in 0..3 {
             let record = MailRecord {
-                to: vec![Address::new(&format!("user{}@example.com", i))],
+                to: vec![Address::new(format!("user{}@example.com", i))],
                 cc: vec![],
                 bcc: vec![],
                 from: Address::new("sender@example.com"),

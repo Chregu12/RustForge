@@ -1,0 +1,417 @@
+pub mod controllers;
+pub mod middleware;
+pub mod routes;
+
+#[cfg(test)]
+mod tests {
+    use super::routes;
+    use async_trait::async_trait;
+    use axum::Router;
+    use reqwest::{Client, Response, StatusCode};
+    use rf_auth_scaffolding::{auth::AuthResult, AuthConfig, Notice, NotificationSink};
+    use std::sync::{Arc, Mutex};
+    use tokio::{net::TcpListener, task::JoinHandle};
+
+    #[derive(Default)]
+    struct Mail(Mutex<Vec<(Notice, String)>>);
+
+    #[async_trait]
+    impl NotificationSink for Mail {
+        async fn send(&self, notice: Notice, address: &str, token: &str) -> AuthResult<()> {
+            assert!(matches!(
+                address,
+                "breeze@example.test" | "changed@example.test"
+            ));
+            self.0.lock().unwrap().push((notice, token.into()));
+            Ok(())
+        }
+    }
+
+    impl Mail {
+        async fn take(&self, expected: Notice) -> String {
+            let (actual, token) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    if let Some(item) = self.0.lock().unwrap().pop() {
+                        break item;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the account notification should arrive");
+            assert_eq!(actual, expected);
+            token
+        }
+    }
+
+    struct Site {
+        url: String,
+        client: Client,
+        server: JoinHandle<()>,
+    }
+
+    impl Drop for Site {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl Site {
+        async fn start(router: Router, listener: TcpListener) -> Self {
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap();
+            Self {
+                url,
+                client,
+                server,
+            }
+        }
+
+        async fn get(&self, path: &str, cookie: &str) -> Response {
+            self.client
+                .get(format!("{}{path}", self.url))
+                .header("Cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+        }
+
+        async fn post(&self, path: &str, cookie: &str, data: &str) -> Response {
+            self.client
+                .post(format!("{}{path}", self.url))
+                .header("Origin", &self.url)
+                .header("Cookie", cookie)
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(data.to_owned())
+                .send()
+                .await
+                .unwrap()
+        }
+    }
+
+    fn config(listener: &TcpListener) -> AuthConfig {
+        AuthConfig {
+            app_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        }
+    }
+
+    fn cookie(response: &Response, remembered: bool) -> String {
+        let value = response.headers()["set-cookie"].to_str().unwrap();
+        assert!(value.contains("HttpOnly"));
+        assert!(value.contains("SameSite=Lax"));
+        assert_eq!(value.contains("Max-Age="), remembered);
+        value.split(';').next().unwrap().to_owned()
+    }
+
+    async fn setup(database: &str, mail: Arc<Mail>) -> Site {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let state = routes::auth::connect_state(config(&listener), database, Some(mail))
+            .await
+            .unwrap();
+        let router =
+            routes::auth::auth_routes(state.clone()).merge(routes::api::api_auth_routes(state));
+        Site::start(router, listener).await
+    }
+
+    async fn browser_flow(database: &str) {
+        let mail = Arc::new(Mail::default());
+        let site = setup(database, mail.clone()).await;
+        let password = "only-a-local-fixture-passphrase";
+        let credentials = format!("email=breeze%40example.test&password={password}");
+        let register =
+            format!("{credentials}&name=%3Cb%3EBreeze%3C%2Fb%3E&password_confirmation={password}");
+        assert_eq!(
+            site.get("/dashboard", "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            site.get("/api/user", "").await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let login = site.get("/login", "").await.text().await.unwrap();
+        assert!(login.contains("href=\"/password/forgot\""));
+        assert!(login.contains("name=\"remember\""));
+        let foreign = site
+            .client
+            .post(format!("{}/register", site.url))
+            .header("Origin", "https://another.test")
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(register.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            site.post("/register", "", &register).await.status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(
+            site.post("/login", "", &credentials).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let token = mail.take(Notice::VerifyEmail).await;
+        let verify = format!("/email/verify/{token}");
+        assert_eq!(site.get(&verify, "").await.status(), StatusCode::OK);
+        assert_eq!(
+            site.post("/login", "", &credentials).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            site.post(&verify, "", "").await.status(),
+            StatusCode::SEE_OTHER
+        );
+        let wrong = site
+            .post(
+                "/login",
+                "",
+                "email=breeze%40example.test&password=wrong-passphrase",
+            )
+            .await;
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        let response = site
+            .post("/login", "", &format!("{credentials}&remember=true"))
+            .await;
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let session = cookie(&response, true);
+        let profile = site.get("/profile", &session).await;
+        assert_eq!(profile.status(), StatusCode::OK);
+        assert_eq!(profile.headers()["cache-control"], "no-store");
+        assert!(profile
+            .text()
+            .await
+            .unwrap()
+            .contains("&lt;b&gt;Breeze&lt;/b&gt;"));
+        assert_eq!(
+            site.get("/api/user", &session)
+                .await
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()["email_verified"],
+            true
+        );
+
+        drop(site);
+        let site = setup(database, mail.clone()).await;
+        assert_eq!(
+            site.get("/dashboard", &session).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            site.post("/logout", &session, "").await.status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            site.get("/dashboard", &session).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let previous = cookie(&site.post("/login", "", &credentials).await, false);
+        assert_eq!(
+            site.post("/password/forgot", "", "email=breeze%40example.test")
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        let reset = mail.take(Notice::ResetPassword).await;
+        let reset_body = format!("token={reset}&email=breeze%40example.test&password=updated-fixture-password&password_confirmation=updated-fixture-password");
+        assert_eq!(
+            site.post("/password/reset", "", &reset_body).await.status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            site.get("/profile", &previous).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            site.post("/password/reset", "", &reset_body).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            site.post("/login", "", &credentials).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let login_new = "email=breeze%40example.test&password=updated-fixture-password";
+        let active = cookie(&site.post("/login", "", login_new).await, false);
+        let other = cookie(&site.post("/login", "", login_new).await, false);
+        let profile = site.get("/profile", &active).await.text().await.unwrap();
+        for action in [
+            "/user/profile-information",
+            "/user/password",
+            "/user/logout-other-sessions",
+        ] {
+            assert!(profile.contains(&format!("action=\"{action}\"")));
+        }
+        let update = "name=Breeze+Updated&email=breeze%40example.test&current_password=updated-fixture-password";
+        assert_eq!(
+            site.post("/user/profile-information", &active, update)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(site
+            .get("/profile", &active)
+            .await
+            .text()
+            .await
+            .unwrap()
+            .contains("Breeze Updated"));
+        let confirmed = "current_password=updated-fixture-password";
+        assert_eq!(
+            site.post("/user/logout-other-sessions", &active, confirmed)
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            site.get("/profile", &other).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(site.get("/profile", &active).await.status(), StatusCode::OK);
+        let password_form = "current_password=updated-fixture-password&password=final-fixture-password&password_confirmation=final-fixture-password";
+        assert_eq!(
+            site.post("/user/password", &active, password_form)
+                .await
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(
+            site.get("/profile", &active).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let latest = cookie(
+            &site
+                .post(
+                    "/login",
+                    "",
+                    "email=breeze%40example.test&password=final-fixture-password",
+                )
+                .await,
+            false,
+        );
+        let email = "name=Breeze+Updated&email=changed%40example.test&current_password=final-fixture-password";
+        assert_eq!(
+            site.post("/user/profile-information", &latest, email)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        assert!(site
+            .get("/profile", &latest)
+            .await
+            .text()
+            .await
+            .unwrap()
+            .contains("breeze@example.test"));
+        let token = mail.take(Notice::VerifyEmail).await;
+        assert_eq!(
+            site.post(&format!("/email/verify/{token}"), "", "")
+                .await
+                .status(),
+            StatusCode::SEE_OTHER
+        );
+        let latest = cookie(
+            &site
+                .post(
+                    "/login",
+                    "",
+                    "email=changed%40example.test&password=final-fixture-password",
+                )
+                .await,
+            false,
+        );
+        let deleted = site
+            .client
+            .delete(format!("{}/user", site.url))
+            .header("Origin", &site.url)
+            .header("Cookie", &latest)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body("current_password=final-fixture-password")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            site.get("/profile", &latest).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_browser_workflow() {
+        let temporary = tempfile::tempdir().unwrap();
+        let file = temporary.path().join("breeze.sqlite");
+        browser_flow(&format!("sqlite://{}?mode=rwc", file.display())).await;
+    }
+
+    #[tokio::test]
+    async fn postgres_browser_workflow_if_configured() {
+        if let Ok(database) = std::env::var("RF_BREEZE_TEST_POSTGRES_URL") {
+            assert!(database.contains("@127.0.0.1:"));
+            browser_flow(&database).await;
+            println!("postgres browser workflow verified");
+        }
+    }
+
+    #[tokio::test]
+    async fn starter_options_are_enforced() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let config = config(&listener);
+        assert!(
+            routes::auth::connect(config.clone(), "sqlite::memory:", None)
+                .await
+                .is_err()
+        );
+        let basic = Site::start(
+            routes::basic::connect(config, "sqlite::memory:", None)
+                .await
+                .unwrap(),
+            listener,
+        )
+        .await;
+        let login = basic.get("/login", "").await.text().await.unwrap();
+        assert!(login.contains("href=\"/register\""));
+        assert!(!login.contains("/password/forgot"));
+        assert_eq!(
+            basic.post("/password/reset", "", "").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            basic.get("/password/forgot", "").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            basic.post("/email/resend", "", "").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let options = AuthConfig {
+            app_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Default::default()
+        };
+        let verified = routes::verified_only::connect(
+            options,
+            "sqlite::memory:",
+            Some(Arc::new(Mail::default())),
+        )
+        .await
+        .unwrap();
+        let verified = Site::start(verified, listener).await;
+        assert_eq!(
+            verified.get("/password/forgot", "").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            verified
+                .post("/email/resend", "", "email=breeze%40example.test")
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+    }
+}

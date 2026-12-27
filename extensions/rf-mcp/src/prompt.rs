@@ -30,7 +30,11 @@ pub enum PromptContent {
     #[serde(rename = "text")]
     Text { text: String },
     #[serde(rename = "image")]
-    Image { data: String, mime_type: String },
+    Image {
+        data: String,
+        #[serde(rename = "mimeType", alias = "mime_type")]
+        mime_type: String,
+    },
     #[serde(rename = "resource")]
     Resource { uri: String },
 }
@@ -102,19 +106,24 @@ impl Prompt {
             }
         }
 
-        // Render messages
+        // Each placeholder is rendered once. User text cannot introduce
+        // a placeholder that is substituted on a later iteration.
+        let pattern =
+            regex::Regex::new(r"\{\{(\w+)\}\}").expect("prompt placeholder regex is static");
         let messages = self
             .messages
             .iter()
-            .map(|m| {
-                let mut text = m.template.clone();
-                for (key, value) in args {
-                    text = text.replace(&format!("{{{{{}}}}}", key), value);
-                }
-                PromptMessage {
-                    role: m.role.clone(),
-                    content: PromptContent::Text { text },
-                }
+            .map(|message| PromptMessage {
+                role: message.role.clone(),
+                content: PromptContent::Text {
+                    text: pattern
+                        .replace_all(&message.template, |capture: &regex::Captures<'_>| {
+                            args.get(&capture[1])
+                                .cloned()
+                                .unwrap_or_else(|| capture[0].to_owned())
+                        })
+                        .into_owned(),
+                },
             })
             .collect();
 
@@ -205,16 +214,19 @@ impl PromptBuilder {
         self
     }
 
-    /// Register the prompt
-    pub fn register(self) {
-        let prompt = Prompt {
+    /// Build a prompt for an explicitly scoped server.
+    pub fn build(self) -> Prompt {
+        Prompt {
             name: self.name.clone(),
             description: self.description,
             arguments: self.arguments,
             messages: self.messages,
-        };
+        }
+    }
 
-        PromptRegistry::global().register(prompt);
+    /// Register the prompt in the global registry.
+    pub fn register(self) {
+        PromptRegistry::global().register(self.build());
     }
 }
 
@@ -257,7 +269,11 @@ impl PromptRegistry {
     }
 
     /// Render a prompt
-    pub fn render(&self, name: &str, args: &HashMap<String, String>) -> McpResult<Vec<PromptMessage>> {
+    pub fn render(
+        &self,
+        name: &str,
+        args: &HashMap<String, String>,
+    ) -> McpResult<Vec<PromptMessage>> {
         let prompt = self
             .get(name)
             .ok_or_else(|| McpError::PromptNotFound(name.to_string()))?;

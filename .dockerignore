@@ -24,6 +24,7 @@ target/
 
 # Documentation
 *.md
+!vendor/**/*.md
 docs/
 CONTRIBUTING.md
 CHANGELOG.md
@@ -35,8 +36,6 @@ CODE_OF_CONDUCT.md
 .travis.yml
 
 # Testing
-tests/
-**/tests/
 coverage/
 
 # Temporary files
@@ -59,3 +58,16 @@ Dockerfile.dev
 node_modules/
 package-lock.json
 yarn.lock
+
+# Local secrets and data outside the workspace members
+**/.env
+**/.env.*
+!.env.example
+.aws/
+.agents/
+.claude/
+.codex/
+.rustforge/
+**/.rustforge/
+sandbox/
+storage/

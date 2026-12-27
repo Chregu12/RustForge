@@ -314,7 +314,7 @@ macro_rules! action {
     };
 }
 
-/// Standard actions that come with Nova
+// Standard actions that come with Nova
 
 /// Export action - exports selected resources
 pub struct ExportAction {
@@ -364,13 +364,13 @@ impl Action for ExportAction {
             ExportFormat::Json => {
                 let json = serde_json::to_string_pretty(&models)
                     .map_err(|e| ActionError::Failed(e.to_string()))?;
-                ActionResponse::success("Exported successfully").map(|r| r.with_data(
-                    serde_json::json!({
+                ActionResponse::success("Exported successfully").map(|r| {
+                    r.with_data(serde_json::json!({
                         "content": json,
                         "filename": "export.json",
                         "mime_type": "application/json",
-                    })
-                ))
+                    }))
+                })
             }
             ExportFormat::Csv => {
                 // Convert to CSV
@@ -387,16 +387,16 @@ impl Action for ExportAction {
                 let data = wtr
                     .into_inner()
                     .map_err(|e| ActionError::Failed(e.to_string()))?;
-                let csv = String::from_utf8(data)
-                    .map_err(|e| ActionError::Failed(e.to_string()))?;
+                let csv =
+                    String::from_utf8(data).map_err(|e| ActionError::Failed(e.to_string()))?;
 
-                ActionResponse::success("Exported successfully").map(|r| r.with_data(
-                    serde_json::json!({
+                ActionResponse::success("Exported successfully").map(|r| {
+                    r.with_data(serde_json::json!({
                         "content": csv,
                         "filename": "export.csv",
                         "mime_type": "text/csv",
-                    })
-                ))
+                    }))
+                })
             }
         }
     }

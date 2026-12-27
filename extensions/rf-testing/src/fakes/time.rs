@@ -11,6 +11,19 @@ thread_local! {
     static TEST_CLOCK: RwLock<Option<Box<dyn Clock>>> = RwLock::new(None);
 }
 
+tokio::task_local! {
+    static SCOPED_CLOCK: Box<dyn Clock>;
+}
+
+/// Use a clock for the lifetime of this future, independently of other
+/// tasks on the same executor. Nested scopes restore the prior clock.
+pub async fn with_test_clock<F: std::future::Future>(
+    clock: impl Clock + 'static,
+    future: F,
+) -> F::Output {
+    SCOPED_CLOCK.scope(Box::new(clock), future).await
+}
+
 /// Trait for clock implementations
 pub trait Clock: Send + Sync {
     /// Get the current time according to this clock
@@ -84,11 +97,12 @@ impl FakeClock {
 
     /// Freeze time at the current moment
     pub fn freeze(&self) {
-        let now = match *self.state.lock().unwrap() {
+        let mut state = self.state.lock().unwrap();
+        let now = match *state {
             ClockState::Frozen(time) => time,
             ClockState::Real => Utc::now(),
         };
-        *self.state.lock().unwrap() = ClockState::Frozen(now);
+        *state = ClockState::Frozen(now);
     }
 
     /// Freeze time at a specific moment
@@ -323,6 +337,9 @@ pub fn reset_test_clock() {
 
 /// Get the current time from the global test clock, or system time if none is set
 pub fn current_time() -> DateTime<Utc> {
+    if let Ok(now) = SCOPED_CLOCK.try_with(|clock| clock.now()) {
+        return now;
+    }
     TEST_CLOCK.with(|c| {
         let guard = c.read().unwrap();
         match guard.as_ref() {

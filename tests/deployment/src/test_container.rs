@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_container::{ServiceRegistry, Scope, ScopedContainer, AutoResolver};
+    use rf_container::{AutoResolver, Scope, ScopedContainer, ServiceRegistry};
     use std::sync::Arc;
 
     // ── ServiceRegistry ──────────────────────────────────────────

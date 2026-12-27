@@ -404,6 +404,10 @@ pub fn display_main_help() {
     println!("    {}  Manage cache", style("cache:clear").cyan());
     println!("    {}  Manage queue", style("queue:work").cyan());
     println!(
+        "    {}  List scheduled tasks",
+        style("schedule:list").cyan()
+    );
+    println!(
         "    {}  Generate shell completions",
         style("completion").cyan()
     );

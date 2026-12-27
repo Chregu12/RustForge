@@ -2,15 +2,15 @@
 //!
 //! OpenAPI/Swagger documentation for RustForge
 //!
-//! rf-swagger is a **thin integration layer** over [utoipa](https://docs.rs/utoipa) 4.x.
+//! rf-swagger integrates [utoipa](https://docs.rs/utoipa) 6.x with Axum 0.8.
 //! It does **not** auto-generate specs by introspecting routes; the caller is responsible
 //! for building an [`utoipa::openapi::OpenApi`] (typically via `#[derive(utoipa::OpenApi)]`
 //! and `#[utoipa::path]` annotations), then passing it to [`swagger_ui`] or [`redoc`].
 //!
 //! # Quick start
 //!
-//! ```rust,ignore
-//! use rf_swagger::{swagger_ui, OpenApiBuilder};
+//! ```rust
+//! use rf_swagger::swagger_ui;
 //! use utoipa::OpenApi as UtoipaOpenApi;
 //!
 //! // 1. Annotate your handlers with #[utoipa::path] and collect them:
@@ -25,19 +25,13 @@
 //! let spec = ApiDoc::openapi();
 //! let swagger = swagger_ui(spec);
 //!
-//! // 3. Merge into your axum 0.7 router (utoipa-swagger-ui 6.x targets axum 0.7):
-//! // let app = axum::Router::new().merge(swagger);
+//! let app = axum::Router::<()>::new().merge(swagger);
 //! ```
-//!
-//! # Axum compatibility note
-//!
-//! The underlying crates `utoipa-swagger-ui 6.x` and `utoipa-redoc 3.x` target **axum 0.7**.
-//! Merging the returned [`SwaggerUi`]/[`Redoc`] into an axum **0.8** router requires upgrading
-//! to `utoipa-swagger-ui 7.x` / `utoipa-redoc 4.x` (which in turn require utoipa 5.x).
-//! That upgrade is outside the scope of this crate; document this honestly to users.
 
 use serde::{Deserialize, Serialize};
-use utoipa::openapi::{ContactBuilder, InfoBuilder, LicenseBuilder, OpenApiBuilder as UtoipaOpenApiBuilder};
+use utoipa::openapi::{
+    ContactBuilder, InfoBuilder, LicenseBuilder, OpenApiBuilder as UtoipaOpenApiBuilder,
+};
 use utoipa_redoc::{Redoc, Servable};
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -159,12 +153,7 @@ impl OpenApiBuilder {
 /// - `/swagger-ui` — the interactive UI
 /// - `/api-docs/openapi.json` — the raw JSON spec
 ///
-/// # Panics
-/// Does not panic.
-///
-/// # Axum compatibility
-/// [`SwaggerUi`] (from `utoipa-swagger-ui 6.x`) implements `Into<axum::Router>` for
-/// **axum 0.7**. Merge into an axum 0.7 router via `.merge(swagger_ui(spec))`.
+/// Merge into an Axum 0.8 router with `.merge(swagger_ui(spec))`.
 pub fn swagger_ui(openapi: utoipa::openapi::OpenApi) -> SwaggerUi {
     SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi)
 }
@@ -172,10 +161,7 @@ pub fn swagger_ui(openapi: utoipa::openapi::OpenApi) -> SwaggerUi {
 /// Create a ReDoc router that serves the provided OpenAPI spec.
 ///
 /// The returned [`Redoc`] mounts `/redoc` with the interactive ReDoc UI.
-///
-/// # Axum compatibility
-/// [`Redoc`] (from `utoipa-redoc 3.x`) implements `Into<axum::Router>` for **axum 0.7**.
-pub fn redoc(openapi: utoipa::openapi::OpenApi) -> Redoc<'static, 'static, utoipa::openapi::OpenApi> {
+pub fn redoc(openapi: utoipa::openapi::OpenApi) -> Redoc<utoipa::openapi::OpenApi> {
     Redoc::with_url("/redoc", openapi)
 }
 
@@ -248,6 +234,12 @@ pub struct PaginatedResponse<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::{Request, StatusCode},
+        Router,
+    };
+    use tower::ServiceExt;
 
     #[test]
     fn test_openapi_builder() {
@@ -274,32 +266,46 @@ mod tests {
 
         let json = serde_json::to_string(&openapi).expect("OpenApi must be serializable");
 
-        assert!(json.contains("My API"), "serialized spec must contain title");
-        assert!(json.contains("2.0.0"), "serialized spec must contain version");
-        assert!(json.contains("alice@example.com"), "serialized spec must contain contact email");
-        assert!(json.contains("MIT"), "serialized spec must contain license name");
+        assert!(
+            json.contains("My API"),
+            "serialized spec must contain title"
+        );
+        assert!(
+            json.contains("2.0.0"),
+            "serialized spec must contain version"
+        );
+        assert!(
+            json.contains("alice@example.com"),
+            "serialized spec must contain contact email"
+        );
+        assert!(
+            json.contains("MIT"),
+            "serialized spec must contain license name"
+        );
     }
 
-    /// swagger_ui() must accept a non-default OpenApi and not panic.
-    /// Verify that the spec info is the one we passed (not the empty default).
-    #[test]
-    fn test_swagger_ui_uses_passed_spec() {
+    #[tokio::test]
+    async fn documentation_routes_serve_the_supplied_spec_and_assets() {
         let openapi = OpenApiBuilder::new("Probe API", "9.9.9").build();
-        // Serialize the spec we are about to pass so we know what to expect.
-        let expected_json = serde_json::to_string(&openapi).unwrap();
-        assert!(expected_json.contains("Probe API"));
-
-        // swagger_ui() must not panic and must accept the spec.
-        // (Before the fix this took a _String_ and discarded it, serving the empty default.)
-        let _ui = swagger_ui(openapi);
-        // If we reach here without panic, the function accepted the real spec.
-    }
-
-    /// redoc() must accept a non-default OpenApi and not panic.
-    #[test]
-    fn test_redoc_uses_passed_spec() {
-        let openapi = OpenApiBuilder::new("Redoc API", "1.2.3").build();
-        let _rd = redoc(openapi);
+        let app = Router::new()
+            .merge(swagger_ui(openapi.clone()))
+            .merge(redoc(openapi));
+        for (path, marker) in [
+            ("/api-docs/openapi.json", "Probe API"),
+            ("/swagger-ui/", "swagger-ui-bundle.js"),
+            ("/redoc", "Probe API"),
+        ] {
+            let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = to_bytes(response.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap();
+            assert!(
+                std::str::from_utf8(&body).unwrap().contains(marker),
+                "{path}"
+            );
+        }
     }
 
     #[test]

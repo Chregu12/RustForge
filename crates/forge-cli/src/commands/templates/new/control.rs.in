@@ -1,0 +1,155 @@
+use anyhow::{ensure, Context, Result};
+use rf::background::queue::{ControlAction, ControlState};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io::ErrorKind,
+    time::Duration,
+};
+
+#[derive(Clone)]
+pub struct Control {
+    scope: String,
+    #[cfg(feature = "queue-redis")]
+    redis: Option<rf::background::queue::RedisControl>,
+}
+
+pub fn valid_name(name: &str) -> bool {
+    name.len() <= 64 && valid_scope(name)
+}
+
+fn valid_scope(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+impl Control {
+    pub async fn open(scope: String) -> Result<Self> {
+        ensure!(valid_scope(&scope), "invalid operator control scope");
+        let url = match std::env::var("RF_CONTROL_REDIS_URL") {
+            Ok(url) => Some(url),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(_) => anyhow::bail!("RF_CONTROL_REDIS_URL must be UTF-8"),
+        };
+        #[cfg(not(feature = "queue-redis"))]
+        ensure!(
+            url.is_none(),
+            "Enable the queue-redis Cargo feature to use RF_CONTROL_REDIS_URL"
+        );
+        #[cfg(feature = "queue-redis")]
+        let redis = match url {
+            Some(url) => {
+                let namespace = std::env::var("RF_CONTROL_NAMESPACE")
+                    .context("Set RF_CONTROL_NAMESPACE to the shared deployment name")?;
+                Some(rf::background::queue::RedisControl::new(&url, &namespace).await?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            scope,
+            #[cfg(feature = "queue-redis")]
+            redis,
+        })
+    }
+
+    pub fn scoped(&self, scope: String) -> Self {
+        Self {
+            scope,
+            #[cfg(feature = "queue-redis")]
+            redis: self.redis.clone(),
+        }
+    }
+
+    pub async fn read(&self) -> Result<ControlState> {
+        #[cfg(feature = "queue-redis")]
+        if let Some(redis) = &self.redis {
+            return Ok(redis.read(&self.scope).await?);
+        }
+        app::settings::ensure_directory("storage/framework")?;
+        let path = self.state_path();
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_file() && !metadata.is_symlink(),
+                    "invalid operator state file"
+                );
+                serde_json::from_slice(&fs::read(path)?).context("Invalid operator control state")
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(ControlState::default()),
+            Err(error) => Err(error).context("Inspecting operator control state"),
+        }
+    }
+
+    pub async fn change(&self, action: ControlAction) -> Result<ControlState> {
+        #[cfg(feature = "queue-redis")]
+        if let Some(redis) = &self.redis {
+            return Ok(redis.change(&self.scope, action).await?);
+        }
+        let _lock = self.write_lock().await?;
+        let mut state = self.read().await?;
+        state.apply(action)?;
+        let mut staged = tempfile::NamedTempFile::new_in("storage/framework")?;
+        serde_json::to_writer(&mut staged, &state)?;
+        staged.as_file().sync_all()?;
+        staged.persist(self.state_path())?;
+        #[cfg(unix)]
+        File::open("storage/framework")?.sync_all()?;
+        Ok(state)
+    }
+
+    pub async fn watch(&self, current: ControlState, publish_paused: impl Fn(bool)) -> Result<()> {
+        loop {
+            let state = self.read().await?;
+            if state.generation != current.generation {
+                return Ok(());
+            }
+            publish_paused(state.paused);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn state_path(&self) -> String {
+        format!("storage/framework/{}.control.json", self.scope)
+    }
+
+    async fn write_lock(&self) -> Result<File> {
+        app::settings::ensure_directory("storage/framework")?;
+        let path = format!("storage/framework/{}.control.lock", self.scope);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => ensure!(
+                metadata.is_file() && !metadata.is_symlink(),
+                "invalid operator lock file"
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("Inspecting operator control lock"),
+        }
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .context("Opening operator control lock")?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(lock),
+                Err(TryLockError::WouldBlock) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(TryLockError::WouldBlock) => {
+                    anyhow::bail!("Timed out acquiring operator control lock")
+                }
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).context("Locking operator control")
+                }
+            }
+        }
+    }
+}
+
+pub fn print_state(state: ControlState) {
+    println!("paused={} generation={}", state.paused, state.generation);
+}

@@ -1,0 +1,34 @@
+<script setup>
+import { Head, Link } from '@inertiajs/vue3';
+import { profileForms } from './profile.js';
+
+defineProps({ section: String, user: Object });
+</script>
+
+<template>
+  <main class="breeze-page">
+    <Head :title="section" />
+    <h1>{{ section }}</h1>
+    <template v-if="section === 'Profile'">
+      <dl>
+        <dt>Name</dt><dd>{{ user.name }}</dd>
+        <dt>Email</dt><dd>{{ user.email }}</dd>
+        <dt>Verification</dt><dd>{{ user.email_verified ? 'Verified' : 'Unverified' }}</dd>
+      </dl>
+      <section v-for="form in profileForms(user)" :key="form.action">
+        <h2>{{ form.heading }}</h2>
+        <form :action="form.action" method="post">
+          <label v-for="field in form.fields" :key="field.name">
+            {{ field.label }}
+            <input :name="field.name" :type="field.type ?? 'text'" :value="field.value"
+              :autocomplete="field.autocomplete" :required="field.required" />
+          </label>
+          <button type="submit">{{ form.label }}</button>
+        </form>
+      </section>
+      <Link href="/dashboard">Dashboard</Link>
+    </template>
+    <Link v-else href="/profile">Profile</Link>
+    <form action="/logout" method="post"><button type="submit">Sign out</button></form>
+  </main>
+</template>

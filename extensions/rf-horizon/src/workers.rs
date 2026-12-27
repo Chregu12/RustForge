@@ -24,6 +24,8 @@ pub struct CurrentJob {
     pub name: String,
     pub started_at: DateTime<Utc>,
     pub progress: Option<u8>, // 0-100
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
 }
 
 impl CurrentJob {
@@ -34,6 +36,7 @@ impl CurrentJob {
             name: name.into(),
             started_at: Utc::now(),
             progress: None,
+            queue: None,
         }
     }
 
@@ -66,9 +69,9 @@ pub struct WorkerProcess {
     pub started_at: DateTime<Utc>,
     pub jobs_processed: u64,
     pub jobs_failed: u64,
-    pub memory_usage: u64,  // MB
-    pub cpu_usage: f32,     // Percentage
-    pub pid: Option<u32>,   // Process ID
+    pub memory_usage: u64, // MB
+    pub cpu_usage: f32,    // Percentage
+    pub pid: Option<u32>,  // Process ID
 }
 
 impl WorkerProcess {
@@ -191,10 +194,7 @@ impl WorkerRegistry {
 
     /// Register a worker
     pub async fn register(&self, worker: WorkerProcess) {
-        self.workers
-            .write()
-            .await
-            .insert(worker.id.clone(), worker);
+        self.workers.write().await.insert(worker.id.clone(), worker);
     }
 
     /// Unregister a worker

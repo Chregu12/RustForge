@@ -8,22 +8,33 @@ pub use pkce::{
     generate_code_challenge, generate_code_verifier, verify_code_challenge, CodeChallengeMethod,
 };
 
+use crate::credential::{credential_id, digest, management_id};
 use crate::errors::{PassportError, PassportResult};
 use chrono::{DateTime, Utc};
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    Set,
+};
 use serde_json::json;
 
 /// Repository for OAuth Authorization Code operations
-pub struct AuthCodeRepository<'a> {
-    db: &'a DatabaseConnection,
+pub struct AuthCodeRepository<'a, C = DatabaseConnection> {
+    db: &'a C,
 }
 
 impl<'a> AuthCodeRepository<'a> {
     pub fn new(db: &'a DatabaseConnection) -> Self {
         Self { db }
     }
+}
 
-    /// Create a new authorization code
+impl<'a, C: ConnectionTrait> AuthCodeRepository<'a, C> {
+    pub(crate) fn from_connection(db: &'a C) -> Self {
+        Self { db }
+    }
+
+    /// Create a new authorization code and return its plaintext only to the caller.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create(
         &self,
         user_id: i64,
@@ -37,7 +48,7 @@ impl<'a> AuthCodeRepository<'a> {
         let code = Model::generate_code();
 
         let active_model = ActiveModel {
-            id: Set(code),
+            id: Set(digest(&code)),
             user_id: Set(user_id),
             client_id: Set(client_id),
             scopes: Set(json!(scopes)),
@@ -49,56 +60,68 @@ impl<'a> AuthCodeRepository<'a> {
             ..Default::default()
         };
 
-        let model = active_model.insert(self.db).await?;
+        let mut model = active_model.insert(self.db).await?;
+        model.id = code;
         Ok(model)
     }
 
     /// Find authorization code by ID
     pub async fn find(&self, code: &str) -> PassportResult<Option<Model>> {
-        let auth_code = Entity::find_by_id(code).one(self.db).await?;
-        Ok(auth_code)
+        let Some(id) = credential_id(code) else {
+            return Ok(None);
+        };
+        Ok(Entity::find_by_id(id).one(self.db).await?)
     }
 
     /// Find and validate authorization code
     pub async fn find_valid(&self, code: &str) -> PassportResult<Model> {
-        let auth_code = self
-            .find(code)
+        self.find(code)
             .await?
-            .ok_or(PassportError::InvalidGrant("Invalid authorization code".to_string()))?;
-
-        if auth_code.revoked {
-            return Err(PassportError::InvalidGrant(
-                "Authorization code has been revoked".to_string(),
-            ));
-        }
-
-        if auth_code.is_expired() {
-            return Err(PassportError::InvalidGrant(
-                "Authorization code has expired".to_string(),
-            ));
-        }
-
-        Ok(auth_code)
+            .filter(Model::is_valid)
+            .ok_or_else(|| PassportError::InvalidGrant("Invalid authorization code".into()))
     }
 
-    /// Revoke an authorization code
+    /// Revoke an authorization code.
     pub async fn revoke(&self, code: &str) -> PassportResult<()> {
-        let auth_code = self
-            .find(code)
+        let count = Entity::update_many()
+            .set(ActiveModel {
+                revoked: Set(true),
+                updated_at: Set(Utc::now()),
+                ..Default::default()
+            })
+            .filter(Column::Id.eq(management_id(code)))
+            .exec(self.db)
             .await?
-            .ok_or(PassportError::InvalidGrant("Invalid authorization code".to_string()))?;
-
-        let mut active: ActiveModel = auth_code.into();
-        active.revoked = Set(true);
-        active.updated_at = Set(Utc::now());
-        active.update(self.db).await?;
-
+            .rows_affected;
+        if count == 0 {
+            return Err(PassportError::InvalidGrant(
+                "Invalid authorization code".into(),
+            ));
+        }
         Ok(())
+    }
+
+    pub(crate) async fn consume(&self, stored_id: &str) -> PassportResult<bool> {
+        let now = Utc::now();
+        let result = Entity::update_many()
+            .set(ActiveModel {
+                revoked: Set(true),
+                updated_at: Set(now),
+                ..Default::default()
+            })
+            .filter(Column::Id.eq(stored_id))
+            .filter(Column::Revoked.eq(false))
+            .filter(Column::ExpiresAt.gt(now))
+            .exec(self.db)
+            .await?;
+        Ok(result.rows_affected == 1)
     }
 
     /// Delete an authorization code
     pub async fn delete(&self, code: &str) -> PassportResult<()> {
-        Entity::delete_by_id(code).exec(self.db).await?;
+        Entity::delete_by_id(management_id(code))
+            .exec(self.db)
+            .await?;
         Ok(())
     }
 

@@ -52,7 +52,10 @@ pub trait HasApiTokens {
     }
 
     /// Get all personal access tokens
-    async fn tokens(&self, db: &DatabaseConnection) -> PassportResult<Vec<crate::token::OAuthAccessToken>> {
+    async fn tokens(
+        &self,
+        db: &DatabaseConnection,
+    ) -> PassportResult<Vec<crate::token::OAuthAccessToken>> {
         let user_id = self.get_id();
         let token_repo = TokenRepository::new(db);
         token_repo.find_tokens_by_user(user_id).await

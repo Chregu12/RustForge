@@ -12,6 +12,9 @@
 #   docker compose -f docker-compose.test.yml -f docker-compose.ci.yml up -d
 # Local developers using scripts/test-env-up.sh keep the base file untouched.
 services:
+  # Keep the base PostgreSQL major and exercise the vector extension in CI.
+  postgres:
+    image: pgvector/pgvector:1.0.0-pg15-bookworm@sha256:b596c2b56a08e90fba3d05ca83d3b9835894329821afa0f1592a273ab573afc0
   minio:
     environment:
       MINIO_ROOT_USER: minioadmin

@@ -7,34 +7,39 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use std::sync::Arc;
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 
 /// Rate limit middleware layer
 ///
 /// # Default key extractor
 ///
-/// By default the layer extracts a per-client key from, in order:
-/// 1. The `X-Forwarded-For` header (first / leftmost IP — set by load balancers)
-/// 2. The `X-Real-IP` header (set by some reverse proxies, e.g. nginx)
-/// 3. `axum::extract::ConnectInfo<std::net::SocketAddr>` from request extensions
-///    (requires `.into_make_service_with_connect_info::<SocketAddr>()` on the server)
-/// 4. Falls back to `"unknown"` and emits a `tracing::warn` — all requests then
-///    share **one** bucket, which is almost certainly wrong for production.
+/// The TCP peer from `ConnectInfo<SocketAddr>` identifies a direct client.
+/// RustForge's `Application::serve` supplies it. When serving Axum yourself,
+/// use `.into_make_service_with_connect_info::<SocketAddr>()`. Without a
+/// transport address requests share the `"unknown"` bucket.
 ///
-/// Override this with [`RateLimitLayer::with_key_extractor`] if you need custom
-/// logic (e.g. user-ID-based limiting, bearer-token scoping, etc.).
+/// Forwarded headers are ignored unless you call
+/// [`RateLimitLayer::with_trusted_proxies`]. Use
+/// [`RateLimitLayer::with_key_extractor`] for another identity such as an
+/// authenticated account ID.
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```no_run
 /// use rf_ratelimit::*;
+/// use std::sync::Arc;
 /// use axum::{Router, routing::get};
 ///
+/// async fn get_users() -> &'static str { "users" }
 /// let config = RateLimitConfig::per_minute(60);
 /// let limiter = Arc::new(MemoryRateLimiter::new(config));
-/// let layer = RateLimitLayer::new(limiter);
+/// let layer = RateLimitLayer::new(limiter).fail_closed();
 ///
-/// let app = Router::new()
+/// let app: Router = Router::new()
 ///     .route("/api/users", get(get_users))
 ///     .layer(axum::middleware::from_fn(move |req, next| {
 ///         layer.clone().handle(req, next)
@@ -44,56 +49,69 @@ use std::sync::Arc;
 pub struct RateLimitLayer {
     limiter: Arc<dyn RateLimiter>,
     key_extractor: Arc<dyn Fn(&Request) -> String + Send + Sync>,
+    fail_closed: bool,
+}
+
+fn peer_address(request: &Request) -> Option<IpAddr> {
+    request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|peer| peer.ip().to_canonical())
+}
+
+fn peer_key(peer: Option<IpAddr>) -> String {
+    match peer {
+        Some(ip) => ip.to_string(),
+        None => {
+            tracing::warn!("No ConnectInfo<SocketAddr> available, sharing one rate-limit bucket");
+            "unknown".into()
+        }
+    }
 }
 
 impl RateLimitLayer {
-    /// Create new rate limit layer with per-client IP-based limiting.
-    ///
-    /// The default key extractor resolves the client IP from `X-Forwarded-For`,
-    /// then `X-Real-IP`, then `ConnectInfo<SocketAddr>`, falling back to
-    /// `"unknown"` with a warning.  Use [`with_key_extractor`] to override.
+    /// Limit by direct peer address. By default, limiter errors are logged and
+    /// the request continues. Use [`Self::fail_closed`] on protected routes.
     pub fn new(limiter: Arc<dyn RateLimiter>) -> Self {
         Self {
             limiter,
-            key_extractor: Arc::new(|req| {
-                // 1. X-Forwarded-For: take the leftmost (original client) IP.
-                if let Some(xff) = req.headers().get("x-forwarded-for") {
-                    if let Ok(val) = xff.to_str() {
-                        let first = val.split(',').next().unwrap_or("").trim();
-                        if !first.is_empty() {
-                            return first.to_string();
-                        }
-                    }
-                }
-                // 2. X-Real-IP: used by nginx and other proxies.
-                if let Some(real_ip) = req.headers().get("x-real-ip") {
-                    if let Ok(val) = real_ip.to_str() {
-                        let val = val.trim();
-                        if !val.is_empty() {
-                            return val.to_string();
-                        }
-                    }
-                }
-                // 3. ConnectInfo<SocketAddr> inserted by axum when the server is
-                //    started with `.into_make_service_with_connect_info::<SocketAddr>()`.
-                if let Some(addr) = req
-                    .extensions()
-                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                {
-                    return addr.ip().to_string();
-                }
-                // 4. No IP available — log a warning and share one bucket.
-                //    This is almost certainly wrong in production; override with
-                //    `RateLimitLayer::with_key_extractor`.
-                tracing::warn!(
-                    "rf-ratelimit: cannot determine client IP \
-                     (no X-Forwarded-For, X-Real-IP, or ConnectInfo extension). \
-                     All requests share one rate-limit bucket. \
-                     Use RateLimitLayer::with_key_extractor to supply a per-client key."
-                );
-                "unknown".to_string()
-            }),
+            key_extractor: Arc::new(|req| peer_key(peer_address(req))),
+            fail_closed: false,
         }
+    }
+
+    /// Only trust `X-Forwarded-For` entries added by the given proxies.
+    ///
+    /// Each listed proxy must append the address of its own peer or replace
+    /// the incoming header with a verified address. Walk the chain from right
+    /// to left up to the first untrusted peer. A malformed hop stops traversal.
+    /// This replaces any custom extractor. `X-Real-IP` is never inferred.
+    pub fn with_trusted_proxies(self, proxies: impl IntoIterator<Item = IpAddr>) -> Self {
+        let trusted: HashSet<_> = proxies.into_iter().map(|ip| ip.to_canonical()).collect();
+        self.with_key_extractor(move |req| {
+            let Some(mut peer) = peer_address(req) else {
+                return peer_key(None);
+            };
+            for header in req.headers().get_all("x-forwarded-for").iter().rev() {
+                let Ok(value) = header.to_str() else { break };
+                for hop in value.rsplit(',') {
+                    if !trusted.contains(&peer) {
+                        return peer.to_string();
+                    }
+                    let Ok(ip) = hop.trim().parse::<IpAddr>() else {
+                        return peer.to_string();
+                    };
+                    peer = ip.to_canonical();
+                }
+            }
+            peer.to_string()
+        })
+    }
+
+    /// Return HTTP 503 without calling the handler when the backend fails.
+    pub fn fail_closed(mut self) -> Self {
+        self.fail_closed = true;
+        self
     }
 
     /// Set custom key extraction function
@@ -123,7 +141,15 @@ impl RateLimitLayer {
             }
             Err(e) => {
                 tracing::error!("Rate limit check failed: {}", e);
-                // On error, allow request but log
+                if self.fail_closed {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "error": "Rate limit service unavailable"
+                        })),
+                    )
+                        .into_response();
+                }
                 next.run(req).await
             }
         }
@@ -227,28 +253,47 @@ mod tests {
         assert!(response.headers().contains_key("X-RateLimit-Reset"));
     }
 
-    /// Fix (3): default extractor falls back to "unknown" when no IP header is set,
-    /// and with_key_extractor provides per-client isolation.
+    fn ip_layer() -> RateLimitLayer {
+        RateLimitLayer::new(Arc::new(crate::MemoryRateLimiter::new(
+            crate::RateLimitConfig::per_minute(10),
+        )))
+    }
+
+    fn forwarded(peer: Option<&str>, hops: &[&str]) -> Request {
+        let mut builder = HttpRequest::builder().header("x-real-ip", "198.51.100.8");
+        for hop in hops {
+            builder = builder.header("x-forwarded-for", *hop);
+        }
+        if let Some(addr) = peer {
+            builder = builder.extension(axum::extract::ConnectInfo(
+                addr.parse::<SocketAddr>().unwrap(),
+            ));
+        }
+        builder.body(axum::body::Body::empty()).unwrap()
+    }
+
     #[test]
-    fn test_default_key_extractor_reads_x_forwarded_for() {
-        use crate::{MemoryRateLimiter, RateLimitConfig};
-        let config = RateLimitConfig::per_minute(10);
-        let limiter = std::sync::Arc::new(MemoryRateLimiter::new(config));
-        let layer = RateLimitLayer::new(limiter);
+    fn direct_clients_cannot_override_their_transport_address() {
+        let layer = ip_layer();
+        let req = forwarded(Some("[::ffff:192.0.2.10]:3939"), &["198.51.100.42"]);
+        assert_eq!((layer.key_extractor)(&req), "192.0.2.10");
+        let missing = forwarded(None, &["198.51.100.42"]);
+        assert_eq!((layer.key_extractor)(&missing), "unknown");
+        let trusted = layer.with_trusted_proxies(["192.0.2.1".parse().unwrap()]);
+        assert_eq!((trusted.key_extractor)(&req), "192.0.2.10");
+        assert_eq!((trusted.key_extractor)(&missing), "unknown");
+    }
 
-        let req_with_xff = HttpRequest::builder()
-            .header("x-forwarded-for", "1.2.3.4, 10.0.0.1")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let key = (layer.key_extractor)(&req_with_xff);
-        assert_eq!(key, "1.2.3.4", "should take leftmost IP from X-Forwarded-For");
-
-        let req_with_real_ip = HttpRequest::builder()
-            .header("x-real-ip", "5.6.7.8")
-            .body(axum::body::Body::empty())
-            .unwrap();
-        let key2 = (layer.key_extractor)(&req_with_real_ip);
-        assert_eq!(key2, "5.6.7.8", "should use X-Real-IP when no X-Forwarded-For");
+    #[test]
+    fn forwarded_chain_stops_at_first_untrusted_peer_and_rejects_malformed_hops() {
+        let layer = ip_layer()
+            .with_trusted_proxies(["192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap()]);
+        let peer = Some("192.0.2.1:443");
+        let req = forwarded(peer, &["203.0.113.2, 2001:db8::5", "192.0.2.2"]);
+        assert_eq!((layer.key_extractor)(&req), "2001:db8::5");
+        let invalid = forwarded(peer, &["203.0.113.2, invalid, 192.0.2.2"]);
+        assert_eq!((layer.key_extractor)(&invalid), "192.0.2.2");
+        assert_eq!((layer.key_extractor)(&forwarded(peer, &[])), "192.0.2.1");
     }
 
     #[test]
@@ -256,14 +301,13 @@ mod tests {
         use crate::{MemoryRateLimiter, RateLimitConfig};
         let config = RateLimitConfig::per_minute(10);
         let limiter = std::sync::Arc::new(MemoryRateLimiter::new(config));
-        let layer = RateLimitLayer::new(limiter)
-            .with_key_extractor(|req| {
-                req.headers()
-                    .get("x-client-id")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("anon")
-                    .to_string()
-            });
+        let layer = RateLimitLayer::new(limiter).with_key_extractor(|req| {
+            req.headers()
+                .get("x-client-id")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("anon")
+                .to_string()
+        });
 
         let req_a = HttpRequest::builder()
             .header("x-client-id", "client-A")

@@ -110,7 +110,6 @@ mod tests {
         routing::get,
         Extension, Router,
     };
-    use chrono::{DateTime, Utc};
     use tower::ServiceExt;
 
     #[derive(Clone)]

@@ -149,3 +149,46 @@ cargo run --example console_features
 ## License
 
 MIT OR Apache-2.0
+
+## Interactive prompts
+
+Enable `rf/console` to use `rf::Prompts` and `rf::Question`.
+The terminal backend requires interactive standard input and standard error.
+In automation, `Prompts::defaults()` accepts only declared defaults and
+`Prompts::scripted` accepts a sequence of keys. Neither mode invents credentials.
+
+```rust
+use rf_console::{Prompts, Question};
+let mut ui = Prompts::terminal();
+let name = ui.text(Question::new("Project")
+    .transform(|s| s.trim().to_owned())
+    .required())?;
+let concurrency = ui.number(Question::new("Workers").default("4"), 1..=32)?;
+if ui.confirm("Show settings?", false)? {
+    ui.info(&format!("{name} has {concurrency} workers"))?;
+}
+# Ok::<(),rf_console::prompts::PromptError>(())
+```
+
+- Use `form` for dependent questions. Escape or Shift+Tab returns to
+  the previous field. Ctrl+C cancels the keyboard prompt.
+- Use Tab to accept a suggestion, or to send a multiline `textarea`.
+  Enter inserts a line in the textarea.
+- `select` returns an index. `search` and `multisearch` return stable IDs
+  supplied by a lookup callback. Arrows change the selection. Tab toggles an
+  item in multi-search. The callback runs on edits, so keep lookups bounded.
+- `password` disables echo. The returned value redacts debug output and
+  clears its string on drop. Read it explicitly with `expose()`.
+- `spin`, `task` and `progress` execute a callback. `table`, `callout` and
+  `stream` also write to a scripted transcript. Terminal commands are
+  synchronous. Run them outside a web request's async executor.
+
+Run the Rust suite on all platforms. The PTY check additionally uses a Unix
+controlling terminal and verifies password echo, cancellation and Forge output.
+
+```sh
+cargo test --locked -p rf-console
+cargo build --locked -p rf-console --example release_prompt
+cargo build --locked -p forge-cli
+python3 scripts/test-console-pty.py target/debug/examples/release_prompt --forge target/debug/forge
+```

@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_config::{AppConfig, ServerConfig, DatabaseConfig, AuthConfig, Config, ConfigLoader};
+    use rf_config::{AppConfig, AuthConfig, Config, ConfigLoader, DatabaseConfig, ServerConfig};
 
     // ── AppConfig Struct ─────────────────────────────────────────
 
@@ -78,7 +78,10 @@ mod tests {
 
     #[test]
     fn config_facade_set_value_json() {
-        Config::set_value("app.features", serde_json::json!(["auth", "cache", "queue"]));
+        Config::set_value(
+            "app.features",
+            serde_json::json!(["auth", "cache", "queue"]),
+        );
         let val: Option<Vec<String>> = Config::get_value("app.features");
         assert!(val.is_some());
         assert_eq!(val.unwrap().len(), 3);

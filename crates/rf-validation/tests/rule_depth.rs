@@ -44,9 +44,11 @@ async fn validate_field(
 
 #[tokio::test]
 async fn required_rejects_null() {
-    assert!(validate_field("f", json!(null), vec![Box::new(RequiredRule)])
-        .await
-        .is_err());
+    assert!(
+        validate_field("f", json!(null), vec![Box::new(RequiredRule)])
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -84,10 +86,7 @@ async fn required_message_text() {
     let errs = validate_field("f", json!(null), vec![Box::new(RequiredRule)])
         .await
         .unwrap_err();
-    assert!(
-        !errs.is_empty(),
-        "expected at least one error message"
-    );
+    assert!(!errs.is_empty(), "expected at least one error message");
     // The message must mention the word "required".
     assert!(
         errs[0].to_lowercase().contains("required"),
@@ -110,7 +109,10 @@ async fn required_missing_field_same_as_null() {
         "username",
         vec![Box::new(RequiredRule) as Box<dyn Rule>],
     )]));
-    assert!(v.validate().await.is_err(), "absent field must fail required");
+    assert!(
+        v.validate().await.is_err(),
+        "absent field must fail required"
+    );
 }
 
 // ============================================================================
@@ -138,15 +140,13 @@ async fn email_rejects_double_at() {
 
 #[tokio::test]
 async fn email_accepts_plus_tag_and_subdomain() {
-    assert!(
-        validate_field(
-            "e",
-            json!("alice+tag@mail.example.co.uk"),
-            vec![Box::new(EmailRule)]
-        )
-        .await
-        .is_ok()
-    );
+    assert!(validate_field(
+        "e",
+        json!("alice+tag@mail.example.co.uk"),
+        vec![Box::new(EmailRule)]
+    )
+    .await
+    .is_ok());
 }
 
 #[tokio::test]
@@ -167,31 +167,29 @@ async fn min_length_boundary() {
     let rule_min5 = || vec![Box::new(MinLengthRule::new(5)) as Box<dyn Rule>];
 
     // Exactly at boundary.
-    assert!(validate_field("s", json!("abcde"), rule_min5()).await.is_ok()); // len=5 ✓
-    // One short.
-    assert!(
-        validate_field("s", json!("abcd"), rule_min5())
-            .await
-            .is_err()
-    ); // len=4 ✗
-    // Over boundary.
-    assert!(
-        validate_field("s", json!("abcdef"), rule_min5())
-            .await
-            .is_ok()
-    ); // len=6 ✓
+    assert!(validate_field("s", json!("abcde"), rule_min5())
+        .await
+        .is_ok()); // len=5 ✓
+                   // One short.
+    assert!(validate_field("s", json!("abcd"), rule_min5())
+        .await
+        .is_err()); // len=4 ✗
+                    // Over boundary.
+    assert!(validate_field("s", json!("abcdef"), rule_min5())
+        .await
+        .is_ok()); // len=6 ✓
 }
 
 #[tokio::test]
 async fn max_length_boundary() {
     let rule_max5 = || vec![Box::new(MaxLengthRule::new(5)) as Box<dyn Rule>];
 
-    assert!(validate_field("s", json!("abcde"), rule_max5()).await.is_ok()); // len=5 ✓
-    assert!(
-        validate_field("s", json!("abcdef"), rule_max5())
-            .await
-            .is_err()
-    ); // len=6 ✗
+    assert!(validate_field("s", json!("abcde"), rule_max5())
+        .await
+        .is_ok()); // len=5 ✓
+    assert!(validate_field("s", json!("abcdef"), rule_max5())
+        .await
+        .is_err()); // len=6 ✗
     assert!(validate_field("s", json!("abc"), rule_max5()).await.is_ok()); // len=3 ✓
 }
 
@@ -220,24 +218,20 @@ async fn between_length_uses_char_count_not_bytes() {
     );
 
     // Also verify MinLength and MaxLength agree.
-    assert!(
-        validate_field(
-            "s",
-            json!(s),
-            vec![Box::new(MinLengthRule::new(4)) as Box<dyn Rule>]
-        )
-        .await
-        .is_ok()
-    );
-    assert!(
-        validate_field(
-            "s",
-            json!(s),
-            vec![Box::new(MaxLengthRule::new(4)) as Box<dyn Rule>]
-        )
-        .await
-        .is_ok()
-    );
+    assert!(validate_field(
+        "s",
+        json!(s),
+        vec![Box::new(MinLengthRule::new(4)) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
+    assert!(validate_field(
+        "s",
+        json!(s),
+        vec![Box::new(MaxLengthRule::new(4)) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
 }
 
 #[tokio::test]
@@ -278,43 +272,39 @@ async fn between_length_with_emoji() {
 async fn integer_rule_accepts_string_integer_coercion() {
     // A JSON string "42" that represents a valid integer is accepted by IntegerRule
     // (Laravel-style coercion).
-    assert!(
-        validate_field("n", json!("42"), vec![Box::new(IntegerRule) as Box<dyn Rule>])
-            .await
-            .is_ok()
-    );
+    assert!(validate_field(
+        "n",
+        json!("42"),
+        vec![Box::new(IntegerRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
     // But "42.5" (fractional) is rejected.
-    assert!(
-        validate_field(
-            "n",
-            json!("42.5"),
-            vec![Box::new(IntegerRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_err()
-    );
+    assert!(validate_field(
+        "n",
+        json!("42.5"),
+        vec![Box::new(IntegerRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_err());
 }
 
 #[tokio::test]
 async fn numeric_rule_accepts_string_float_coercion() {
-    assert!(
-        validate_field(
-            "n",
-            json!("3.14"),
-            vec![Box::new(NumericRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_ok()
-    );
-    assert!(
-        validate_field(
-            "n",
-            json!("not-a-number"),
-            vec![Box::new(NumericRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_err()
-    );
+    assert!(validate_field(
+        "n",
+        json!("3.14"),
+        vec![Box::new(NumericRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
+    assert!(validate_field(
+        "n",
+        json!("not-a-number"),
+        vec![Box::new(NumericRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_err());
 }
 
 // ============================================================================
@@ -325,35 +315,50 @@ async fn numeric_rule_accepts_string_float_coercion() {
 async fn min_rule_uses_numeric_value_not_string_coercion() {
     // MinRule(18) on a string "25" checks string *length* (2 chars), not numeric
     // value. This follows Laravel's size semantics for mixed types.
-    let res = validate_field("v", json!("25"), vec![Box::new(MinRule::new(18)) as Box<dyn Rule>])
-        .await;
+    let res = validate_field(
+        "v",
+        json!("25"),
+        vec![Box::new(MinRule::new(18)) as Box<dyn Rule>],
+    )
+    .await;
     // "25" has 2 chars, which is < 18 → FAIL
-    assert!(res.is_err(), "string '25' has length 2, which is below min 18");
+    assert!(
+        res.is_err(),
+        "string '25' has length 2, which is below min 18"
+    );
 }
 
 #[tokio::test]
 async fn min_max_rule_on_numeric_value() {
     // On a numeric JSON value, MinRule / MaxRule compare the numeric value.
-    assert!(
-        validate_field("v", json!(18), vec![Box::new(MinRule::new(18)) as Box<dyn Rule>])
-            .await
-            .is_ok()
-    );
-    assert!(
-        validate_field("v", json!(17), vec![Box::new(MinRule::new(18)) as Box<dyn Rule>])
-            .await
-            .is_err()
-    );
-    assert!(
-        validate_field("v", json!(100), vec![Box::new(MaxRule::new(99)) as Box<dyn Rule>])
-            .await
-            .is_err()
-    );
-    assert!(
-        validate_field("v", json!(99), vec![Box::new(MaxRule::new(99)) as Box<dyn Rule>])
-            .await
-            .is_ok()
-    );
+    assert!(validate_field(
+        "v",
+        json!(18),
+        vec![Box::new(MinRule::new(18)) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
+    assert!(validate_field(
+        "v",
+        json!(17),
+        vec![Box::new(MinRule::new(18)) as Box<dyn Rule>]
+    )
+    .await
+    .is_err());
+    assert!(validate_field(
+        "v",
+        json!(100),
+        vec![Box::new(MaxRule::new(99)) as Box<dyn Rule>]
+    )
+    .await
+    .is_err());
+    assert!(validate_field(
+        "v",
+        json!(99),
+        vec![Box::new(MaxRule::new(99)) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
 }
 
 // ============================================================================
@@ -382,11 +387,13 @@ async fn positive_rule_zero_is_not_positive() {
             .is_err(),
         "0 is not positive"
     );
-    assert!(
-        validate_field("v", json!(0.001), vec![Box::new(PositiveRule) as Box<dyn Rule>])
-            .await
-            .is_ok()
-    );
+    assert!(validate_field(
+        "v",
+        json!(0.001),
+        vec![Box::new(PositiveRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
 }
 
 #[tokio::test]
@@ -397,11 +404,13 @@ async fn negative_rule_zero_is_not_negative() {
             .is_err(),
         "0 is not negative"
     );
-    assert!(
-        validate_field("v", json!(-0.001), vec![Box::new(NegativeRule) as Box<dyn Rule>])
-            .await
-            .is_ok()
-    );
+    assert!(validate_field(
+        "v",
+        json!(-0.001),
+        vec![Box::new(NegativeRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
 }
 
 // ============================================================================
@@ -411,9 +420,7 @@ async fn negative_rule_zero_is_not_negative() {
 #[tokio::test]
 async fn in_rule_does_not_coerce_string_to_int() {
     // InRule uses JSON Value equality. "1" (string) is NOT the same as 1 (int).
-    let rules = || {
-        vec![Box::new(InRule::from_ints(vec![1, 2, 3])) as Box<dyn Rule>]
-    };
+    let rules = || vec![Box::new(InRule::from_ints(vec![1, 2, 3])) as Box<dyn Rule>];
     // Integer 1 → in list → OK
     assert!(validate_field("v", json!(1), rules()).await.is_ok());
     // String "1" → not in list of integers → ERR
@@ -448,9 +455,7 @@ async fn in_rule_error_message_lists_allowed_values() {
 #[tokio::test]
 async fn not_in_rule_rejects_reserved_usernames() {
     let rules = || {
-        vec![
-            Box::new(NotInRule::from_strings(vec!["admin", "root", "system"])) as Box<dyn Rule>,
-        ]
+        vec![Box::new(NotInRule::from_strings(vec!["admin", "root", "system"])) as Box<dyn Rule>]
     };
     assert!(validate_field("u", json!("alice"), rules()).await.is_ok());
     assert!(validate_field("u", json!("admin"), rules()).await.is_err());
@@ -467,9 +472,7 @@ async fn regex_rule_anchored_pattern() {
     let rules = || vec![Box::new(RegexRule::new(r"^\d{5}$").unwrap()) as Box<dyn Rule>];
     assert!(validate_field("zip", json!("12345"), rules()).await.is_ok());
     assert!(
-        validate_field("zip", json!("1234"), rules())
-            .await
-            .is_err(),
+        validate_field("zip", json!("1234"), rules()).await.is_err(),
         "4 digits must fail"
     );
     assert!(
@@ -503,15 +506,13 @@ async fn alpha_rule_rejects_empty_string() {
 
 #[tokio::test]
 async fn alphanumeric_rule_rejects_spaces() {
-    assert!(
-        validate_field(
-            "v",
-            json!("hello world"),
-            vec![Box::new(AlphaNumericRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_err()
-    );
+    assert!(validate_field(
+        "v",
+        json!("hello world"),
+        vec![Box::new(AlphaNumericRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_err());
 }
 
 // ============================================================================
@@ -522,28 +523,24 @@ async fn alphanumeric_rule_rejects_spaces() {
 async fn lowercase_rule_digits_pass() {
     // "hello123" contains only lowercase letters and digits — it should pass
     // because "hello123".to_lowercase() == "hello123".
-    assert!(
-        validate_field(
-            "v",
-            json!("hello123"),
-            vec![Box::new(LowercaseRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_ok()
-    );
+    assert!(validate_field(
+        "v",
+        json!("hello123"),
+        vec![Box::new(LowercaseRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
 }
 
 #[tokio::test]
 async fn uppercase_rule_digits_pass() {
-    assert!(
-        validate_field(
-            "v",
-            json!("HELLO123"),
-            vec![Box::new(UppercaseRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_ok()
-    );
+    assert!(validate_field(
+        "v",
+        json!("HELLO123"),
+        vec![Box::new(UppercaseRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
 }
 
 // ============================================================================
@@ -552,33 +549,31 @@ async fn uppercase_rule_digits_pass() {
 
 #[tokio::test]
 async fn ip_rule_accepts_all_zeros_and_broadcast() {
-    assert!(
-        validate_field("ip", json!("0.0.0.0"), vec![Box::new(IpRule) as Box<dyn Rule>])
-            .await
-            .is_ok()
-    );
-    assert!(
-        validate_field(
-            "ip",
-            json!("255.255.255.255"),
-            vec![Box::new(IpRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_ok()
-    );
+    assert!(validate_field(
+        "ip",
+        json!("0.0.0.0"),
+        vec![Box::new(IpRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
+    assert!(validate_field(
+        "ip",
+        json!("255.255.255.255"),
+        vec![Box::new(IpRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
 }
 
 #[tokio::test]
 async fn ip_rule_rejects_out_of_range_octet() {
-    assert!(
-        validate_field(
-            "ip",
-            json!("256.0.0.1"),
-            vec![Box::new(IpRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_err()
-    );
+    assert!(validate_field(
+        "ip",
+        json!("256.0.0.1"),
+        vec![Box::new(IpRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_err());
 }
 
 // ============================================================================
@@ -587,28 +582,24 @@ async fn ip_rule_rejects_out_of_range_octet() {
 
 #[tokio::test]
 async fn uuid_rule_accepts_nil_uuid() {
-    assert!(
-        validate_field(
-            "id",
-            json!("00000000-0000-0000-0000-000000000000"),
-            vec![Box::new(UuidRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_ok()
-    );
+    assert!(validate_field(
+        "id",
+        json!("00000000-0000-0000-0000-000000000000"),
+        vec![Box::new(UuidRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_ok());
 }
 
 #[tokio::test]
 async fn uuid_rule_rejects_wrong_length() {
-    assert!(
-        validate_field(
-            "id",
-            json!("550e8400-e29b-41d4-a716-44665544000"), // one char short
-            vec![Box::new(UuidRule) as Box<dyn Rule>]
-        )
-        .await
-        .is_err()
-    );
+    assert!(validate_field(
+        "id",
+        json!("550e8400-e29b-41d4-a716-44665544000"), // one char short
+        vec![Box::new(UuidRule) as Box<dyn Rule>]
+    )
+    .await
+    .is_err());
 }
 
 // ============================================================================
@@ -639,16 +630,12 @@ async fn digits_between_rule_inclusive_boundaries() {
 #[tokio::test]
 async fn starts_with_rule_checks_prefix() {
     let rules = || vec![Box::new(StartsWithRule::new("https://")) as Box<dyn Rule>];
-    assert!(
-        validate_field("u", json!("https://example.com"), rules())
-            .await
-            .is_ok()
-    );
-    assert!(
-        validate_field("u", json!("http://example.com"), rules())
-            .await
-            .is_err()
-    );
+    assert!(validate_field("u", json!("https://example.com"), rules())
+        .await
+        .is_ok());
+    assert!(validate_field("u", json!("http://example.com"), rules())
+        .await
+        .is_err());
 }
 
 // ============================================================================
@@ -691,7 +678,10 @@ async fn different_rule_new_password_must_change() {
         "new_password",
         vec![Box::new(DifferentRule::new("old_password")) as Box<dyn Rule>],
     )]));
-    assert!(v.validate().await.is_err(), "new == old must fail DifferentRule");
+    assert!(
+        v.validate().await.is_err(),
+        "new == old must fail DifferentRule"
+    );
 
     // Change new_password to something different.
     let mut data2 = HashMap::new();
@@ -780,7 +770,7 @@ async fn required_with_and_without() {
     // RequiredWithout: "email" required when "phone" is absent.
     let rwo = RequiredWithoutRule::new("phone");
     let mut data2: HashMap<String, Value> = HashMap::new(); // no phone
-    // email also absent → fail.
+                                                            // email also absent → fail.
     let mut v2 = Validator::new(data2.clone());
     v2.rules(HashMap::from([(
         "email",
@@ -813,10 +803,7 @@ async fn validator_collects_errors_for_all_failing_fields() {
     v.rules(HashMap::from([
         (
             "email",
-            vec![
-                Box::new(RequiredRule) as Box<dyn Rule>,
-                Box::new(EmailRule),
-            ],
+            vec![Box::new(RequiredRule) as Box<dyn Rule>, Box::new(EmailRule)],
         ),
         (
             "age",
@@ -842,10 +829,7 @@ async fn validator_ok_when_all_fields_pass() {
     v.rules(HashMap::from([
         (
             "email",
-            vec![
-                Box::new(RequiredRule) as Box<dyn Rule>,
-                Box::new(EmailRule),
-            ],
+            vec![Box::new(RequiredRule) as Box<dyn Rule>, Box::new(EmailRule)],
         ),
         (
             "age",
@@ -912,8 +896,7 @@ async fn custom_message_overrides_default() {
     let errs = v.validate().await.unwrap_err();
     let field_errors = errs.get("email").unwrap();
     assert_eq!(
-        field_errors[0].message,
-        "Please provide a working email address.",
+        field_errors[0].message, "Please provide a working email address.",
         "custom message must replace the default"
     );
 }
@@ -932,10 +915,7 @@ async fn required_failure_short_circuits_remaining_rules() {
     let mut v = Validator::new(data);
     v.rules(HashMap::from([(
         "email",
-        vec![
-            Box::new(RequiredRule) as Box<dyn Rule>,
-            Box::new(EmailRule),
-        ],
+        vec![Box::new(RequiredRule) as Box<dyn Rule>, Box::new(EmailRule)],
     )]));
 
     let errs = v.validate().await.unwrap_err();

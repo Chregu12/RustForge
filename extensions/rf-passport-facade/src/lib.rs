@@ -190,7 +190,7 @@ pub use rf_passport::{
 /// Prelude module for convenient imports
 pub mod prelude {
     pub use crate::{
-        GrantControl, PkceControl, Passport, PassportManager, TokenLifetimes, GLOBAL_PASSPORT,
+        GrantControl, Passport, PassportManager, PkceControl, TokenLifetimes, GLOBAL_PASSPORT,
     };
     pub use rf_passport::prelude::*;
 }

@@ -35,6 +35,16 @@ use crate::HttpMethod;
 pub struct Route;
 
 impl Route {
+    /// Access the controller bindings and validated router for this facade.
+    pub fn registry() -> &'static crate::GlobalRouter {
+        crate::global_router()
+    }
+
+    /// Resolve all declarations into a ready-to-serve Axum router.
+    pub fn router() -> Result<axum::Router, crate::RouteBuildError> {
+        Self::registry().try_build_router()
+    }
+
     /// Register a GET route.
     ///
     /// # Examples
@@ -45,8 +55,8 @@ impl Route {
     /// Route::get("/users", "UserController@index")
     ///     .name("users.index");
     /// ```
-    pub fn get(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Get])
+    pub fn get(path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        FacadeRouteBuilder::new(path, vec![HttpMethod::Get]).metadata("handler", handler)
     }
 
     /// Register a POST route.
@@ -60,8 +70,8 @@ impl Route {
     ///     .name("users.store")
     ///     .middleware("auth");
     /// ```
-    pub fn post(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Post])
+    pub fn post(path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        FacadeRouteBuilder::new(path, vec![HttpMethod::Post]).metadata("handler", handler)
     }
 
     /// Register a PUT route.
@@ -74,8 +84,8 @@ impl Route {
     /// Route::put("/users/{id}", "UserController@update")
     ///     .name("users.update");
     /// ```
-    pub fn put(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Put])
+    pub fn put(path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        FacadeRouteBuilder::new(path, vec![HttpMethod::Put]).metadata("handler", handler)
     }
 
     /// Register a PATCH route.
@@ -88,8 +98,8 @@ impl Route {
     /// Route::patch("/users/{id}", "UserController@patch")
     ///     .name("users.patch");
     /// ```
-    pub fn patch(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Patch])
+    pub fn patch(path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        FacadeRouteBuilder::new(path, vec![HttpMethod::Patch]).metadata("handler", handler)
     }
 
     /// Register a DELETE route.
@@ -103,8 +113,8 @@ impl Route {
     ///     .name("users.destroy")
     ///     .middleware("auth");
     /// ```
-    pub fn delete(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Delete])
+    pub fn delete(path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        FacadeRouteBuilder::new(path, vec![HttpMethod::Delete]).metadata("handler", handler)
     }
 
     /// Register an OPTIONS route.
@@ -116,8 +126,8 @@ impl Route {
     ///
     /// Route::options("/users", "OptionsController@handle");
     /// ```
-    pub fn options(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, vec![HttpMethod::Options])
+    pub fn options(path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        FacadeRouteBuilder::new(path, vec![HttpMethod::Options]).metadata("handler", handler)
     }
 
     /// Register a route that responds to multiple HTTP methods.
@@ -137,9 +147,9 @@ impl Route {
     pub fn match_methods(
         methods: Vec<HttpMethod>,
         path: impl Into<String>,
-        _handler: impl Into<String>,
+        handler: impl Into<String>,
     ) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(path, methods)
+        FacadeRouteBuilder::new(path, methods).metadata("handler", handler)
     }
 
     /// Register a route that responds to any HTTP method.
@@ -151,7 +161,7 @@ impl Route {
     ///
     /// Route::any("/fallback", "FallbackController@handle");
     /// ```
-    pub fn any(path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
+    pub fn any(path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
         FacadeRouteBuilder::new(
             path,
             vec![
@@ -163,6 +173,7 @@ impl Route {
                 HttpMethod::Options,
             ],
         )
+        .metadata("handler", handler)
     }
 
     /// Create a route group for organizing routes with shared configuration.
@@ -184,6 +195,11 @@ impl Route {
         GroupBuilder::new()
     }
 
+    /// Define a group whose bare action names resolve to this controller.
+    pub fn controller(name: impl Into<String>) -> GroupBuilder {
+        GroupBuilder::new().controller(name)
+    }
+
     /// Register RESTful resource routes for a controller.
     ///
     /// This generates the standard RESTful routes:
@@ -202,38 +218,57 @@ impl Route {
     ///
     /// Route::resource("posts", "PostController");
     /// ```
-    pub fn resource(resource: impl Into<String>, _controller: impl Into<String>) {
+    pub fn resource(resource: impl Into<String>, controller: impl Into<String>) {
         let resource = resource.into();
+        let controller = controller.into();
 
         // Index
-        Self::get(format!("/{}", resource), "index".to_string())
+        Self::get(format!("/{}", resource), format!("{controller}@index"))
             .name(format!("{}.index", resource));
 
         // Create
-        Self::get(format!("/{}/create", resource), "create".to_string())
-            .name(format!("{}.create", resource));
+        Self::get(
+            format!("/{}/create", resource),
+            format!("{controller}@create"),
+        )
+        .name(format!("{}.create", resource));
 
         // Store
-        Self::post(format!("/{}", resource), "store".to_string())
+        Self::post(format!("/{}", resource), format!("{controller}@store"))
             .name(format!("{}.store", resource));
 
         // Show
-        Self::get(format!("/{}/{{id}}", resource), "show".to_string())
-            .name(format!("{}.show", resource));
+        Self::get(
+            format!("/{}/{{id}}", resource),
+            format!("{controller}@show"),
+        )
+        .name(format!("{}.show", resource));
 
         // Edit
-        Self::get(format!("/{}/{{id}}/edit", resource), "edit".to_string())
-            .name(format!("{}.edit", resource));
+        Self::get(
+            format!("/{}/{{id}}/edit", resource),
+            format!("{controller}@edit"),
+        )
+        .name(format!("{}.edit", resource));
 
         // Update
-        Self::put(format!("/{}/{{id}}", resource), "update".to_string())
-            .name(format!("{}.update", resource));
-        Self::patch(format!("/{}/{{id}}", resource), "update".to_string())
-            .name(format!("{}.update.patch", resource));
+        Self::put(
+            format!("/{}/{{id}}", resource),
+            format!("{controller}@update"),
+        )
+        .name(format!("{}.update", resource));
+        Self::patch(
+            format!("/{}/{{id}}", resource),
+            format!("{controller}@update"),
+        )
+        .name(format!("{}.update.patch", resource));
 
         // Destroy
-        Self::delete(format!("/{}/{{id}}", resource), "destroy".to_string())
-            .name(format!("{}.destroy", resource));
+        Self::delete(
+            format!("/{}/{{id}}", resource),
+            format!("{controller}@destroy"),
+        )
+        .name(format!("{}.destroy", resource));
     }
 
     /// Register API resource routes (without create/edit).
@@ -252,30 +287,59 @@ impl Route {
     ///
     /// Route::api_resource("posts", "PostController");
     /// ```
-    pub fn api_resource(resource: impl Into<String>, _controller: impl Into<String>) {
+    pub fn api_resource(resource: impl Into<String>, controller: impl Into<String>) {
         let resource = resource.into();
+        let controller = controller.into();
 
         // Index
-        Self::get(format!("/{}", resource), "index".to_string())
+        Self::get(format!("/{}", resource), format!("{controller}@index"))
             .name(format!("{}.index", resource));
 
         // Store
-        Self::post(format!("/{}", resource), "store".to_string())
+        Self::post(format!("/{}", resource), format!("{controller}@store"))
             .name(format!("{}.store", resource));
 
         // Show
-        Self::get(format!("/{}/{{id}}", resource), "show".to_string())
-            .name(format!("{}.show", resource));
+        Self::get(
+            format!("/{}/{{id}}", resource),
+            format!("{controller}@show"),
+        )
+        .name(format!("{}.show", resource));
 
         // Update
-        Self::put(format!("/{}/{{id}}", resource), "update".to_string())
-            .name(format!("{}.update", resource));
-        Self::patch(format!("/{}/{{id}}", resource), "update".to_string())
-            .name(format!("{}.update.patch", resource));
+        Self::put(
+            format!("/{}/{{id}}", resource),
+            format!("{controller}@update"),
+        )
+        .name(format!("{}.update", resource));
+        Self::patch(
+            format!("/{}/{{id}}", resource),
+            format!("{controller}@update"),
+        )
+        .name(format!("{}.update.patch", resource));
 
         // Destroy
-        Self::delete(format!("/{}/{{id}}", resource), "destroy".to_string())
-            .name(format!("{}.destroy", resource));
+        Self::delete(
+            format!("/{}/{{id}}", resource),
+            format!("{controller}@destroy"),
+        )
+        .name(format!("{}.destroy", resource));
+    }
+
+    /// Configure a singleton controller. Call `register` after adding its options.
+    pub fn singleton(
+        name: impl Into<String>,
+        controller: impl Into<String>,
+    ) -> super::SingletonResource {
+        super::SingletonResource::new(name.into(), controller.into(), false)
+    }
+
+    /// Configure a singleton controller for an API, without HTML create and edit forms.
+    pub fn api_singleton(
+        name: impl Into<String>,
+        controller: impl Into<String>,
+    ) -> super::SingletonResource {
+        super::SingletonResource::new(name.into(), controller.into(), true)
     }
 
     /// Register a redirect route.
@@ -288,8 +352,7 @@ impl Route {
     /// Route::redirect("/old-path", "/new-path");
     /// ```
     pub fn redirect(from: impl Into<String>, to: impl Into<String>) -> FacadeRouteBuilder {
-        FacadeRouteBuilder::new(from, vec![HttpMethod::Get])
-            .metadata("redirect", to.into())
+        FacadeRouteBuilder::new(from, vec![HttpMethod::Get]).metadata("redirect", to.into())
     }
 
     /// Register a permanent redirect route (301).
@@ -566,14 +629,22 @@ mod tests {
     #[test]
     fn test_route_resource() {
         // Clear any existing routes
-        global_router().clear();
+        let _guard = crate::facade::registry::test_registry();
 
         Route::resource("posts", "PostController");
 
         let routes = global_router().routes();
 
         // Should have 8 routes (index, create, store, show, edit, update, patch update, destroy)
-        assert!(routes.len() >= 8);
+        assert_eq!(routes.len(), 8);
+        assert_eq!(
+            global_router()
+                .get_route("posts.index")
+                .unwrap()
+                .metadata("handler")
+                .unwrap(),
+            "PostController@index"
+        );
 
         // Check some route names
         let names: Vec<Option<String>> = routes.iter().map(|r| r.name.clone()).collect();
@@ -584,7 +655,7 @@ mod tests {
 
     #[test]
     fn test_route_api_resource() {
-        global_router().clear();
+        let _guard = crate::facade::registry::test_registry();
 
         Route::api_resource("users", "UserController");
 
@@ -592,7 +663,7 @@ mod tests {
 
         // Should have 6 routes (index, store, show, update, patch update, destroy)
         // No create or edit routes
-        assert!(routes.len() >= 6);
+        assert_eq!(routes.len(), 6);
 
         let names: Vec<Option<String>> = routes.iter().map(|r| r.name.clone()).collect();
         assert!(names.contains(&Some("users.index".to_string())));

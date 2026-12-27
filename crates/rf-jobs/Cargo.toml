@@ -6,8 +6,10 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+rf-tls = { path = "../rf-tls", features = ["redis"] }
 # Workspace dependencies
 rf-core = { path = "../rf-core" }
+rf-async-bridge = { path = "../rf-async-bridge" }
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -15,6 +17,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 chrono.workspace = true
+jiff = { version = "0.2.46", default-features = false, features = ["std", "tzdb-bundle-always"] }
 uuid.workspace = true
 
 # Async trait support

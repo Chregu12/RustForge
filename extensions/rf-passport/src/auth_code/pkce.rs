@@ -36,7 +36,6 @@ impl CodeChallengeMethod {
             ))),
         }
     }
-
 }
 
 /// Generate a code challenge from a code verifier
@@ -103,20 +102,21 @@ mod tests {
     fn test_generate_code_verifier() {
         let verifier = generate_code_verifier();
         assert_eq!(verifier.len(), 128);
-        assert!(verifier
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' || c == '~'));
+        assert!(verifier.chars().all(|c| c.is_ascii_alphanumeric()
+            || c == '-'
+            || c == '.'
+            || c == '_'
+            || c == '~'));
     }
 
     #[test]
     fn test_plain_challenge() {
         let verifier = "test-verifier-abc123-xyz789-test-verifier-abc1";
-        let challenge =
-            generate_code_challenge(verifier, &CodeChallengeMethod::Plain).unwrap();
+        let challenge = generate_code_challenge(verifier, &CodeChallengeMethod::Plain).unwrap();
         assert_eq!(challenge, verifier);
 
-        let valid = verify_code_challenge(verifier, &challenge, &CodeChallengeMethod::Plain)
-            .unwrap();
+        let valid =
+            verify_code_challenge(verifier, &challenge, &CodeChallengeMethod::Plain).unwrap();
         assert!(valid);
     }
 
@@ -136,8 +136,7 @@ mod tests {
         // Wrong verifier should fail (must be 43+ chars)
         let wrong_verifier = "wrong-verifier-abc123-xyz789-wrong-verifier";
         let invalid =
-            verify_code_challenge(wrong_verifier, &challenge, &CodeChallengeMethod::S256)
-                .unwrap();
+            verify_code_challenge(wrong_verifier, &challenge, &CodeChallengeMethod::S256).unwrap();
         assert!(!invalid);
     }
 
@@ -155,8 +154,7 @@ mod tests {
 
     #[test]
     fn test_invalid_verifier_characters() {
-        let invalid_verifier =
-            "test-verifier-abc123-xyz789-test-verifier-abc1-invalid!@#$";
+        let invalid_verifier = "test-verifier-abc123-xyz789-test-verifier-abc1-invalid!@#$";
         let result = generate_code_challenge(invalid_verifier, &CodeChallengeMethod::Plain);
         assert!(result.is_err());
     }

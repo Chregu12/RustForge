@@ -1,0 +1,65 @@
+//! Mount the selected Inertia starter with the configured browser account service.
+
+use axum::{
+    http::{header, HeaderValue},
+    middleware,
+    response::Response,
+    routing::get,
+    Extension, Router,
+};
+use rf_auth_scaffolding::{handlers::AuthState, AuthenticatedUser};
+use rf_inertia::{Inertia, InertiaConfig, InertiaMiddlewareLayer};
+use rf_vite::{ProductionAssets, ViteResult};
+use std::{path::Path, sync::Arc};
+
+pub async fn mount(state: Arc<AuthState>, build_dir: impl AsRef<Path>) -> ViteResult<Router> {
+    mount_pages(state, build_dir, None).await
+}
+
+pub async fn mount_with_ssr(
+    state: Arc<AuthState>, build_dir: impl AsRef<Path>, ssr: rf_inertia::ssr::SsrConfig,
+) -> ViteResult<Router> {
+    mount_pages(state, build_dir, Some(ssr)).await
+}
+
+async fn mount_pages(
+    state: Arc<AuthState>, build_dir: impl AsRef<Path>, ssr: Option<rf_inertia::ssr::SsrConfig>,
+) -> ViteResult<Router> {
+    let assets = ProductionAssets::load(build_dir, "__ENTRY__").await?;
+    let config = InertiaConfig::new().version(assets.version());
+    let (tags, asset_routes) = assets.into_parts();
+    let layer = InertiaMiddlewareLayer::new(config).with_head_html(tags).with_json_bootstrap();
+    let layer = match ssr {
+        Some(ssr) => layer.with_ssr(ssr),
+        None => layer,
+    };
+    let pages = Router::new()
+        .route("/dashboard", get(dashboard))
+        .route("/profile", get(profile))
+        .layer(layer)
+        .layer(middleware::map_response(private_page));
+    Ok(crate::routes::auth::auth_routes_with_pages(state, pages).merge(asset_routes))
+}
+
+async fn dashboard(Extension(user): Extension<AuthenticatedUser>) -> Inertia {
+    Inertia::render("Dashboard")
+        .with("section", "Dashboard")
+        .with("user", user)
+}
+
+async fn profile(Extension(user): Extension<AuthenticatedUser>) -> Inertia {
+    Inertia::render("Profile")
+        .with("section", "Profile")
+        .with("user", user)
+}
+
+async fn private_page(mut response: Response) -> Response {
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+        ),
+    );
+    response
+}

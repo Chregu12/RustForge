@@ -1,148 +1,257 @@
 #!/usr/bin/env bash
-# reference-app-smoke.sh — Hermetic smoke test for the RustForge reference app.
-#
-# Builds a RELEASE binary of the reference app (examples/reference-app),
-# starts it with SQLite in-memory + MemoryCache + MemoryStorage + FileMailer
-# (no external services required), waits for readiness, then probes:
-#
-#   GET /health  → 200  (rf-health MemoryCheck — always healthy)
-#   GET /posts   → 200  (public route; returns [] from fresh in-memory DB)
-#   GET /metrics → 200  (rf-metrics Prometheus text endpoint)
-#
-# Exit codes:
-#   0  All checks passed — binary starts and serves the three probed endpoints.
-#   1  Build failed, server did not start in time, or any check returned non-200.
-#
-# Optional environment variables:
-#   SMOKE_PORT   Port the server listens on (default: 3838).
-#   SMOKE_WAIT   Seconds to wait for the server to be ready (default: 60).
-#
-# What this proves vs what needs real services:
-#   PROVED (hermetic, no secrets):
-#     - Release binary compiles from the workspace
-#     - Server boots with zero external services (sqlite:memory, MemoryCache,
-#       MemoryStorage, FileMailer) — CI-safe, no Postgres/Redis/S3/SMTP needed
-#     - /health returns 200 (MemoryCheck passes)
-#     - /posts returns 200 (schema migrations run at boot; empty list is valid)
-#     - /metrics returns 200 (Prometheus endpoint is always up)
-#   NEEDS REAL SERVICES (not proved here):
-#     - Auth round-trip (register → login → JWT-protected routes) — hermetic
-#       but BCrypt cost=12 is slow; omitted from sub-30s smoke test
-#     - File upload (StorageFacade PUT) — needs a multipart POST
-#     - SMTP delivery — needs SMTP_HOST wired to a real relay or MailHog
-#     - Postgres persistence — DB facade is SQLite-only (rusqlite); tracked in
-#       VISION_GAP.md; full Postgres needs rf-orm SeaORM DatabaseManager
-
+# Exercise the reference HTTP API against a disposable database.
+# Native mode runs the shared Python suite against SQLite or a disposable
+# PostgreSQL database selected with SMOKE_DATABASE_URL.
+# SMOKE_CONTAINER=1 builds and tests the Compose deployment in an isolated project.
+# APP_IMAGE selects the image tag. Builds default to a temporary tag.
+# SMOKE_BUILD=0 reuses the configured deployment image. SMOKE_COMPOSE_OVERRIDE
+# overrides the test project's Compose settings, for example to use disposable bind mounts.
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SMOKE_PORT="${SMOKE_PORT:-3838}"
-SMOKE_WAIT="${SMOKE_WAIT:-60}"
-SERVER_PID=""
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [[ "${SMOKE_CONTAINER:-0}" != 1 ]]; then
+    if [[ -z "${SMOKE_BINARY:-}" ]]; then
+        cargo build --locked --release -p reference-app --manifest-path "$root/Cargo.toml"
+    fi
+    binary="${SMOKE_BINARY:-${CARGO_TARGET_DIR:-$root/target}/release/reference-app}"
+    exec python3 "$root/scripts/reference-app-e2e.py" --binary "$binary"
+fi
+
+port="${SMOKE_PORT:-3838}"
+startup_timeout="${SMOKE_WAIT:-60}"
+if ! [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)); then
+    echo "SMOKE_PORT must be between 1 and 65535" >&2
+    exit 1
+fi
+if ! [[ "$startup_timeout" =~ ^[1-9][0-9]{0,2}$ ]]; then
+    echo "SMOKE_WAIT must be between 1 and 999 seconds" >&2
+    exit 1
+fi
+work="$(mktemp -d "${TMPDIR:-/tmp}/rustforge-smoke.XXXXXX")"
+work="$(cd "$work" && pwd -P)"
+probe=(python3 -B "$root/scripts/reference-compose.py")
+project="rustforge-smoke-$(openssl rand -hex 5)"
+build_image="${SMOKE_BUILD:-1}"
+test_image=""
+if [[ "$build_image" == 1 && -z "${APP_IMAGE:-}" ]]; then
+    test_image="rustforge/reference-app:$project"
+    export APP_IMAGE="$test_image"
+fi
+compose=(docker compose --project-name "$project" --file "$root/examples/reference-app/docker-compose.yml")
+if [[ -n "${SMOKE_COMPOSE_OVERRIDE:-}" ]]; then
+    compose+=(--file "$SMOKE_COMPOSE_OVERRIDE")
+fi
+response="$work/response.json"
+headers="$work/headers"
 
 cleanup() {
-    if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
-        echo "[ref-smoke] Stopping server (PID $SERVER_PID) ..."
-        kill "$SERVER_PID" 2>/dev/null || true
-        wait "$SERVER_PID" 2>/dev/null || true
-        echo "[ref-smoke] Server stopped."
+    local status=$?
+    trap - EXIT
+    if [[ "$status" != 0 ]]; then
+        "${compose[@]}" logs --tail=50 app postgres >&2 || true
     fi
+    "${compose[@]}" down --volumes >&2 || true
+    if [[ -n "$test_image" ]]; then
+        docker image rm "$test_image" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work"
+    exit "$status"
 }
 trap cleanup EXIT
 
-echo "============================================================"
-echo " RustForge reference-app smoke probe"
-echo " Repo:   $REPO_ROOT"
-echo " Port:   $SMOKE_PORT"
-echo " Backends: SQLite in-memory, MemoryCache, MemoryStorage, FileMailer"
-echo "============================================================"
-
-# -------------------------------------------------------------------
-# 1. Build release binary
-# -------------------------------------------------------------------
-echo "[ref-smoke] Building reference-app in release mode ..."
-cargo build --release -p reference-app --manifest-path "$REPO_ROOT/Cargo.toml"
-BINARY="$REPO_ROOT/target/release/reference-app"
-
-if [ ! -x "$BINARY" ]; then
-    echo "[ref-smoke] ERROR: binary not found at $BINARY after build" >&2
-    exit 1
-fi
-echo "[ref-smoke] Binary: $BINARY"
-
-# -------------------------------------------------------------------
-# 2. Boot the server (hermetic: no DATABASE_URL → in-memory SQLite)
-# -------------------------------------------------------------------
-echo "[ref-smoke] Starting server on port $SMOKE_PORT (hermetic mode) ..."
-PORT="$SMOKE_PORT" "$BINARY" &
-SERVER_PID=$!
-echo "[ref-smoke] Server PID: $SERVER_PID"
-
-# -------------------------------------------------------------------
-# 3. Wait for readiness (TCP connect probe)
-# -------------------------------------------------------------------
-echo "[ref-smoke] Waiting up to ${SMOKE_WAIT}s for port $SMOKE_PORT ..."
-READY=""
-for i in $(seq 1 "$SMOKE_WAIT"); do
-    if (echo > /dev/tcp/127.0.0.1/"$SMOKE_PORT") 2>/dev/null; then
-        READY=1
-        echo "[ref-smoke] Server is up (${i}s)"
-        break
-    fi
-    sleep 1
-done
-
-if [ -z "$READY" ]; then
-    echo "[ref-smoke] ERROR: server did not open port $SMOKE_PORT within ${SMOKE_WAIT}s" >&2
-    exit 1
+export APP_PORT="$port" RF_REFERENCE_DIR="$work/private"
+"${probe[@]}" init --restore-test
+RF_TRANSPORT_BIN="$("${probe[@]}" client)"
+export RF_TRANSPORT_BIN
+cert="$RF_REFERENCE_DIR/ca.pem"
+if [[ "$build_image" == 1 ]]; then
+    "${compose[@]}" build --build-arg "CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}" app
 fi
 
-# One extra moment for the HTTP stack to finish binding.
-sleep 1
-
-# -------------------------------------------------------------------
-# Helper: assert HTTP 200
-# -------------------------------------------------------------------
-assert_200() {
-    local label="$1"
-    local url="$2"
-    local status
-    status=$(curl -s -o /dev/null -w "%{http_code}" "$url" || echo "000")
-    if [ "$status" != "200" ]; then
-        echo "[ref-smoke] FAIL: $label returned HTTP $status (expected 200)" >&2
-        exit 1
-    fi
-    echo "[ref-smoke] PASS: $label -> $status"
+wait_for_readiness() {
+    local deadline=$((SECONDS + startup_timeout))
+    while ((SECONDS < deadline)); do
+        if "$RF_TRANSPORT_BIN" get --ca "$cert" --peer "127.0.0.1:$port" >/dev/null 2>&1; then
+            return
+        fi
+        sleep 0.2
+    done
+    echo "Reference API failed to become ready" >&2
+    return 1
 }
 
-BASE="http://127.0.0.1:${SMOKE_PORT}"
+start() {
+    "${compose[@]}" up -d --no-build
+    wait_for_readiness
+}
 
-# -------------------------------------------------------------------
-# 4. Health check — GET /health → 200
-# -------------------------------------------------------------------
-echo "[ref-smoke] Probing GET /health ..."
-assert_200 "/health" "${BASE}/health"
+container_id() {
+    "${compose[@]}" ps --all --quiet "$1"
+}
 
-# -------------------------------------------------------------------
-# 5. Real route — GET /posts → 200
-#    (public; returns [] from fresh in-memory SQLite after migrations)
-# -------------------------------------------------------------------
-echo "[ref-smoke] Probing GET /posts ..."
-assert_200 "/posts" "${BASE}/posts"
+stop() {
+    local app_id exit_code
+    app_id="$(container_id app)"
+    "${compose[@]}" stop app
+    exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$app_id")"
+    if [[ "$exit_code" != 0 ]]; then
+        echo "Reference container exited with status $exit_code after SIGTERM" >&2
+        return 1
+    fi
+}
 
-# -------------------------------------------------------------------
-# 6. Metrics — GET /metrics → 200
-# -------------------------------------------------------------------
-echo "[ref-smoke] Probing GET /metrics ..."
-assert_200 "/metrics" "${BASE}/metrics"
+expect() {
+    local expected="$1" method="$2" path="$3" actual
+    shift 3
+    actual="$("${probe[@]}" request --port "$port" --output "$response" --headers "$headers" \
+        "$method" "$path" "$@")"
+    if [[ "$actual" != "$expected" ]]; then
+        echo "$method ${path%%\?*} returned $actual, expected $expected" >&2
+        return 1
+    fi
+}
 
-# -------------------------------------------------------------------
-# Done
-# -------------------------------------------------------------------
-echo "============================================================"
-echo " reference-app-smoke: ALL CHECKS PASSED"
-echo "  Binary:   $BINARY"
-echo "  /health:  200 OK (MemoryCheck healthy)"
-echo "  /posts:   200 OK (returns [] — migrations ran, no posts yet)"
-echo "  /metrics: 200 OK (Prometheus text format)"
-echo "============================================================"
+send_json() {
+    local expected="$1" method="$2" path="$3" body="$4"
+    shift 4
+    expect "$expected" "$method" "$path" --header 'Content-Type: application/json' --data "$body" "$@"
+}
+
+start
+original_app_id="$(container_id app)"
+if [[ -n "${SMOKE_IMAGE_PLATFORM:-}" ]]; then
+    image="$(docker inspect --format '{{.Image}}' "$original_app_id")"
+    platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
+    if [[ "$platform" != "$SMOKE_IMAGE_PLATFORM" ]]; then
+        echo "Reference image platform is $platform, expected $SMOKE_IMAGE_PLATFORM" >&2
+        exit 1
+    fi
+fi
+expect 200 GET /health/live
+expect 200 GET /health/ready
+jq -e '.checks[] | select(.name == "database" and .status == "healthy")' "$response" >/dev/null
+expect 200 GET /metrics
+expect 200 GET /posts
+grep -qi '^x-trace-id:' "$headers"
+grep -qi '^x-content-type-options: nosniff' "$headers"
+expect 401 GET /me
+expect 401 GET /me --header 'Authorization: Bearer invalid-token'
+send_json 401 POST /posts '{'
+send_json 422 POST /auth/register '{"email":"not-an-email","password":"short"}'
+
+password='smoke-test-long-password'
+owner="owner-$project@example.com"
+visitor="visitor-$project@example.com"
+owner_credentials="$(jq -nc --arg email "$owner" --arg password "$password" '{email:$email,password:$password}')"
+visitor_credentials="$(jq -nc --arg email "$visitor" --arg password "$password" '{email:$email,password:$password}')"
+send_json 201 POST /auth/register "$owner_credentials"
+owner_id="$(jq -er '.id | select(type == "number" and . > 0)' "$response")"
+jq -e 'has("password_hash") | not' "$response" >/dev/null
+send_json 409 POST /auth/register "$owner_credentials"
+send_json 201 POST /auth/register "$visitor_credentials"
+send_json 401 POST /auth/login "{\"email\":\"$owner\",\"password\":\"invalid\"}"
+send_json 200 POST /auth/login "$owner_credentials"
+owner_auth="Authorization: Bearer $(jq -er '.token' "$response")"
+grep -qi '^cache-control: no-store' "$headers"
+send_json 200 POST /auth/login "$visitor_credentials"
+visitor_auth="Authorization: Bearer $(jq -er '.token' "$response")"
+expect 200 GET /me --header "$owner_auth"
+jq -e --argjson id "$owner_id" '.user_id == $id' "$response" >/dev/null
+expect 200 GET /metrics
+grep -q '^http_requests_total{' "$response"
+
+send_json 422 POST /posts '{"title":"","body":"invalid"}' --header "$owner_auth"
+send_json 201 POST /posts '{"title":"First draft","body":"Release verification"}' --header "$owner_auth"
+post_id="$(jq -er '.id | select(type == "number" and . > 0)' "$response")"
+expect 200 GET "/posts/$post_id"
+jq -e '.title == "First draft"' "$response" >/dev/null
+send_json 404 PUT "/posts/$post_id" '{"title":"Other author","body":"Forbidden"}' --header "$visitor_auth"
+expect 404 DELETE "/posts/$post_id" --header "$visitor_auth"
+send_json 200 PUT "/posts/$post_id" '{"title":"Published","body":"Release verification"}' --header "$owner_auth"
+jq -e '.title == "Published"' "$response" >/dev/null
+expect 200 GET "/posts?after=$((post_id - 1))"
+jq -e --argjson id "$post_id" 'any(.[]; .id == $id and .title == "Published")' "$response" >/dev/null
+
+printf '%s' 'rustforge upload verification' > "$work/upload.txt"
+expect 401 POST /upload --upload "$work/upload.txt"
+expect 400 POST /upload --header "$owner_auth" --other
+dd if=/dev/zero of="$work/oversized-upload.bin" bs=1048576 count=2 2>/dev/null
+expect 413 POST /upload --header "$owner_auth" --upload "$work/oversized-upload.bin"
+expect 201 POST /upload --header "$owner_auth" --upload "$work/upload.txt"
+upload_path="$(jq -er --arg id "$owner_id" '.path | select(test("^uploads/" + $id + "/[a-f0-9-]+$"))' "$response")"
+
+stop
+# A new container must read the same data from the configured storage.
+"${compose[@]}" rm --force app
+start
+expect 200 GET "/posts/$post_id"
+jq -e '.title == "Published"' "$response" >/dev/null
+expect 200 GET /me --header "$owner_auth"
+new_app_id="$(container_id app)"
+[[ "$new_app_id" != "$original_app_id" ]]
+"${compose[@]}" exec -T app cat "/var/lib/rustforge/$upload_path" > "$work/persisted-upload.txt"
+cmp "$work/upload.txt" "$work/persisted-upload.txt"
+original_db_id="$(container_id postgres)"
+"${compose[@]}" stop postgres
+expect 200 GET /health/live
+expect 503 GET /health/ready
+jq -e '.checks[] | select(.name == "database" and .status == "unhealthy")' "$response" >/dev/null
+"${compose[@]}" rm --force postgres
+"${compose[@]}" up -d --wait --wait-timeout "$startup_timeout" postgres
+[[ "$(container_id postgres)" != "$original_db_id" ]]
+wait_for_readiness
+[[ "$(container_id app)" == "$new_app_id" ]]
+expect 200 GET "/posts/$post_id"
+jq -e '.title == "Published"' "$response" >/dev/null
+
+postgres_command() {
+    "${compose[@]}" exec -T postgres sh -eu -c '
+        export PGUSER=postgres
+        # Administrative commands may need longer than the application query limit.
+        export PGOPTIONS="-c statement_timeout=120s"
+        tool="$1"
+        shift
+        exec "$tool" --host=/var/run/postgresql --no-password "$@"
+    ' sh "$@"
+}
+
+# Restore the quiescent test data into a new database and a separate storage root.
+postgres_command pg_dump --format=custom --dbname=rustforge > "$work/database.dump"
+"${compose[@]}" exec -T app tar -C /var/lib/rustforge -cf - uploads > "$work/uploads.tar"
+postgres_command createdb --owner=rf_app rustforge_restore
+postgres_command pg_restore --exit-on-error --single-transaction --role=rf_app --no-owner --no-acl --dbname=rustforge_restore \
+    < "$work/database.dump"
+"${compose[@]}" exec -T app sh -eu -c '
+    mkdir -m 700 /var/lib/rustforge/restore
+    tar -C /var/lib/rustforge/restore -xf -
+' < "$work/uploads.tar"
+
+stop
+cat > "$work/restore.yml" <<'YAML'
+services:
+  app:
+    environment:
+      RF_STORAGE_ROOT: /var/lib/rustforge/restore
+secrets:
+  db_url:
+    file: "${RF_REFERENCE_DIR:?}/db-url-restore"
+YAML
+compose+=(--file "$work/restore.yml")
+"${compose[@]}" up -d --no-deps --no-build --force-recreate app
+wait_for_readiness
+expect 200 GET "/posts/$post_id"
+jq -e '.title == "Published"' "$response" >/dev/null
+send_json 200 POST /auth/login "$owner_credentials"
+restored_owner_auth="Authorization: Bearer $(jq -er '.token' "$response")"
+expect 200 GET /me --header "$restored_owner_auth"
+"${compose[@]}" exec -T app cat "/var/lib/rustforge/restore/$upload_path" > "$work/restored-upload.txt"
+cmp "$work/upload.txt" "$work/restored-upload.txt"
+expect 204 DELETE "/posts/$post_id" --header "$restored_owner_auth"
+expect 404 GET "/posts/$post_id"
+stop
+echo "RustForge Compose E2E passed (verified ML-KEM HTTPS and PostgreSQL, auth, validation, CRUD, uploads, persistence, replacement, recovery, backup and restore, SIGTERM)"
+
+if [[ "${SMOKE_STAGING:-0}" == 1 ]]; then
+    python3 -B "$root/scripts/staging-e2e.py" --image "${APP_IMAGE:?Select the test image}"
+fi

@@ -2,10 +2,10 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_web::csrf::{CsrfToken, CsrfConfig, CsrfTokenStore, csrf_token, csrf_field, csrf_meta};
-    use rf_web::session::store::SessionStore;
+    use rf_web::csrf::{csrf_field, csrf_meta, csrf_token, CsrfConfig, CsrfToken, CsrfTokenStore};
     use rf_web::session::driver::MemorySessionDriver;
-    use rf_web::session::middleware::{SessionConfig, SameSite};
+    use rf_web::session::middleware::{SameSite, SessionConfig};
+    use rf_web::session::store::SessionStore;
     use rf_web::versioning::{ApiVersion, VersionedRouter};
     use std::sync::Arc;
 

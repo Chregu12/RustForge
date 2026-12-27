@@ -3,15 +3,16 @@
 //! # rf-breeze - Authentication Scaffolding
 //!
 //! Laravel Breeze-equivalent authentication scaffolding system for RustForge.
-//! Provides complete authentication setup with views, controllers, and routes.
+//! Generates an Axum starter using the browser authentication service in rf-auth-scaffolding.
 //!
 //! ## Features
 //!
-//! - **Complete Auth System**: Login, Register, Password Reset, Email Verification
-//! - **Blade Templates**: Pre-built views compatible with rf-blade
-//! - **Controller Generation**: Ready-to-use authentication controllers
-//! - **Route Setup**: Automatic route registration
-//! - **Middleware**: Auth middleware configuration
+//! - Persistent login, registration, logout, password recovery, and email verification.
+//! - Browser sessions backed by SQLite or PostgreSQL.
+//! - Protected dashboard and profile with optional JSON identity.
+//! - Blade assets for customization. The router mounts the auth service's HTML forms.
+//!
+//! See the crate README for application module declarations and initialization.
 //!
 //! ## Quick Start
 //!
@@ -87,13 +88,13 @@ pub type BreezeResult<T> = Result<T, BreezeError>;
 /// Installation options for Breeze scaffolding
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
-    /// Include API authentication routes
+    /// Include a session-authenticated JSON profile endpoint
     pub with_api: bool,
 
-    /// Include email verification flow
+    /// Require registration verification and expose verification resend
     pub with_email_verification: bool,
 
-    /// Include password reset flow
+    /// Expose password recovery
     pub with_password_reset: bool,
 
     /// Custom output directory (defaults to project root)
@@ -109,6 +110,14 @@ impl Default for InstallOptions {
             output_dir: None,
         }
     }
+}
+
+/// An optional Inertia client for the generated Breeze application.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClientFrontend {
+    React,
+    Vue,
+    Svelte,
 }
 
 /// Main Breeze scaffold interface
@@ -182,6 +191,26 @@ impl BreezeScaffold {
     /// ```
     pub async fn install(&self, options: &InstallOptions) -> BreezeResult<()> {
         self.installer.install_all(options).await
+    }
+
+    /// Install the optional Vite project alongside the generated auth starter.
+    ///
+    /// This writes source files only. Build and mount the assets separately.
+    pub async fn install_frontend(&self, options: &InstallOptions) -> BreezeResult<()> {
+        self.installer.install_frontend(options).await
+    }
+
+    /// Install an Inertia client, its source files, and its locked Vite
+    /// package manifest. Call [`Self::install`] to generate the shared Rust
+    /// authentication modules before building the complete starter.
+    pub async fn install_client_frontend(
+        &self,
+        options: &InstallOptions,
+        frontend: ClientFrontend,
+    ) -> BreezeResult<()> {
+        self.installer
+            .install_client_frontend(options, frontend)
+            .await
     }
 
     /// Install only views

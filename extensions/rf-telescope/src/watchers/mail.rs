@@ -118,12 +118,8 @@ impl MailWatcher {
                 "from": info.from,
                 "to": info.to,
                 "cc": info.cc,
-                "bcc": info.bcc,
                 "subject": info.subject,
-                "html": info.html,
-                "text": info.text,
                 "attachments": info.attachments,
-                "headers": info.headers,
                 "sent_at": info.sent_at,
             }),
         )

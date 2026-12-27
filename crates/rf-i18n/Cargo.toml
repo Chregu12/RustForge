@@ -5,7 +5,8 @@ version = "0.1.0"
 edition = "2021"
 
 [features]
-default = []
+default = ["intl"]
+intl = ["dep:icu_decimal", "dep:icu_locale_core", "dep:icu_plurals"]
 # Enable the axum-0.8 AcceptLanguage extractor and per-request locale helpers.
 axum = ["dep:axum"]
 
@@ -16,6 +17,9 @@ thiserror = "1.0"
 handlebars = "5.0"
 tracing = "0.1"
 axum = { version = "0.8", optional = true }
+icu_decimal = { version = "~2.1.1", optional = true }
+icu_locale_core = { version = "~2.1.1", optional = true }
+icu_plurals = { version = "~2.1.1", optional = true }
 
 [dev-dependencies]
 

@@ -605,10 +605,10 @@ mod tests {
     #[test]
     fn test_number_generation() {
         let num = Fake::number(1, 100);
-        assert!(num >= 1 && num <= 100);
+        assert!((1..=100).contains(&num));
 
         let float = Fake::float(0.0, 1.0);
-        assert!(float >= 0.0 && float <= 1.0);
+        assert!((0.0..=1.0).contains(&float));
 
         let precise = Fake::float_with_precision(0.0, 10.0, 2);
         let decimal_places = precise

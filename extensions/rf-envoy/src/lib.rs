@@ -1,57 +1,19 @@
-//! SSH Deployment Task Runner for RustForge
+//! Local deployment tasks, ordered stories and mutually authenticated remote agents.
 //!
-//! This crate provides Laravel Envoy-like functionality for running deployment
-//! tasks on remote servers via SSH.
+//! Remote agents accept named tasks over pure ML-KEM TLS 1.3. Local task
+//! definitions stay on the executing host. OpenSSH is an explicit external
+//! integration with its own independent transport policy.
 //!
-//! # Features
-//!
-//! - **SSH Task Execution**: Run commands on remote servers
-//! - **Task Definition**: Define reusable deployment tasks
-//! - **Stories**: Group tasks into deployment workflows
-//! - **Parallel Execution**: Run tasks on multiple servers simultaneously
-//! - **Templates**: Blade-like variable substitution in scripts
-//! - **Notifications**: Slack/Discord notifications on task completion
-//!
-//! # Quick Start
-//!
-//! ```ignore
-//! use rf_envoy::{Envoy, Task, Server};
-//!
-//! #[tokio::main]
-//! async fn main() -> Result<(), rf_envoy::EnvoyError> {
-//!     let envoy = Envoy::new()
-//!         .server("production", Server::new("deploy@example.com"))
-//!         .task("deploy", |t| {
-//!             t.on("production")
-//!                 .run("cd /var/www/app && git pull origin main")
-//!                 .run("cargo build --release")
-//!                 .run("systemctl restart myapp")
-//!         });
-//!
-//!     envoy.run("deploy").await?;
-//!
-//!     Ok(())
+//! ```no_run
+//! use rf_envoy::Envoy;
+//! # #[tokio::main]
+//! # async fn main() -> Result<(), rf_envoy::EnvoyError> {
+//! let envoy = Envoy::from_file("Envoy.toml")?;
+//! for result in envoy.run("check").await? {
+//!     assert!(result.success);
 //! }
-//! ```
-//!
-//! # Task File Format (Envoy.toml)
-//!
-//! ```toml
-//! [servers]
-//! production = "deploy@example.com"
-//! staging = "deploy@staging.example.com"
-//!
-//! [tasks.deploy]
-//! servers = ["production"]
-//! commands = [
-//!     "cd /var/www/app",
-//!     "git pull origin main",
-//!     "cargo build --release",
-//!     "systemctl restart myapp"
-//! ]
-//!
-//! [stories.full-deploy]
-//! tasks = ["pull", "build", "restart"]
+//! # Ok(())
+//! # }
 //! ```
 
 use serde::Deserialize;
@@ -60,23 +22,24 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use thiserror::Error;
 
+pub mod agent;
+pub mod notification;
 pub mod runner;
 pub mod server;
 pub mod ssh;
 pub mod task;
-pub mod notification;
 pub mod template;
 
+pub use notification::{NotificationChannel, Notifier};
 pub use runner::TaskRunner;
 pub use server::{Server, ServerConfig};
 pub use task::{Task, TaskBuilder, TaskDefinition};
-pub use notification::{NotificationChannel, Notifier};
 pub use template::TemplateEngine;
 
 /// Envoy error types
 #[derive(Debug, Error)]
 pub enum EnvoyError {
-    #[error("SSH connection error: {0}")]
+    #[error("Deployment connection error: {0}")]
     ConnectionError(String),
 
     #[error("Task execution error: {0}")]
@@ -125,12 +88,16 @@ pub struct TaskResult {
 /// Main Envoy instance
 pub struct Envoy {
     servers: HashMap<String, Server>,
+    agents: HashMap<String, agent::Target>,
     tasks: HashMap<String, TaskDefinition>,
     stories: HashMap<String, Vec<String>>,
     variables: HashMap<String, String>,
     notifiers: Vec<Arc<dyn Notifier + Send + Sync>>,
     before_hooks: Vec<String>,
     after_hooks: Vec<String>,
+    arguments: Vec<String>,
+    known_hosts: Option<PathBuf>,
+    confirmed: bool,
 }
 
 impl Envoy {
@@ -138,12 +105,16 @@ impl Envoy {
     pub fn new() -> Self {
         Self {
             servers: HashMap::new(),
+            agents: HashMap::new(),
             tasks: HashMap::new(),
             stories: HashMap::new(),
             variables: HashMap::new(),
             notifiers: Vec::new(),
             before_hooks: Vec::new(),
             after_hooks: Vec::new(),
+            arguments: Vec::new(),
+            known_hosts: None,
+            confirmed: false,
         }
     }
 
@@ -152,14 +123,40 @@ impl Envoy {
         let path = path.into();
         let content = std::fs::read_to_string(&path)?;
 
-        let config: EnvoyConfig = toml::from_str(&content)
-            .map_err(|e| EnvoyError::ConfigError(e.to_string()))?;
+        let config: EnvoyConfig =
+            toml::from_str(&content).map_err(|e| EnvoyError::ConfigError(e.to_string()))?;
 
         let mut envoy = Self::new();
+        envoy.before_hooks = config.before;
+        envoy.after_hooks = config.after;
+        envoy.variables = config.variables;
 
         // Load servers
         for (name, host) in config.servers {
-            envoy.servers.insert(name, Server::new(host));
+            let mut server = match host {
+                ServerEntry::Short(host) => Server::new(host),
+                ServerEntry::Detailed(server) => Server::from(server),
+            };
+            if let Some(identity) = server.identity_file.take() {
+                server.identity_file = Some(
+                    path.parent()
+                        .unwrap_or_else(|| std::path::Path::new("."))
+                        .join(identity),
+                );
+            }
+            envoy.servers.insert(name, server);
+        }
+
+        for (name, remote) in config.agents {
+            if envoy.servers.contains_key(&name) {
+                return Err(EnvoyError::ConfigError(format!(
+                    "duplicate destination '{name}'"
+                )));
+            }
+            let base = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+            envoy
+                .agents
+                .insert(name, agent::Target::load(remote, base)?);
         }
 
         // Load tasks
@@ -168,6 +165,9 @@ impl Envoy {
             task.servers = task_config.servers;
             task.commands = task_config.commands;
             task.parallel = task_config.parallel.unwrap_or(false);
+            task.confirm = task_config.confirm;
+            task.once = task_config.once;
+            task.hidden = task_config.hidden;
             envoy.tasks.insert(name, task);
         }
 
@@ -187,6 +187,16 @@ impl Envoy {
         self
     }
 
+    /// Allow the configured external SSH servers for this invocation only.
+    /// External OpenSSH owns its key exchange and cannot enforce pure ML-KEM.
+    #[must_use]
+    pub fn allow_external_ssh(mut self) -> Self {
+        for server in self.servers.values_mut() {
+            *server = server.clone().allow_external_ssh();
+        }
+        self
+    }
+
     /// Define a task
     pub fn task<F>(mut self, name: impl Into<String>, builder: F) -> Self
     where
@@ -201,8 +211,10 @@ impl Envoy {
 
     /// Define a story (sequence of tasks)
     pub fn story(mut self, name: impl Into<String>, tasks: Vec<&str>) -> Self {
-        self.stories
-            .insert(name.into(), tasks.into_iter().map(|s| s.to_string()).collect());
+        self.stories.insert(
+            name.into(),
+            tasks.into_iter().map(|s| s.to_string()).collect(),
+        );
         self
     }
 
@@ -231,18 +243,80 @@ impl Envoy {
     }
 
     /// Run a task
+    pub fn options(
+        mut self,
+        arguments: Vec<String>,
+        known_hosts: Option<PathBuf>,
+        confirmed: bool,
+    ) -> Self {
+        self.arguments = arguments;
+        self.known_hosts = known_hosts;
+        self.confirmed = confirmed;
+        self
+    }
+
     pub async fn run(&self, task_name: &str) -> EnvoyResult<Vec<TaskResult>> {
-        // Check if it's a story
-        if let Some(story_tasks) = self.stories.get(task_name) {
-            let mut results = Vec::new();
-            for task in story_tasks {
-                let task_results = self.run_task(task).await?;
-                results.extend(task_results);
+        let names = self.stories.get(task_name).map(Vec::as_slice);
+        let single = [task_name.to_owned()];
+        let names = names.unwrap_or(&single);
+        if names.is_empty() {
+            return Err(EnvoyError::ConfigError("empty story".into()));
+        }
+        for name in self
+            .before_hooks
+            .iter()
+            .chain(names)
+            .chain(&self.after_hooks)
+        {
+            let task = self
+                .tasks
+                .get(name)
+                .ok_or_else(|| EnvoyError::TaskNotFound(name.clone()))?;
+            if task.confirm && !self.confirmed {
+                return Err(EnvoyError::ConfigError(format!(
+                    "task '{name}' requires explicit confirmation"
+                )));
             }
-            return Ok(results);
+            let remote = task
+                .servers
+                .iter()
+                .filter(|name| self.agents.contains_key(*name))
+                .count();
+            if remote != 0 {
+                if remote != task.servers.len()
+                    || !task.commands.is_empty()
+                    || !self.arguments.is_empty()
+                    || !agent::valid_name(name)
+                {
+                    return Err(EnvoyError::ConfigError(format!(
+                        "agent task '{name}' only accepts a name and agent destinations. Commands belong on the agent"
+                    )));
+                }
+                continue;
+            }
+            if task.commands.is_empty() {
+                return Err(EnvoyError::ConfigError(format!(
+                    "task '{name}' requires commands"
+                )));
+            }
+            for server in &task.servers {
+                self.servers
+                    .get(server)
+                    .ok_or_else(|| EnvoyError::ServerNotFound(server.clone()))?
+                    .validate()?;
+            }
         }
 
-        self.run_task(task_name).await
+        let mut results = Vec::new();
+        for name in names {
+            let completed = self.run_task(name).await?;
+            let failed = completed.iter().any(|result| !result.success);
+            results.extend(completed);
+            if failed {
+                break;
+            }
+        }
+        Ok(results)
     }
 
     /// Run a single task
@@ -255,7 +329,10 @@ impl Envoy {
         // Run before hooks
         for hook in &self.before_hooks {
             if let Some(hook_task) = self.tasks.get(hook) {
-                self.execute_task(hook_task).await?;
+                let results = self.execute_task(hook_task).await?;
+                if results.iter().any(|result| !result.success) {
+                    return Ok(results);
+                }
             }
         }
 
@@ -279,10 +356,16 @@ impl Envoy {
             }
         }
 
-        // Run after hooks
+        // Run after hooks after a successful task.
+        if !all_success {
+            return Ok(results);
+        }
         for hook in &self.after_hooks {
             if let Some(hook_task) = self.tasks.get(hook) {
-                self.execute_task(hook_task).await?;
+                let results = self.execute_task(hook_task).await?;
+                if results.iter().any(|result| !result.success) {
+                    return Ok(results);
+                }
             }
         }
 
@@ -291,69 +374,53 @@ impl Envoy {
 
     /// Execute a task on its servers
     async fn execute_task(&self, task: &TaskDefinition) -> EnvoyResult<Vec<TaskResult>> {
-        let mut results = Vec::new();
-        let template_engine = TemplateEngine::new(self.variables.clone());
+        use futures::{stream, StreamExt};
 
-        if task.parallel {
-            // Run on all servers in parallel
-            let mut handles = Vec::new();
-
-            for server_name in &task.servers {
-                let server = self
-                    .servers
-                    .get(server_name)
-                    .ok_or_else(|| EnvoyError::ServerNotFound(server_name.clone()))?
-                    .clone();
-
-                let task_name = task.name.clone();
-                let commands: Vec<String> = task
-                    .commands
-                    .iter()
-                    .map(|cmd| template_engine.render(cmd))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let server_name_clone = server_name.clone();
-
-                handles.push(tokio::spawn(async move {
-                    let runner = TaskRunner::new(server);
-                    runner.run(&task_name, &commands, &server_name_clone).await
-                }));
-            }
-
-            for handle in handles {
-                match handle.await {
-                    Ok(result) => results.push(result?),
-                    Err(e) => {
-                        return Err(EnvoyError::ExecutionError(e.to_string()));
-                    }
+        let template = TemplateEngine::new(self.variables.clone());
+        let commands = task
+            .commands
+            .iter()
+            .map(|command| template.render(command))
+            .collect::<Result<Vec<_>, _>>()?;
+        if task.servers.is_empty() {
+            let mut local = runner::run_local_with_args(&commands, &self.arguments).await?;
+            local.task.clone_from(&task.name);
+            return Ok(vec![local]);
+        }
+        let count = if task.once { 1 } else { task.servers.len() };
+        let mut pending = stream::iter(task.servers.iter().take(count).map(|name| {
+            let commands = &commands;
+            async move {
+                if let Some(agent) = self.agents.get(name) {
+                    return agent.run(&task.name, name, self.confirmed).await;
                 }
+                TaskRunner::new(self.servers[name].clone())
+                    .arguments(self.arguments.clone())
+                    .known_hosts(self.known_hosts.clone())
+                    .run(&task.name, commands, name)
+                    .await
             }
-        } else {
-            // Run on servers sequentially
-            for server_name in &task.servers {
-                let server = self
-                    .servers
-                    .get(server_name)
-                    .ok_or_else(|| EnvoyError::ServerNotFound(server_name.clone()))?
-                    .clone();
-
-                let commands: Vec<String> = task
-                    .commands
-                    .iter()
-                    .map(|cmd| template_engine.render(cmd))
-                    .collect::<Result<Vec<_>, _>>()?;
-
-                let runner = TaskRunner::new(server);
-                let result = runner.run(&task.name, &commands, server_name).await?;
-                results.push(result);
+        }))
+        .buffer_unordered(if task.parallel { count.min(16) } else { 1 });
+        let mut results = Vec::new();
+        while let Some(result) = pending.next().await {
+            let result = result?;
+            let success = result.success;
+            results.push(result);
+            if !success {
+                break;
             }
         }
-
         Ok(results)
     }
 
     /// List all available tasks
     pub fn list_tasks(&self) -> Vec<&str> {
-        self.tasks.keys().map(|s| s.as_str()).collect()
+        self.tasks
+            .values()
+            .filter(|task| !task.hidden)
+            .map(|task| task.name.as_str())
+            .collect()
     }
 
     /// List all available stories
@@ -363,7 +430,11 @@ impl Envoy {
 
     /// List all servers
     pub fn list_servers(&self) -> Vec<&str> {
-        self.servers.keys().map(|s| s.as_str()).collect()
+        self.servers
+            .keys()
+            .chain(self.agents.keys())
+            .map(String::as_str)
+            .collect()
     }
 }
 
@@ -376,16 +447,40 @@ impl Default for Envoy {
 /// Configuration file structure
 #[derive(Debug, Deserialize)]
 struct EnvoyConfig {
-    servers: HashMap<String, String>,
+    #[serde(default)]
+    servers: HashMap<String, ServerEntry>,
+    #[serde(default)]
+    agents: HashMap<String, agent::Endpoint>,
     tasks: HashMap<String, TaskConfig>,
     stories: Option<HashMap<String, StoryConfig>>,
+    #[serde(default)]
+    before: Vec<String>,
+    #[serde(default)]
+    after: Vec<String>,
+    #[serde(default)]
+    variables: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ServerEntry {
+    Short(String),
+    Detailed(ServerConfig),
 }
 
 #[derive(Debug, Deserialize)]
 struct TaskConfig {
+    #[serde(default)]
     servers: Vec<String>,
+    #[serde(default)]
     commands: Vec<String>,
     parallel: Option<bool>,
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    once: bool,
+    #[serde(default)]
+    hidden: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -422,8 +517,7 @@ mod tests {
 
     #[test]
     fn test_story_definition() {
-        let envoy = Envoy::new()
-            .story("full-deploy", vec!["pull", "build", "restart"]);
+        let envoy = Envoy::new().story("full-deploy", vec!["pull", "build", "restart"]);
 
         assert!(envoy.stories.contains_key("full-deploy"));
         assert_eq!(envoy.stories.get("full-deploy").unwrap().len(), 3);

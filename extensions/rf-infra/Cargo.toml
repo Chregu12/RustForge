@@ -7,6 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
 anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true
@@ -26,7 +27,7 @@ tokio.workspace = true
 bytes = "1.5"
 rf-storage = { path = "../../crates/rf-storage" }
 regex = "1.10"
-reqwest = { version = "0.12", features = ["json"] }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
 toml.workspace = true
 sqlx.workspace = true
 

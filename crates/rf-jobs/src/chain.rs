@@ -102,6 +102,8 @@ impl JobChain {
             return Err(QueueError::InvalidConfig("Chain has no jobs".into()));
         }
 
+        queue.validate_group_connections(self.jobs.iter().map(|job| job.job_type.as_str()))?;
+
         let chain_id = self.chain_id;
 
         // Initialize chain state in Redis
@@ -139,13 +141,7 @@ impl Default for JobChain {
 impl QueueManager {
     /// Save chain state to Redis
     pub async fn save_chain_state(&self, state: &ChainState) -> Result<(), QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("chain:{}:state", state.chain_id);
         let json = serde_json::to_string(state)?;
         conn.set::<_, _, ()>(&key, json).await?;
@@ -154,13 +150,7 @@ impl QueueManager {
 
     /// Load chain state from Redis
     pub async fn load_chain_state(&self, chain_id: Uuid) -> Result<ChainState, QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("chain:{}:state", chain_id);
         let json: String = conn
             .get(&key)
@@ -176,13 +166,7 @@ impl QueueManager {
         chain_id: Uuid,
         jobs: &[SerializedJob],
     ) -> Result<(), QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("chain:{}:jobs", chain_id);
         let json = serde_json::to_string(jobs)?;
         conn.set::<_, _, ()>(&key, json).await?;
@@ -191,13 +175,7 @@ impl QueueManager {
 
     /// Load chain jobs from Redis
     pub async fn load_chain_jobs(&self, chain_id: Uuid) -> Result<Vec<SerializedJob>, QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("chain:{}:jobs", chain_id);
         let json: String = conn
             .get(&key)
@@ -308,13 +286,7 @@ impl QueueManager {
 
     /// Delete chain data
     pub async fn delete_chain(&self, chain_id: Uuid) -> Result<(), QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let state_key = format!("chain:{}:state", chain_id);
         let jobs_key = format!("chain:{}:jobs", chain_id);
 

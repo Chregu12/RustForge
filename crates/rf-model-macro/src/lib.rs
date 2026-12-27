@@ -92,7 +92,7 @@ pub fn model(_attr: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// Each recognized relationship method (return type `HasMany<T>` / `HasOne<T>` /
 /// `BelongsTo<T>`) additionally gets a generated `<method>_kind()` companion
-/// returning the [`RelationshipKind`](rf_eloquent::relationships::RelationshipKind)
+/// returning the `rf_eloquent::relationships::RelationshipKind`
 /// name as a `&'static str`, for lightweight introspection.
 ///
 /// # Example

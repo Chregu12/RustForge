@@ -1,5 +1,5 @@
 #![allow(dead_code)] // demonstration code showcasing the framework API, not every item is exercised
-// User entity
+                     // User entity
 
 use chrono::{DateTime, Utc};
 use rf_orm::{Set, SoftDelete};

@@ -72,7 +72,7 @@ impl Model {
 
     /// Check if code is expired
     pub fn is_expired(&self) -> bool {
-        self.expires_at < Utc::now()
+        self.expires_at <= Utc::now()
     }
 
     /// Check if code is valid (not expired and not revoked)
@@ -80,7 +80,7 @@ impl Model {
         !self.is_expired() && !self.revoked
     }
 
-    /// Get scopes as Vec<String>
+    /// Get scopes as `Vec<String>`
     pub fn get_scopes(&self) -> Vec<String> {
         if let Some(arr) = self.scopes.as_array() {
             arr.iter()

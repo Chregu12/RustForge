@@ -33,7 +33,7 @@
 //! ```
 
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -89,110 +89,110 @@ pub trait Seeder: Send + Sync {
     }
 }
 
-/// Seeder runner that orchestrates multiple seeders
-///
-/// The runner manages seeder execution, handles dependencies, and provides
-/// progress tracking.
+/// Resolve the whole dependency graph before any seeder can write data.
+/// A fresh plan per invocation makes retries independent. An explicit stack
+/// handles deep dependency graphs without recursive futures.
+fn plan<'a>(
+    available: impl IntoIterator<Item = &'a dyn Seeder>,
+    requested: &[&str],
+) -> Result<Vec<&'a dyn Seeder>, SeederError> {
+    let mut registry = HashMap::new();
+    for seeder in available {
+        if registry.insert(seeder.name(), seeder).is_some() {
+            return Err(SeederError::DependencyError(format!(
+                "Duplicate seeder {}",
+                seeder.name()
+            )));
+        }
+    }
+    let lookup = |name: &str| {
+        registry
+            .get(name)
+            .copied()
+            .ok_or_else(|| SeederError::SeederNotFound(name.to_owned()))
+    };
+    let mut order = Vec::new();
+    let mut active = HashSet::new();
+    let mut complete = HashSet::new();
+    for root in requested {
+        let mut stack = vec![(lookup(root)?, false)];
+        while let Some((seeder, exiting)) = stack.pop() {
+            let name = seeder.name();
+            if exiting {
+                active.remove(name);
+                complete.insert(name);
+                order.push(seeder);
+            } else if !complete.contains(name) {
+                if !active.insert(name) {
+                    return Err(SeederError::DependencyError(format!(
+                        "Cycle at seeder {name}"
+                    )));
+                }
+                stack.push((seeder, true));
+                for dependency in seeder.dependencies().into_iter().rev() {
+                    stack.push((lookup(dependency)?, false));
+                }
+            }
+        }
+    }
+    Ok(order)
+}
+
+async fn execute(order: Vec<&dyn Seeder>) -> Result<(), SeederError> {
+    for seeder in order {
+        if seeder.should_run().await {
+            println!("Running seeder {}", seeder.name());
+            seeder.run().await?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs seeders in dependency order, once per invocation.
+#[derive(Default)]
 pub struct SeederRunner {
     seeders: HashMap<String, Arc<dyn Seeder>>,
-    executed: HashMap<String, bool>,
 }
 
 impl SeederRunner {
-    /// Create a new seeder runner
     pub fn new() -> Self {
-        Self {
-            seeders: HashMap::new(),
-            executed: HashMap::new(),
-        }
+        Self::default()
     }
 
-    /// Add a seeder to the runner
+    /// Register or replace a seeder by name.
     pub fn add_seeder(mut self, seeder: Box<dyn Seeder>) -> Self {
-        let name = seeder.name().to_string();
-        self.seeders.insert(name.clone(), Arc::from(seeder));
-        self.executed.insert(name, false);
+        self.seeders
+            .insert(seeder.name().to_owned(), Arc::from(seeder));
         self
     }
 
-    /// Add multiple seeders
-    pub fn add_seeders(mut self, seeders: Vec<Box<dyn Seeder>>) -> Self {
-        for seeder in seeders {
-            let name = seeder.name().to_string();
-            self.seeders.insert(name.clone(), Arc::from(seeder));
-            self.executed.insert(name, false);
-        }
-        self
+    pub fn add_seeders(self, seeders: Vec<Box<dyn Seeder>>) -> Self {
+        seeders.into_iter().fold(self, Self::add_seeder)
     }
 
-    /// Run all seeders in dependency order
+    /// Validate the graph before running all seeders.
     pub async fn run_all(&self) -> Result<(), SeederError> {
-        let names: Vec<String> = self.seeders.keys().cloned().collect();
-
-        for name in names {
-            self.run_seeder_with_deps(&name).await?;
-        }
-
-        Ok(())
+        execute(plan(
+            self.seeders.values().map(AsRef::as_ref),
+            &self.seeder_names(),
+        )?)
+        .await
     }
 
-    /// Run a specific seeder by name
+    /// Run a specific seeder and its dependencies.
     pub async fn run_one(&self, name: &str) -> Result<(), SeederError> {
-        self.run_seeder_with_deps(name).await
+        execute(plan(self.seeders.values().map(AsRef::as_ref), &[name])?).await
     }
 
-    /// Run a seeder and its dependencies
-    fn run_seeder_with_deps<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SeederError>> + 'a>> {
-        Box::pin(async move {
-            // Check if already executed
-            if self.executed.get(name).copied().unwrap_or(false) {
-                return Ok(());
-            }
-
-            let seeder = self
-                .seeders
-                .get(name)
-                .ok_or_else(|| SeederError::SeederNotFound(name.to_string()))?;
-
-            // Run dependencies first
-            let deps = seeder.dependencies();
-            for dep in deps {
-                self.run_seeder_with_deps(dep).await?;
-            }
-
-            // Check if should run
-            if !seeder.should_run().await {
-                return Ok(());
-            }
-
-            // Run the seeder
-            println!("Running seeder: {}", name);
-            seeder.run().await?;
-
-            // Mark as executed (note: can't mutate in &self, this is a simplification)
-            println!("Completed seeder: {}", name);
-
-            Ok(())
-        })
-    }
-
-    /// Get all registered seeder names
     pub fn seeder_names(&self) -> Vec<&str> {
-        self.seeders.keys().map(|s| s.as_str()).collect()
+        let mut names: Vec<_> = self.seeders.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        names
     }
 
     /// Check if a seeder is registered
     pub fn has_seeder(&self, name: &str) -> bool {
         self.seeders.contains_key(name)
-    }
-}
-
-impl Default for SeederRunner {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -267,91 +267,30 @@ impl DatabaseSeeder {
         Ok(input.trim().to_lowercase() == "yes")
     }
 
-    /// Run all seeders with production safeguards
+    /// Validate dependencies and stop on the first error so that dependent
+    /// seeders cannot run after a failed prerequisite.
+    async fn run_selected(&self, names: &[&str]) -> Result<(), SeederError> {
+        let order = plan(self.seeders.iter().map(AsRef::as_ref), names)?;
+        if self.production_guard && self.is_production() && !self.confirm_production()? {
+            return Err(SeederError::SeederFailed("Seeding cancelled".into()));
+        }
+        execute(order).await
+    }
+
     pub async fn run_all(&self) -> Result<(), SeederError> {
-        // Check production guard
-        if self.production_guard && self.is_production() && !self.confirm_production()? {
-            println!("✅ Seeding cancelled.");
-            return Ok(());
-        }
-
-        println!("🌱 Starting database seeding...\n");
-
-        let mut succeeded = 0;
-        let mut failed = 0;
-
-        for seeder in &self.seeders {
-            if seeder.should_run().await {
-                print!("  Seeding: {} ... ", seeder.name());
-                std::io::Write::flush(&mut std::io::stdout()).ok();
-
-                match seeder.run().await {
-                    Ok(_) => {
-                        println!("✓");
-                        succeeded += 1;
-                    }
-                    Err(e) => {
-                        println!("✗");
-                        eprintln!("    Error: {}", e);
-                        failed += 1;
-                    }
-                }
-            }
-        }
-
-        println!("\n📊 Seeding Summary:");
-        println!("  ✓ Succeeded: {}", succeeded);
-        if failed > 0 {
-            println!("  ✗ Failed: {}", failed);
-            return Err(SeederError::SeederFailed(format!(
-                "{} seeder(s) failed",
-                failed
-            )));
-        }
-
-        println!("\n✅ Database seeding completed successfully!");
-        Ok(())
+        self.run_selected(&self.seeder_names()).await
     }
 
-    /// Run a specific seeder by index
     pub async fn run_one(&self, index: usize) -> Result<(), SeederError> {
-        // Check production guard
-        if self.production_guard && self.is_production() && !self.confirm_production()? {
-            println!("✅ Seeding cancelled.");
-            return Ok(());
-        }
-
-        if let Some(seeder) = self.seeders.get(index) {
-            println!("🌱 Running seeder: {}", seeder.name());
-            seeder.run().await?;
-            println!("✅ Seeder completed successfully!");
-        } else {
-            return Err(SeederError::SeederNotFound(format!(
-                "Seeder at index {} not found",
-                index
-            )));
-        }
-        Ok(())
+        let seeder = self
+            .seeders
+            .get(index)
+            .ok_or_else(|| SeederError::SeederNotFound(format!("Seeder at index {index}")))?;
+        self.run_by_name(seeder.name()).await
     }
 
-    /// Run a specific seeder by name
     pub async fn run_by_name(&self, name: &str) -> Result<(), SeederError> {
-        // Check production guard
-        if self.production_guard && self.is_production() && !self.confirm_production()? {
-            println!("✅ Seeding cancelled.");
-            return Ok(());
-        }
-
-        for seeder in &self.seeders {
-            if seeder.name() == name {
-                println!("🌱 Running seeder: {}", seeder.name());
-                seeder.run().await?;
-                println!("✅ Seeder completed successfully!");
-                return Ok(());
-            }
-        }
-
-        Err(SeederError::SeederNotFound(name.to_string()))
+        self.run_selected(&[name]).await
     }
 
     /// Get list of all seeder names
@@ -406,25 +345,93 @@ mod tests {
         }
     }
 
-    struct DependentSeeder {
-        executed: Arc<std::sync::Mutex<bool>>,
+    struct RecordingSeeder {
+        name: &'static str,
+        deps: &'static [&'static str],
+        log: Arc<std::sync::Mutex<Vec<&'static str>>>,
     }
 
     #[async_trait]
-    impl Seeder for DependentSeeder {
+    impl Seeder for RecordingSeeder {
         fn name(&self) -> &str {
-            "DependentSeeder"
+            self.name
         }
-
         fn dependencies(&self) -> Vec<&str> {
-            vec!["TestSeeder"]
+            self.deps.to_vec()
         }
-
         async fn run(&self) -> Result<(), SeederError> {
-            let mut executed = self.executed.lock().unwrap();
-            *executed = true;
+            self.log.lock().unwrap().push(self.name);
+            if self.name == "fail" {
+                return Err(SeederError::SeederFailed("intentional".into()));
+            }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn shared_dependencies_run_only_once_and_in_order_per_call() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entry = |name, deps| RecordingSeeder {
+            name,
+            deps,
+            log: log.clone(),
+        };
+        let runner = SeederRunner::new().add_seeders(vec![
+            Box::new(entry("all", &["posts", "teams"])),
+            Box::new(entry("posts", &["users"])),
+            Box::new(entry("teams", &["users"])),
+            Box::new(entry("users", &[])),
+        ]);
+        runner.run_all().await.unwrap();
+        runner.run_one("posts").await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["users", "posts", "teams", "all", "users", "posts"]
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_graph_is_rejected_before_executing_any_seeders() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entry = |name, deps| RecordingSeeder {
+            name,
+            deps,
+            log: log.clone(),
+        };
+        let runner = SeederRunner::new().add_seeders(vec![
+            Box::new(entry("a", &[])),
+            Box::new(entry("b", &["c"])),
+            Box::new(entry("c", &["b"])),
+        ]);
+        assert!(matches!(
+            runner.run_all().await,
+            Err(SeederError::DependencyError(_))
+        ));
+        let database = DatabaseSeeder::new()
+            .with_environment("testing")
+            .add(entry("a", &[]))
+            .add(entry("b", &["missing"]));
+        assert!(matches!(
+            database.run_all().await,
+            Err(SeederError::SeederNotFound(_))
+        ));
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn selecting_a_seeder_stops_on_a_failed_prerequisite() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entry = |name, deps| RecordingSeeder {
+            name,
+            deps,
+            log: log.clone(),
+        };
+        let database = DatabaseSeeder::new()
+            .with_environment("testing")
+            .add(entry("posts", &["fail"]))
+            .add(entry("fail", &[]));
+        assert!(database.run_one(0).await.is_err());
+        assert_eq!(*log.lock().unwrap(), ["fail"]);
     }
 
     #[tokio::test]

@@ -3,6 +3,25 @@
 use crate::RateLimitError;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::future::Future;
+
+/// Atomically acquire one attempt before running an application callback.
+/// A denied attempt returns `None`. The allowance is consumed when the
+/// action is admitted, including when the callback returns an error.
+pub async fn attempt<T, F>(
+    limiter: &dyn RateLimiter,
+    key: &str,
+    action: impl FnOnce() -> F,
+) -> Result<Option<T>, RateLimitError>
+where
+    F: Future<Output = T>,
+{
+    if limiter.check(key).await?.allowed {
+        Ok(Some(action().await))
+    } else {
+        Ok(None)
+    }
+}
 
 /// Rate limiter backend trait
 #[async_trait]

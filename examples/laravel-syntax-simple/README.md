@@ -89,7 +89,7 @@ cargo run --bin simple
    ✅ Wrong password rejected
 
 2️⃣  Testing csrf_token()...
-   🎫 CSRF Token: 5aa5c85a-69e1-4e00-b23d-51dca7...
+   🎫 CSRF Token: <generated per session>
    ✅ Token length: 36 bytes
    ✅ Tokens are unique
 

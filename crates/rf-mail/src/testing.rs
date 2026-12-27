@@ -8,6 +8,19 @@ use std::sync::Arc;
 /// Global mail fake instance
 static MAIL_FAKE: Mutex<Option<Arc<MailFake>>> = Mutex::new(None);
 
+tokio::task_local! {
+    static SCOPED_FAKE: Arc<MailFake>;
+}
+
+/// Run a test with its own mail recorder. Nested scopes restore the outer
+/// recorder on completion or cancellation. Spawned tasks need their own scope.
+pub async fn with_fake<F: std::future::Future>(run: impl FnOnce(Arc<MailFake>) -> F) -> F::Output {
+    let recorder = Arc::new(MailFake::new());
+    SCOPED_FAKE
+        .scope(recorder.clone(), async move { run(recorder).await })
+        .await
+}
+
 /// Enable mail faking for testing
 ///
 /// After calling this, all emails will be captured instead of sent.
@@ -38,7 +51,10 @@ pub fn restore() {
 
 /// Get the current mail fake instance
 pub fn get_fake() -> Option<Arc<MailFake>> {
-    MAIL_FAKE.lock().clone()
+    SCOPED_FAKE
+        .try_with(Arc::clone)
+        .ok()
+        .or_else(|| MAIL_FAKE.lock().clone())
 }
 
 /// Assert that an email was sent matching the predicate
@@ -80,6 +96,7 @@ pub fn assert_sent_count(count: usize) {
 /// Mail fake that captures sent emails
 pub struct MailFake {
     sent: Arc<Mutex<Vec<Mail>>>,
+    queued: Mutex<Vec<Mail>>,
 }
 
 impl MailFake {
@@ -87,12 +104,39 @@ impl MailFake {
     pub fn new() -> Self {
         Self {
             sent: Arc::new(Mutex::new(Vec::new())),
+            queued: Mutex::new(Vec::new()),
         }
     }
 
     /// Get all sent messages
     pub fn sent_messages(&self) -> Vec<Mail> {
         self.sent.lock().clone()
+    }
+
+    /// Messages queued through the facade while this fake was active.
+    pub fn queued_messages(&self) -> Vec<Mail> {
+        self.queued.lock().clone()
+    }
+
+    pub(crate) fn record_queued(&self, mail: Mail) {
+        self.queued.lock().push(mail);
+    }
+
+    /// Assert that a message was queued without sending it.
+    pub fn assert_queued(&self, predicate: impl Fn(&Mail) -> bool) {
+        assert!(
+            self.queued_messages().iter().any(predicate),
+            "No matching mail was queued"
+        );
+    }
+
+    /// Assert that exactly this many messages were queued.
+    pub fn assert_queued_count(&self, count: usize) {
+        assert_eq!(
+            self.queued.lock().len(),
+            count,
+            "Unexpected queued mail count"
+        );
     }
 
     /// Record a message synchronously (used by the synchronous `Mail` facade).
@@ -103,6 +147,7 @@ impl MailFake {
     /// Clear all sent messages
     pub fn clear(&self) {
         self.sent.lock().clear();
+        self.queued.lock().clear();
     }
 
     /// Assert that an email was sent matching the predicate

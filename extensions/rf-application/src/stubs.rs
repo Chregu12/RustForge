@@ -4,9 +4,9 @@
 use async_trait::async_trait;
 use rf_plugins::{
     ArtifactPort, CachePort, CommandError, DomainEvent, EventPort, MigrationPort, MigrationRun,
-    QueueJob, QueuePort, SeedPort, SeedRun, StoragePort, StoredFile, ValidationPort,
-    ValidationRules, ValidationReport,
+    QueueJob, QueuePort, SeedPort, SeedRun, StoragePort, StoredFile,
 };
+use rf_storage::{LocalStorage, Storage};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -63,6 +63,24 @@ impl FileStorageAdapter {
     pub fn new(manager: Arc<StorageManager>) -> Self {
         Self { manager }
     }
+
+    async fn backend(&self, disk: &str, path: &str) -> Result<LocalStorage, CommandError> {
+        if path.is_empty()
+            || path
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\\' | ':'))
+            || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+        {
+            return Err(CommandError::Message("Invalid storage key".into()));
+        }
+        LocalStorage::disk(self.manager.base_path(), disk, "")
+            .await
+            .map_err(storage_error)
+    }
+}
+
+fn storage_error(err: rf_storage::StorageError) -> CommandError {
+    CommandError::Message(format!("Storage error: {err}"))
 }
 
 #[async_trait]
@@ -73,41 +91,134 @@ impl StoragePort for FileStorageAdapter {
         path: &str,
         contents: Vec<u8>,
     ) -> Result<StoredFile, CommandError> {
-        let full_path = self.manager.base_path().join(disk).join(path);
-        if let Some(parent) = full_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| CommandError::Message(format!("Storage error: {}", e)))?;
-        }
-        std::fs::write(&full_path, &contents)
-            .map_err(|e| CommandError::Message(format!("Storage error: {}", e)))?;
-
+        let size = contents.len() as u64;
+        self.backend(disk, path)
+            .await?
+            .put(path, contents)
+            .await
+            .map_err(storage_error)?;
         Ok(StoredFile {
             disk: disk.to_string(),
             path: path.to_string(),
-            size: contents.len() as u64,
+            size,
             url: None,
         })
     }
 
     async fn get(&self, disk: &str, path: &str) -> Result<Vec<u8>, CommandError> {
-        let full_path = self.manager.base_path().join(disk).join(path);
-        std::fs::read(&full_path)
-            .map_err(|e| CommandError::Message(format!("Storage error: {}", e)))
+        self.backend(disk, path)
+            .await?
+            .get(path)
+            .await
+            .map_err(storage_error)
     }
 
     async fn delete(&self, disk: &str, path: &str) -> Result<(), CommandError> {
-        let full_path = self.manager.base_path().join(disk).join(path);
-        std::fs::remove_file(&full_path)
-            .map_err(|e| CommandError::Message(format!("Storage error: {}", e)))
+        self.backend(disk, path)
+            .await?
+            .delete(path)
+            .await
+            .map_err(storage_error)
     }
 
     async fn exists(&self, disk: &str, path: &str) -> Result<bool, CommandError> {
-        let full_path = self.manager.base_path().join(disk).join(path);
-        Ok(full_path.exists())
+        self.backend(disk, path)
+            .await?
+            .exists(path)
+            .await
+            .map_err(storage_error)
     }
 
     async fn url(&self, disk: &str, path: &str) -> Result<String, CommandError> {
-        Ok(format!("/storage/{}/{}", disk, path))
+        use std::fmt::Write;
+        self.backend(disk, path).await?;
+        let mut url = format!("/storage/{disk}/");
+        for byte in path.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+                url.push(char::from(byte));
+            } else {
+                write!(&mut url, "%{byte:02X}").expect("writing to a String cannot fail");
+            }
+        }
+        Ok(url)
+    }
+}
+
+#[cfg(test)]
+mod file_tests {
+    use super::*;
+
+    fn adapter(base: &std::path::Path) -> FileStorageAdapter {
+        FileStorageAdapter::new(Arc::new(
+            StorageManager::new(StorageConfig {
+                base_path: base.into(),
+                default_disk: "local".into(),
+            })
+            .unwrap(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn local_disks_keep_contents_separate_and_encode_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = adapter(dir.path());
+        let key = "files/Grün #1%.txt";
+        let stored = files.put("public", key, b"green".to_vec()).await.unwrap();
+        assert_eq!(stored.size, 5);
+        assert_eq!(files.get("public", key).await.unwrap(), b"green");
+        assert!(!files.exists("private", key).await.unwrap());
+        assert_eq!(
+            files.url("public", key).await.unwrap(),
+            "/storage/public/files/Gr%C3%BCn%20%231%25.txt"
+        );
+        files.delete("public", key).await.unwrap();
+        assert!(!files.exists("public", key).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn invalid_disks_and_keys_are_rejected_on_every_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = adapter(dir.path());
+        for (disk, path) in [
+            ("", "x"),
+            ("..", "x"),
+            ("public/other", "x"),
+            ("NUL", "x"),
+            ("public", "../private/x"),
+            ("public", "dir/../x"),
+            ("public", r"dir\..\x"),
+            ("public", "C:/x"),
+            ("public", "/x"),
+            ("public", "./x"),
+            ("public", ""),
+        ] {
+            assert!(files.put(disk, path, vec![]).await.is_err());
+            assert!(files.get(disk, path).await.is_err());
+            assert!(files.exists(disk, path).await.is_err());
+            assert!(files.delete(disk, path).await.is_err());
+            assert!(files.url(disk, path).await.is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_and_child_links_cannot_cross_disk_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = adapter(dir.path());
+        files
+            .put("private", "key", b"secret".to_vec())
+            .await
+            .unwrap();
+        let private = dir.path().join("private");
+        std::os::unix::fs::symlink(&private, dir.path().join("linked")).unwrap();
+        std::fs::create_dir(dir.path().join("public")).unwrap();
+        std::os::unix::fs::symlink(private, dir.path().join("public/child")).unwrap();
+        for (disk, key) in [("linked", "key"), ("public", "child/key")] {
+            assert!(files.get(disk, key).await.is_err());
+            assert!(files.put(disk, key, vec![]).await.is_err());
+            assert!(files.delete(disk, key).await.is_err());
+        }
+        assert_eq!(files.get("private", "key").await.unwrap(), b"secret");
     }
 }
 
@@ -115,23 +226,12 @@ impl StoragePort for FileStorageAdapter {
 // Validation
 // ============================================================================
 
-/// Simple validation service
+/// Default implementation of the JSON validation rule contract.
 #[derive(Default)]
 pub struct SimpleValidationService;
 
-#[async_trait]
-impl ValidationPort for SimpleValidationService {
-    async fn validate(
-        &self,
-        _payload: Value,
-        _rules: ValidationRules,
-    ) -> Result<ValidationReport, CommandError> {
-        Ok(ValidationReport {
-            valid: true,
-            errors: Vec::new(),
-        })
-    }
-}
+#[path = "simple_validation.rs"]
+mod simple_validation;
 
 // ============================================================================
 // Cache
@@ -194,12 +294,25 @@ impl CachePort for InMemoryCacheStore {
 // Queue
 // ============================================================================
 
-/// In-memory queue
+/// Default port for applications that have no queue dispatcher.
+pub(crate) struct UnconfiguredQueue;
+
+#[async_trait]
+impl QueuePort for UnconfiguredQueue {
+    async fn dispatch(&self, _: QueueJob) -> Result<(), CommandError> {
+        Err(CommandError::Message(
+            "No command queue is configured".into(),
+        ))
+    }
+}
+
+#[cfg(test)]
 #[derive(Default)]
 pub struct InMemoryQueue {
     jobs: RwLock<Vec<QueueJob>>,
 }
 
+#[cfg(test)]
 #[async_trait]
 impl QueuePort for InMemoryQueue {
     async fn dispatch(&self, job: QueueJob) -> Result<(), CommandError> {

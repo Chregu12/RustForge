@@ -114,28 +114,10 @@ Experimental crates are tracked in the `members` list of the workspace
 
 ## MSRV policy
 
-### Declared MSRV
-
-**Minimum Supported Rust Version: 1.79.0**
-
-This MSRV is declared via `rust-version = "1.79.0"` in the key public crates
-(see `[workspace.package]` in the root `Cargo.toml`, and the individual crate
-`Cargo.toml` files for `rf-core`, `rf-web`, `rf-validation`, `rf-macros`,
-`rf-routing`, and the `rf` / `rustforge` umbrella crates).
-
-When a user's toolchain is older than 1.79.0, `cargo` will refuse to build
-and print a clear "toolchain is older than MSRV" error.
-
-### Tested toolchain
-
-The workspace is **pinned to Rust 1.96.0** via `rust-toolchain.toml`. All CI
-jobs and local `cargo check --workspace` runs use this pinned toolchain.
-1.79.0 is the MINIMUM we claim to support; 1.96.0 is the version we
-actually test on.
-
-The CI `msrv` job (`.github/workflows/ci.yml`) verifies the Stable surface
-compiles on Rust 1.79.0 using `dtolnay/rust-toolchain@1.79.0`. It does not
-run `-Dwarnings` because newer lints may not exist on older compilers.
+The supported workspace toolchain is **Rust 1.96.0**, pinned in
+`rust-toolchain.toml`. The release lockfile and current database, mail, and
+storage dependencies determine this baseline. The `msrv` CI job checks both
+facades and the reference application on Rust 1.96.0 with `--locked`.
 
 ### MSRV bump policy
 

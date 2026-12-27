@@ -5,11 +5,24 @@
 //! This crate provides a static, fluent API for defining routes similar to Laravel's routing,
 //! making it easy to define routes with middleware, names, and groups.
 //!
-//! # Recommended Usage
+//! ## Controller actions
 //!
-//! Use the consolidated `rf` crate for simpler imports:
-//! ```text
-//! use rf::Route;  // or use rf::prelude::*;
+//! Use `rustforge::Route` or `rf_route_facade::Route` for controller names.
+//! Bind every handler, named view and middleware before compiling the registry.
+//! A missing binding is an error, including on protected routes.
+//! The `rf::Route` and `rustforge::Route` facades share this registry.
+//! Use the free `rf::get` and `rf::post` helpers for direct Rust handlers.
+//!
+//! ```
+//! use rf_route_facade::Route;
+//! use axum::extract::Path;
+//!
+//! Route::get("/users/{id}", "Users@show").name("users.show");
+//! Route::registry().bind("Users@show", |Path(id): Path<u64>| async move {
+//!     format!("User {id}")
+//! });
+//! let app = Route::router()?;
+//! # Ok::<(), rf_route_facade::RouteBuildError>(())
 //! ```
 //!
 //! ## Features
@@ -23,8 +36,7 @@
 //! ## Quick Start
 //!
 //! ```rust,no_run
-//! // Recommended: use rf::Route;
-//! use rf_route_facade::Route;  // Direct import also works
+//! use rf_route_facade::Route;
 //!
 //! // Define routes using the static API
 //! Route::get("/users", "UserController@index")
@@ -39,8 +51,7 @@
 //! ## Route Groups
 //!
 //! ```rust,no_run
-//! // Recommended: use rf::Route;
-//! use rf_route_facade::Route;  // Direct import also works
+//! use rf_route_facade::Route;
 //!
 //! Route::group()
 //!     .prefix("/api")
@@ -54,24 +65,24 @@
 //! ## Resource Routes
 //!
 //! ```rust,no_run
-//! // Recommended: use rf::Route;
-//! use rf_route_facade::Route;  // Direct import also works
+//! use rf_route_facade::Route;
 //!
 //! // Generates standard RESTful routes
 //! Route::resource("posts", "PostController");
 //! ```
 
+pub use rf_routing::RouteBuildError;
 pub mod builder;
 pub mod facade;
 pub mod group;
-pub mod registry;
 pub mod handler;
+pub mod registry;
 
 pub use builder::FacadeRouteBuilder;
-pub use facade::{Route, MiddlewareGroupBuilder};
-pub use group::{RouteGroupFacade, GroupBuilder};
-pub use registry::{global_router, GlobalRouter};
+pub use facade::{MiddlewareGroupBuilder, Route};
+pub use group::{GroupBuilder, RouteGroupFacade};
 pub use handler::{Handler, HandlerFunc};
+pub use registry::{global_router, GlobalRouter};
 
 // Re-export commonly used types from rf-routing
-pub use rf_routing::{HttpMethod, ControllerAction};
+pub use rf_routing::{ControllerAction, DomainParams, HttpMethod};

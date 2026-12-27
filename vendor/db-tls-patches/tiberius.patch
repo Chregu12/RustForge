@@ -1,0 +1,61 @@
+--- a/src/tds/codec/login.rs
++++ b/src/tds/codec/login.rs
+@@ -10,7 +10,7 @@
+ 
+ uint_enum! {
+     #[repr(u32)]
+-    #[derive(PartialOrd, Default)]
++    #[derive(Default)]
+     pub enum FeatureLevel {
+         SqlServerV7 = 0x70000000,
+         SqlServer2000 = 0x71000000,
+@@ -21,12 +21,23 @@
+         /// 2012, 2014, 2016
+         #[default]
+         SqlServerN = 0x74000004,
++        Tds80 = 0x08000000,
+     }
+ }
+ 
++impl PartialOrd for FeatureLevel {
++    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
++        let order = |level| match level {
++            Self::Tds80 => u32::MAX,
++            v => v as u32,
++        };
++        order(*self).partial_cmp(&order(*other))
++    }
++}
++
+ impl FeatureLevel {
+     pub fn done_row_count_bytes(self) -> u8 {
+-        if self as u32 >= FeatureLevel::SqlServer2005 as u32 {
++        if self >= Self::SqlServer2005 {
+             8
+         } else {
+             4
+@@ -387,6 +398,10 @@
+         }
+     }
+ 
++    pub(crate) fn use_tds80(&mut self) {
++        self.tds_version = FeatureLevel::Tds80;
++    }
++
+     /// Sets the requested TDS packet size.
+     pub fn packet_size(&mut self, size: u32) {
+         self.packet_size = size;
+--- a/src/client/connection.rs
++++ b/src/client/connection.rs
+@@ -562,7 +562,11 @@
+         prelogin: PreloginMessage,
+     ) -> crate::Result<Self> {
+         let mut login_message = LoginMessage::new();
++        if encryption == EncryptionLevel::Strict {
++            login_message.use_tds80();
++        }
+ 
++
+         if let Some(db) = db {
+             login_message.db_name(db);
+         }

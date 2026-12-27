@@ -65,8 +65,8 @@ impl Notifier {
     /// for the full per-channel [`DeliveryReport`].
     ///
     /// Note on queuing: [`Notification::should_queue`] is currently advisory only
-    /// — this dispatcher always delivers synchronously (see the trait docs for
-    /// why a queued-notification path is not yet wired).
+    /// and does not enqueue work. With the `queue` feature, applications can
+    /// explicitly submit background jobs through `NotificationQueue`.
     pub async fn send(
         &self,
         notification: &dyn Notification,
@@ -287,7 +287,9 @@ mod tests {
             _notification: &dyn Notification,
             _notifiable: &dyn Notifiable,
         ) -> NotificationResult<()> {
-            Err(NotificationError::ChannelError("simulated down channel".into()))
+            Err(NotificationError::ChannelError(
+                "simulated down channel".into(),
+            ))
         }
     }
 
@@ -317,7 +319,9 @@ mod tests {
         notifier.register_channel(Channel::Mail, Arc::new(FailingChannel));
         notifier.register_channel(
             Channel::Database,
-            Arc::new(RecordingChannel { hits: Arc::clone(&hits) }),
+            Arc::new(RecordingChannel {
+                hits: Arc::clone(&hits),
+            }),
         );
 
         let user = TestUser {
@@ -326,9 +330,16 @@ mod tests {
 
         // send() reports failure in aggregate...
         let result = notifier.send(&TestNotification, &user).await;
-        assert!(result.is_err(), "aggregate result should report the failed channel");
+        assert!(
+            result.is_err(),
+            "aggregate result should report the failed channel"
+        );
         // ...but the healthy Database channel still delivered.
-        assert_eq!(*hits.lock().unwrap(), 1, "healthy channel must still deliver");
+        assert_eq!(
+            *hits.lock().unwrap(),
+            1,
+            "healthy channel must still deliver"
+        );
 
         // The per-channel report names exactly what happened.
         let report = notifier.send_report(&TestNotification, &user).await;

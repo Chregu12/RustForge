@@ -1,0 +1,32 @@
+import { createServer } from 'node:http';
+
+export function serve(renderPage) {
+  const port = Number(process.env.RF_INERTIA_SSR_PORT ?? 13714);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw Error('Invalid SSR port');
+  const server = createServer(async (request, response) => {
+    try {
+      if (request.method !== 'POST' || request.url !== '/render') {
+        response.writeHead(404).end();
+        return;
+      }
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of request) {
+        size += chunk.length;
+        if (size > 1024 * 1024) {
+          response.writeHead(413).end();
+          return;
+        }
+        chunks.push(chunk);
+      }
+      const page = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const result = await renderPage(page);
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        .end(JSON.stringify(result));
+    } catch {
+      response.writeHead(500).end();
+    }
+  });
+  server.requestTimeout = 5000;
+  server.listen(port, '127.0.0.1', () => console.log(`RF_INERTIA_SSR_PORT=${server.address().port}`));
+}

@@ -12,8 +12,8 @@ pub struct SanctumConfig {
     /// Token prefix (e.g., "sanctum_")
     pub token_prefix: Option<String>,
 
-    /// Stateful domains for SPA authentication
-    /// These domains will use cookie-based auth instead of token auth
+    /// Domain list for the legacy `is_stateful_domain` helper.
+    /// Configure explicit HTTPS origins on `spa::SpaSession` for SPA authentication.
     pub stateful_domains: Vec<String>,
 
     /// Enable token pruning on cleanup

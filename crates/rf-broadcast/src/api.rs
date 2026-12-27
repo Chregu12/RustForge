@@ -3,9 +3,7 @@
 //! This module provides a synchronous public API while using async operations internally.
 //! This follows Laravel's pattern where broadcast operations appear synchronous to the user.
 
-use crate::{
-    BroadcastResult, Broadcaster, Channel, ConnectionId, Event, PresenceInfo, UserId,
-};
+use crate::{BroadcastResult, Broadcaster, Channel, ConnectionId, Event, PresenceInfo, UserId};
 use rf_core::runtime::block_on;
 use std::sync::Arc;
 
@@ -69,9 +67,11 @@ impl<B: Broadcaster> BroadcastFacade<B> {
     ) -> BroadcastResult<()> {
         let broadcaster = Arc::clone(&self.broadcaster);
         let channel = channel.clone();
-        block_on(
-            async move { broadcaster.subscribe(&channel, connection_id, user_id).await },
-        )
+        block_on(async move {
+            broadcaster
+                .subscribe(&channel, connection_id, user_id)
+                .await
+        })
     }
 
     /// Unsubscribe connection from channel (synchronous API)

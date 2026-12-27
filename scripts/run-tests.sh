@@ -25,11 +25,11 @@ echo "🏃 Running all tests..."
 echo ""
 
 # Export test environment variables
-export DATABASE_URL="postgresql://rustforge:testpass@localhost:5432/rustforge_test"
+export DATABASE_URL="postgresql://rustforge:testpass@localhost:5432/rustforge_test?sslmode=disable"
 export REDIS_URL="redis://localhost:6379"
 export MAIL_HOST="localhost"
 export MAIL_PORT="1025"
-export AWS_ENDPOINT="http://localhost:9000"
+export AWS_ENDPOINT="http://127.0.0.1:9000"
 export AWS_ACCESS_KEY_ID="minioadmin"
 export AWS_SECRET_ACCESS_KEY="minioadmin123"
 

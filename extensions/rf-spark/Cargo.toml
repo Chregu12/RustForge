@@ -8,6 +8,11 @@ description = "SaaS billing and subscription management for RustForge - Laravel 
 keywords = ["billing", "subscriptions", "stripe", "saas", "payments"]
 
 [dependencies]
+rf-tls = { path = "../../crates/rf-tls" }
+axum = { workspace = true, optional = true }
+rf-cashier = { path = "../rf-cashier", optional = true }
+rf-web = { path = "../../crates/rf-web", default-features = false, optional = true }
+rf-stripe-webhooks = { path = "../rf-stripe-webhooks" }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,23 +24,13 @@ uuid.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 
-# Stripe API (most common payment provider)
-# Features: billing (subscriptions, invoices), checkout, connect, webhook-events
-stripe = { package = "async-stripe", version = "0.41", default-features = false, features = [
-    "runtime-tokio-hyper-rustls",
-    "billing",          # Subscriptions, Invoices, Plans, Prices
-    "checkout",         # Checkout Sessions
-    "connect",          # Connected accounts (needed for webhook-events)
-    "webhook-events",   # Webhook event parsing
-] }
-
-# Paddle API alternative
-# paddle = "0.1" # Would be added if Paddle support is needed
-
-# Webhook signature verification
-hmac = "0.12"
-sha2 = "0.10"
-hex = "0.4"
+# Stripe HTTP client and API bindings
+stripe = { package = "async-stripe", version = "=1.0.0-rc.10", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-aws-lc-rs"] }
+stripe-billing = { package = "async-stripe-billing", version = "=1.0.0-rc.10", features = ["billing_meter", "billing_meter_event", "billing_meter_event_summary", "billing_portal_session", "invoice", "invoice_item", "subscription", "subscription_item"] }
+stripe-client-core = { package = "async-stripe-client-core", version = "=1.0.0-rc.10" }
+stripe-core = { package = "async-stripe-core", version = "=1.0.0-rc.10", features = ["customer", "customer_balance_transaction", "payment_intent", "refund", "setup_intent"] }
+stripe-payment = { package = "async-stripe-payment", version = "=1.0.0-rc.10", features = ["payment_method"] }
+stripe-types = { package = "async-stripe-types", version = "=1.0.0-rc.10" }
 
 # Currency handling
 rust_decimal = { version = "1.33", features = ["serde"] }
@@ -43,9 +38,12 @@ rust_decimal = { version = "1.33", features = ["serde"] }
 [features]
 default = ["stripe"]
 stripe = []
-paddle = []
+paddle = ["dep:rf-cashier"]
+portal = ["dep:axum", "dep:rf-web", "paddle"]
 
 [dev-dependencies]
+sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-sqlite", "runtime-tokio-rustls"] }
+wiremock = "0.6"
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 [package.metadata.rustforge]

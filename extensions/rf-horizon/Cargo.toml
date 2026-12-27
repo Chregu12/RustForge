@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+rf-tls = { path = "../../crates/rf-tls", features = ["redis"] }
 tokio = { workspace = true, features = ["sync", "time", "rt-multi-thread"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -25,10 +26,15 @@ once_cell = "1.19"
 
 # Internal dependencies
 rf-jobs = { path = "../../crates/rf-jobs" }
+rf-queue = { path = "../../crates/rf-queue", features = ["redis-backend"] }
 rf-cache = { path = "../../crates/rf-cache" }
-rf-core = { path = "../../crates/rf-core" }
+rf-core = { path = "../../crates/rf-core", features = ["process"] }
+
+[features]
+redis-tls = ["rf-queue/redis-tls"]
 
 [dev-dependencies]
+reqwest = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 # [[example]]

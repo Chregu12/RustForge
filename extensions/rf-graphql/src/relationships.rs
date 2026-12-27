@@ -132,24 +132,46 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_has_many_relationship() {
-        let user = User {
-            id: 1,
-            name: "John".to_string(),
-        };
-
-        // Relationships are tested through GraphQL queries
-        // See the comprehensive test suite in tests/graphql_tests.rs
-        assert_eq!(user.id, 1);
-    }
-
     struct QueryRoot;
 
     #[Object]
     impl QueryRoot {
-        async fn hello(&self) -> &str {
-            "test"
+        async fn posts(&self, ctx: &Context<'_>, user_id: i64) -> Result<Vec<Post>> {
+            User {
+                id: user_id,
+                name: format!("User {user_id}"),
+            }
+            .load_many(ctx)
+            .await
         }
+    }
+
+    #[Object]
+    impl Post {
+        async fn title(&self) -> &str {
+            &self.title
+        }
+
+        async fn author(&self, ctx: &Context<'_>) -> Result<Option<String>> {
+            Ok(self.load_one(ctx).await?.map(|user| user.name))
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_query_resolves_has_many_and_belongs_to() {
+        let schema = Schema::build(QueryRoot, EmptyMutation, EmptySubscription).finish();
+        let result = schema
+            .execute("{ posts(userId: 42) { title author } }")
+            .await;
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.data,
+            value!({
+                "posts": [
+                    {"title": "Post 1", "author": "User 42"},
+                    {"title": "Post 2", "author": "User 42"}
+                ]
+            })
+        );
     }
 }

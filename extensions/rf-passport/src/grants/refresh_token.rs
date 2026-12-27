@@ -3,16 +3,16 @@
 use crate::{
     client::ClientRepository,
     config::PassportConfig,
+    credential::{credential_id, expires_at},
     errors::{PassportError, PassportResult},
     grants::authorization_code::TokenResponse,
     token::TokenRepository,
 };
-use chrono::Utc;
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde::Deserialize;
 
 /// Refresh token grant request
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RefreshTokenRequest {
     pub grant_type: String,
     pub refresh_token: String,
@@ -48,88 +48,70 @@ impl<'a> RefreshTokenGrant<'a> {
             ));
         }
 
-        // Find and validate client
-        let client_repo = ClientRepository::new(self.db);
-        let client = if let Some(secret) = &request.client_secret {
-            client_repo
-                .verify_credentials(request.client_id, secret)
-                .await?
-        } else {
-            client_repo.find_active(request.client_id).await?
-        };
-
-        // Find and validate refresh token
-        let token_repo = TokenRepository::new(self.db);
-        let refresh_token = token_repo
-            .find_valid_refresh_token(&request.refresh_token)
+        let tx = self.db.begin().await?;
+        let client = ClientRepository::from_connection(&tx)
+            .authenticate_locked(request.client_id, request.client_secret.as_deref())
             .await?;
+        let token_repo = TokenRepository::from_connection(&tx);
 
-        // Find the original access token
-        let original_access_token = token_repo
-            .find_access_token(&refresh_token.access_token_id)
+        let id = credential_id(&request.refresh_token).ok_or_else(invalid_refresh)?;
+        let refresh = token_repo
+            .find_refresh_token(&id)
             .await?
-            .ok_or(PassportError::InvalidToken)?;
+            .ok_or_else(invalid_refresh)?;
+        let family_id = refresh.family_id.clone().ok_or_else(invalid_refresh)?;
+        let original = token_repo
+            .find_access_token(&refresh.access_token_id)
+            .await?
+            .ok_or_else(invalid_refresh)?;
 
-        // Verify client ID matches
-        if original_access_token.client_id != client.id {
-            return Err(PassportError::InvalidGrant(
-                "Client ID mismatch".to_string(),
-            ));
+        if original.client_id != client.id || refresh.is_expired() {
+            return Err(invalid_refresh());
+        }
+        if refresh.revoked || original.revoked {
+            token_repo.revoke_family(&family_id).await?;
+            tx.commit().await?;
+            return Err(invalid_refresh());
         }
 
-        // Determine scopes for new token
-        let scopes = if let Some(scope_str) = &request.scope {
-            // Requested scopes must be subset of original scopes
-            let requested: Vec<String> = scope_str
-                .split_whitespace()
-                .map(|s| s.to_string())
-                .collect();
-
-            for scope in &requested {
-                if !original_access_token.has_scope(scope) {
-                    return Err(PassportError::InvalidScope(format!(
-                        "Scope '{}' was not in original token",
-                        scope
-                    )));
-                }
+        let original_scopes = original.get_scopes();
+        let scopes = if let Some(scope_str) = request.scope {
+            let requested: Vec<String> = scope_str.split_whitespace().map(str::to_owned).collect();
+            if !requested
+                .iter()
+                .all(|scope| original_scopes.contains(scope))
+            {
+                return Err(PassportError::InvalidScope(
+                    "Scope exceeds the authorization grant".into(),
+                ));
             }
-
             requested
         } else {
-            // Use same scopes as original token
-            original_access_token.get_scopes()
+            original_scopes
         };
 
-        // Revoke old refresh token (rotation)
-        token_repo
-            .revoke_refresh_token(&request.refresh_token)
-            .await?;
-
-        // Optionally revoke old access token
-        if !original_access_token.revoked {
-            token_repo
-                .revoke_access_token(&original_access_token.id)
-                .await?;
-        }
-
-        // Create new access token
-        let access_expires_at = Utc::now() + self.config.access_token_duration();
+        token_repo.invalidate_refresh(&refresh.id).await?;
+        token_repo.invalidate_access(&original.id).await?;
 
         let access_token = token_repo
             .create_access_token(
-                original_access_token.user_id,
+                original.user_id,
                 client.id,
                 scopes,
-                access_expires_at,
-                None,
+                expires_at(self.config.access_token_lifetime)?,
+                original.name,
             )
             .await?;
-
-        // Create new refresh token
-        let refresh_expires_at = Utc::now() + self.config.refresh_token_duration();
         let new_refresh_token = token_repo
-            .create_refresh_token(access_token.id.clone(), refresh_expires_at)
+            .create_refresh_in_family(
+                access_token.id.clone(),
+                refresh
+                    .expires_at
+                    .min(expires_at(self.config.refresh_token_lifetime)?),
+                Some(family_id),
+            )
             .await?;
+        tx.commit().await?;
 
         let scopes = access_token.get_scopes().join(" ");
         let token_id = access_token.id;
@@ -146,3 +128,15 @@ impl<'a> RefreshTokenGrant<'a> {
 
 // Grant logic requires a live token store and an HTTP client; covered by
 // integration tests.
+
+fn invalid_refresh() -> PassportError {
+    PassportError::InvalidGrant("Invalid refresh token".into())
+}
+
+impl std::fmt::Debug for RefreshTokenRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshTokenRequest")
+            .field("client_id", &self.client_id)
+            .finish_non_exhaustive()
+    }
+}

@@ -128,18 +128,12 @@ fn base64_url_decode(input: &str) -> Vec<u8> {
     // Use the base64 crate via the fact it's already a transitive dependency
     // (jsonwebtoken pulls it in). We call the stdlib's decode manually.
     // Simple implementation using only std:
-    let alphabet =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::new();
     let chars: Vec<u8> = padded
         .bytes()
         .filter(|b| *b != b'=')
-        .map(|b| {
-            alphabet
-                .iter()
-                .position(|&a| a == b)
-                .unwrap_or(0) as u8
-        })
+        .map(|b| alphabet.iter().position(|&a| a == b).unwrap_or(0) as u8)
         .collect();
     for chunk in chars.chunks(4) {
         let b0 = chunk[0];
@@ -158,8 +152,7 @@ fn base64_url_decode(input: &str) -> Vec<u8> {
 }
 
 fn base64_url_encode(input: &[u8]) -> String {
-    let alphabet =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in input.chunks(3) {
         let b0 = chunk[0];
@@ -375,10 +368,19 @@ fn verify_with_unknown_hash_format_returns_err() {
 
 #[test]
 fn bcrypt_cost_boundary_validation() {
-    assert!(PasswordHasher::bcrypt(3).is_err(), "cost 3 is below minimum");
+    assert!(
+        PasswordHasher::bcrypt(3).is_err(),
+        "cost 3 is below minimum"
+    );
     assert!(PasswordHasher::bcrypt(4).is_ok(), "cost 4 is minimum valid");
-    assert!(PasswordHasher::bcrypt(31).is_ok(), "cost 31 is maximum valid");
-    assert!(PasswordHasher::bcrypt(32).is_err(), "cost 32 is above maximum");
+    assert!(
+        PasswordHasher::bcrypt(31).is_ok(),
+        "cost 31 is maximum valid"
+    );
+    assert!(
+        PasswordHasher::bcrypt(32).is_err(),
+        "cost 32 is above maximum"
+    );
 }
 
 // ============================================================================
@@ -403,7 +405,10 @@ impl UserProvider for SimpleProvider {
 }
 
 fn make_provider(email: &str, plain_password: &str) -> Arc<dyn UserProvider> {
-    let hash = PasswordHasher::bcrypt(4).unwrap().hash(plain_password).unwrap();
+    let hash = PasswordHasher::bcrypt(4)
+        .unwrap()
+        .hash(plain_password)
+        .unwrap();
     Arc::new(SimpleProvider {
         users: vec![(email.to_string(), hash)],
     })
@@ -506,10 +511,7 @@ fn attempt_fails_closed_when_record_has_no_password_field() {
         m.set_provider(Arc::new(PasswordlessProvider));
         let result = m.attempt(json!({"email": "u@example.com", "password": "anything"}));
         assert!(result.is_ok());
-        assert!(
-            !result.unwrap(),
-            "record without password field must deny"
-        );
+        assert!(!result.unwrap(), "record without password field must deny");
         assert!(!m.check());
     });
 }
@@ -620,7 +622,10 @@ fn login_with_remember_sets_flag() {
         let m = AuthManager::new();
         m.login_with_remember(json!({"id": 3}), true).unwrap();
         assert!(m.check());
-        assert!(m.via_remember(), "via_remember must be true after login_with_remember(_, true)");
+        assert!(
+            m.via_remember(),
+            "via_remember must be true after login_with_remember(_, true)"
+        );
 
         // Logout clears the flag.
         m.logout();

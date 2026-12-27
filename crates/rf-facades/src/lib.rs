@@ -7,24 +7,25 @@
 //! ```rust,no_run
 //! use rf_facades::{facade, Facade};
 //!
-//! struct DatabaseFacade;
+//! struct AppService;
 //!
-//! impl Facade for DatabaseFacade {
+//! impl Facade for AppService {
 //!     fn instance() -> &'static Self {
-//!         static INSTANCE: DatabaseFacade = DatabaseFacade;
+//!         static INSTANCE: AppService = AppService;
 //!         &INSTANCE
 //!     }
 //! }
 //!
 //! // Define a facade
-//! facade!(DB, DatabaseFacade);
-//!
-//! // Use the facade
-//! // DB!().query("SELECT * FROM users");
+//! facade!(service, AppService);
+//! let _ = service();
 //! ```
 
 pub mod facades;
 pub mod macros;
+
+#[doc(hidden)]
+pub use once_cell::sync::Lazy as FacadeLazy;
 
 /// Trait for facade implementations
 pub trait Facade: Send + Sync {
@@ -38,8 +39,7 @@ macro_rules! facade {
     ($name:ident, $type:ty) => {
         #[allow(non_snake_case)]
         pub fn $name() -> &'static $type {
-            use $crate::Facade;
-            <$type>::instance()
+            <$type as $crate::Facade>::instance()
         }
     };
 }

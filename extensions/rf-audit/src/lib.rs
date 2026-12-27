@@ -250,7 +250,7 @@ impl AuditStorage for MemoryAuditStorage {
             .collect();
 
         // Sort by created_at descending
-        results.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        results.sort_by_key(|entry| std::cmp::Reverse(entry.created_at));
 
         // Apply offset and limit
         if let Some(offset) = query.offset {

@@ -39,7 +39,10 @@
 //! # }
 //! ```
 
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, Statement};
+use sea_orm::{
+    sea_query::{Alias, Expr, ExprTrait, Func, Query},
+    ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, QueryResult,
+};
 use std::collections::HashMap;
 
 /// Result type for aggregation operations
@@ -58,6 +61,36 @@ pub enum AggregateType {
     Min(String),
     /// Maximum value of a column across related records
     Max(String),
+}
+
+// The numeric APIs return f64. Promote integer columns before aggregation
+// so drivers agree on the result type for SUM, AVG, MIN and MAX.
+fn numeric_expr(kind: &AggregateType) -> Expr {
+    let col = || Expr::col(Alias::new(kind.column())).mul(1.0f64);
+    match kind {
+        AggregateType::Count => Expr::cust("COUNT(*)"),
+        AggregateType::Sum(_) => Func::sum(col()).into(),
+        AggregateType::Avg(_) => Func::avg(col()).into(),
+        AggregateType::Min(_) => Func::min(col()).into(),
+        AggregateType::Max(_) => Func::max(col()).into(),
+    }
+}
+
+async fn load_value(
+    db: &DatabaseConnection,
+    table: &str,
+    kind: AggregateType,
+    foreign_key: &str,
+    parent_id: i64,
+) -> AggregationResult<QueryResult> {
+    let query = Query::select()
+        .expr_as(numeric_expr(&kind), "rf_value")
+        .from(Alias::new(table))
+        .and_where(Expr::col(Alias::new(foreign_key)).eq(parent_id))
+        .to_owned();
+    db.query_one(&query)
+        .await?
+        .ok_or_else(|| DbErr::Custom("aggregate returned no row".into()))
 }
 
 impl AggregateType {
@@ -173,6 +206,8 @@ impl Aggregate {
     ///
     /// let aggregate = Aggregate::count("posts").with_where("published = true");
     /// ```
+    /// This expression is raw SQL for trusted application code only.
+    /// Use a typed query filter for request values.
     pub fn with_where(mut self, clause: impl Into<String>) -> Self {
         self.where_clause = Some(clause.into());
         self
@@ -183,7 +218,8 @@ impl Aggregate {
         self.aggregate_type.alias(&self.relation)
     }
 
-    /// Build the SQL expression for this aggregate
+    /// Format a raw SQL expression from trusted table and column names.
+    /// The executable builder quotes identifiers independently.
     ///
     /// # Arguments
     ///
@@ -208,7 +244,7 @@ impl Aggregate {
 
         // Add WHERE clause if provided
         if let Some(ref where_clause) = self.where_clause {
-            sql.push_str(&format!(" AND {}", where_clause));
+            sql.push_str(&format!(" AND ({})", where_clause));
         }
 
         sql.push_str(&format!(") AS {}", self.alias()));
@@ -391,44 +427,52 @@ impl AggregationBuilder {
             return Ok(HashMap::new());
         }
 
-        // Build SELECT clause with all aggregates
-        let mut select_parts = vec![format!("{}.{}", parent_table, parent_key)];
-
+        let mut query = Query::select();
+        let parent_id = Expr::col((Alias::new(parent_table), Alias::new(parent_key)));
+        query
+            .expr_as(parent_id.clone(), "rf_parent_id")
+            .from(Alias::new(parent_table));
+        let foreign_key = format!(
+            "{}_id",
+            parent_table.strip_suffix('s').unwrap_or(parent_table)
+        );
+        let mut aliases = std::collections::HashSet::new();
         for aggregate in &self.aggregates {
-            // Determine the relation table (simplified - would need relation metadata)
-            let relation_table = &aggregate.relation;
-            let foreign_key = format!("{}_id", parent_table.trim_end_matches('s'));
-
-            let aggregate_sql =
-                aggregate.build_sql(parent_table, parent_key, relation_table, &foreign_key);
-
-            select_parts.push(aggregate_sql);
+            let alias = aggregate.alias();
+            if !aliases.insert(alias.clone()) {
+                return Err(DbErr::Custom(format!("duplicate aggregate alias {alias}")));
+            }
+            let relation = Alias::new(&aggregate.relation);
+            let mut subquery = Query::select();
+            subquery
+                .expr(numeric_expr(&aggregate.aggregate_type))
+                .from(relation.clone())
+                .and_where(Expr::col((relation, Alias::new(&foreign_key))).eq(parent_id.clone()));
+            if let Some(clause) = &aggregate.where_clause {
+                // Keep OR inside the parent relation. The clause is trusted SQL.
+                subquery.and_where(Expr::cust(format!("({clause})")));
+            }
+            query.expr_as(Expr::from(subquery), Alias::new(alias));
         }
 
-        let sql = format!("SELECT {} FROM {}", select_parts.join(", "), parent_table);
-
-        // Execute the query
-        let stmt = Statement::from_sql_and_values(self.db.get_database_backend(), &sql, vec![]);
-
-        let results = self.db.query_all(stmt).await?;
-
-        // Parse results into a map
-        let mut map: HashMap<i64, HashMap<String, f64>> = HashMap::new();
-
-        for row in results {
-            let id: i64 = row.try_get("", parent_key)?;
-            let mut aggregates_map = HashMap::new();
-
+        let rows = self.db.query_all(&query).await?;
+        let mut map = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id = row
+                .try_get::<i64>("", "rf_parent_id")
+                .or_else(|_| row.try_get::<i32>("", "rf_parent_id").map(i64::from))?;
+            let mut values = HashMap::with_capacity(self.aggregates.len());
             for aggregate in &self.aggregates {
                 let alias = aggregate.alias();
-                if let Ok(value) = row.try_get::<Option<f64>>("", &alias) {
-                    aggregates_map.insert(alias, value.unwrap_or(0.0));
-                }
+                let value = if aggregate.aggregate_type == AggregateType::Count {
+                    row.try_get::<i64>("", &alias)? as f64
+                } else {
+                    row.try_get::<Option<f64>>("", &alias)?.unwrap_or_default()
+                };
+                values.insert(alias, value);
             }
-
-            map.insert(id, aggregates_map);
+            map.insert(id, values);
         }
-
         Ok(map)
     }
 
@@ -462,24 +506,8 @@ pub async fn load_count(
     foreign_key: &str,
     parent_id: i64,
 ) -> AggregationResult<i64> {
-    let sql = format!(
-        "SELECT COUNT(*) as count FROM {} WHERE {} = ?",
-        table, foreign_key
-    );
-
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![sea_orm::Value::BigInt(Some(parent_id))],
-    );
-
-    let result = db.query_one(stmt).await?;
-
-    if let Some(row) = result {
-        Ok(row.try_get("", "count").unwrap_or(0))
-    } else {
-        Ok(0)
-    }
+    let row = load_value(db, table, AggregateType::Count, foreign_key, parent_id).await?;
+    row.try_get("", "rf_value")
 }
 
 /// Helper function to load relationship sum
@@ -502,24 +530,17 @@ pub async fn load_sum(
     foreign_key: &str,
     parent_id: i64,
 ) -> AggregationResult<f64> {
-    let sql = format!(
-        "SELECT COALESCE(SUM({}), 0) as total FROM {} WHERE {} = ?",
-        column, table, foreign_key
-    );
-
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![sea_orm::Value::BigInt(Some(parent_id))],
-    );
-
-    let result = db.query_one(stmt).await?;
-
-    if let Some(row) = result {
-        Ok(row.try_get("", "total").unwrap_or(0.0))
-    } else {
-        Ok(0.0)
-    }
+    let row = load_value(
+        db,
+        table,
+        AggregateType::Sum(column.to_owned()),
+        foreign_key,
+        parent_id,
+    )
+    .await?;
+    Ok(row
+        .try_get::<Option<f64>>("", "rf_value")?
+        .unwrap_or_default())
 }
 
 /// Helper function to load relationship average
@@ -542,24 +563,15 @@ pub async fn load_avg(
     foreign_key: &str,
     parent_id: i64,
 ) -> AggregationResult<Option<f64>> {
-    let sql = format!(
-        "SELECT AVG({}) as average FROM {} WHERE {} = ?",
-        column, table, foreign_key
-    );
-
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![sea_orm::Value::BigInt(Some(parent_id))],
-    );
-
-    let result = db.query_one(stmt).await?;
-
-    if let Some(row) = result {
-        Ok(row.try_get("", "average").ok())
-    } else {
-        Ok(None)
-    }
+    let row = load_value(
+        db,
+        table,
+        AggregateType::Avg(column.to_owned()),
+        foreign_key,
+        parent_id,
+    )
+    .await?;
+    row.try_get("", "rf_value")
 }
 
 /// Helper function to load relationship minimum
@@ -570,24 +582,15 @@ pub async fn load_min(
     foreign_key: &str,
     parent_id: i64,
 ) -> AggregationResult<Option<f64>> {
-    let sql = format!(
-        "SELECT MIN({}) as minimum FROM {} WHERE {} = ?",
-        column, table, foreign_key
-    );
-
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![sea_orm::Value::BigInt(Some(parent_id))],
-    );
-
-    let result = db.query_one(stmt).await?;
-
-    if let Some(row) = result {
-        Ok(row.try_get("", "minimum").ok())
-    } else {
-        Ok(None)
-    }
+    let row = load_value(
+        db,
+        table,
+        AggregateType::Min(column.to_owned()),
+        foreign_key,
+        parent_id,
+    )
+    .await?;
+    row.try_get("", "rf_value")
 }
 
 /// Helper function to load relationship maximum
@@ -598,24 +601,93 @@ pub async fn load_max(
     foreign_key: &str,
     parent_id: i64,
 ) -> AggregationResult<Option<f64>> {
-    let sql = format!(
-        "SELECT MAX({}) as maximum FROM {} WHERE {} = ?",
-        column, table, foreign_key
-    );
+    let row = load_value(
+        db,
+        table,
+        AggregateType::Max(column.to_owned()),
+        foreign_key,
+        parent_id,
+    )
+    .await?;
+    row.try_get("", "rf_value")
+}
 
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![sea_orm::Value::BigInt(Some(parent_id))],
-    );
-
-    let result = db.query_one(stmt).await?;
-
-    if let Some(row) = result {
-        Ok(row.try_get("", "maximum").ok())
-    } else {
-        Ok(None)
+#[cfg(test)]
+pub(crate) async fn verify_relationships(db: std::sync::Arc<DatabaseConnection>) {
+    // Populate a parent without children, a parent with multiple matching
+    // children and a separate parent that would leak through an ungrouped OR.
+    for sql in [
+        "CREATE TEMPORARY TABLE widgets (id INTEGER PRIMARY KEY)",
+        "CREATE TEMPORARY TABLE prices (widget_id INTEGER, amount INTEGER)",
+        "INSERT INTO widgets VALUES (1),(2),(3)",
+        "INSERT INTO prices VALUES (1,10),(1,20),(2,30)",
+    ] {
+        db.execute_unprepared(sql).await.unwrap();
     }
+    let query = AggregationBuilder::new(db.as_ref().clone())
+        .add_count("prices")
+        .add_sum("prices", "amount")
+        .add_avg("prices", "amount")
+        .add_min("prices", "amount")
+        .add_max("prices", "amount");
+    let rows = query
+        .execute::<crate::test_entities::Entity>("widgets", "id")
+        .await
+        .unwrap();
+    assert_eq!(rows[&1]["prices_count"], 2.0);
+    assert_eq!(rows[&1]["prices_amount_sum"], 30.0);
+    assert_eq!(rows[&1]["prices_amount_avg"], 15.0);
+    assert_eq!(rows[&1]["prices_amount_min"], 10.0);
+    assert_eq!(rows[&1]["prices_amount_max"], 20.0);
+    assert_eq!(rows[&3]["prices_count"], 0.0);
+    assert_eq!(rows[&3]["prices_amount_sum"], 0.0);
+    let filtered = AggregationBuilder::new(db.as_ref().clone())
+        .add_aggregate(Aggregate::count("prices").with_where("amount = 20 OR amount = 30"))
+        .execute::<crate::test_entities::Entity>("widgets", "id")
+        .await
+        .unwrap();
+    assert_eq!(filtered[&1]["prices_count"], 1.0);
+    assert_eq!(filtered[&3]["prices_count"], 0.0);
+    assert_eq!(load_count(&db, "prices", "widget_id", 1).await.unwrap(), 2);
+    assert_eq!(
+        load_sum(&db, "prices", "amount", "widget_id", 1)
+            .await
+            .unwrap(),
+        30.0
+    );
+    assert_eq!(
+        load_sum(&db, "prices", "amount", "widget_id", 3)
+            .await
+            .unwrap(),
+        0.0
+    );
+    assert_eq!(
+        load_avg(&db, "prices", "amount", "widget_id", 1)
+            .await
+            .unwrap(),
+        Some(15.0)
+    );
+    assert_eq!(
+        load_avg(&db, "prices", "amount", "widget_id", 3)
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        load_min(&db, "prices", "amount", "widget_id", 1)
+            .await
+            .unwrap(),
+        Some(10.0)
+    );
+    assert_eq!(
+        load_max(&db, "prices", "amount", "widget_id", 1)
+            .await
+            .unwrap(),
+        Some(20.0)
+    );
+    assert!(load_count(&db, "no such table", "widget_id", 1)
+        .await
+        .is_err());
 }
 
 #[cfg(test)]
@@ -652,9 +724,8 @@ mod tests {
         assert_eq!(count.where_clause, Some("published = true".to_string()));
     }
 
-    #[test]
-    fn test_aggregation_builder() {
-        // Would need DB connection for full test
-        // Just verify builder can be created and configured
+    #[tokio::test]
+    async fn sqlite_relationship_aggregates() {
+        super::verify_relationships(crate::test_entities::sqlite().await).await;
     }
 }

@@ -1,641 +1,593 @@
-//! # RustForge Reference Application — cycle 7
-//!
-//! A realistic blog-post API that exercises every stable-core surface end-to-end:
-//!
-//! | Surface          | How it is exercised                                    |
-//! |------------------|--------------------------------------------------------|
-//! | AUTH             | POST /auth/register, POST /auth/login, GET /me          |
-//! | CRUD + ORM       | GET/POST/PUT/DELETE /posts (Model! + create!/find!/ … )|
-//! | MIGRATIONS       | DB::statement() at startup creates all tables          |
-//! | VALIDATION       | validate! DSL on create/update payloads (422 on fail)  |
-//! | CACHE            | CacheFacade on GET /posts list (MemoryCache default)   |
-//! | STORAGE          | StorageFacade on POST /upload (MemoryStorage default)  |
-//! | QUEUE + JOB      | MemoryQueue + Worker + SendWelcomeJob dispatched at reg |
-//! | MAIL             | MailFacade::send() on register (FileMailer default)    |
-//! | HEALTH           | GET /health (rf-health, MemoryCheck)                   |
-//! | METRICS          | GET /metrics (rf-metrics, Prometheus)                  |
-//! | OBSERVABILITY    | rf-logging structured tracing throughout               |
-//!
-//! ## Environment switches (CI vs production)
-//!
-//! | Env var             | Absent / default              | Present                                          |
-//! |---------------------|-------------------------------|--------------------------------------------------|
-//! | `DATABASE_URL`      | in-memory SQLite (rusqlite)   | SQLite file path OR `postgres://...` URL         |
-//! | `JWT_SECRET`        | built-in dev secret           | custom secret (>= 32 chars)                      |
-//! | `SMTP_HOST`         | FileMailer → writes .eml      | real SMTP (+ PORT/USER/PASS)                     |
-//! | `SMTP_PORT`         | 587                           | custom SMTP port                                 |
-//! | `SMTP_USER`         | (none)                        | SMTP username                                    |
-//! | `SMTP_PASS`         | (none)                        | SMTP password                                    |
-//! | `MAIL_MAILBOX`      | /tmp/rustforge-mailbox        | custom .eml directory                            |
-//! | `PORT`              | 3000                          | custom listen port                               |
-//!
-//! ## Postgres support
-//!
-//! Set `DATABASE_URL` to a `postgres://` URL and the `DB` facade — and all
-//! ORM macros (`Model!`, `create!`, `find!`, `update!`, `delete!`) — will use
-//! Postgres via `rf-orm`'s `DBManager` Postgres backend.  The backend rewrites
-//! `?` placeholders to `$1`/`$2`/… and appends `RETURNING id` on INSERT so the
-//! Laravel-DX macros work identically on both databases.
-//!
-//! ```sh
-//! cargo run -p reference-app          # in-memory SQLite, FileMailer, MemoryCache
-//! DATABASE_URL=./blog.db cargo run -p reference-app   # persistent SQLite
-//! DATABASE_URL=postgres://user:pass@localhost/db cargo run -p reference-app  # Postgres
-//! ```
-//!
-//! **Redis / S3 note:** The cache (CacheFacade) and storage (StorageFacade) use
-//! in-process memory backends by default. Switching to Redis or S3 requires
-//! configuring the global manager at startup — straightforward future work.
+//! RustForge's reference API. See README.md for the development and deployment profiles.
 
-use std::sync::Arc;
+mod config;
+mod welcome;
+
+use std::{future::Future, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{Extension, Multipart, Path, State},
-    http::StatusCode,
-    middleware,
-    response::IntoResponse,
+    extract::{DefaultBodyLimit, Extension, Multipart, Path, Query, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response as HttpResponse},
     routing::{get, post, put},
-    Router,
+    Json, Router,
 };
 use rf::prelude::*;
 use rf_auth::{require_auth_with, Claims, JwtManager, PasswordHasher};
-use rf_health::{checks::MemoryCheck, health_router, HealthChecker};
-use rf_logging::{init_logging, LogConfig};
+use rf_health::{health_router, CheckResult, HealthCheck, HealthChecker};
+use rf_logging::{init_logging, LogConfig, LogFormat};
 use rf_metrics::metrics_router;
-use rf_queue::{Job as RfJob, Jobs, MemoryQueue, Queue, Worker};
-use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use rf_ratelimit::{MemoryRateLimiter, RateLimitConfig, RateLimitLayer};
+use serde::Deserialize;
+use serde_json::json as value;
+use tokio::sync::Semaphore;
+use tracing::{error, info};
+use welcome::Welcome;
 
-// ── ORM Models ───────────────────────────────────────────────────────────────
-
-// User account — backed by the `users` SQLite table.
 Model!(User {
     email: String,
     password_hash: String,
 });
 
-// Blog post — backed by the `posts` SQLite table.
 Model!(Post {
     title: String,
     body: String,
     user_id: i64,
 });
 
-// ── Welcome Mail (defined at module level — trait impls must be at item level) ──
-
-/// A welcome message sent to new registrants via MailFacade::send().
-struct WelcomeMail {
-    to: String,
-}
-
-impl rf_mail::Mailable for WelcomeMail {
-    fn build(&self) -> rf_mail::MailBuilder {
-        rf_mail::MailBuilder::new()
-            .from(rf_mail::Address::new("noreply@rustforge.local"))
-            .to(rf_mail::Address::new(self.to.as_str()))
-            .subject("Welcome to RustForge Reference App!")
-            .text(format!(
-                "Hi {}!\n\nThanks for joining the RustForge reference app.\n\nEnjoy!",
-                self.to
-            ))
-    }
-}
-
-// ── Background Job: SendWelcomeJob ───────────────────────────────────────────
-
-/// Dispatched on user registration. The worker drains it asynchronously and
-/// sends the welcome email via the global MailFacade (FileMailer by default).
-#[derive(Serialize, Deserialize)]
-struct SendWelcomeJob {
-    email: String,
-}
-
-#[async_trait::async_trait]
-impl RfJob for SendWelcomeJob {
-    async fn handle(&self) -> Result<(), rf_queue::QueueError> {
-        info!(email = %self.email, "send-welcome job: delivering welcome email");
-
-        match rf_mail::MailFacade::send(WelcomeMail {
-            to: self.email.clone(),
-        }) {
-            Ok(()) => info!(email = %self.email, "welcome email delivered"),
-            Err(e) => warn!(error = %e, "welcome email failed (non-fatal — job succeeds)"),
-        }
-
-        Ok(())
-    }
-
-    fn job_type(&self) -> &'static str {
-        "send_welcome"
-    }
-}
-
-// ── Application State ─────────────────────────────────────────────────────────
-
-#[derive(Clone)]
 struct AppState {
     jwt: Arc<JwtManager>,
-    hasher: Arc<PasswordHasher>,
+    hasher: PasswordHasher,
+    dummy_hash: String,
+    password_slots: Arc<Semaphore>,
+    welcome: Welcome,
 }
 
-// (jwt_auth removed — protected routes now use rf_auth::require_auth_with,
-// which validates JWTs, populates Auth::user(), and injects Extension<Claims>
-// all in one reusable framework middleware.)
+type SharedState = Arc<AppState>;
 
-// ── Migrations ────────────────────────────────────────────────────────────────
+struct ApiError(StatusCode, &'static str);
 
-/// Run schema migrations using `DB::statement()`.
-///
-/// `IF NOT EXISTS` makes this idempotent on every startup.  The DDL is
-/// generated to match the active backend: `BIGSERIAL` on Postgres,
-/// `INTEGER PRIMARY KEY AUTOINCREMENT` on SQLite.
-fn run_migrations() {
-    let pg = DB::connection_name().starts_with("postgres");
+impl ApiError {
+    // A database driver or filesystem error may contain user input or credentials.
+    #[track_caller]
+    fn internal<E>(_error: E) -> Self {
+        error!(category = std::any::type_name::<E>(), location = %std::panic::Location::caller(), "Reference API operation failed");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+    }
 
-    let (users_ddl, posts_ddl, files_ddl) = if pg {
-        (
-            "CREATE TABLE IF NOT EXISTS users (\
-                 id BIGSERIAL PRIMARY KEY, \
-                 email TEXT NOT NULL UNIQUE, \
-                 password_hash TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS posts (\
-                 id BIGSERIAL PRIMARY KEY, \
-                 title TEXT NOT NULL, \
-                 body TEXT NOT NULL, \
-                 user_id BIGINT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS files (\
-                 id BIGSERIAL PRIMARY KEY, \
-                 path TEXT NOT NULL, \
-                 filename TEXT NOT NULL)",
-        )
+    // Keep an indeterminate session distinct from a confirmed revocation.
+    // Expose no driver details or account information when reads fail.
+    #[track_caller]
+    fn unavailable<E>(_error: E) -> Self {
+        error!(category = std::any::type_name::<E>(), location = %std::panic::Location::caller(), "Reference API database unavailable");
+        Self(StatusCode::SERVICE_UNAVAILABLE, "Service unavailable")
+    }
+
+    fn registration(error: rf::data::TransactionFailure) -> Self {
+        if error.phase() == rf::data::TransactionPhase::Start {
+            return Self::unavailable(error);
+        }
+        // A failed commit acknowledgement can leave the outcome unknown.
+        // Never replay a registration or enqueue a second welcome job here.
+        error!(phase = ?error.phase(), "Account registration transaction failed");
+        Self(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> HttpResponse {
+        json(value!({ "error": self.1 }))
+            .status(self.0)
+            .into_response()
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl Future<Output = Result<T, ApiError>> + Send + 'static,
+) -> Result<T, ApiError> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || runtime.block_on(work))
+        .await
+        .map_err(ApiError::internal)?
+}
+
+fn run_migrations(postgres: bool, welcome: Welcome) -> Result<(), String> {
+    let (id, user_id) = if postgres {
+        ("BIGSERIAL PRIMARY KEY", "BIGINT")
     } else {
-        (
-            "CREATE TABLE IF NOT EXISTS users (\
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, \
-                 email TEXT NOT NULL UNIQUE, \
-                 password_hash TEXT NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS posts (\
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, \
-                 title TEXT NOT NULL, \
-                 body TEXT NOT NULL, \
-                 user_id INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS files (\
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, \
-                 path TEXT NOT NULL, \
-                 filename TEXT NOT NULL)",
-        )
+        ("INTEGER PRIMARY KEY AUTOINCREMENT", "INTEGER")
     };
-
-    DB::statement(users_ddl).expect("migration: create users table");
-    DB::statement(posts_ddl).expect("migration: create posts table");
-    DB::statement(files_ddl).expect("migration: create files table");
-}
-
-// ── Auth Handlers ─────────────────────────────────────────────────────────────
-
-/// POST /auth/register
-///
-/// Validates email + password (≥ 8 chars) via `validate!`, hashes the password
-/// with bcrypt, persists the user with `create!(User, …)`, and dispatches a
-/// `SendWelcomeJob` onto the global MemoryQueue.
-async fn register_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    // validate! reads from the capture_request task-local scope (body/query fields).
-    if validate! { email: email, password: string.min(8) }.is_err() {
-        return json(serde_json::json!({
-            "error": "Validation failed",
-            "details": "email is required; password must be at least 8 characters"
-        }))
-        .status(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    let email: String = input("email").unwrap_or_default();
-    let password: String = input("password").unwrap_or_default();
-
-    // Hash the password with bcrypt via rf-auth PasswordHasher.
-    let hash = match state.hasher.hash(&password) {
-        Ok(h) => h,
-        Err(e) => {
-            return json(serde_json::json!({"error": e.to_string()}))
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
+    DB::begin_transaction()?;
+    let result = (|| {
+        if postgres {
+            DB::statement("SET LOCAL statement_timeout = '5s'")?;
+            DB::statement("SELECT pg_advisory_xact_lock(726314635)")?;
         }
-    };
+        DB::statement(&format!(
+            "CREATE TABLE IF NOT EXISTS users (id {id}, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL)"
+        ))?;
+        DB::statement(&format!(
+            "CREATE TABLE IF NOT EXISTS posts (id {id}, title TEXT NOT NULL, body TEXT NOT NULL, user_id {user_id} NOT NULL)"
+        ))?;
+        DB::statement(&format!(
+            "CREATE TABLE IF NOT EXISTS files (id {id}, path TEXT NOT NULL, filename TEXT NOT NULL)"
+        ))?;
+        DB::statement(
+            "CREATE TABLE IF NOT EXISTS revoked_tokens (jti TEXT PRIMARY KEY, expires_at BIGINT NOT NULL)",
+        )?;
+        DB::statement(
+            "CREATE INDEX IF NOT EXISTS revoked_tokens_expiry ON revoked_tokens(expires_at)",
+        )?;
+        welcome.migrate(postgres)
+    })();
 
-    // Persist via the ORM macro — real INSERT into `users` table.
-    let user = match create!(User, email = email.clone(), password_hash = hash) {
-        Ok(u) => u,
-        // SQLite:   "UNIQUE constraint failed: users.email"
-        // Postgres: "duplicate key value violates unique constraint …"
-        Err(e) if e.contains("UNIQUE") || e.contains("duplicate key value") => {
-            return json(serde_json::json!({"error": "Email already registered"}))
-                .status(StatusCode::CONFLICT)
-        }
-        Err(e) => {
-            return json(serde_json::json!({"error": e}))
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    };
-
-    let user_id = user["id"].as_i64().unwrap_or(0);
-
-    // Dispatch welcome job onto the process-global default queue.
-    // dispatch_now() is sync and safe inside a Tokio runtime (uses AsyncBridge).
-    if let Err(e) = (SendWelcomeJob { email: email.clone() }).dispatch_now() {
-        warn!(error = %e, "Failed to enqueue welcome job (non-fatal)");
-    }
-
-    info!(user_id, email = %email, "User registered");
-    json(serde_json::json!({"id": user_id, "email": email})).status(StatusCode::CREATED)
-}
-
-/// POST /auth/login
-///
-/// Validates credentials, looks up the user via raw `DB::select`, verifies the
-/// bcrypt hash with `PasswordHasher::verify_timing_safe`, and issues a JWT via
-/// `JwtManager::generate_token`.
-async fn login_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    if validate! { email: email, password: string }.is_err() {
-        return json(serde_json::json!({"error": "email and password are required"}))
-            .status(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    let email: String = input("email").unwrap_or_default();
-    let password: String = input("password").unwrap_or_default();
-
-    // Look up user by email using the raw SQL facade.
-    let rows = match DB::select(
-        "SELECT id, email, password_hash FROM users WHERE email = ?",
-        &[serde_json::Value::String(email.clone())],
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            return json(serde_json::json!({"error": e}))
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    };
-
-    let user = match rows.into_iter().next() {
-        Some(u) => u,
-        None => {
-            return json(serde_json::json!({"error": "Invalid credentials"}))
-                .status(StatusCode::UNAUTHORIZED)
-        }
-    };
-
-    let hash = user["password_hash"].as_str().unwrap_or_default();
-    let user_id = user["id"].as_i64().unwrap_or(0);
-
-    // Timing-safe password verification (bcrypt constant-time compare).
-    if !state
-        .hasher
-        .verify_timing_safe(&password, hash)
-        .unwrap_or(false)
-    {
-        return json(serde_json::json!({"error": "Invalid credentials"}))
-            .status(StatusCode::UNAUTHORIZED);
-    }
-
-    // Issue JWT (24-hour expiry).
-    let claims = Claims::new(user_id as i32, email.clone(), vec!["user".to_string()], 24);
-    let token = match state.jwt.generate_token(&claims) {
-        Ok(t) => t,
-        Err(e) => {
-            return json(serde_json::json!({"error": e.to_string()}))
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    };
-
-    info!(user_id, email = %email, "User logged in");
-    json(serde_json::json!({"token": token, "user_id": user_id, "email": email}))
-}
-
-/// GET /me — protected by `jwt_auth` route_layer; reads Claims from extensions.
-async fn me_handler(Extension(claims): Extension<Claims>) -> impl IntoResponse {
-    json(serde_json::json!({
-        "user_id": claims.user_id,
-        "email": claims.sub,
-        "roles": claims.roles,
-    }))
-}
-
-// ── Post CRUD Handlers ────────────────────────────────────────────────────────
-
-/// GET /posts
-///
-/// Checks the `CacheFacade` first (MemoryCache by default; 60-second TTL).
-/// On a cache miss, queries all posts via `Post::all()` and caches the result.
-async fn list_posts_handler() -> impl IntoResponse {
-    const CACHE_KEY: &str = "posts:list";
-
-    // Cache::get uses the global CacheFacade (MemoryCache in CI/default).
-    if let Ok(Some(cached)) = Cache::get::<serde_json::Value>(CACHE_KEY) {
-        return json(cached);
-    }
-
-    let posts = match Post::all().await {
-        Ok(p) => p,
-        Err(e) => {
-            return json(serde_json::json!({"error": e}))
-                .status(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    };
-
-    // Serialize and cache for 60 seconds.
-    let cached_val =
-        serde_json::to_value(&posts).unwrap_or(serde_json::Value::Array(vec![]));
-    let _ = Cache::put(CACHE_KEY, cached_val, 60u64);
-
-    json(posts)
-}
-
-/// GET /posts/{id}
-///
-/// Uses axum's `Path<i64>` extractor and `Post::find(id)` for a real SELECT.
-async fn show_post_handler(Path(id): Path<i64>) -> impl IntoResponse {
-    match Post::find(id).await {
-        Ok(Some(post)) => json(post),
-        Ok(None) => {
-            json(serde_json::json!({"error": "Post not found"})).status(StatusCode::NOT_FOUND)
-        }
-        Err(e) => json(serde_json::json!({"error": e})).status(StatusCode::INTERNAL_SERVER_ERROR),
-    }
-}
-
-/// POST /posts — protected; creates a post owned by the authenticated user.
-///
-/// Validates title (max 200) + body via `validate!`, persists with `create!`,
-/// and busts the list cache so the next GET /posts reflects the new row.
-async fn create_post_handler(Extension(claims): Extension<Claims>) -> impl IntoResponse {
-    let user_id = claims.user_id as i64;
-
-    if validate! { title: string.max(200), body: string }.is_err() {
-        return json(serde_json::json!({
-            "error": "Validation failed",
-            "details": "title (max 200 chars) and body are required"
-        }))
-        .status(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    let title: String = input("title").unwrap_or_default();
-    let body: String = input("body").unwrap_or_default();
-
-    // Bust the list cache so the next GET /posts reflects the new row.
-    let _ = Cache::forget("posts:list");
-
-    match create!(Post, title = title, body = body, user_id = user_id) {
-        Ok(post) => {
-            info!(user_id, "Post created");
-            json(post).status(StatusCode::CREATED)
-        }
-        Err(e) => {
-            json(serde_json::json!({"error": e})).status(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
-}
-
-/// PUT /posts/{id} — protected; updates title and body of an existing post.
-///
-/// Returns 404 if no row was updated (`update!` reports 0 affected rows).
-async fn update_post_handler(Path(id): Path<i64>) -> impl IntoResponse {
-    if validate! { title: string.max(200), body: string }.is_err() {
-        return json(serde_json::json!({
-            "error": "Validation failed",
-            "details": "title (max 200 chars) and body are required"
-        }))
-        .status(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    let title: String = input("title").unwrap_or_default();
-    let body: String = input("body").unwrap_or_default();
-
-    let _ = Cache::forget("posts:list");
-
-    match update!(Post, id, title = title, body = body) {
-        Ok(0) => {
-            json(serde_json::json!({"error": "Post not found"})).status(StatusCode::NOT_FOUND)
-        }
-        Ok(_) => match Post::find(id).await {
-            Ok(Some(post)) => json(post),
-            _ => {
-                json(serde_json::json!({"error": "Post not found"})).status(StatusCode::NOT_FOUND)
+    match result {
+        Ok(()) => DB::commit(),
+        Err(error) => {
+            if let Err(rollback) = DB::rollback() {
+                error!(
+                    category = std::any::type_name_of_val(&rollback),
+                    "Reference schema rollback failed"
+                );
             }
-        },
-        Err(e) => {
-            json(serde_json::json!({"error": e})).status(StatusCode::INTERNAL_SERVER_ERROR)
+            Err(error)
         }
     }
 }
 
-/// DELETE /posts/{id} — protected; deletes the row.
-///
-/// Returns 204 No Content on success, 404 if no row was affected.
-async fn delete_post_handler(Path(id): Path<i64>) -> impl IntoResponse {
-    let _ = Cache::forget("posts:list");
+struct DatabaseReady;
 
-    match delete!(Post, id) {
-        Ok(0) => {
-            json(serde_json::json!({"error": "Post not found"})).status(StatusCode::NOT_FOUND)
-        }
-        Ok(_) => Response::no_content(),
-        Err(e) => {
-            json(serde_json::json!({"error": e})).status(StatusCode::INTERNAL_SERVER_ERROR)
+#[async_trait::async_trait]
+impl HealthCheck for DatabaseReady {
+    fn name(&self) -> &str {
+        "database"
+    }
+
+    async fn check(&self) -> CheckResult {
+        let probe = tokio::task::spawn_blocking(|| DB::select("SELECT 1 FROM posts LIMIT 1", &[]));
+        match tokio::time::timeout(Duration::from_secs(2), probe).await {
+            Ok(Ok(Ok(_))) => CheckResult::healthy(self.name()),
+            _ => CheckResult::unhealthy(self.name(), "Database unavailable"),
         }
     }
 }
 
-// ── Upload Handler ─────────────────────────────────────────────────────────────
+#[derive(Deserialize)]
+struct Credentials {
+    email: String,
+    password: String,
+}
 
-/// POST /upload — protected; stores the first `file` multipart field.
-///
-/// Uses `StorageFacade::put` (MemoryStorage by default; S3 when S3_* envs are
-/// set via the global StorageManager). Records the file path in the `files` table.
-///
-/// **Note:** this route is NOT wrapped in `capture_request` because rf-request's
-/// multipart parsing drains the body, leaving an empty stream for axum's own
-/// `Multipart` extractor. Each tool uses the body once.
+impl Credentials {
+    async fn validate(&self, min_length: usize) -> Result<(), ApiError> {
+        if self.email.len() > 254
+            || self.password.len() > 72
+            || self.password.chars().count() < min_length
+            || validate! { email: email }.is_err()
+        {
+            return Err(ApiError(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid email or password length",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn password_busy() -> ApiError {
+    ApiError(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Authentication is busy. Try again shortly.",
+    )
+}
+
+async fn register_handler(
+    State(state): State<SharedState>,
+    Json(credentials): Json<Credentials>,
+) -> Result<impl IntoResponse, ApiError> {
+    credentials.validate(12).await?;
+    let permit = state
+        .password_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| password_busy())?;
+    let Credentials { email, password } = credentials;
+    let user = blocking(async move {
+        let _permit = permit;
+        let hash = state.hasher.hash(&password).map_err(ApiError::internal)?;
+        let user_id = DB::transaction_detailed(|| async {
+            let result = User::create_or_first_with_status(
+                value!({"email": email}),
+                value!({"password_hash": hash}),
+            )
+            .await?;
+            let rf::data::Creation::Inserted(row) = result else {
+                return Ok(None);
+            };
+            let id = row["id"].as_i64().ok_or("Invalid user ID")?;
+            state.welcome.enqueue(id)?;
+            Ok(Some(id))
+        })
+        .await
+        .map_err(ApiError::registration)?
+        .ok_or(ApiError(StatusCode::CONFLICT, "Email already registered"))?;
+        Ok(value!({ "id": user_id, "email": email }))
+    })
+    .await?;
+    Ok(json(user).status(StatusCode::CREATED))
+}
+
+async fn login_handler(
+    State(state): State<SharedState>,
+    Json(credentials): Json<Credentials>,
+) -> Result<impl IntoResponse, ApiError> {
+    credentials.validate(1).await?;
+    let permit = state
+        .password_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| password_busy())?;
+    let response = blocking(async move {
+        let _permit = permit;
+        let Credentials { email, password } = credentials;
+        let mut rows = DB::select(
+            "SELECT id, password_hash FROM users WHERE email = ?",
+            &[email.clone().into()],
+        )
+        .map_err(ApiError::unavailable)?;
+        let user = rows.pop();
+        let hash = user
+            .as_ref()
+            .and_then(|row| row["password_hash"].as_str())
+            .unwrap_or(&state.dummy_hash);
+        let verified = state
+            .hasher
+            .verify_timing_safe(&password, hash)
+            .map_err(ApiError::internal)?;
+        let user = user
+            .filter(|_| verified)
+            .ok_or(ApiError(StatusCode::UNAUTHORIZED, "Invalid credentials"))?;
+        let user_id = user["id"]
+            .as_i64()
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or_else(|| ApiError::internal("Invalid account ID"))?;
+        let claims = Claims::new(user_id, email.clone(), vec!["user".to_string()], 1);
+        let token = state
+            .jwt
+            .generate_token(&claims)
+            .map_err(ApiError::internal)?;
+        Ok(value!({ "token": token, "user_id": user_id, "email": email }))
+    })
+    .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], json(response)))
+}
+
+async fn me_handler(Extension(claims): Extension<Claims>) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        json(value!({
+            "user_id": claims.user_id,
+            "email": claims.sub,
+            "roles": claims.roles,
+        })),
+    )
+}
+
+fn now() -> Result<i64, ApiError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .map_err(ApiError::internal)
+}
+
+fn invalid_session() -> ApiError {
+    ApiError(StatusCode::UNAUTHORIZED, "Invalid or expired session")
+}
+
+/// Run after signature validation. An unavailable database must never turn
+/// an unknown revocation status into an authenticated request.
+async fn active_session(
+    Extension(claims): Extension<Claims>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Result<HttpResponse, ApiError> {
+    if claims.exp <= now()? {
+        return Err(invalid_session());
+    }
+    let jti = claims
+        .jti
+        .filter(|id| !id.is_empty())
+        .ok_or_else(invalid_session)?;
+    blocking(async move {
+        let rows = DB::select(
+            "SELECT id FROM users WHERE id = ? AND email = ? AND NOT EXISTS (SELECT 1 FROM revoked_tokens WHERE jti = ?)",
+            &[i64::from(claims.user_id).into(), claims.sub.into(), jti.into()],
+        )
+        .map_err(ApiError::unavailable)?;
+        if rows.is_empty() {
+            return Err(invalid_session());
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(next.run(request).await)
+}
+
+async fn logout_handler(Extension(claims): Extension<Claims>) -> Result<StatusCode, ApiError> {
+    let jti = claims.jti.ok_or_else(invalid_session)?;
+    blocking(async move {
+        // Retain a margin for clocks on other replicas. Revoke only this
+        // login so that a second browser remains signed in.
+        DB::delete("DELETE FROM revoked_tokens WHERE expires_at < ?", &[(now()? - 300).into()])
+            .map_err(ApiError::internal)?;
+        DB::update(
+            "INSERT INTO revoked_tokens (jti, expires_at) VALUES (?, ?) ON CONFLICT (jti) DO NOTHING",
+            &[jti.into(), claims.exp.into()],
+        )
+        .map_err(ApiError::internal)?;
+        Ok(StatusCode::NO_CONTENT)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PostsQuery {
+    #[serde(default)]
+    after: i64,
+}
+
+async fn list_posts_handler(Query(page): Query<PostsQuery>) -> Result<impl IntoResponse, ApiError> {
+    let posts = blocking(async move {
+        DB::select(
+            "SELECT id, title, body, user_id FROM posts WHERE id > ? ORDER BY id LIMIT 100",
+            &[page.after.into()],
+        )
+        .map_err(ApiError::unavailable)
+    })
+    .await?;
+    Ok(json(posts))
+}
+
+fn post_not_found() -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, "Post not found")
+}
+
+async fn show_post_handler(Path(id): Path<i64>) -> Result<impl IntoResponse, ApiError> {
+    let post = blocking(async move { find!(Post, id).map_err(ApiError::unavailable) }).await?;
+    Ok(json(post.ok_or_else(post_not_found)?))
+}
+
+#[derive(Deserialize)]
+struct PostInput {
+    title: String,
+    body: String,
+}
+
+async fn validate_post() -> Result<(), ApiError> {
+    if validate! { title: string.min(1).max(200), body: string.min(1).max(16_000) }.is_err() {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid title or body",
+        ));
+    }
+    Ok(())
+}
+
+async fn create_post_handler(
+    Extension(claims): Extension<Claims>,
+    Json(PostInput { title, body }): Json<PostInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_post().await?;
+    let user_id = i64::from(claims.user_id);
+    let post = blocking(async move {
+        create!(Post, title = title, body = body, user_id = user_id).map_err(ApiError::internal)
+    })
+    .await?;
+    Ok(json(post).status(StatusCode::CREATED))
+}
+
+async fn update_post_handler(
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<i64>,
+    Json(PostInput { title, body }): Json<PostInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    validate_post().await?;
+    let post = blocking(async move {
+        // The owner predicate and the update run in a single database statement.
+        let mut rows = DB::select(
+            "UPDATE posts SET title = ?, body = ? WHERE id = ? AND user_id = ? RETURNING id, title, body, user_id",
+            &[title.into(), body.into(), id.into(), i64::from(claims.user_id).into()],
+        ).map_err(ApiError::internal)?;
+        rows.pop().ok_or_else(post_not_found)
+    }).await?;
+    Ok(json(post))
+}
+
+async fn delete_post_handler(
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<i64>,
+) -> Result<impl IntoResponse, ApiError> {
+    let affected = blocking(async move {
+        DB::delete(
+            "DELETE FROM posts WHERE id = ? AND user_id = ?",
+            &[id.into(), i64::from(claims.user_id).into()],
+        )
+        .map_err(ApiError::internal)
+    })
+    .await?;
+    if affected == 0 {
+        return Err(post_not_found());
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn upload_handler(
     Extension(claims): Extension<Claims>,
     mut multipart: Multipart,
-) -> impl IntoResponse {
-    let user_id = claims.user_id;
+) -> Result<impl IntoResponse, ApiError> {
+    fn invalid_multipart(error: axum::extract::multipart::MultipartError) -> ApiError {
+        ApiError(error.status(), "Invalid multipart upload")
+    }
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    while let Some(field) = multipart.next_field().await.map_err(invalid_multipart)? {
         if field.name() != Some("file") {
             continue;
         }
-
-        let filename = field.file_name().unwrap_or("upload.bin").to_string();
-        let data = match field.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(e) => {
-                return json(serde_json::json!({"error": e.to_string()}))
-                    .status(StatusCode::BAD_REQUEST)
-            }
-        };
-
-        // StorageFacade::put — MemoryStorage by default; S3 when configured.
-        let path = format!("uploads/{user_id}/{filename}");
-        if let Err(e) = Storage::put(&path, data) {
-            return json(serde_json::json!({"error": e}))
-                .status(StatusCode::INTERNAL_SERVER_ERROR);
+        let filename = field.file_name().unwrap_or("upload.bin").to_owned();
+        if filename.len() > 255 || filename.chars().any(char::is_control) {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "Invalid filename"));
         }
 
-        // Record in DB (non-fatal if this fails).
-        let _ = DB::insert(
-            "INSERT INTO files (path, filename) VALUES (?, ?)",
-            &[
-                serde_json::Value::String(path.clone()),
-                serde_json::Value::String(filename.clone()),
-            ],
-        );
-
-        info!(user_id, path = %path, "File uploaded via StorageFacade");
-        return json(serde_json::json!({
-            "path": path,
-            "filename": filename,
-            "storage_url": format!("/storage/{path}"),
-        }))
-        .status(StatusCode::CREATED);
+        let data = field.bytes().await.map_err(invalid_multipart)?;
+        let path = format!("uploads/{}/{}", claims.user_id, rf_logging::Uuid::new_v4());
+        let upload = blocking(async move {
+            Storage::put(&path, data.to_vec()).map_err(ApiError::internal)?;
+            if let Err(error) = DB::insert(
+                "INSERT INTO files (path, filename) VALUES (?, ?)",
+                &[path.clone().into(), filename.clone().into()],
+            ) {
+                if let Err(cleanup) = Storage::delete(&path) {
+                    error!(
+                        category = std::any::type_name_of_val(&cleanup),
+                        "Could not clean up an unrecorded upload"
+                    );
+                }
+                return Err(ApiError::internal(error));
+            }
+            Ok(value!({ "path": path, "filename": filename }))
+        })
+        .await?;
+        return Ok(json(upload).status(StatusCode::CREATED));
     }
 
-    json(serde_json::json!({"error": "No 'file' field found in multipart body"}))
-        .status(StatusCode::BAD_REQUEST)
+    Err(ApiError(
+        StatusCode::BAD_REQUEST,
+        "Missing multipart file field",
+    ))
 }
 
-// ── main ──────────────────────────────────────────────────────────────────────
+async fn private_file_handler(
+    Extension(claims): Extension<Claims>,
+    Path(file): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let missing = || ApiError(StatusCode::NOT_FOUND, "File not found");
+    let id = rf_logging::Uuid::parse_str(&file).map_err(|_| missing())?;
+    let key = format!("uploads/{}/{id}", claims.user_id);
+    let bytes = blocking(async move {
+        if DB::select("SELECT id FROM files WHERE path = ?", &[key.clone().into()])
+            .map_err(ApiError::internal)?
+            .is_empty()
+        {
+            return Err(missing());
+        }
+        Storage::get(&key).map_err(ApiError::internal)
+    })
+    .await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CONTENT_DISPOSITION, "attachment"),
+            (header::CACHE_CONTROL, "private, no-store"),
+        ],
+        bytes,
+    ))
+}
+
+fn routes(state: SharedState) -> Router {
+    let auth_limit = RateLimitLayer::new(Arc::new(MemoryRateLimiter::new(
+        RateLimitConfig::per_minute(120),
+    )))
+    .fail_closed();
+    let auth = Router::new()
+        .route("/auth/register", post(register_handler))
+        .route("/auth/login", post(login_handler))
+        .layer(middleware::from_fn(rf::web::capture_request))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .route_layer(middleware::from_fn(move |req, next| {
+            auth_limit.clone().handle(req, next)
+        }));
+
+    let writes = Router::new()
+        .route("/posts", post(create_post_handler))
+        .route("/posts/{id}", put(update_post_handler))
+        .route_layer(middleware::from_fn(rf::web::capture_request));
+    let protected = Router::new()
+        .route("/me", get(me_handler))
+        .route("/auth/logout", post(logout_handler))
+        .route("/files/{file}", get(private_file_handler))
+        .route("/posts/{id}", axum::routing::delete(delete_post_handler))
+        .route(
+            "/upload",
+            post(upload_handler).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .merge(writes)
+        .route_layer(middleware::from_fn(active_session))
+        .route_layer(middleware::from_fn(require_auth_with(state.jwt.clone())));
+
+    Router::new()
+        .route("/posts", get(list_posts_handler))
+        .route("/posts/{id}", get(show_post_handler))
+        .merge(auth)
+        .merge(protected)
+        .with_state(state)
+        .layer(middleware::from_fn(rf_metrics::metrics_middleware))
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    // ── Logging (rf-logging: structured tracing via tracing-subscriber) ──────
-    init_logging(LogConfig::default()).map_err(|e| anyhow::anyhow!("{e}"))?;
-    info!("RustForge Reference App — cycle 4 — starting up");
-
-    // ── Database ─────────────────────────────────────────────────────────────
-    // DATABASE_URL selects the backend and connection target:
-    //   - absent / empty     → in-memory SQLite (hermetic, data lost on exit)
-    //   - SQLite path        → persistent SQLite file
-    //   - postgres://...     → Postgres via rf-orm DBManager (sqlx PgPool,
-    //                          AsyncBridge). Placeholders (?) are rewritten
-    //                          automatically; RETURNING id is appended on INSERT.
-    match std::env::var("DATABASE_URL") {
-        Ok(url) if url.starts_with("postgres://") || url.starts_with("postgresql://") => {
-            // Actually connect — DB::connection calls set_connection which builds
-            // a sqlx PgPool. On failure the backend stays SQLite (silent fallback).
-            let _ = DB::connection(&url);
-            if DB::connection_name().starts_with("postgres") {
-                info!(url = %url, "Postgres database connected via DB facade (rf-orm backend)");
-            } else {
-                warn!(
-                    url = %url,
-                    "DATABASE_URL is a Postgres URL but connection failed — \
-                     falling back to in-memory SQLite. Check the URL and that \
-                     the server is reachable."
-                );
-            }
-        }
-        Ok(url) => {
-            let _ = DB::connection(&url);
-            info!(url = %url, "SQLite database: file mode");
-        }
-        Err(_) => {
-            info!("DATABASE_URL not set → in-memory SQLite (data lost on exit)");
-        }
+    let config = config::Config::load()?;
+    let tls = rf::tls::Https::from_env()?;
+    if !config.address.ip().is_loopback() && tls.is_none() {
+        anyhow::bail!("Binding outside loopback requires RF_TLS_CERT_FILE and RF_TLS_KEY_FILE");
     }
-    run_migrations();
-    info!("Schema migrations applied (CREATE TABLE IF NOT EXISTS)");
-
-    // ── Auth ──────────────────────────────────────────────────────────────────
-    let jwt_secret = std::env::var("JWT_SECRET")
-        .unwrap_or_else(|_| "rustforge-reference-app-jwt-secret-key-32ch!!".to_string());
-    let jwt = Arc::new(JwtManager::new(&jwt_secret)?);
-    let hasher = Arc::new(PasswordHasher::bcrypt(12)?);
-    let state = Arc::new(AppState { jwt, hasher });
-
-    // ── Mail ──────────────────────────────────────────────────────────────────
-    // Default: FileMailer writes .eml files to $MAIL_MAILBOX (or /tmp/rustforge-mailbox).
-    // SMTP: set SMTP_HOST (+ optional SMTP_PORT / SMTP_USER / SMTP_PASS).
-    if let Ok(smtp_host) = std::env::var("SMTP_HOST") {
-        let port: u16 = std::env::var("SMTP_PORT")
-            .ok()
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(587);
-        let smtp_cfg = rf_mail::SmtpConfig {
-            host: smtp_host.clone(),
-            port,
-            username: std::env::var("SMTP_USER").unwrap_or_default(),
-            password: std::env::var("SMTP_PASS").unwrap_or_default(),
-            from_address: "noreply@rustforge.local".to_string(),
-            from_name: Some("RustForge Reference App".to_string()),
-        };
-        match rf_mail::MailFacade::smtp(smtp_cfg) {
-            Ok(()) => info!(host = %smtp_host, "SMTP mail transport configured"),
-            Err(e) => warn!(error = %e, "SMTP setup failed — falling back to FileMailer"),
-        }
+    let format = if config.production {
+        LogFormat::Json
     } else {
-        info!("SMTP_HOST not set → FileMailer (writes .eml to /tmp/rustforge-mailbox)");
+        LogFormat::Pretty
+    };
+    init_logging(LogConfig {
+        format,
+        ..LogConfig::default()
+    })?;
+    let jwt = JwtManager::new(&config.jwt_secret)?;
+    let postgres = config.database_url.starts_with("postgres://")
+        || config.database_url.starts_with("postgresql://");
+    DB::connection(&config.database_url)
+        .map_err(|_| anyhow::anyhow!("Could not connect to DATABASE_URL"))?;
+    let welcome = Welcome::configure(&config)?;
+    run_migrations(postgres, welcome)
+        .map_err(|error| anyhow::anyhow!("Could not apply reference schema: {error}"))?;
+
+    if let Some(path) = config.storage_root {
+        Storage::set_root(path);
     }
+    let probe = format!(".write-probe-{}", rf_logging::Uuid::new_v4());
+    Storage::put(&probe, Vec::new())
+        .and_then(|_| Storage::delete(&probe))
+        .map_err(|error| anyhow::anyhow!("Storage is not writable: {error}"))?;
 
-    // ── Queue + Worker ────────────────────────────────────────────────────────
-    // MemoryQueue: zero-config in-process driver with DLQ support.
-    // Jobs::set_queue installs it as the process-global default so
-    // dispatch_now() (called from handlers) routes here.
-    let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
-    Jobs::set_queue(queue.clone());
-
-    // Register SendWelcomeJob and start draining in a background Tokio task.
-    let worker = Worker::new(queue).register::<SendWelcomeJob>();
-    tokio::spawn(async move {
-        if let Err(e) = worker.start().await {
-            warn!(error = %e, "Queue worker stopped unexpectedly");
-        }
+    let hasher = PasswordHasher::bcrypt(12)?;
+    let dummy_hash = hasher.hash("unused credential for timing-safe login")?;
+    let state = Arc::new(AppState {
+        jwt: Arc::new(jwt),
+        hasher,
+        dummy_hash,
+        password_slots: Arc::new(Semaphore::new(4)),
+        welcome,
     });
-    info!("Queue worker started (MemoryQueue, background task)");
 
-    // ── Health ────────────────────────────────────────────────────────────────
-    let health_checker = HealthChecker::new().add_check(MemoryCheck::default());
-
-    // ── Router ────────────────────────────────────────────────────────────────
-
-    // Protected routes: require_auth_with validates JWTs, sets up Auth:: scope,
-    // and injects Extension<Claims> — replacing the old hand-rolled jwt_auth.
-    let jwt_mw = require_auth_with(state.jwt.clone());
-    let protected: Router<Arc<AppState>> = Router::new()
-        .route("/me", get(me_handler))
-        .route("/posts", post(create_post_handler))
-        .route("/posts/{id}", put(update_post_handler).delete(delete_post_handler))
-        .route_layer(middleware::from_fn(jwt_mw));
-
-    // Main API router: capture_request buffers the body so input() / validate!
-    // work in handlers (public + protected routes share the same middleware).
-    let api: Router<Arc<AppState>> = Router::new()
-        .route("/auth/register", post(register_handler))
-        .route("/auth/login", post(login_handler))
-        .route("/posts", get(list_posts_handler))
-        .route("/posts/{id}", get(show_post_handler))
-        .merge(protected)
-        .layer(middleware::from_fn(rf::web::capture_request));
-
-    // Upload sub-router WITHOUT capture_request: rf-request drains multipart
-    // into the task-local scope and rebuilds with an empty body, so axum's own
-    // Multipart extractor would see nothing. This route needs the raw body.
-    let upload_router: Router<Arc<AppState>> = Router::new()
-        .route("/upload", post(upload_handler))
-        .route_layer(middleware::from_fn(require_auth_with(state.jwt.clone())));
-
-    // Assemble: stateful routes first (with_state → Router<()>), then merge
-    // the already-stateless health and metrics routers.
-    let app: Router = Router::new()
-        .merge(api)
-        .merge(upload_router)
-        .with_state(state)
-        .merge(health_router(health_checker)) // GET /health, /health/live, /health/ready
-        .merge(metrics_router()); // GET /metrics (Prometheus text format)
-
-    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".to_string());
-    let addr = format!("0.0.0.0:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!(addr = %addr, "RustForge Reference App listening");
-
-    axum::serve(listener, app).await?;
-
+    let listener = tokio::net::TcpListener::bind(config.address).await?;
+    let mail_worker = welcome.start(&config.database_url, postgres).await?;
+    info!(address = %listener.local_addr()?, postgres, https = tls.is_some(), "RustForge reference API listening");
+    let served = Application::from_router(routes(state))
+        .merge(health_router(HealthChecker::new().add_check(DatabaseReady)))
+        .merge(metrics_router())
+        .serve_configured(listener, tls)
+        .await;
+    if let Some(worker) = mail_worker {
+        worker.shutdown().await?;
+    }
+    served?;
     Ok(())
 }

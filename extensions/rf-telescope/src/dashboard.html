@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Telescope and Pulse</title>
+</head>
+<body>
+  <main>
+    <h1>Telescope</h1>
+    <form id="filters">
+      <label>Type <select id="kind"><option value="entries">All</option>{{watcher-types}}</select></label>
+      <label>Tag <input id="tag" maxlength="128"></label>
+      <button>Apply</button>
+    </form>
+    <p id="status" role="status"></p>
+    <ol id="entries"></ol>
+    <button id="previous" disabled>Previous</button>
+    <button id="next" disabled>Next</button>
+    <pre id="detail"></pre>
+    {{pulse-heading}}
+    {{pulse-panel}}
+  </main>
+  <script type="module" src="./dashboard.js"></script>
+</body>
+</html>

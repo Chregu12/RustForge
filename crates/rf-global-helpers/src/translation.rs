@@ -6,6 +6,19 @@ use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 
+#[cfg(feature = "localization")]
+tokio::task_local! {
+    static LOCAL: std::cell::RefCell<rf_i18n::I18n>;
+}
+
+/// Install a per-request or per-job catalogue. Nested scopes restore the
+/// caller's catalogue on return, cancellation or unwind. New Tokio tasks
+/// require their own explicit scope.
+#[cfg(feature = "localization")]
+pub async fn with_locale<F: std::future::Future>(catalog: rf_i18n::I18n, work: F) -> F::Output {
+    LOCAL.scope(std::cell::RefCell::new(catalog), work).await
+}
+
 /// Translation key-value storage
 type Translations = HashMap<String, HashMap<String, String>>;
 
@@ -45,7 +58,11 @@ impl Translator {
     }
 
     /// Add translations for a locale
-    pub fn add_translations(&self, locale: impl Into<String>, translations: HashMap<String, String>) {
+    pub fn add_translations(
+        &self,
+        locale: impl Into<String>,
+        translations: HashMap<String, String>,
+    ) {
         let locale = locale.into();
         let mut all_translations = self.translations.write();
 
@@ -113,7 +130,11 @@ impl Translator {
     /// let result = translator.get_with_replacements("welcome", &replacements);
     /// assert_eq!(result, "Welcome, John!");
     /// ```
-    pub fn get_with_replacements(&self, key: &str, replacements: &HashMap<String, String>) -> String {
+    pub fn get_with_replacements(
+        &self,
+        key: &str,
+        replacements: &HashMap<String, String>,
+    ) -> String {
         let mut translation = self.get(key);
 
         for (key, value) in replacements {
@@ -182,6 +203,10 @@ pub fn global_translator() -> &'static Translator {
 /// let greeting = __("greeting.hello");
 /// ```
 pub fn __(key: &str) -> String {
+    #[cfg(feature = "localization")]
+    if let Ok(text) = LOCAL.try_with(|catalog| catalog.borrow().trans(key, None)) {
+        return text;
+    }
     global_translator().get(key)
 }
 
@@ -199,6 +224,14 @@ pub fn __(key: &str) -> String {
 /// let result = trans("greeting.hello_name", &replacements);
 /// ```
 pub fn trans(key: &str, replacements: &HashMap<String, String>) -> String {
+    #[cfg(feature = "localization")]
+    if let Ok(text) = LOCAL.try_with(|catalog| {
+        catalog
+            .borrow()
+            .trans(key, Some(serde_json::json!(replacements)))
+    }) {
+        return text;
+    }
     global_translator().get_with_replacements(key, replacements)
 }
 
@@ -212,13 +245,49 @@ pub fn trans(key: &str, replacements: &HashMap<String, String>) -> String {
 /// let greeting = trans_locale("greeting.hello", "de");
 /// ```
 pub fn trans_locale(key: &str, locale: &str) -> String {
+    #[cfg(feature = "localization")]
+    if let Ok(text) = LOCAL.try_with(|catalog| catalog.borrow().for_locale(locale).trans(key, None))
+    {
+        return text;
+    }
     global_translator().get_with_locale(key, locale)
+}
+
+/// Select a translated plural or numeric interval. Outside an explicit
+/// scope the legacy translator supplies the message and default language.
+#[cfg(feature = "localization")]
+pub fn trans_choice(key: &str, count: i64, replacements: &HashMap<String, String>) -> String {
+    let args = serde_json::json!(replacements);
+    if let Ok(text) = LOCAL.try_with(|catalog| {
+        catalog
+            .borrow()
+            .trans_choice(key, count, Some(args.clone()))
+    }) {
+        return text;
+    }
+    let locale = global_translator().get_locale();
+    let message = global_translator().get_with_locale(key, &locale);
+    let fallback = rf_i18n::TranslationCatalog::new(&locale).add("message", message.into());
+    rf_i18n::I18n::new(locale)
+        .add_catalog(fallback)
+        .trans_choice("message", count, Some(args))
 }
 
 /// Get or set the application locale.
 ///
-/// If a locale is provided, it sets the locale. Otherwise, it returns the current locale.
+/// A locale change inside `with_locale` applies to the current scope only.
+/// Outside a scope it updates the process default.
 pub fn app_locale(locale: Option<&str>) -> String {
+    #[cfg(feature = "localization")]
+    if let Ok(current) = LOCAL.try_with(|catalog| {
+        let mut catalog = catalog.borrow_mut();
+        if let Some(locale) = locale {
+            catalog.set_locale(locale);
+        }
+        catalog.locale().to_owned()
+    }) {
+        return current;
+    }
     if let Some(locale) = locale {
         global_translator().set_locale(locale);
     }

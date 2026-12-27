@@ -236,3 +236,245 @@ mod tests {
         assert!(FileSizeRule::new().check(999_999).is_ok());
     }
 }
+
+/// Upper bound on bytes passed to file format or image readers.
+pub const MAX_CONTENT_INSPECTION_BYTES: usize = 8 * 1024 * 1024;
+
+/// A selected multipart upload. The filename is client metadata and is only
+/// used for extension rules. MIME checks classify the bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Upload<'a> {
+    pub filename: &'a str,
+    pub bytes: &'a [u8],
+}
+
+/// Byte-based limits for an upload.
+#[derive(Clone, Copy, Debug)]
+pub enum UploadSize {
+    Exact(u64),
+    Min(u64),
+    Max(u64),
+    Between { min: u64, max: u64 },
+}
+
+/// Typed checks for multipart uploads. These can be shared by a write handler
+/// and the `precognitive_uploads` middleware.
+#[derive(Clone, Debug)]
+pub enum UploadRule {
+    Required,
+    File,
+    Extensions(Vec<String>),
+    MimeTypes(Vec<String>),
+    Mimes(Vec<String>),
+    Image {
+        allow_svg: bool,
+    },
+    Encoding(super::TextEncodingRule),
+    Size(UploadSize),
+    #[cfg(feature = "image-content")]
+    Dimensions(ImageDimensionsRule),
+}
+
+impl UploadRule {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::File => "file",
+            Self::Extensions(_) => "extensions",
+            Self::MimeTypes(_) => "mimetypes",
+            Self::Mimes(_) => "mimes",
+            Self::Image { .. } => "image",
+            Self::Encoding(_) => "encoding",
+            Self::Size(UploadSize::Exact(_)) => "size",
+            Self::Size(UploadSize::Min(_)) => "min",
+            Self::Size(UploadSize::Max(_)) => "max",
+            Self::Size(UploadSize::Between { .. }) => "between",
+            #[cfg(feature = "image-content")]
+            Self::Dimensions(_) => "dimensions",
+        }
+    }
+
+    /// Missing files are optional unless `Required` is configured.
+    pub fn check(&self, upload: Option<Upload<'_>>) -> Result<(), String> {
+        let failed = || format!("This upload failed the {} rule", self.name());
+        let Some(upload) = upload else {
+            return if matches!(self, Self::Required) {
+                Err(failed())
+            } else {
+                Ok(())
+            };
+        };
+        let allowed = match self {
+            Self::Required | Self::File => valid_name(upload.filename),
+            Self::Extensions(allowed) => {
+                valid_name(upload.filename)
+                    && upload
+                        .filename
+                        .rsplit_once('.')
+                        .is_some_and(|(_, extension)| {
+                            !extension.is_empty()
+                                && allowed
+                                    .iter()
+                                    .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+                        })
+            }
+            Self::MimeTypes(allowed) => detect_format(upload).is_some_and(|format| {
+                allowed
+                    .iter()
+                    .any(|candidate| matches_mime(candidate, format.media_type()))
+            }),
+            Self::Mimes(allowed) => detect_format(upload).is_some_and(|format| {
+                allowed.iter().any(|extension| {
+                    let extension = extension.to_ascii_lowercase();
+                    extension == format.extension()
+                        || mime_guess::from_ext(&extension)
+                            .iter()
+                            .any(|mime| mime.essence_str() == format.media_type())
+                })
+            }),
+            Self::Image { allow_svg } => detect_format(upload).is_some_and(|format| {
+                matches!(
+                    format.media_type(),
+                    "image/png"
+                        | "image/jpeg"
+                        | "image/gif"
+                        | "image/bmp"
+                        | "image/webp"
+                        | "image/avif"
+                        | "image/heic"
+                        | "image/heif"
+                        | "image/heic-sequence"
+                        | "image/heif-sequence"
+                ) || (*allow_svg && format.media_type() == "image/svg+xml")
+            }),
+            Self::Encoding(encoding) => {
+                upload.bytes.len() <= MAX_CONTENT_INSPECTION_BYTES
+                    && encoding.check_bytes(upload.bytes).is_ok()
+            }
+            Self::Size(bounds) => {
+                let size = upload.bytes.len() as u64;
+                match bounds {
+                    UploadSize::Exact(expected) => size == *expected,
+                    UploadSize::Min(min) => size >= *min,
+                    UploadSize::Max(max) => size <= *max,
+                    UploadSize::Between { min, max } => (*min..=*max).contains(&size),
+                }
+            }
+            #[cfg(feature = "image-content")]
+            Self::Dimensions(rule) => rule.matches(upload.bytes),
+        };
+        allowed.then_some(()).ok_or_else(failed)
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && !name.contains(['\0', '/', '\\'])
+}
+
+fn detect_format(upload: Upload<'_>) -> Option<file_format::FileFormat> {
+    (!upload.bytes.is_empty() && upload.bytes.len() <= MAX_CONTENT_INSPECTION_BYTES)
+        .then(|| file_format::FileFormat::from_bytes(upload.bytes))
+}
+
+fn matches_mime(pattern: &str, actual: &str) -> bool {
+    pattern.eq_ignore_ascii_case(actual)
+        || pattern.strip_suffix("/*").is_some_and(|group| {
+            actual
+                .split_once('/')
+                .is_some_and(|(major, _)| major.eq_ignore_ascii_case(group))
+        })
+}
+
+/// Raster dimensions and exact aspect ratio checks read image metadata without
+/// allocating a decoded raster. Enable the `image-content` feature.
+#[cfg(feature = "image-content")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImageDimensionsRule {
+    pub min_width: Option<u32>,
+    pub max_width: Option<u32>,
+    pub min_height: Option<u32>,
+    pub max_height: Option<u32>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub ratio: Option<(u32, u32)>,
+    pub min_ratio: Option<(u32, u32)>,
+    pub max_ratio: Option<(u32, u32)>,
+    /// Explicit permission for recognized SVG metadata, where fixed raster
+    /// dimensions are not available.
+    pub allow_svg: bool,
+}
+
+#[cfg(feature = "image-content")]
+impl ImageDimensionsRule {
+    fn matches(&self, bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_CONTENT_INSPECTION_BYTES {
+            return false;
+        }
+        if self.allow_svg
+            && file_format::FileFormat::from_bytes(bytes).media_type() == "image/svg+xml"
+        {
+            return true;
+        }
+        let raster = || {
+            image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?
+                .into_dimensions()
+                .ok()
+        };
+        let iso_image = || {
+            let format = file_format::FileFormat::from_bytes(bytes);
+            matches!(
+                format.media_type(),
+                "image/avif"
+                    | "image/heic"
+                    | "image/heif"
+                    | "image/heic-sequence"
+                    | "image/heif-sequence"
+            )
+            .then(|| super::iso_image::primary_dimensions(bytes))
+            .flatten()
+        };
+        let Some((width, height)) = raster().or_else(iso_image) else {
+            return false;
+        };
+        width > 0
+            && height > 0
+            && self.min_width.is_none_or(|min| width >= min)
+            && self.max_width.is_none_or(|max| width <= max)
+            && self.min_height.is_none_or(|min| height >= min)
+            && self.max_height.is_none_or(|max| height <= max)
+            && self.width.is_none_or(|expected| width == expected)
+            && self.height.is_none_or(|expected| height == expected)
+            && self.ratio.is_none_or(|ratio| {
+                ratio_delta(width, height, ratio)
+                    .is_some_and(|(delta, tolerance)| delta.abs() <= tolerance)
+            })
+            && self.min_ratio.is_none_or(|ratio| {
+                ratio_delta(width, height, ratio)
+                    .is_some_and(|(delta, tolerance)| delta >= -tolerance)
+            })
+            && self.max_ratio.is_none_or(|ratio| {
+                ratio_delta(width, height, ratio)
+                    .is_some_and(|(delta, tolerance)| delta <= tolerance)
+            })
+    }
+}
+
+#[cfg(feature = "image-content")]
+fn ratio_delta(
+    width: u32,
+    height: u32,
+    (numerator, denominator): (u32, u32),
+) -> Option<(f64, f64)> {
+    if numerator == 0 || denominator == 0 || height == 0 {
+        return None;
+    }
+    let width = f64::from(width);
+    let height = f64::from(height);
+    let ratio = f64::from(numerator) / f64::from(denominator);
+    // Roundings of one pixel produce proportionally larger ratio changes in
+    // small raster images. Use the same size-dependent tolerance as Laravel.
+    let tolerance = ((width + height) / 2.0).max(height) + 1.0;
+    Some((width / height - ratio, tolerance.recip()))
+}

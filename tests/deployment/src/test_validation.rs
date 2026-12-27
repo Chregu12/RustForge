@@ -2,16 +2,15 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_validation::{
-        FieldError, ValidationErrors, Rule, RuleResult, ValidatedData, Validator,
-        RulesBuilder, MessagesBuilder,
-    };
-    use rf_validation::rules::string::*;
-    use rf_validation::rules::numeric::*;
     use rf_validation::rules::array::*;
-    use rf_validation::rules::date::*;
     use rf_validation::rules::conditional::*;
-    use rf_validation::validators::{email, url, ip, uuid};
+    use rf_validation::rules::date::*;
+    use rf_validation::rules::numeric::*;
+    use rf_validation::rules::string::*;
+    use rf_validation::validators::{email, ip, url, uuid};
+    use rf_validation::{
+        FieldError, MessagesBuilder, Rule, RulesBuilder, ValidatedData, ValidationErrors, Validator,
+    };
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -30,8 +29,7 @@ mod tests {
 
     #[test]
     fn field_error_with_params() {
-        let err = FieldError::new("min", "Must be at least 3 characters")
-            .with_param("min", 3);
+        let err = FieldError::new("min", "Must be at least 3 characters").with_param("min", 3);
         assert_eq!(err.code, "min");
     }
 
@@ -103,14 +101,20 @@ mod tests {
     #[tokio::test]
     async fn email_rule() {
         let data = HashMap::new();
-        assert!(EmailRule.validate(&json!("user@example.com"), &data).await.is_ok());
+        assert!(EmailRule
+            .validate(&json!("user@example.com"), &data)
+            .await
+            .is_ok());
         assert!(EmailRule.validate(&json!("invalid"), &data).await.is_err());
     }
 
     #[tokio::test]
     async fn url_rule() {
         let data = HashMap::new();
-        assert!(UrlRule.validate(&json!("https://example.com"), &data).await.is_ok());
+        assert!(UrlRule
+            .validate(&json!("https://example.com"), &data)
+            .await
+            .is_ok());
         assert!(UrlRule.validate(&json!("not-a-url"), &data).await.is_err());
     }
 
@@ -123,7 +127,10 @@ mod tests {
         assert!(min.validate(&json!("abc"), &data).await.is_ok());
         assert!(min.validate(&json!("ab"), &data).await.is_err());
         assert!(max.validate(&json!("short"), &data).await.is_ok());
-        assert!(max.validate(&json!("this is way too long"), &data).await.is_err());
+        assert!(max
+            .validate(&json!("this is way too long"), &data)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -138,10 +145,22 @@ mod tests {
     #[tokio::test]
     async fn starts_ends_with_rules() {
         let data = HashMap::new();
-        assert!(StartsWithRule::new("he").validate(&json!("hello"), &data).await.is_ok());
-        assert!(StartsWithRule::new("wo").validate(&json!("hello"), &data).await.is_err());
-        assert!(EndsWithRule::new("lo").validate(&json!("hello"), &data).await.is_ok());
-        assert!(EndsWithRule::new("he").validate(&json!("hello"), &data).await.is_err());
+        assert!(StartsWithRule::new("he")
+            .validate(&json!("hello"), &data)
+            .await
+            .is_ok());
+        assert!(StartsWithRule::new("wo")
+            .validate(&json!("hello"), &data)
+            .await
+            .is_err());
+        assert!(EndsWithRule::new("lo")
+            .validate(&json!("hello"), &data)
+            .await
+            .is_ok());
+        assert!(EndsWithRule::new("he")
+            .validate(&json!("hello"), &data)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -149,17 +168,29 @@ mod tests {
         let data = HashMap::new();
         assert!(AlphaRule.validate(&json!("hello"), &data).await.is_ok());
         assert!(AlphaRule.validate(&json!("hello123"), &data).await.is_err());
-        assert!(AlphaNumericRule.validate(&json!("hello123"), &data).await.is_ok());
-        assert!(AlphaNumericRule.validate(&json!("hello!"), &data).await.is_err());
+        assert!(AlphaNumericRule
+            .validate(&json!("hello123"), &data)
+            .await
+            .is_ok());
+        assert!(AlphaNumericRule
+            .validate(&json!("hello!"), &data)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
     async fn case_rules() {
         let data = HashMap::new();
         assert!(LowercaseRule.validate(&json!("hello"), &data).await.is_ok());
-        assert!(LowercaseRule.validate(&json!("Hello"), &data).await.is_err());
+        assert!(LowercaseRule
+            .validate(&json!("Hello"), &data)
+            .await
+            .is_err());
         assert!(UppercaseRule.validate(&json!("HELLO"), &data).await.is_ok());
-        assert!(UppercaseRule.validate(&json!("Hello"), &data).await.is_err());
+        assert!(UppercaseRule
+            .validate(&json!("Hello"), &data)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -176,9 +207,9 @@ mod tests {
     async fn integer_and_numeric_rules() {
         let data = HashMap::new();
         assert!(IntegerRule.validate(&json!(42), &data).await.is_ok());
-        assert!(IntegerRule.validate(&json!(3.14), &data).await.is_err());
+        assert!(IntegerRule.validate(&json!(3.25), &data).await.is_err());
         assert!(NumericRule.validate(&json!(42), &data).await.is_ok());
-        assert!(NumericRule.validate(&json!(3.14), &data).await.is_ok());
+        assert!(NumericRule.validate(&json!(3.25), &data).await.is_ok());
         assert!(NumericRule.validate(&json!("abc"), &data).await.is_err());
     }
 
@@ -188,9 +219,18 @@ mod tests {
         assert!(MinRule::new(10).validate(&json!(15), &data).await.is_ok());
         assert!(MinRule::new(10).validate(&json!(5), &data).await.is_err());
         assert!(MaxRule::new(100).validate(&json!(50), &data).await.is_ok());
-        assert!(MaxRule::new(100).validate(&json!(150), &data).await.is_err());
-        assert!(BetweenRule::new(1, 10).validate(&json!(5), &data).await.is_ok());
-        assert!(BetweenRule::new(1, 10).validate(&json!(15), &data).await.is_err());
+        assert!(MaxRule::new(100)
+            .validate(&json!(150), &data)
+            .await
+            .is_err());
+        assert!(BetweenRule::new(1, 10)
+            .validate(&json!(5), &data)
+            .await
+            .is_ok());
+        assert!(BetweenRule::new(1, 10)
+            .validate(&json!(15), &data)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -208,7 +248,10 @@ mod tests {
     async fn array_rules() {
         let data = HashMap::new();
         assert!(ArrayRule.validate(&json!([1, 2, 3]), &data).await.is_ok());
-        assert!(ArrayRule.validate(&json!("not array"), &data).await.is_err());
+        assert!(ArrayRule
+            .validate(&json!("not array"), &data)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -226,10 +269,22 @@ mod tests {
     #[tokio::test]
     async fn array_size_rules() {
         let data = HashMap::new();
-        assert!(MinArraySizeRule::new(2).validate(&json!([1, 2, 3]), &data).await.is_ok());
-        assert!(MinArraySizeRule::new(5).validate(&json!([1, 2]), &data).await.is_err());
-        assert!(MaxArraySizeRule::new(3).validate(&json!([1, 2]), &data).await.is_ok());
-        assert!(MaxArraySizeRule::new(1).validate(&json!([1, 2, 3]), &data).await.is_err());
+        assert!(MinArraySizeRule::new(2)
+            .validate(&json!([1, 2, 3]), &data)
+            .await
+            .is_ok());
+        assert!(MinArraySizeRule::new(5)
+            .validate(&json!([1, 2]), &data)
+            .await
+            .is_err());
+        assert!(MaxArraySizeRule::new(3)
+            .validate(&json!([1, 2]), &data)
+            .await
+            .is_ok());
+        assert!(MaxArraySizeRule::new(1)
+            .validate(&json!([1, 2, 3]), &data)
+            .await
+            .is_err());
     }
 
     // ── Date Rules ───────────────────────────────────────────────
@@ -238,14 +293,23 @@ mod tests {
     async fn date_rule() {
         let data = HashMap::new();
         assert!(DateRule.validate(&json!("2024-01-15"), &data).await.is_ok());
-        assert!(DateRule.validate(&json!("not-a-date"), &data).await.is_err());
+        assert!(DateRule
+            .validate(&json!("not-a-date"), &data)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
     async fn before_after_rules() {
         let data = HashMap::new();
-        assert!(BeforeRule::new("2030-01-01").validate(&json!("2024-06-01"), &data).await.is_ok());
-        assert!(AfterRule::new("2020-01-01").validate(&json!("2024-06-01"), &data).await.is_ok());
+        assert!(BeforeRule::new("2030-01-01")
+            .validate(&json!("2024-06-01"), &data)
+            .await
+            .is_ok());
+        assert!(AfterRule::new("2020-01-01")
+            .validate(&json!("2024-06-01"), &data)
+            .await
+            .is_ok());
     }
 
     // ── Conditional Rules ────────────────────────────────────────

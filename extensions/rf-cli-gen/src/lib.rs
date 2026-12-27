@@ -341,7 +341,7 @@ impl Default for TestGenerator {
     }
 }
 
-/// Utility functions
+// Utility functions
 
 /// Produce a simple English plural of an already-snake_case word.
 /// Handles the most common cases (e.g. post → posts, category → categories).
@@ -502,8 +502,15 @@ mod tests {
         let content = fs::read_to_string(&path).await.unwrap();
         assert!(content.contains("post_routes"));
         // Route URL must be lowercase plural REST path, not the raw Pascal-case name
-        assert!(content.contains("\"/posts\""), "route should be /posts, got:\n{}", content);
-        assert!(!content.contains("\"/Post\""), "route must not use Pascal-case /Post");
+        assert!(
+            content.contains("\"/posts\""),
+            "route should be /posts, got:\n{}",
+            content
+        );
+        assert!(
+            !content.contains("\"/Post\""),
+            "route must not use Pascal-case /Post"
+        );
     }
 
     #[tokio::test]

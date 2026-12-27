@@ -5,15 +5,13 @@
 use crate::driver::{Result, SearchError};
 
 #[cfg(feature = "postgres")]
-use crate::driver::SearchDriver;
-#[cfg(feature = "postgres")]
 use crate::searchable::{SearchHit, SearchOptions, SearchResult, Searchable};
+#[cfg(feature = "postgres")]
+use crate::{driver::SearchDriver, postgres_identifier::quote_identifier};
 #[cfg(feature = "postgres")]
 use async_trait::async_trait;
 #[cfg(feature = "postgres")]
-use serde::de::DeserializeOwned;
-#[cfg(feature = "postgres")]
-use sqlx::{postgres::PgRow, PgPool, Row};
+use sqlx::{AssertSqlSafe, PgPool};
 #[cfg(feature = "postgres")]
 use std::time::Instant;
 
@@ -34,23 +32,7 @@ impl PostgresSearchDriver {
         }
     }
 
-    /// Validate that a table/column name contains only safe identifier characters.
-    /// Prevents SQL injection via user-supplied identifier strings.
-    fn validate_identifier(name: &str) -> Result<()> {
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return Err(SearchError::ConfigError(format!(
-                "Invalid identifier '{}': only alphanumeric characters and underscores are allowed",
-                name
-            )));
-        }
-        Ok(())
-    }
-
-    /// Create a driver with a custom language configuration
+    /// Choose a PostgreSQL text search configuration such as `english` or `simple`.
     pub fn with_language(pool: PgPool, language: impl Into<String>) -> Self {
         Self {
             pool,
@@ -58,71 +40,81 @@ impl PostgresSearchDriver {
         }
     }
 
-    /// Create a GIN index for full-text search on a table
-    ///
-    /// This creates a GIN (Generalized Inverted Index) which is optimized for full-text search.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// driver.create_fts_index("posts", vec!["title", "content"]).await?;
-    /// ```
+    fn expressions(&self, columns: &[&str]) -> Result<(String, String)> {
+        quote_identifier(&self.language)?;
+        if columns.is_empty() {
+            return Err(SearchError::ConfigError("no searchable columns".into()));
+        }
+        let text = columns
+            .iter()
+            .map(|column| {
+                quote_identifier(column).map(|column| format!("COALESCE({column}::text, '')"))
+            })
+            .collect::<Result<Vec<_>>>()?
+            .join(" || ' ' || ");
+        let config = format!("'{}'::regconfig", self.language);
+        Ok((
+            format!("to_tsvector({config}, {text})"),
+            format!("plainto_tsquery({config}, $1)"),
+        ))
+    }
+
+    /// Create a GIN expression index. Use exactly the searchable fields in model order.
     pub async fn create_fts_index(&self, table: &str, columns: Vec<&str>) -> Result<()> {
-        Self::validate_identifier(table)?;
-        for col in &columns {
-            Self::validate_identifier(col)?;
-        }
-        let column_list = columns.join(" || ' ' || ");
-        let index_name = format!("{}_fts_idx", table);
-
-        let query = format!(
-            "CREATE INDEX IF NOT EXISTS {} ON {} USING GIN(to_tsvector('{}', {}))",
-            index_name, table, self.language, column_list
-        );
-
-        sqlx::query(&query)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| SearchError::IndexError(e.to_string()))?;
-
+        let index = quote_identifier(&format!("{table}_fts_idx"))?;
+        let table = quote_identifier(table)?;
+        let (vector, _) = self.expressions(&columns)?;
+        sqlx::query(AssertSqlSafe(format!(
+            "CREATE INDEX IF NOT EXISTS {index} ON {table} USING GIN ({vector})"
+        )))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| SearchError::IndexError(e.to_string()))?;
         Ok(())
     }
 
-    /// Drop the full-text search index
+    /// Drop only the search index. All source records are preserved.
     pub async fn drop_fts_index(&self, table: &str) -> Result<()> {
-        Self::validate_identifier(table)?;
-        let index_name = format!("{}_fts_idx", table);
-        let query = format!("DROP INDEX IF EXISTS {}", index_name);
-
-        sqlx::query(&query)
+        quote_identifier(table)?;
+        let index = quote_identifier(&format!("{table}_fts_idx"))?;
+        sqlx::query(AssertSqlSafe(format!("DROP INDEX IF EXISTS {index}")))
             .execute(&self.pool)
             .await
             .map_err(|e| SearchError::IndexError(e.to_string()))?;
-
         Ok(())
     }
 
-    /// Build a WHERE clause from search options
-    fn build_where_clause(&self, options: &SearchOptions) -> Result<(String, Vec<String>)> {
-        let mut conditions = Vec::new();
+    fn filters(options: &SearchOptions) -> Result<(String, Vec<&str>)> {
+        let mut conditions = String::new();
         let mut values = Vec::new();
-
-        for (i, (field, value)) in options.filters.iter().enumerate() {
-            Self::validate_identifier(field)?;
-            conditions.push(format!("{} = ${}", field, i + 2)); // Start from $2 since $1 is query
-            values.push(value.clone());
+        for (name, value) in &options.filters {
+            let field = quote_identifier(name)?;
+            let position = values.len() + 2;
+            conditions.push_str(&format!(" AND {field}::text = ${position}"));
+            values.push(value.as_str());
         }
-
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!(" AND {}", conditions.join(" AND "))
-        };
-
-        Ok((where_clause, values))
+        for filter in &options.membership_filters {
+            if filter.values.is_empty() {
+                if !filter.negated {
+                    conditions.push_str(" AND false");
+                }
+                continue;
+            }
+            let field = quote_identifier(&filter.field)?;
+            let operator = if filter.negated { "NOT IN" } else { "IN" };
+            let start = values.len() + 2;
+            let parameters = (start..start + filter.values.len())
+                .map(|position| format!("${position}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conditions.push_str(&format!(" AND {field}::text {operator} ({parameters})"));
+            values.extend(filter.values.iter().map(String::as_str));
+        }
+        Ok((conditions, values))
     }
 
-    /// Count total matching documents for a query
+    /// Low-level count for application-defined columns, including filter columns.
+    /// For request-supplied field names, use `search` to enforce the model's allowlist.
     pub async fn count_search_results(
         &self,
         table: &str,
@@ -130,194 +122,154 @@ impl PostgresSearchDriver {
         query_text: &str,
         options: &SearchOptions,
     ) -> Result<i64> {
-        let searchable_columns = columns.join(" || ' ' || ");
-        let (where_clause, filter_values) = self.build_where_clause(options)?;
-
-        let count_sql = format!(
-            "SELECT COUNT(*) as count
-             FROM {}
-             WHERE to_tsvector('{}', {}) @@ plainto_tsquery('{}', $1){}",
-            table, self.language, searchable_columns, self.language, where_clause
-        );
-
-        let mut count_query = sqlx::query(&count_sql).bind(query_text);
-        for value in &filter_values {
-            count_query = count_query.bind(value);
+        let table = quote_identifier(table)?;
+        let (vector, query) = self.expressions(&columns)?;
+        let (filters, values) = Self::filters(options)?;
+        let sql = format!("SELECT count(*) FROM {table} WHERE {vector} @@ {query}{filters}");
+        let mut statement = sqlx::query_scalar(AssertSqlSafe(sql)).bind(query_text);
+        for value in values {
+            statement = statement.bind(value);
         }
-
-        let count: i64 = count_query
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| SearchError::SearchError(e.to_string()))?
-            .try_get("count")
-            .map_err(|e| SearchError::SearchError(e.to_string()))?;
-
-        Ok(count)
+        statement.fetch_one(&self.pool).await.map_err(search_error)
     }
+}
 
-    /// Execute a full-text search query
-    async fn execute_search<T: DeserializeOwned>(
-        &self,
-        table: &str,
-        columns: Vec<&str>,
-        query: &str,
-        options: SearchOptions,
-    ) -> Result<SearchResult<T>> {
-        let start = Instant::now();
-        let column_list = columns.join(", ");
-        let searchable_columns = columns.join(" || ' ' || ");
-
-        let (where_clause, filter_values) = self.build_where_clause(&options)?;
-
-        // Build the ORDER BY clause
-        let order_by = if let Some((field, ascending)) = &options.sort {
-            // Validate sort field to prevent SQL injection
-            if !field.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return Err(SearchError::InvalidQuery(format!("Invalid sort field: {}", field)));
-            }
-            let direction = if *ascending { "ASC" } else { "DESC" };
-            format!("ORDER BY {} {}, rank DESC", field, direction)
-        } else {
-            "ORDER BY rank DESC".to_string()
-        };
-
-        // Count total results
-        let count_sql = format!(
-            "SELECT COUNT(*) as count
-             FROM {}
-             WHERE to_tsvector('{}', {}) @@ plainto_tsquery('{}', $1){}",
-            table, self.language, searchable_columns, self.language, where_clause
-        );
-
-        let mut count_query = sqlx::query(&count_sql).bind(query);
-        for value in &filter_values {
-            count_query = count_query.bind(value);
-        }
-
-        let total: i64 = count_query
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| SearchError::SearchError(e.to_string()))?
-            .try_get("count")
-            .map_err(|e| SearchError::SearchError(e.to_string()))?;
-
-        // Fetch results
-        let search_sql = format!(
-            "SELECT {}, ts_rank(to_tsvector('{}', {}), plainto_tsquery('{}', $1)) as rank
-             FROM {}
-             WHERE to_tsvector('{}', {}) @@ plainto_tsquery('{}', $1){}
-             {}
-             LIMIT ${} OFFSET ${}",
-            column_list,
-            self.language,
-            searchable_columns,
-            self.language,
-            table,
-            self.language,
-            searchable_columns,
-            self.language,
-            where_clause,
-            order_by,
-            filter_values.len() + 2,
-            filter_values.len() + 3
-        );
-
-        let mut search_query = sqlx::query(&search_sql).bind(query);
-        for value in &filter_values {
-            search_query = search_query.bind(value);
-        }
-        search_query = search_query.bind(options.limit as i64);
-        search_query = search_query.bind(options.offset as i64);
-
-        let _rows: Vec<PgRow> = search_query
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| SearchError::SearchError(e.to_string()))?;
-
-        // Note: Actual deserialization would need sqlx::FromRow
-        // For now, this is a placeholder showing the structure
-        let hits: Vec<SearchHit<T>> = Vec::new();
-
-        let processing_time = start.elapsed().as_millis() as u64;
-
-        Ok(SearchResult {
-            hits,
-            total: total as usize,
-            query: query.to_string(),
-            processing_time_ms: processing_time,
-            page: None,
-            per_page: None,
-        })
-    }
+#[cfg(feature = "postgres")]
+fn search_error(error: sqlx::Error) -> SearchError {
+    SearchError::SearchError(error.to_string())
 }
 
 #[cfg(feature = "postgres")]
 #[async_trait]
 impl SearchDriver for PostgresSearchDriver {
+    // The expression index is maintained transactionally by PostgreSQL.
+    // Model notifications must never write to the source table.
     async fn index<T: Searchable>(&self, _document: &T) -> Result<()> {
-        // PostgreSQL FTS is automatic when data is inserted into the table
-        // The index is updated automatically via triggers or application logic
-        // This is a no-op for PostgreSQL as indexing happens at insert/update time
         Ok(())
     }
-
     async fn index_many<T: Searchable>(&self, _documents: Vec<&T>) -> Result<()> {
-        // Same as index() - PostgreSQL handles this automatically
         Ok(())
+    }
+    async fn update<T: Searchable>(&self, document: &T) -> Result<()> {
+        self.index(document).await
     }
 
     async fn search<T: Searchable>(
         &self,
-        query: &str,
+        text: &str,
         options: Option<SearchOptions>,
     ) -> Result<SearchResult<T::Model>> {
-        let table = T::index_name();
+        let start = Instant::now();
+        let options = options.unwrap_or_default();
+        options.validate_fields::<T>()?;
+        if options.matches_no_documents() {
+            return Ok(SearchResult::new(text.into()));
+        }
+        let limit = i64::try_from(options.limit)
+            .map_err(|_| SearchError::InvalidQuery("limit too large".into()))?;
+        let offset = i64::try_from(options.offset)
+            .map_err(|_| SearchError::InvalidQuery("offset too large".into()))?;
+        let table = quote_identifier(T::index_name())?;
         let columns = T::searchable_fields();
-        let opts = options.unwrap_or_default();
-
-        self.execute_search(table, columns, query, opts).await
+        let (vector, query) = self.expressions(&columns)?;
+        let (filters, values) = Self::filters(&options)?;
+        let mut projected = vec!["id"];
+        projected.extend(&columns);
+        projected.extend(T::filterable_fields());
+        projected.extend(T::sortable_fields());
+        projected.sort_unstable();
+        projected.dedup();
+        let projection = projected
+            .into_iter()
+            .map(|name| quote_identifier(name).map(|field| format!("src.{field}")))
+            .collect::<Result<Vec<_>>>()?
+            .join(", ");
+        let ordering = match &options.sort {
+            Some((name, asc)) => {
+                let field = quote_identifier(name)?;
+                let direction = if *asc { "ASC" } else { "DESC" };
+                format!("src.{field} {direction}, ")
+            }
+            None => String::new(),
+        };
+        let limit_position = values.len() + 2;
+        let offset_position = limit_position + 1;
+        // Restrict the projection to explicitly declared model fields and id.
+        // 2 is the score column. A deterministic tie-breaker stabilizes pagination.
+        let sql = format!(
+            "SELECT (SELECT row_to_json(doc)::text FROM (SELECT {projection}) doc),
+                    ts_rank({vector}, {query})::double precision, count(*) OVER ()
+               FROM {table} AS src
+              WHERE {vector} @@ {query}{filters}
+              ORDER BY {ordering}2 DESC, src.id
+              LIMIT ${limit_position} OFFSET ${offset_position}"
+        );
+        let mut statement = sqlx::query_as::<_, (String, f64, i64)>(AssertSqlSafe(sql)).bind(text);
+        for value in values {
+            statement = statement.bind(value);
+        }
+        let rows = statement
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(search_error)?;
+        let total = match rows.first() {
+            Some((_, _, n)) => *n,
+            None if limit == 0 || offset != 0 => {
+                self.count_search_results(T::index_name(), columns, text, &options)
+                    .await?
+            }
+            None => 0,
+        };
+        let hits = rows
+            .into_iter()
+            .map(|(json, score, _)| {
+                serde_json::from_str(&json)
+                    .map(|doc| SearchHit::new(doc, score))
+                    .map_err(|e| SearchError::SerializationError(e.to_string()))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(SearchResult {
+            hits,
+            total: usize::try_from(total)
+                .map_err(|_| SearchError::SearchError("result count out of range".into()))?,
+            query: text.into(),
+            processing_time_ms: start.elapsed().as_millis() as u64,
+            page: None,
+            per_page: None,
+        })
     }
 
     async fn delete<T: Searchable>(&self, id: &str) -> Result<()> {
-        let table = T::index_name();
-        Self::validate_identifier(&table)?;
-        let query = format!("DELETE FROM {} WHERE id = $1", table);
-
-        sqlx::query(&query)
+        let table = quote_identifier(T::index_name())?;
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id::text = $1)");
+        let exists: bool = sqlx::query_scalar(AssertSqlSafe(sql))
             .bind(id)
-            .execute(&self.pool)
+            .fetch_one(&self.pool)
             .await
-            .map_err(|e| SearchError::SearchError(e.to_string()))?;
-
+            .map_err(search_error)?;
+        if exists {
+            return Err(SearchError::IndexError(
+                "PostgreSQL indexes live rows. Delete the model through the ORM first.".into(),
+            ));
+        }
         Ok(())
     }
 
     async fn clear_index<T: Searchable>(&self) -> Result<()> {
-        let table = T::index_name();
-        Self::validate_identifier(&table)?;
-        let query = format!("TRUNCATE TABLE {}", table);
-
-        sqlx::query(&query)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| SearchError::IndexError(e.to_string()))?;
-
-        Ok(())
+        Err(SearchError::IndexError(
+            "PostgreSQL indexes live rows. Use drop_fts_index to remove the GIN index.".into(),
+        ))
     }
 
     async fn count<T: Searchable>(&self) -> Result<usize> {
-        let table = T::index_name();
-        Self::validate_identifier(&table)?;
-        let query = format!("SELECT COUNT(*) as count FROM {}", table);
-
-        let count: i64 = sqlx::query(&query)
+        let table = quote_identifier(T::index_name())?;
+        let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| SearchError::SearchError(e.to_string()))?
-            .try_get("count")
-            .map_err(|e| SearchError::SearchError(e.to_string()))?;
-
-        Ok(count as usize)
+            .map_err(search_error)?;
+        usize::try_from(count).map_err(|_| SearchError::SearchError("count out of range".into()))
     }
 
     async fn health_check(&self) -> Result<()> {
@@ -325,11 +277,9 @@ impl SearchDriver for PostgresSearchDriver {
             .fetch_one(&self.pool)
             .await
             .map_err(|e| SearchError::ConnectionError(e.to_string()))?;
-
         Ok(())
     }
 }
-
 #[cfg(not(feature = "postgres"))]
 pub struct PostgresSearchDriver;
 
@@ -347,101 +297,175 @@ impl PostgresSearchDriver {
     }
 }
 
-#[cfg(test)]
-#[cfg(feature = "postgres")]
+#[cfg(all(test, feature = "postgres"))]
 mod tests {
     use super::*;
+    use serde::{Deserialize, Serialize};
+    use sqlx::postgres::PgPoolOptions;
 
-    // Helper function to create a test pool
-    async fn create_test_pool() -> PgPool {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "postgresql://localhost/test".to_string());
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Article {
+        id: i32,
+        title: String,
+        body: Option<String>,
+        category: i32,
+    }
 
-        PgPool::connect(&database_url)
-            .await
-            .expect("Failed to connect to test database")
+    impl Searchable for Article {
+        type Model = Self;
+        fn search_id(&self) -> String {
+            self.id.to_string()
+        }
+        fn searchable_fields() -> Vec<&'static str> {
+            vec!["title", "body"]
+        }
+        fn to_searchable(&self) -> Self {
+            self.clone()
+        }
+        fn index_name() -> &'static str {
+            "rf_search_articles"
+        }
+        fn filterable_fields() -> Vec<&'static str> {
+            vec!["category"]
+        }
+        fn sortable_fields() -> Vec<&'static str> {
+            vec!["title"]
+        }
+    }
+
+    #[test]
+    fn filter_values_are_bound_and_identifiers_are_validated() {
+        assert_eq!(
+            PostgresSearchDriver::filters(&SearchOptions::new()).unwrap(),
+            (String::new(), vec![])
+        );
+        let options = SearchOptions::new().filter("category", "Bob's");
+        assert_eq!(
+            PostgresSearchDriver::filters(&options).unwrap(),
+            (" AND \"category\"::text = $2".into(), vec!["Bob's"])
+        );
+        for invalid in [
+            "",
+            "123",
+            "category.name",
+            "bad field",
+            "bad'name",
+            &"x".repeat(64),
+        ] {
+            assert!(quote_identifier(invalid).is_err());
+        }
     }
 
     #[tokio::test]
-    async fn test_build_where_clause_no_filters() {
-        let pool = create_test_pool().await;
-        let driver = PostgresSearchDriver {
-            pool,
-            language: "english".to_string(),
-        };
-
-        let options = SearchOptions::new();
-        let (clause, values) = driver.build_where_clause(&options).unwrap();
-
-        assert_eq!(clause, "");
-        assert_eq!(values.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_health_check() {
-        let pool = create_test_pool().await;
-        let driver = PostgresSearchDriver::new(pool);
-
-        let result = driver.health_check().await;
-        assert!(result.is_ok());
-    }
-
-    #[tokio::test]
-    async fn test_create_fts_index() {
-        let pool = create_test_pool().await;
-        let driver = PostgresSearchDriver::new(pool.clone());
-
-        // Create a test table first
-        sqlx::query("CREATE TABLE IF NOT EXISTS test_docs_pg (id TEXT PRIMARY KEY, title TEXT, content TEXT)")
-            .execute(&pool)
-            .await
+    async fn rejects_unsupported_fields_and_invalid_configuration_before_io() {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/unused")
             .unwrap();
-
-        let result = driver
-            .create_fts_index("test_docs_pg", vec!["title", "content"])
-            .await;
-        assert!(result.is_ok());
-
-        // Cleanup
-        driver.drop_fts_index("test_docs_pg").await.unwrap();
-        sqlx::query("DROP TABLE IF EXISTS test_docs_pg")
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_count() {
-        let pool = create_test_pool().await;
-        let _driver = PostgresSearchDriver::new(pool.clone());
-
-        // Create a test table
-        sqlx::query("CREATE TABLE IF NOT EXISTS test_count_pg (id TEXT PRIMARY KEY, title TEXT)")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        // Insert test data
-        sqlx::query("INSERT INTO test_count_pg (id, title) VALUES ('1', 'Test'), ('2', 'Another Test') ON CONFLICT DO NOTHING")
-            .execute(&pool)
-            .await
-            .unwrap();
-
-        // Test count - This would need a concrete Searchable implementation
-        // For now cleanup
-        sqlx::query("DROP TABLE IF EXISTS test_count_pg")
-            .execute(&pool)
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_driver_creation() {
-        let pool = create_test_pool().await;
         let driver = PostgresSearchDriver::new(pool.clone());
         assert_eq!(driver.language, "english");
+        let bad = PostgresSearchDriver::with_language(pool, "not a config");
+        assert!(matches!(
+            bad.search::<Article>("rust", None).await,
+            Err(SearchError::ConfigError(_))
+        ));
+        assert!(driver.expressions(&[]).is_err());
+        for opts in [
+            SearchOptions::new().filter("internal", "x"),
+            SearchOptions::new().sort_by("internal", true),
+        ] {
+            assert!(matches!(
+                driver.search::<Article>("rust", Some(opts)).await,
+                Err(SearchError::InvalidQuery(_))
+            ));
+        }
+        assert!(matches!(
+            driver
+                .count_search_results("articles", vec!["a.b"], "rust", &SearchOptions::new())
+                .await,
+            Err(SearchError::ConfigError(_))
+        ));
+    }
 
-        let driver_custom = PostgresSearchDriver::with_language(pool, "spanish");
-        assert_eq!(driver_custom.language, "spanish");
+    #[tokio::test]
+    #[ignore = "requires RF_SEARCH_TEST_POSTGRES_URL"]
+    async fn postgres_search_returns_ranked_models_and_preserves_source_rows() {
+        let url =
+            std::env::var("RF_SEARCH_TEST_POSTGRES_URL").expect("set RF_SEARCH_TEST_POSTGRES_URL");
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&url)
+            .await
+            .unwrap();
+        let driver = PostgresSearchDriver::new(pool.clone());
+        driver.health_check().await.unwrap();
+        // A single session and a temporary table isolate this fixture from other suites.
+        sqlx::query("CREATE TEMP TABLE rf_search_articles (
+            id int PRIMARY KEY, title text NOT NULL, body text, category int, internal text DEFAULT 'not projected'
+        )").execute(&pool).await.unwrap();
+        driver
+            .create_fts_index(Article::index_name(), Article::searchable_fields())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO rf_search_articles(id,title,body,category) VALUES
+            (1,'Rust tutorial',NULL,7), (2,'Advanced Rust','Rust',7), (3,'More','Rust',9), (4,'Other','Text',7)")
+            .execute(&pool).await.unwrap();
+
+        let matches = driver.search::<Article>("rust", None).await.unwrap();
+        assert_eq!(matches.total, 3);
+        assert_eq!(matches.hits.len(), 3);
+        assert!(matches.hits[0].score > 0.0);
+        assert!(matches.hits.windows(2).all(|w| w[0].score >= w[1].score));
+        let options = SearchOptions::new()
+            .filter("category", "7")
+            .sort_by("title", true)
+            .limit(1);
+        let page = driver
+            .search::<Article>("rust", Some(options.clone().offset(1)))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.hits.len(), 1);
+        let first = &page.hits[0].document;
+        assert_eq!(first.id, 1);
+        assert_eq!(first.title, "Rust tutorial");
+        assert_eq!(first.body, None);
+        for outside in [options.clone().offset(2), options.limit(0)] {
+            let page = driver
+                .search::<Article>("rust", Some(outside))
+                .await
+                .unwrap();
+            assert_eq!(page.total, 2);
+            assert!(page.hits.is_empty());
+        }
+        let membership = SearchOptions::new()
+            .where_in("category", ["7", "9", "7') OR TRUE --"])
+            .where_not_in("category", ["9"])
+            .offset(1)
+            .limit(1);
+        let filtered = driver
+            .search::<Article>("rust", Some(membership))
+            .await
+            .unwrap();
+        assert_eq!(filtered.total, 2);
+        assert_eq!(filtered.hits.len(), 1);
+        assert_eq!(filtered.hits[0].document.category, 7);
+        let quoted = SearchOptions::new().filter("category", "7's");
+        assert_eq!(
+            driver
+                .search::<Article>("rust", Some(quoted))
+                .await
+                .unwrap()
+                .total,
+            0
+        );
+        driver.update(first).await.unwrap();
+        assert!(driver.delete::<Article>("1").await.is_err());
+        driver.delete::<Article>("100").await.unwrap();
+        assert!(driver.clear_index::<Article>().await.is_err());
+        assert_eq!(driver.count::<Article>().await.unwrap(), 4);
+        driver.drop_fts_index(Article::index_name()).await.unwrap();
+        assert_eq!(driver.count::<Article>().await.unwrap(), 4);
+        pool.close().await;
     }
 }

@@ -2,8 +2,8 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_queue::{Queue, MemoryQueue, Job, JobMetadata, QueueFacade, QueueConfig};
     use async_trait::async_trait;
+    use rf_queue::{Job, JobMetadata, MemoryQueue, Queue, QueueConfig, QueueFacade};
     use serde::{Deserialize, Serialize};
     use std::sync::Arc;
     use std::time::Duration;
@@ -97,8 +97,14 @@ mod tests {
             subject: "Test".into(),
         };
 
-        queue.push(JobMetadata::new(&job).expect("m")).await.expect("push");
-        queue.push(JobMetadata::new(&job).expect("m")).await.expect("push");
+        queue
+            .push(JobMetadata::new(&job).expect("m"))
+            .await
+            .expect("push");
+        queue
+            .push(JobMetadata::new(&job).expect("m"))
+            .await
+            .expect("push");
         queue.clear("emails").await.expect("clear");
         let size = queue.size("emails").await.expect("size");
         assert_eq!(size, 0);
@@ -199,8 +205,8 @@ mod tests {
             subject: "Later".into(),
         };
 
-        let id = rf_queue::dispatch_later(queue, job, Duration::from_secs(300))
-            .expect("dispatch_later");
+        let id =
+            rf_queue::dispatch_later(queue, job, Duration::from_secs(300)).expect("dispatch_later");
         assert!(!id.is_empty());
     }
 

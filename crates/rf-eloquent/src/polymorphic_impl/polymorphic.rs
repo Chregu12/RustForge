@@ -3,7 +3,11 @@
 //! Defines the fundamental trait that all polymorphic models must implement.
 
 use async_trait::async_trait;
-use sea_orm::DatabaseConnection;
+use sea_orm::{
+    sea_query::{Asterisk, Condition, Expr, ExprTrait, Func, SelectStatement},
+    ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait,
+    FromQueryResult, Iterable, PrimaryKeyToColumn, QueryOrder, Select,
+};
 use thiserror::Error;
 
 /// Errors that can occur in polymorphic relationships
@@ -32,6 +36,71 @@ pub enum PolymorphicError {
 }
 
 pub type PolymorphicResult<T> = Result<T, PolymorphicError>;
+
+// A configured database collation must not merge distinct morph aliases.
+pub(super) fn exact_morph_type(backend: DbBackend, column: Expr, alias: &str) -> Expr {
+    let column = match backend {
+        DbBackend::Postgres => Expr::cust_with_expr(r#"CAST($1 AS TEXT) COLLATE "C""#, column),
+        DbBackend::Sqlite => Expr::cust_with_expr("CAST(? AS TEXT) COLLATE BINARY", column),
+        DbBackend::MySql => Expr::cust_with_expr("CAST(? AS BINARY)", column),
+        _ => column,
+    };
+    column.eq(alias)
+}
+
+pub(super) fn parent_condition<C: ColumnTrait>(
+    backend: DbBackend,
+    morph_type: &str,
+    morph_id: i64,
+    type_column: C,
+    id_column: C,
+) -> Condition {
+    Condition::all()
+        .add(exact_morph_type(
+            backend,
+            Expr::col(type_column.as_column_ref()),
+            morph_type,
+        ))
+        .add(id_column.eq(morph_id))
+}
+
+pub(super) async fn first_match<E: EntityTrait, T: FromQueryResult>(
+    db: &DatabaseConnection,
+    mut select: Select<E>,
+) -> PolymorphicResult<Option<T>> {
+    for key in E::PrimaryKey::iter() {
+        select = select.order_by_asc(key.into_column());
+    }
+    Ok(select.into_model::<T>().one(db).await?)
+}
+
+pub(super) async fn count_matches(
+    db: &DatabaseConnection,
+    mut query: SelectStatement,
+) -> PolymorphicResult<u64> {
+    let count = Expr::from(Func::count(Expr::col(Asterisk)));
+    query
+        .clear_selects()
+        .expr(if db.get_database_backend() == DbBackend::MySql {
+            count.cast_as("SIGNED")
+        } else {
+            count
+        });
+    let row = db
+        .query_one(&query)
+        .await?
+        .ok_or_else(|| DbErr::Custom("Morph count query did not return a row".into()))?;
+    let count = row.try_get_by_index::<i64>(0)?;
+    u64::try_from(count).map_err(|_| DbErr::Custom("Invalid negative morph count".into()).into())
+}
+
+pub(super) async fn matches_exist(
+    db: &DatabaseConnection,
+    mut query: SelectStatement,
+) -> PolymorphicResult<bool> {
+    query.clear_selects().expr(Expr::cust("1")).limit(1);
+    Ok(db.query_one(&query).await?.is_some())
+}
 
 /// Trait for models that can participate in polymorphic relationships
 pub trait Polymorphic: Send + Sync {

@@ -25,7 +25,7 @@
 
 use crate::verification::{
     handlers::{send_verification, verify_email, VerificationState},
-    EmailVerification,
+    EmailVerification, VERIFY_PATH,
 };
 use axum::{
     routing::{get, post},
@@ -38,6 +38,11 @@ use std::sync::Arc;
 /// Mounts:
 /// - `POST /email/verify/send` → [`send_verification`]
 /// - `GET  /email/verify`      → [`verify_email`]
+///
+/// For an account-backed flow, use [`super::persistent_email_verification_routes`].
+/// For public applications, resolve the ID and email from the authenticated
+/// account before issuance. Apply authorization and throttling in the app, and
+/// persist the verification status through the account store after validation.
 pub fn verification_routes(
     verification: Arc<EmailVerification>,
     mailer: Arc<dyn rf_mail::Mailer>,
@@ -51,6 +56,6 @@ pub fn verification_routes(
 
     Router::new()
         .route("/email/verify/send", post(send_verification))
-        .route("/email/verify", get(verify_email))
+        .route(VERIFY_PATH, get(verify_email))
         .layer(Extension(state))
 }

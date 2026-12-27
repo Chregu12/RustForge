@@ -93,13 +93,7 @@ impl<'a> PasswordGrant<'a> {
         let access_expires_at = Utc::now() + self.config.access_token_duration();
 
         let access_token = token_repo
-            .create_access_token(
-                Some(user_id),
-                client.id,
-                scopes,
-                access_expires_at,
-                None,
-            )
+            .create_access_token(Some(user_id), client.id, scopes, access_expires_at, None)
             .await?;
 
         // Create refresh token if enabled

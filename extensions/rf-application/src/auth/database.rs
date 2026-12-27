@@ -97,15 +97,15 @@ impl DatabaseUserProvider {
         );
 
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
                 [
-                    sea_orm::Value::String(Some(Box::new(email.clone()))),
-                    sea_orm::Value::String(Some(Box::new(name))),
-                    sea_orm::Value::String(Some(Box::new(password_hash))),
-                    sea_orm::Value::String(Some(Box::new(now_str.clone()))),
-                    sea_orm::Value::String(Some(Box::new(now_str))),
+                    sea_orm::Value::String(Some(email.clone())),
+                    sea_orm::Value::String(Some(name)),
+                    sea_orm::Value::String(Some(password_hash)),
+                    sea_orm::Value::String(Some(now_str.clone())),
+                    sea_orm::Value::String(Some(now_str)),
                 ],
             ))
             .await
@@ -134,10 +134,10 @@ impl DatabaseUserProvider {
 
         let result = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
-                [sea_orm::Value::String(Some(Box::new(email.to_string())))],
+                [sea_orm::Value::String(Some(email.to_string()))],
             ))
             .await
             .map_err(|e| AuthError::Internal(format!("Database error: {}", e)))?;
@@ -160,18 +160,14 @@ impl DatabaseUserProvider {
                 let is_active: bool = row
                     .try_get("", "is_active")
                     .map_err(|e| AuthError::Internal(format!("Column error: {}", e)))?;
-                let email_verified_at: Option<DateTime<Utc>> = row
-                    .try_get("", "email_verified_at")
-                    .unwrap_or(None);
-                let remember_token: Option<String> = row
-                    .try_get("", "remember_token")
-                    .unwrap_or(None);
-                let created_at: DateTime<Utc> = row
-                    .try_get("", "created_at")
-                    .unwrap_or_else(|_| Utc::now());
-                let updated_at: DateTime<Utc> = row
-                    .try_get("", "updated_at")
-                    .unwrap_or_else(|_| Utc::now());
+                let email_verified_at: Option<DateTime<Utc>> =
+                    row.try_get("", "email_verified_at").unwrap_or(None);
+                let remember_token: Option<String> =
+                    row.try_get("", "remember_token").unwrap_or(None);
+                let created_at: DateTime<Utc> =
+                    row.try_get("", "created_at").unwrap_or_else(|_| Utc::now());
+                let updated_at: DateTime<Utc> =
+                    row.try_get("", "updated_at").unwrap_or_else(|_| Utc::now());
 
                 Ok(Some(DbUser {
                     id,
@@ -222,7 +218,7 @@ impl Provider for DatabaseUserProvider {
 
         let result = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
                 [sea_orm::Value::BigInt(Some(id))],
@@ -285,7 +281,7 @@ impl DatabaseSessionStore {
          )";
 
         self.db
-            .execute(Statement::from_string(backend, sql.to_string()))
+            .execute_raw(Statement::from_string(backend, sql.to_string()))
             .await
             .map_err(|e| AuthError::Internal(format!("Failed to ensure sessions table: {}", e)))?;
         Ok(())
@@ -320,16 +316,16 @@ impl DatabaseSessionStore {
         );
 
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
                 [
-                    Value::String(Some(Box::new(session.id.clone()))),
+                    Value::String(Some(session.id.clone())),
                     Value::BigInt(session.user_id),
-                    Value::String(Some(Box::new(payload))),
-                    Value::String(Some(Box::new(session.created_at.to_rfc3339()))),
-                    Value::String(Some(Box::new(session.last_activity.to_rfc3339()))),
-                    Value::String(Some(Box::new(session.expires_at.to_rfc3339()))),
+                    Value::String(Some(payload)),
+                    Value::String(Some(session.created_at.to_rfc3339())),
+                    Value::String(Some(session.last_activity.to_rfc3339())),
+                    Value::String(Some(session.expires_at.to_rfc3339())),
                 ],
             ))
             .await
@@ -364,10 +360,10 @@ impl DatabaseSessionStore {
 
         let result = self
             .db
-            .query_one(Statement::from_sql_and_values(
+            .query_one_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
-                [Value::String(Some(Box::new(session_id.to_string())))],
+                [Value::String(Some(session_id.to_string()))],
             ))
             .await
             .map_err(|e| AuthError::Internal(format!("Database error: {}", e)))?;
@@ -441,10 +437,10 @@ impl DatabaseSessionStore {
         let sql = format!("DELETE FROM sessions WHERE id = {placeholder}");
 
         self.db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
-                [Value::String(Some(Box::new(session_id.to_string())))],
+                [Value::String(Some(session_id.to_string()))],
             ))
             .await
             .map_err(|e| AuthError::Internal(format!("Failed to delete session: {}", e)))?;
@@ -467,10 +463,10 @@ impl DatabaseSessionStore {
 
         let result = self
             .db
-            .execute(Statement::from_sql_and_values(
+            .execute_raw(Statement::from_sql_and_values(
                 backend,
                 &sql,
-                [Value::String(Some(Box::new(Utc::now().to_rfc3339())))],
+                [Value::String(Some(Utc::now().to_rfc3339()))],
             ))
             .await
             .map_err(|e| AuthError::Internal(format!("Failed to clean up sessions: {}", e)))?;

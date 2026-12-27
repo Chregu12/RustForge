@@ -1,0 +1,81 @@
+## Schedule tasks
+
+Register tasks in `src/schedule.rs` via `Scheduler::schedule` or `TaskBuilder`.
+Task implementations use `#[async_trait::async_trait]` and implement `rf_scheduler::Task`.
+Keep registration free of side effects because listing also registers tasks.
+
+```sh
+forge schedule:list --json
+forge schedule:run
+forge schedule:work
+```
+
+The list shows the next cron occurrence in each task's time zone. JSON
+returns the field `next_run` as an RFC 3339 timestamp with its local
+offset, or `null` when no future occurrence exists. During daylight saving
+transitions, missing wall-clock times are skipped and repeated times can
+appear with either offset. Runtime conditions and locks are checked when
+tasks become due.
+
+Replace the generated `src/schedule.rs` with this example to try the
+runner on a one-minute schedule.
+
+```rust
+use rf_scheduler::{Scheduler, SchedulerResult, Task};
+
+struct ReportHeartbeat;
+
+#[async_trait::async_trait]
+impl Task for ReportHeartbeat {
+    fn name(&self) -> &str {
+        "report-heartbeat"
+    }
+
+    async fn run(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        println!("Scheduler heartbeat");
+        Ok(())
+    }
+}
+
+pub async fn register(scheduler: &Scheduler) -> SchedulerResult<()> {
+    scheduler.schedule("* * * * *", ReportHeartbeat).await
+}
+```
+
+Run `schedule:run` once per minute from cron, or use `schedule:work` as a
+supervised process. The current minute's sub-minute entries are evaluated until
+the minute ends. Start one scheduler per project directory. Both commands use
+an operating-system lock in `storage/framework` to reject a second active
+instance. Stop the worker with Ctrl-C, or SIGTERM on Unix.
+
+For shared scheduling across hosts, enable `schedule-redis` in your project's
+default Cargo features and set `RF_SCHEDULE_REDIS_URL` and
+`RF_SCHEDULE_REDIS_NAMESPACE`. Every replica must use the same deployment
+namespace. Mark tasks with `TaskBuilder::on_one_server()` for one execution per
+slot across hosts and `.without_overlapping()` to avoid overlapping executions.
+Use a `rediss://` endpoint configured for pure ML-KEM TLS, or a dedicated
+loopback Redis endpoint for local development.
+
+### Control scheduler processes
+
+```sh
+forge schedule:pause
+forge schedule:status
+forge schedule:continue
+forge schedule:interrupt
+```
+
+Pause affects new launches and allows active tasks to finish. Register
+exempt tasks with `TaskBuilder::even_when_paused()`. Interrupt advances
+the operator generation and cancels active work through the scheduler's
+shutdown path. The same project directory shares local control state. Use
+`RF_CONTROL_REDIS_URL` and `RF_CONTROL_NAMESPACE` with the `queue-redis`
+feature for shared state across hosts. Redis coordination for due
+occurrences continues to use the separate schedule locking settings.
+
+Use `rf_scheduler::process_task::ProcessTask` for a scheduled executable.
+Supply a factory that creates a fresh `Process` with explicit arguments.
+The runner owns its process tree through a Unix process group or Windows
+Job Object, treats a nonzero exit as a task failure, and tears down managed
+descendants when interrupted. Captured output is drained without being
+retained. Processes that deliberately detach require external supervision.

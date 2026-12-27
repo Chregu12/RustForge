@@ -1,11 +1,12 @@
 use std::fmt;
 
 /// Verbosity level for output control
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum VerbosityLevel {
     /// Quiet mode - only errors
     Quiet = 0,
     /// Normal mode - standard output
+    #[default]
     Normal = 1,
     /// Verbose mode (-v) - includes info messages
     Verbose = 2,
@@ -60,12 +61,6 @@ impl VerbosityLevel {
             Self::VeryVerbose => "debug",
             Self::Trace => "trace",
         }
-    }
-}
-
-impl Default for VerbosityLevel {
-    fn default() -> Self {
-        Self::Normal
     }
 }
 

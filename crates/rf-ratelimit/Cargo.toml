@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+rf-tls = { path = "../rf-tls", optional = true }
 async-trait.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -14,18 +15,19 @@ chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 axum.workspace = true
-humantime-serde = "1.1"
+jiff = { version = "0.2.46", default-features = false, features = ["std"] }
 
 # Redis support (optional)
 redis = { workspace = true, optional = true }
 deadpool-redis = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "macros"] }
+tokio = { workspace = true, features = ["test-util", "macros", "net", "io-util"] }
 
 [features]
+redis-cluster = ["redis-backend", "rf-tls/redis-cluster"]
 default = []
-redis-backend = ["redis", "deadpool-redis"]
+redis-backend = ["redis", "deadpool-redis", "rf-tls/redis"]
 
 [package.metadata.rustforge]
 tier = "stable"

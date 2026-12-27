@@ -1,22 +1,15 @@
 # rf-swagger
 
-OpenAPI / Swagger UI / ReDoc integration for RustForge, built as a thin layer over
-[utoipa](https://crates.io/crates/utoipa) 4.x.
+OpenAPI, Swagger UI and ReDoc integration for RustForge on Axum 0.8.
+[utoipa 6](https://crates.io/crates/utoipa)
 
-## What this crate IS
+## API
 
 - A convenience re-export of `utoipa` and `utoipa::ToSchema`
 - `OpenApiBuilder` — a metadata builder (`title`, `version`, `description`, `contact`, `license`)
   that produces a `utoipa::openapi::OpenApi` via `build()`
 - `swagger_ui(openapi)` — wraps the passed spec in a `SwaggerUi` router (Swagger UI + JSON endpoint)
 - `redoc(openapi)` — wraps the passed spec in a `Redoc` router
-
-## What this crate is NOT
-
-- **Not** an automatic route-introspecting spec generator. There is no magic scan of your
-  handler functions.
-- **Not** an alternative to annotating your handlers with `#[utoipa::path]` and deriving
-  `#[derive(utoipa::OpenApi)]`.
 
 ## Quick start
 
@@ -25,14 +18,14 @@ Add to `Cargo.toml`:
 ```toml
 [dependencies]
 rf-swagger = { path = "../rf-swagger" }
-utoipa = { version = "4", features = ["axum_extras"] }
-axum = "0.7"   # see compatibility note below
+utoipa = { version = "6", features = ["axum_extras"] }
+axum = "0.8"
 ```
 
 Annotate your handlers, derive the spec, then pass it to rf-swagger:
 
 ```rust
-use rf_swagger::{swagger_ui, OpenApiBuilder};
+use rf_swagger::{redoc, swagger_ui};
 use utoipa::OpenApi as UtoipaOpenApi;
 
 // 1. Annotate handlers
@@ -48,14 +41,12 @@ async fn list_users() -> &'static str { "[]" }
 #[openapi(paths(list_users))]
 struct ApiDoc;
 
-// 3. Build spec and pass to rf-swagger
+// 3. Mount the documented API and its documentation
 let spec = ApiDoc::openapi();
-let swagger = rf_swagger::swagger_ui(spec);
-
-// 4. Merge into your axum 0.7 router
-// let app = axum::Router::new()
-//     .route("/users", axum::routing::get(list_users))
-//     .merge(swagger);
+let app = axum::Router::<()>::new()
+    .route("/users", axum::routing::get(list_users))
+    .merge(swagger_ui(spec.clone()))
+    .merge(redoc(spec));
 ```
 
 ## Using OpenApiBuilder
@@ -71,14 +62,6 @@ let info_spec = OpenApiBuilder::new("My API", "1.0.0")
     .license("MIT", "https://opensource.org/licenses/MIT")
     .build();
 ```
-
-## Axum compatibility
-
-`utoipa-swagger-ui 6.x` and `utoipa-redoc 3.x` target **axum 0.7**. The `SwaggerUi` and `Redoc`
-types returned by this crate implement `Into<axum::Router>` for axum 0.7.
-
-Upgrading to axum 0.8 integration requires `utoipa-swagger-ui 7.x` / `utoipa-redoc 4.x`,
-which in turn require utoipa 5.x. That is tracked as a future upgrade.
 
 ## License
 

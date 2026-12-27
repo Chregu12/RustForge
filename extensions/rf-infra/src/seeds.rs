@@ -71,7 +71,7 @@ impl SeaOrmSeedService {
             )"
         );
 
-        conn.execute(Statement::from_string(backend, create_sql))
+        conn.execute_raw(Statement::from_string(backend, create_sql))
             .await
             .map_err(|err| CommandError::Other(err.into()))?;
         Ok(())
@@ -81,7 +81,7 @@ impl SeaOrmSeedService {
         let backend = conn.get_database_backend();
         let query = format!("SELECT name FROM {SEED_TABLE} ORDER BY applied_at ASC, name ASC");
         let rows = conn
-            .query_all(Statement::from_string(backend, query))
+            .query_all_raw(Statement::from_string(backend, query))
             .await
             .map_err(|err| CommandError::Other(err.into()))?;
 
@@ -162,14 +162,14 @@ impl SeedPort for SeaOrmSeedService {
         let mut executed = Vec::new();
         for seed in pending {
             let sql = seed.read_sql()?;
-            txn.execute(Statement::from_string(backend, sql))
+            txn.execute_raw(Statement::from_string(backend, sql))
                 .await
                 .map_err(|err| CommandError::Other(err.into()))?;
 
-            txn.execute(Statement::from_sql_and_values(
+            txn.execute_raw(Statement::from_sql_and_values(
                 backend,
                 format!("INSERT INTO {SEED_TABLE} (name) VALUES (?)"),
-                [SeaOrmValue::String(Some(Box::new(seed.name.clone())))],
+                [SeaOrmValue::String(Some(seed.name.clone()))],
             ))
             .await
             .map_err(|err| CommandError::Other(err.into()))?;

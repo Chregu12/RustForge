@@ -12,7 +12,11 @@ use crate::{
     middleware::PassportAuth,
     token::TokenRepository,
 };
-use axum::{extract::State, response::IntoResponse, Json};
+use axum::{
+    extract::{Path, State},
+    response::IntoResponse,
+    Json,
+};
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -25,7 +29,7 @@ pub struct PassportState {
 }
 
 /// Token endpoint request (supports multiple grant types)
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(tag = "grant_type")]
 pub enum TokenRequest {
     #[serde(rename = "authorization_code")]
@@ -108,7 +112,7 @@ pub async fn token_endpoint<V: PasswordVerifier>(
 pub async fn revoke_token(
     State(state): State<PassportState>,
     PassportAuth(user_id, requesting_token): PassportAuth,
-    token_id: String,
+    Path(token_id): Path<String>,
 ) -> Result<impl IntoResponse, PassportError> {
     // Only allow users to revoke their own tokens
     let token_repo = TokenRepository::new(&state.db);
@@ -117,19 +121,9 @@ pub async fn revoke_token(
         .await?
         .ok_or(PassportError::InvalidToken)?;
 
-    // For client-credentials tokens (user_id is None), verify client_id matches
-    // For user tokens, verify user_id matches
-    if token.user_id.is_none() {
-        // Client-credentials token: must be same client
-        if token.client_id != requesting_token.client_id {
-            return Err(PassportError::AccessDenied(
-                "Cannot revoke another client's token".to_string(),
-            ));
-        }
-    } else if token.user_id != user_id {
-        // User token: must be same user
+    if token.client_id != requesting_token.client_id || token.user_id != user_id {
         return Err(PassportError::AccessDenied(
-            "Cannot revoke another user's token".to_string(),
+            "Cannot revoke another grant".into(),
         ));
     }
 
@@ -143,7 +137,7 @@ pub async fn revoke_token(
 /// List user's tokens - GET /oauth/tokens
 pub async fn list_tokens(
     State(state): State<PassportState>,
-    PassportAuth(user_id, _): PassportAuth,
+    PassportAuth(user_id, requesting_token): PassportAuth,
 ) -> Result<Json<Vec<TokenInfo>>, PassportError> {
     let user_id = user_id.ok_or(PassportError::AccessDenied(
         "Only user tokens can be listed".to_string(),
@@ -154,6 +148,8 @@ pub async fn list_tokens(
 
     let token_infos: Vec<TokenInfo> = tokens
         .into_iter()
+        .filter(|token| token.client_id == requesting_token.client_id)
+        .filter(|token| token.id.len() == 64)
         .map(|t| {
             let scopes = t.get_scopes();
             TokenInfo {
@@ -273,7 +269,7 @@ pub async fn create_client(
 pub async fn delete_client(
     State(state): State<PassportState>,
     PassportAuth(user_id, _): PassportAuth,
-    client_id: i64,
+    Path(client_id): Path<i64>,
 ) -> Result<impl IntoResponse, PassportError> {
     let user_id = user_id.ok_or(PassportError::AccessDenied(
         "Only users can delete clients".to_string(),

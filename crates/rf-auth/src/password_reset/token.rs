@@ -1,12 +1,14 @@
 //! Password reset token generation and validation
 
 use crate::error::{AuthError, AuthResult};
+use crate::mail_token;
 use crate::password::PasswordHasher;
 use async_trait::async_trait;
 use chrono::Utc;
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+
+const AUDIENCE: &str = "rustforge:password-reset";
 
 /// Claims for password reset tokens
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub struct ResetClaims {
 /// - Tokens are signed with a secret key
 /// - Token contains user_id and email for verification
 /// - Supports rate limiting to prevent abuse
+/// - Tokens carry the password reset audience. Reissue links created by
+///   earlier versions that did not bind tokens to their purpose.
 ///
 /// # Recommended Flow
 ///
@@ -97,9 +101,11 @@ impl PasswordReset {
     /// Returns `AuthError::TokenGeneration` if token generation fails
     pub fn generate_token(&self, user_id: i64, email: &str) -> AuthResult<String> {
         let now = Utc::now();
-        let exp = now
-            + chrono::Duration::from_std(self.ttl)
-                .map_err(|e| AuthError::TokenGeneration(format!("Invalid TTL duration: {}", e)))?;
+        let ttl = chrono::Duration::from_std(self.ttl)
+            .map_err(|e| AuthError::TokenGeneration(format!("Invalid TTL duration: {e}")))?;
+        let exp = now.checked_add_signed(ttl).ok_or_else(|| {
+            AuthError::TokenGeneration("TTL exceeds the supported timestamp range".to_owned())
+        })?;
 
         let claims = ResetClaims {
             sub: user_id,
@@ -108,12 +114,8 @@ impl PasswordReset {
             iat: now.timestamp() as usize,
         };
 
-        encode(
-            &Header::new(Algorithm::HS256),
-            &claims,
-            &EncodingKey::from_secret(self.secret.as_bytes()),
-        )
-        .map_err(|e| AuthError::TokenGeneration(e.to_string()))
+        mail_token::issue(&claims, AUDIENCE, self.secret.as_bytes())
+            .map_err(|e| AuthError::TokenGeneration(e.to_string()))
     }
 
     /// Verify token and return claims
@@ -132,16 +134,14 @@ impl PasswordReset {
     /// - Token is malformed
     /// - Token signature is invalid
     /// - Token is expired
-    /// - Token was signed with different secret
+    /// - Token was signed with a different secret or has an invalid audience
     pub fn verify_token(&self, token: &str) -> AuthResult<ResetClaims> {
-        let validation = Validation::new(Algorithm::HS256);
-
-        decode::<ResetClaims>(
+        mail_token::verify(
             token,
-            &DecodingKey::from_secret(self.secret.as_bytes()),
-            &validation,
+            AUDIENCE,
+            self.secret.as_bytes(),
+            |claims: &ResetClaims| claims.exp,
         )
-        .map(|data| data.claims)
         .map_err(|e| AuthError::InvalidToken(e.to_string()))
     }
 
@@ -149,7 +149,7 @@ impl PasswordReset {
     ///
     /// # Arguments
     ///
-    /// * `base_url` - Base URL of your application (e.g., "https://example.com")
+    /// * `base_url` - Base URL of your application (e.g., `https://example.com`)
     /// * `user_id` - User's unique identifier
     /// * `email` - Email address for password reset
     ///
@@ -167,13 +167,16 @@ impl PasswordReset {
     /// ```
     pub fn generate_url(&self, base_url: &str, user_id: i64, email: &str) -> AuthResult<String> {
         let token = self.generate_token(user_id, email)?;
-        Ok(format!("{}/reset-password?token={}", base_url, token))
+        Ok(format!(
+            "{}/reset-password?token={token}",
+            base_url.trim_end_matches('/')
+        ))
     }
 
     /// Check if token is expired (without full validation)
     pub fn is_expired(&self, claims: &ResetClaims) -> bool {
         let now = Utc::now().timestamp() as usize;
-        claims.exp < now
+        claims.exp <= now
     }
 
     /// Get remaining time until token expiration
@@ -273,7 +276,7 @@ pub trait Resettable: Send + Sync {
             .from(rf_mail::Address::new("noreply@example.com"))
             .to(rf_mail::Address::new(self.reset_email()))
             .subject("Reset Your Password")
-            .markdown(&format!(
+            .markdown(format!(
                 r#"
 # Reset Your Password
 
@@ -283,31 +286,15 @@ We received a request to reset your password. Click the button below to create a
 Reset Password
 @endbutton
 
-This link will expire in 1 hour.
-
 If you did not request a password reset, please ignore this email. Your password will not be changed.
-
-For security reasons, this link can only be used once.
 "#,
                 url
             ))
             .build()
             .map_err(|e| AuthError::EmailSendFailed(e.to_string()))?;
 
-        // Convert to Message and send
-        let message = match mail.body {
-            rf_mail::MailBody::Html(html) => rf_mail::MessageBuilder::new()
-                .from(mail.from.clone())
-                .to_many(mail.to.clone())
-                .subject(mail.subject.clone())
-                .html(html)
-                .build()
-                .map_err(|e| AuthError::EmailSendFailed(e.to_string()))?,
-            _ => return Err(AuthError::EmailSendFailed("Expected HTML body".to_string())),
-        };
-
         mailer
-            .send(message.into())
+            .send(mail)
             .await
             .map_err(|e| AuthError::EmailSendFailed(e.to_string()))?;
 
@@ -399,7 +386,6 @@ For security reasons, this link can only be used once.
 mod tests {
     use super::*;
     use crate::password::PasswordHasher;
-    use std::time::Duration;
 
     const TEST_SECRET: &str = "test-secret-key-must-be-32-chars-long";
 
@@ -431,17 +417,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "JWT expiration has leeway, tested manually"]
     fn test_expired_token() {
-        let reset = PasswordReset::new(TEST_SECRET.to_string(), Duration::from_secs(1));
+        let reset = PasswordReset::with_default_ttl(TEST_SECRET.to_owned());
+        let now = Utc::now().timestamp() as usize;
+        let claims = ResetClaims {
+            sub: 123,
+            email: "test@example.com".to_owned(),
+            exp: now - 1,
+            iat: now - 180,
+        };
+        let token = mail_token::issue(&claims, AUDIENCE, TEST_SECRET.as_bytes()).unwrap();
 
-        let token = reset.generate_token(123, "test@example.com").unwrap();
-
-        // Wait for token to expire
-        std::thread::sleep(Duration::from_secs(2));
-
-        let result = reset.verify_token(&token);
-        assert!(result.is_err());
+        assert!(matches!(
+            reset.verify_token(&token),
+            Err(AuthError::InvalidToken(_))
+        ));
     }
 
     #[test]

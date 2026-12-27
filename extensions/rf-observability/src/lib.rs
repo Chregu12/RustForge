@@ -55,10 +55,7 @@ pub async fn init_observability(config: ObservabilityConfig) -> Result<()> {
     // are mutually exclusive.
     if config.otel.enabled {
         init_telemetry(&config.otel)?;
-        info!(
-            "OpenTelemetry initialized with endpoint: {}",
-            config.otel.endpoint
-        );
+        info!("OpenTelemetry initialized");
     } else {
         init_logging(&config.log_level, config.log_json)?;
     }

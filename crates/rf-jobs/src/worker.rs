@@ -3,7 +3,7 @@
 use crate::context::JobContext;
 use crate::error::{JobError, WorkerError};
 use crate::job::JobPayload;
-use crate::queue::QueueManager;
+use crate::queue::{available_after, QueueManager};
 use crate::registry::JobRegistry;
 use std::sync::Arc;
 use std::time::Duration;
@@ -66,8 +66,6 @@ impl WorkerConfig {
 /// Worker pool for job processing
 pub struct WorkerPool {
     config: WorkerConfig,
-    // Retained for potential future use (e.g., dynamic worker scaling, stats)
-    #[allow(dead_code)]
     queue_manager: Arc<QueueManager>,
     #[allow(dead_code)]
     registry: Arc<JobRegistry>,
@@ -76,7 +74,11 @@ pub struct WorkerPool {
 }
 
 impl WorkerPool {
-    /// Create new worker pool
+    /// Create a worker pool on the supplied manager's current Redis connection.
+    ///
+    /// Use [`QueueManager::for_connection`] to consume a named connection.
+    /// Queue names are read in order on that backend. Delayed jobs, retries,
+    /// and failed jobs remain on the same backend.
     ///
     /// # Example
     ///
@@ -123,9 +125,10 @@ impl WorkerPool {
     /// Start all workers
     pub async fn start(&mut self) -> Result<(), WorkerError> {
         tracing::info!(
-            "Starting {} workers for queues: {:?}",
-            self.config.workers,
-            self.config.queues
+            connection = self.queue_manager.connection_name(),
+            workers = self.config.workers,
+            queues = ?self.config.queues,
+            "Starting workers"
         );
 
         for worker in &mut self.workers {
@@ -366,30 +369,26 @@ impl Worker {
                 "Retrying job"
             );
 
-            // Calculate exponential backoff
-            let backoff_multiplier = 2u64.pow(payload.attempt);
-            let delay_seconds = payload.backoff_seconds * backoff_multiplier;
+            let delay_seconds = payload
+                .backoff_seconds
+                .saturating_mul(2_u64.saturating_pow(payload.attempt));
+            payload.available_at = available_after(Duration::from_secs(delay_seconds))
+                .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC);
+            let job_id = payload.id;
+            let job_type = payload.job_type.clone();
 
-            // Update available_at for delayed retry
-            let delay = chrono::Duration::seconds(delay_seconds as i64);
-            payload.available_at = chrono::Utc::now() + delay;
-
-            // Re-queue the SAME payload (not a DummyJob!)
-            // This preserves all job data and metadata
-            if let Err(e) = queue_manager
-                .push_raw(&payload.queue, payload.clone())
-                .await
-            {
+            // Use this worker's connection and original queue for the retry.
+            if let Err(e) = queue_manager.push_to_delayed_queue(payload).await {
                 tracing::error!(
-                    job_id = %payload.id,
-                    job_type = %payload.job_type,
+                    job_id = %job_id,
+                    job_type = %job_type,
                     error = %e,
                     "Failed to requeue job for retry"
                 );
             } else {
                 tracing::info!(
-                    job_id = %payload.id,
-                    job_type = %payload.job_type,
+                    job_id = %job_id,
+                    job_type = %job_type,
                     retry_in_seconds = delay_seconds,
                     "Job requeued for retry"
                 );

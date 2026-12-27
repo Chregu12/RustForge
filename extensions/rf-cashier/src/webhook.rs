@@ -1,6 +1,8 @@
 //! Stripe webhook handling
 
-use crate::errors::{CashierError, CashierResult};
+use crate::checkout::{CheckoutState, CHECKOUT_REFERENCE_PREFIX};
+use crate::errors::{validate_stripe_id, CashierError, CashierResult};
+use crate::store::{subscription_store, SubscriptionStore};
 use axum::{
     body::Bytes,
     http::{HeaderMap, StatusCode},
@@ -34,7 +36,9 @@ impl From<&str> for WebhookEvent {
             "customer.subscription.created" => WebhookEvent::CustomerSubscriptionCreated,
             "customer.subscription.updated" => WebhookEvent::CustomerSubscriptionUpdated,
             "customer.subscription.deleted" => WebhookEvent::CustomerSubscriptionDeleted,
-            "customer.subscription.trial_will_end" => WebhookEvent::CustomerSubscriptionTrialWillEnd,
+            "customer.subscription.trial_will_end" => {
+                WebhookEvent::CustomerSubscriptionTrialWillEnd
+            }
             "invoice.paid" => WebhookEvent::InvoicePaid,
             "invoice.payment_failed" => WebhookEvent::InvoicePaymentFailed,
             "invoice.payment_action_required" => WebhookEvent::InvoicePaymentActionRequired,
@@ -50,110 +54,206 @@ impl From<&str> for WebhookEvent {
 }
 
 /// Webhook payload
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WebhookPayload {
     pub id: String,
     pub event_type: WebhookEvent,
     pub data: serde_json::Value,
 }
 
-/// Webhook handler for Axum
-pub async fn webhook_handler(
-    headers: HeaderMap,
-    body: Bytes,
-) -> impl IntoResponse {
+impl std::fmt::Debug for WebhookPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookPayload")
+            .field("id", &self.id)
+            .field("event_type", &self.event_type)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Apply a signed subscription or invoice notification to a locally linked
+/// subscription. Use [crate::Cashier::create_subscription_tables] before accepting traffic.
+/// A 204 response means this endpoint does not handle that class of event.
+pub async fn webhook_handler(headers: HeaderMap, body: Bytes) -> impl IntoResponse {
     let config = crate::config::get_config();
-
-    // Get signature from header
-    let signature = headers
-        .get("stripe-signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-
-    // Verify signature if webhook secret is configured
-    if let Some(ref webhook_secret) = config.webhook_secret {
-        if let Err(e) = verify_signature(&body, signature, webhook_secret) {
-            return (StatusCode::BAD_REQUEST, format!("Invalid signature: {}", e));
+    handle(&headers, &body, config.webhook_secret.as_deref(), || {
+        let store = subscription_store()?;
+        if config.stripe_secret.trim().is_empty() {
+            return Err(CashierError::ConfigError("Stripe API key required".into()));
         }
-    }
+        let client = config.try_stripe_client()?;
+        Ok((store, client))
+    })
+    .await
+}
 
-    // Parse the event
-    let event: stripe::Event = match serde_json::from_slice(&body) {
-        Ok(e) => e,
-        Err(e) => {
-            return (StatusCode::BAD_REQUEST, format!("Invalid payload: {}", e));
-        }
+async fn handle<'a>(
+    headers: &HeaderMap,
+    body: &[u8],
+    secret: Option<&str>,
+    backend: impl FnOnce() -> CashierResult<(SubscriptionStore<'a>, stripe::Client)>,
+) -> StatusCode {
+    let Some(secret) = secret.filter(|value| !value.trim().is_empty()) else {
+        return StatusCode::SERVICE_UNAVAILABLE;
     };
-
-    // Handle the event
-    let event_type = WebhookEvent::from(format!("{:?}", event.type_).as_str());
-
-    match event_type {
-        WebhookEvent::CustomerSubscriptionCreated => {
-            // Handle subscription created
-        }
-        WebhookEvent::CustomerSubscriptionUpdated => {
-            // Handle subscription updated
-        }
-        WebhookEvent::CustomerSubscriptionDeleted => {
-            // Handle subscription deleted
-        }
-        WebhookEvent::InvoicePaid => {
-            // Handle invoice paid
-        }
-        WebhookEvent::InvoicePaymentFailed => {
-            // Handle payment failed
-        }
-        _ => {
-            // Handle other events
-        }
+    let mut signatures = headers.get_all("stripe-signature").iter();
+    let Some(signature) = signatures.next().and_then(|h| h.to_str().ok()) else {
+        return StatusCode::BAD_REQUEST;
+    };
+    if signatures.next().is_some() {
+        return StatusCode::BAD_REQUEST;
     }
-
-    (StatusCode::OK, "Webhook received".to_string())
+    let event = match rf_stripe_webhooks::verify(body, signature, secret) {
+        Ok(event) => event,
+        Err(rf_stripe_webhooks::Error::Clock | rf_stripe_webhooks::Error::MissingSecret) => {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        }
+        Err(_) => return StatusCode::BAD_REQUEST,
+    };
+    let result = if matches!(
+        event.event_type.as_str(),
+        "checkout.session.completed"
+            | "checkout.session.async_payment_succeeded"
+            | "checkout.session.async_payment_failed"
+            | "checkout.session.expired"
+    ) {
+        let checkout = match checkout_event(&event) {
+            Ok(Some(checkout)) => checkout,
+            Ok(None) => return StatusCode::NO_CONTENT,
+            Err(_) => return StatusCode::BAD_REQUEST,
+        };
+        let Ok((store, client)) = backend() else {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        store.apply_checkout(checkout, &client).await
+    } else {
+        let subscription = match linked_subscription(&event) {
+            Ok(Some(id)) => id,
+            Ok(None) => return StatusCode::NO_CONTENT,
+            Err(_) => return StatusCode::BAD_REQUEST,
+        };
+        let Ok((store, client)) = backend() else {
+            return StatusCode::SERVICE_UNAVAILABLE;
+        };
+        store.refresh_event(&event.id, subscription, &client).await
+    };
+    match result {
+        Ok(()) => StatusCode::OK,
+        Err(CashierError::InvalidWebhookPayload(_)) => StatusCode::BAD_REQUEST,
+        // Creation notifications may arrive before the associated local row.
+        // Stripe must be able to retry a failed fetch or write.
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
 }
 
-/// Verify Stripe webhook signature
-fn verify_signature(payload: &[u8], signature: &str, secret: &str) -> CashierResult<()> {
-    // Parse signature header
-    let parts: std::collections::HashMap<&str, &str> = signature
-        .split(',')
-        .filter_map(|part| {
-            let mut kv = part.split('=');
-            Some((kv.next()?, kv.next()?))
-        })
-        .collect();
-
-    let timestamp = parts.get("t").ok_or(CashierError::InvalidWebhookSignature)?;
-    let sig = parts.get("v1").ok_or(CashierError::InvalidWebhookSignature)?;
-
-    // Create signed payload
-    let signed_payload = format!("{}.{}", timestamp, String::from_utf8_lossy(payload));
-
-    // Compute expected signature
-    use hmac::{Hmac, Mac};
-    use sha2::Sha256;
-
-    type HmacSha256 = Hmac<Sha256>;
-
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .map_err(|_| CashierError::InvalidWebhookSignature)?;
-    mac.update(signed_payload.as_bytes());
-
-    let expected = hex::encode(mac.finalize().into_bytes());
-
-    // Constant-time comparison to prevent timing attacks
-    let expected_bytes = expected.as_bytes();
-    let sig_bytes = sig.as_bytes();
-    if expected_bytes.len() != sig_bytes.len() {
-        return Err(CashierError::InvalidWebhookSignature);
-    }
-    let mut result = 0u8;
-    for (a, b) in expected_bytes.iter().zip(sig_bytes.iter()) {
-        result |= a ^ b;
-    }
-    if result != 0 {
-        return Err(CashierError::InvalidWebhookSignature);
-    }
-
-    Ok(())
+pub(crate) struct CheckoutEvent<'a> {
+    pub event_id: &'a str,
+    pub id: &'a str,
+    pub reference: &'a str,
+    pub customer: &'a str,
+    pub mode: &'a str,
+    pub state: CheckoutState,
+    pub subscription: Option<&'a str>,
 }
+
+fn checkout_event(event: &rf_stripe_webhooks::Event) -> CashierResult<Option<CheckoutEvent<'_>>> {
+    let object = &event.object;
+    let Some(reference) = object["client_reference_id"]
+        .as_str()
+        .filter(|reference| reference.starts_with(CHECKOUT_REFERENCE_PREFIX))
+    else {
+        return Ok(None);
+    };
+    let invalid = || CashierError::InvalidWebhookPayload("Invalid Checkout notification".into());
+    if object["object"] != "checkout.session" {
+        return Err(invalid());
+    }
+    let id = object["id"].as_str().ok_or_else(invalid)?;
+    let customer = stripe_reference(&object["customer"]).ok_or_else(invalid)?;
+    validate_stripe_id(id, &["cs_"]).map_err(|_| invalid())?;
+    validate_stripe_id(customer, &["cus_"]).map_err(|_| invalid())?;
+    let mode = object["mode"].as_str().ok_or_else(invalid)?;
+    if !matches!(mode, "subscription" | "payment" | "setup") {
+        return Err(invalid());
+    }
+    let state = match event.event_type.as_str() {
+        "checkout.session.async_payment_failed" | "checkout.session.expired" => {
+            CheckoutState::Failed
+        }
+        _ if object["status"] == "complete"
+            && (mode == "setup"
+                || matches!(
+                    object["payment_status"].as_str(),
+                    Some("paid" | "no_payment_required")
+                )) =>
+        {
+            CheckoutState::Complete
+        }
+        "checkout.session.completed"
+            if object["status"] == "complete" && object["payment_status"] == "unpaid" =>
+        {
+            CheckoutState::Pending
+        }
+        _ => return Err(invalid()),
+    };
+    let subscription = if state == CheckoutState::Complete && mode == "subscription" {
+        let id = stripe_reference(&object["subscription"]).ok_or_else(invalid)?;
+        Some(validate_stripe_id(id, &["sub_"]).map_err(|_| invalid())?)
+    } else {
+        None
+    };
+    Ok(Some(CheckoutEvent {
+        event_id: &event.id,
+        id,
+        reference,
+        customer,
+        mode,
+        state,
+        subscription,
+    }))
+}
+
+fn stripe_reference(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().or_else(|| value.get("id")?.as_str())
+}
+
+fn linked_subscription(event: &rf_stripe_webhooks::Event) -> CashierResult<Option<&str>> {
+    use WebhookEvent::*;
+    let object = &event.object;
+    let invalid = || CashierError::InvalidWebhookPayload("Invalid subscription reference".into());
+    let reference = match WebhookEvent::from(event.event_type.as_str()) {
+        CustomerSubscriptionCreated
+        | CustomerSubscriptionUpdated
+        | CustomerSubscriptionDeleted
+        | CustomerSubscriptionTrialWillEnd => {
+            if object["object"] != "subscription" {
+                return Err(invalid());
+            }
+            object.get("id").ok_or_else(invalid)?
+        }
+        InvoicePaid | InvoicePaymentFailed | InvoicePaymentActionRequired => {
+            if object["object"] != "invoice" {
+                return Err(invalid());
+            }
+            // Stripe's newer invoice schema nests the originating subscription.
+            let Some(value) = object
+                .pointer("/parent/subscription_details/subscription")
+                .or_else(|| object.get("subscription"))
+                .filter(|v| !v.is_null())
+            else {
+                return Ok(None);
+            };
+            value
+        }
+        _ => return Ok(None),
+    };
+    let id = stripe_reference(reference).ok_or_else(invalid)?;
+    if !(5..=255).contains(&id.len()) {
+        return Err(invalid());
+    }
+    validate_stripe_id(id, &["sub_"])
+        .map(Some)
+        .map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod tests;

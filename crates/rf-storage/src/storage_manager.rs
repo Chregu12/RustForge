@@ -9,6 +9,7 @@
 //! directory (default `./storage/app`, overridable via the `RF_STORAGE_ROOT`
 //! environment variable).
 
+use crate::local_path;
 use once_cell::sync::Lazy;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -40,7 +41,10 @@ impl StorageManagerFacade {
         let root = std::env::var(STORAGE_ROOT_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(DEFAULT_STORAGE_ROOT));
+        Self::rooted_at(root)
+    }
 
+    pub(crate) fn rooted_at(root: PathBuf) -> Self {
         Self {
             root,
             disk: "local".to_string(),
@@ -58,15 +62,8 @@ impl StorageManagerFacade {
     }
 
     /// Resolve a logical path to a full filesystem path, rejecting traversal.
-    fn resolve(&self, path: &str) -> Result<PathBuf, String> {
-        let normalized = path.trim_start_matches('/');
-
-        // Security: reject path traversal.
-        if normalized.split(['/', '\\']).any(|c| c == "..") {
-            return Err(format!("Invalid path: path traversal detected in '{}'", path));
-        }
-
-        Ok(self.root.join(normalized))
+    pub(crate) fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+        local_path::resolve(&self.root, path).map_err(|error| error.to_string())
     }
 
     /// Convert a path relative to `root` into a forward-slash string key.
@@ -85,10 +82,16 @@ impl StorageManagerFacade {
             return;
         };
         for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if local_path::is_link(&meta) {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if meta.is_dir() {
                 Self::walk_files(&p, root, out);
-            } else if p.is_file() {
+            } else if meta.is_file() {
                 if let Some(key) = Self::rel_key(root, &p) {
                     out.push(key);
                 }
@@ -102,8 +105,14 @@ impl StorageManagerFacade {
             return;
         };
         for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if local_path::is_link(&meta) {
+                continue;
+            }
             let p = entry.path();
-            if p.is_dir() {
+            if meta.is_dir() {
                 if let Some(key) = Self::rel_key(root, &p) {
                     out.push(key);
                 }
@@ -119,8 +128,7 @@ impl StorageManagerFacade {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create directory {:?}: {}", parent, e))?;
         }
-        std::fs::write(&full, contents)
-            .map_err(|e| format!("Failed to write file {}: {}", path, e))
+        std::fs::write(&full, contents).map_err(|e| format!("Failed to write file {}: {}", path, e))
     }
 
     /// Get a file's contents from disk.
@@ -264,7 +272,7 @@ mod tests {
         let mut m = temp_manager();
         let root = m.root().to_path_buf();
 
-        m.put("docs/hello.txt", b"hi".to_vec()).unwrap();
+        m.put("/docs/hello.txt", b"hi".to_vec()).unwrap();
 
         // Actually on disk.
         assert!(root.join("docs").join("hello.txt").is_file());

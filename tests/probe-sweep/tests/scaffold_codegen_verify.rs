@@ -12,9 +12,7 @@ Model!(ScaffoldUser {
 });
 
 // Fixed make:model output: plural table name, real field.
-Model!(ScaffoldPost {
-    name: String,
-});
+Model!(ScaffoldPost { name: String });
 
 // Fixed routes template output: returns axum::Router.
 pub fn routes() -> axum::Router {
@@ -55,11 +53,12 @@ async fn test_scaffold_codegen_verify() {
     let created = create!(ScaffoldPost, name = "Hello Scaffold")
         .expect("create!(ScaffoldPost, name = ...) must return Ok(Value)");
     assert_eq!(created["name"], "Hello Scaffold");
-    let id = created["id"].as_i64().expect("create! must return a real row id");
+    let id = created["id"]
+        .as_i64()
+        .expect("create! must return a real row id");
 
     // find! roundtrip.
-    let found: Option<serde_json::Value> =
-        find!(ScaffoldPost, id).expect("find! must return Ok");
+    let found: Option<serde_json::Value> = find!(ScaffoldPost, id).expect("find! must return Ok");
     let found = found.expect("find! must retrieve the row we just created");
     assert_eq!(found["name"], "Hello Scaffold");
 

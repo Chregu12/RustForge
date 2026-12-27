@@ -913,82 +913,47 @@ Source: `sandbox/probes/metrics_prometheus/src/main.rs` (Stable).
 
 ## 15. CLI: scaffold, migrate, run
 
-**Intent.** Use the `forge` CLI to generate a model, migration, and controller;
-run migrations; start the dev server.
+Start in the RustForge checkout. This creates a posts API and a second model.
 
 ```sh
-# Create a new project.
-forge new my-app
+cargo install --locked --path crates/forge-cli
+forge new my-app --template api --framework-path "$PWD"
 cd my-app
-
-# Generate a model (Model!() DSL, plural table name auto-derived).
-forge make model Post
-
-# Generate a model + its migration in one step.
 forge make model Comment --migration
-
-# Generate a migration manually.
-forge make migration create_posts_table
-
-# Generate a controller.
-forge make controller PostController
-
-# Run all pending migrations.
-forge migrate
-
-# Start the dev server (default port 8000).
-forge serve
-forge serve --port 3001
+forge make controller CommentController --api
+forge make test CommentRoutes
+cargo test
+forge migrate status
+forge migrate run
+forge db seed
+forge route:list --json
+forge serve --host 127.0.0.1 --port 3001
 ```
 
-The generated model produces a `Model!(Post { name: String })` with the table
-name `posts` (pluralised from the struct name). The generated migration SQL
-targets the same plural table name, so `create!` / `find!` / `update!` / `delete!`
-work with no hand-editing.
-
-Verify after generation:
-
-```rust
-// Compile-time proof that the plural table name matches.
-assert_eq!(<Post as rf_db_facade::Model>::TABLE, "posts");
-```
-
-Source: `sandbox/probes/scaffold_codegen_verify/src/main.rs` and
-`crates/forge-cli/src/main.rs` (Stable — generated code is warning-clean and
-compile-verified in CI).
+The registered models include `Post` and `Comment`. The controller generator
+creates a Rust module. Add its routes in `src/lib.rs` after choosing the
+access checks. SQLite stores data under `database/`. To use PostgreSQL, set
+`DATABASE_URL` before migrating and serving. The
+[CLI guide](../crates/forge-cli/README.md) covers rolling back a batch,
+seeding, the queue worker and the application console.
 
 ---
 
 ## 16. Deploy artifacts
 
-**Intent.** Generate a `Dockerfile`, `docker-compose.yml`, and optional Kubernetes
-manifests from the CLI. The generated K8s manifests assume `GET /health/live` and
-`GET /health/ready` health-check endpoints (wire them via `rf-health` recipe 14a).
+Run from the project directory. Commit the application's `Cargo.lock`.
+Choose the service name and ports for your environment. Generation refuses to
+overwrite an existing manifest.
 
 ```sh
-# Minimal: Dockerfile + docker-compose.yml.
-forge deploy generate my-app --port 3001
-
-# With a Postgres service in docker-compose.yml.
-forge deploy generate my-app --port 3001 --with-postgres 15
-
-# With Redis.
-forge deploy generate my-app --port 3001 --with-redis
-
-# Full Kubernetes manifests in k8s/.
-forge deploy generate my-app --port 3001 --kubernetes \
-  --image my-app:v1.0.0
-
-# Custom health-check paths (default: /health/live and /health/ready).
-forge deploy generate my-app --port 3001 --kubernetes \
-  --liveness-path /live --readiness-path /ready
+forge deploy generate my-app --port 3001 --postgres 16-bookworm --redis \
+    --kubernetes --image registry.example.test/my-app:v1
 ```
 
-What is generated:
-- `Dockerfile` — multi-stage Rust build (default toolchain 1.82).
-- `docker-compose.yml` — app service, optional Postgres and Redis services.
-- `k8s/deployment.yaml` and `k8s/service.yaml` — basic K8s Deployment + Service
-  with the liveness/readiness probes wired to your health endpoints.
-
-Source: `crates/forge-cli/src/commands/deploy.rs` and `crates/rf-deploy/src/lib.rs`
-(Usable — artifact files are generated; no live cluster integration tested in CI).
+The result includes `Dockerfile`, `Dockerfile.dockerignore`,
+`docker-compose.yml`, `k8s/deployment.yaml`, `k8s/service.yaml` and
+`k8s/migrate.yaml`. Omit `--postgres` for SQLite, which uses a migration
+init container on Kubernetes. Supply `RUSTFORGE_PATH` when building against
+a checkout. Set `JWT_SECRET` for the API. For the bundled database, also
+set `POSTGRES_PASSWORD` and `DATABASE_URL`. Follow the
+[deployment guide](../extensions/rf-deploy/README.md) before starting services.

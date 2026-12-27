@@ -293,22 +293,23 @@ query {
 Prevent N+1 queries with efficient batch loading:
 
 ```rust
-use rf_graphql::dataloader::BatchLoader;
+use std::{collections::HashMap, sync::Arc};
+use rf_graphql::{DataLoader, ID, dataloader::Loader};
 
 struct UserLoader {
     db: Database,
 }
 
-#[async_trait::async_trait]
-impl BatchLoader<ID, User> for UserLoader {
-    type Error = String;
+impl Loader<ID> for UserLoader {
+    type Value = User;
+    type Error = Arc<DatabaseError>;
 
-    async fn batch_load(&self, keys: &[ID]) -> Result<HashMap<ID, User>, Self::Error> {
-        // Single database query for all keys
-        self.db.get_users_by_ids(keys)
+    async fn load(&self, keys: &[ID]) -> Result<HashMap<ID, User>, Self::Error> {
+        self.db.get_users_by_ids(keys).await
             .map(|users| users.into_iter()
-                .map(|u| (u.id.clone(), u))
+                .map(|user| (user.id.clone(), user))
                 .collect())
+            .map_err(Arc::new)
     }
 }
 

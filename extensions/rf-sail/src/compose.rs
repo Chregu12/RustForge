@@ -10,9 +10,9 @@ pub struct ComposeConfig {
     pub version: String,
     pub services: HashMap<String, ComposeService>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub volumes: Option<HashMap<String, serde_yaml::Value>>,
+    pub volumes: Option<HashMap<String, noyalib::compat::serde_yaml::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub networks: Option<HashMap<String, serde_yaml::Value>>,
+    pub networks: Option<HashMap<String, noyalib::compat::serde_yaml::Value>>,
 }
 
 /// Docker Compose service definition
@@ -73,6 +73,9 @@ impl<'a> ComposeGenerator<'a> {
     pub fn generate(&self) -> SailResult<String> {
         let mut services = HashMap::new();
         let mut volumes = HashMap::new();
+        for volume in ["cargo_cache", "target_cache"] {
+            volumes.insert(volume.into(), noyalib::compat::serde_yaml::Value::Null);
+        }
 
         // Generate app service
         services.insert(self.config.app_name.clone(), self.generate_app_service());
@@ -82,17 +85,24 @@ impl<'a> ComposeGenerator<'a> {
 
         for service in &self.config.services {
             let (svc_name, svc_config, svc_volumes) = self.generate_service(service);
-            services.insert(svc_name.clone(), svc_config);
+            if services.insert(svc_name.clone(), svc_config).is_some() {
+                return Err(SailError::ConfigError(format!(
+                    "duplicate Compose service '{svc_name}'"
+                )));
+            }
             depends_on.push(svc_name);
 
             for (vol_name, _) in svc_volumes {
-                volumes.insert(vol_name.to_string(), serde_yaml::Value::Null);
+                volumes.insert(
+                    vol_name.to_string(),
+                    noyalib::compat::serde_yaml::Value::Null,
+                );
             }
         }
 
         // Update app service with dependencies
         if let Some(app_service) = services.get_mut(&self.config.app_name) {
-            app_service.depends_on = Some(depends_on);
+            app_service.depends_on = (!depends_on.is_empty()).then_some(depends_on);
         }
 
         let compose = ComposeConfig {
@@ -106,7 +116,8 @@ impl<'a> ComposeGenerator<'a> {
             networks: None,
         };
 
-        serde_yaml::to_string(&compose).map_err(|e| SailError::ConfigError(e.to_string()))
+        noyalib::compat::serde_yaml::to_string(&compose)
+            .map_err(|e| SailError::ConfigError(e.to_string()))
     }
 
     /// Generate the app service configuration
@@ -140,7 +151,7 @@ impl<'a> ComposeGenerator<'a> {
                 args: None,
             }),
             ports: Some(vec![format!(
-                "{}:{}",
+                "127.0.0.1:{}:{}",
                 self.config.app_port, self.config.app_port
             )]),
             environment: Some(environment),
@@ -167,7 +178,7 @@ impl<'a> ComposeGenerator<'a> {
         let ports: Vec<String> = service
             .ports()
             .iter()
-            .map(|(host, container)| format!("{}:{}", host, container))
+            .map(|(host, container)| format!("127.0.0.1:{}:{}", host, container))
             .collect();
 
         let environment: Vec<String> = service

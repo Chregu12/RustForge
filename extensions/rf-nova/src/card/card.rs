@@ -263,26 +263,24 @@ macro_rules! card {
         name: $name:expr,
         component: $component:expr,
         data: || $body:expr
-    ) => {
-        {
-            struct CustomCard;
+    ) => {{
+        struct CustomCard;
 
-            #[async_trait::async_trait]
-            impl $crate::card::Card for CustomCard {
-                fn name(&self) -> &str {
-                    $name
-                }
-
-                fn component(&self) -> &str {
-                    $component
-                }
-
-                async fn data(&self) -> Result<serde_json::Value, $crate::card::CardError> {
-                    $body
-                }
+        #[async_trait::async_trait]
+        impl $crate::card::Card for CustomCard {
+            fn name(&self) -> &str {
+                $name
             }
 
-            Box::new(CustomCard) as Box<dyn $crate::card::Card>
+            fn component(&self) -> &str {
+                $component
+            }
+
+            async fn data(&self) -> Result<serde_json::Value, $crate::card::CardError> {
+                $body
+            }
         }
-    };
+
+        Box::new(CustomCard) as Box<dyn $crate::card::Card>
+    }};
 }

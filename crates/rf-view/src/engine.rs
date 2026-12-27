@@ -23,8 +23,11 @@ impl ViewEngine {
     /// ViewEngine::init("templates/**/*").expect("Failed to initialize views");
     /// ```
     pub fn init(glob_pattern: &str) -> ViewResult<()> {
-        let tera = Tera::new(glob_pattern).map_err(|e| ViewError::InitError(e.to_string()))?;
+        let mut tera = Tera::new(glob_pattern).map_err(|e| ViewError::InitError(e.to_string()))?;
 
+        crate::register_template_builtins(&mut tera);
+        // The facade's default extension is .tera. Treat it as HTML too.
+        tera.autoescape_on(vec![".html", ".htm", ".xml", ".tera"]);
         let mut engine = VIEW_ENGINE
             .write()
             .map_err(|e| ViewError::InitError(format!("Lock error: {}", e)))?;
@@ -46,7 +49,9 @@ impl ViewEngine {
     /// ViewEngine::init_from_dir("templates").expect("Failed to initialize views");
     /// ```
     pub fn init_from_dir(dir: &str) -> ViewResult<()> {
-        let pattern = format!("{}/**/*", dir);
+        let pattern = format!("{}/**/*", dir.trim_end_matches(['/', '\\']));
+        #[cfg(windows)]
+        let pattern = pattern.replace('\\', "/");
         Self::init(&pattern)
     }
 
@@ -161,8 +166,11 @@ impl ViewEngine {
             .map_err(|e| ViewError::InitError(format!("Lock error: {}", e)))?;
 
         if let Some(tera) = engine.as_mut() {
-            tera.full_reload()
+            // Leave the last valid templates available if a deploy is incomplete.
+            let mut next = tera.clone();
+            next.full_reload()
                 .map_err(|e| ViewError::InitError(format!("Reload failed: {}", e)))?;
+            *tera = next;
 
             tracing::info!("Templates reloaded");
         }
@@ -200,12 +208,29 @@ impl ViewEngine {
 }
 
 #[cfg(test)]
+pub(crate) fn init_test_views() {
+    ViewEngine::init_from_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/views")).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_view_engine_api() {
-        // This test just checks that the API compiles
-        // Real tests would need actual template files
+    fn template_discovery_and_reload() {
+        init_test_views();
+        assert!(ViewEngine::template_names()
+            .unwrap()
+            .iter()
+            .any(|s| s == "pages/greeting.tera"));
+        assert!(ViewEngine::has_template("layouts/base.tera").unwrap());
+        assert!(!ViewEngine::has_template("pages/missing.tera").unwrap());
+        ViewEngine::reload().unwrap();
+        let mut context = Context::new();
+        context.insert("title", "Alice & Bob");
+        assert_eq!(
+            ViewEngine::render("pages/greeting.tera", &context).unwrap(),
+            "<h1>Alice &amp; Bob</h1>"
+        );
     }
 }

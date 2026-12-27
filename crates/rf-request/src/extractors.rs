@@ -8,8 +8,9 @@
 use crate::{error::RequestError, upload::UploadedFile, Request};
 use axum::{
     body::Body,
-    extract::{multipart::MultipartError, DefaultBodyLimit, FromRequest, Multipart, Request as AxumRequest},
+    extract::{multipart::MultipartError, FromRequest, Multipart, Request as AxumRequest},
     http::{Request as HttpRequest, StatusCode},
+    RequestExt,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -17,26 +18,19 @@ use std::collections::HashMap;
 /// Extractor marker for the [`Request`] type (the impl below is what does the work).
 pub struct RequestExtractor;
 
-/// One shared ceiling for every request body — JSON, urlencoded AND multipart —
-/// so a large file upload is bounded by the SAME limit as a JSON payload rather
-/// than falling under axum's much smaller 2 MiB `DefaultBodyLimit`.
-const MAX_BODY_SIZE: usize = 10 * 1024 * 1024; // 10 MiB
+// Independent hard ceiling across supported body types. Axum's route limit
+// may be lower, including its default limit when no layer configures one.
+const MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
 
-/// Map an `axum` body error from [`axum::body::to_bytes`] to a [`RequestError`].
-///
-/// `to_bytes` wraps the body in `http_body_util::Limited`; when the body exceeds
-/// `MAX_BODY_SIZE` the inner error is a [`http_body_util::LengthLimitError`]. That
-/// case becomes [`RequestError::PayloadTooLarge`] (→ 413) so an oversize body is
-/// distinguishable from a malformed one (→ 400).
 fn map_body_error(err: axum::Error) -> RequestError {
-    let inner = err.into_inner();
-    if inner.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
-        RequestError::PayloadTooLarge(format!(
-            "Request body exceeds the {MAX_BODY_SIZE} byte limit"
-        ))
-    } else {
-        RequestError::InvalidBody(inner.to_string())
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+    while let Some(error) = source {
+        if error.is::<http_body_util::LengthLimitError>() {
+            return RequestError::PayloadTooLarge("Request body is too large".into());
+        }
+        source = error.source();
     }
+    RequestError::InvalidBody(err.to_string())
 }
 
 /// Map an axum [`MultipartError`] to a [`RequestError`], preserving the 413 that
@@ -44,9 +38,7 @@ fn map_body_error(err: axum::Error) -> RequestError {
 /// than flattening every multipart failure to a generic 400).
 fn map_multipart_error(err: MultipartError) -> RequestError {
     if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-        RequestError::PayloadTooLarge(format!(
-            "Uploaded file exceeds the {MAX_BODY_SIZE} byte limit"
-        ))
+        RequestError::PayloadTooLarge("Request body is too large".into())
     } else {
         RequestError::InvalidBody(err.to_string())
     }
@@ -69,140 +61,113 @@ fn merge_urlencoded(fields: &mut HashMap<String, Value>, input: &str) {
 /// The returned inner request is rebuilt with its original headers/method/uri/
 /// extensions. For JSON and urlencoded bodies the buffered bytes are re-inserted
 /// as the body, so a downstream body extractor still sees the real body; the
-/// multipart path is drained and rebuilt with an empty body.
+/// multipart path is drained and rebuilt with an empty body. Other media types
+/// keep their original streaming body for endpoints such as file storage.
 pub async fn parse_request<S>(
     req: AxumRequest,
     state: &S,
-) -> Result<(HashMap<String, Value>, HashMap<String, UploadedFile>, HttpRequest<Body>), RequestError>
+) -> Result<
+    (
+        HashMap<String, Value>,
+        HashMap<String, UploadedFile>,
+        HttpRequest<Body>,
+    ),
+    RequestError,
+>
 where
     S: Send + Sync,
 {
+    let (parts, body) = req.into_parts();
+    if parts
+        .headers
+        .get_all("content-type")
+        .iter()
+        .nth(1)
+        .is_some()
     {
-        let (parts, body) = req.into_parts();
-
-        let content_type = parts
-            .headers
-            .get("content-type")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-
-        // Captured so we can rebuild `inner` after the body/parts are consumed.
-        let method = parts.method.clone();
-        let uri = parts.uri.clone();
-        let version = parts.version;
-        let headers = parts.headers.clone();
-        // Preserve request extensions (captured before the multipart branch may
-        // move `parts`). These carry axum's routing state — matched path params
-        // (`RawPathParams`) and `MatchedPath` — which are inserted during route
-        // matching. `capture_request` runs *after* matching, so dropping them here
-        // would hide `/posts/:id` params from any per-route layer or extractor.
-        let extensions = parts.extensions.clone();
-
-        // 1. Query string is always merged in as base fields.
-        let mut fields: HashMap<String, Value> = HashMap::new();
-        if let Some(query) = uri.query() {
-            merge_urlencoded(&mut fields, query);
-        }
-
-        let mut files: HashMap<String, UploadedFile> = HashMap::new();
-
-        // Bytes buffered off the body so we can RE-INSERT them as the downstream
-        // request body — letting a later body extractor (axum `Json`,
-        // `ValidatedJson`) read the SAME body that `capture_request` already
-        // parsed for the globals. `None` means "rebuild with an empty body" (the
-        // multipart / no-body cases below). `Bytes` clones are cheap (refcounted).
-        let mut buffered_body: Option<axum::body::Bytes> = None;
-
-        // 2. Body, by content type (body values override query on key collision).
-        if content_type.contains("application/json") {
-            let bytes = axum::body::to_bytes(body, MAX_BODY_SIZE)
-                .await
-                .map_err(map_body_error)?;
-            if !bytes.is_empty() {
-                let json: Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| RequestError::InvalidBody(e.to_string()))?;
-                match json {
-                    Value::Object(map) => {
-                        for (k, v) in map {
-                            fields.insert(k, v);
-                        }
-                    }
-                    _ => {
-                        return Err(RequestError::InvalidBody(
-                            "Expected JSON object".to_string(),
-                        ))
-                    }
-                }
-            }
-            buffered_body = Some(bytes);
-        } else if content_type.contains("application/x-www-form-urlencoded") {
-            let bytes = axum::body::to_bytes(body, MAX_BODY_SIZE)
-                .await
-                .map_err(map_body_error)?;
-            let text = String::from_utf8_lossy(&bytes);
-            merge_urlencoded(&mut fields, &text);
-            buffered_body = Some(bytes);
-        } else if content_type.contains("multipart/form-data") {
-            // Hand the (parts, body) to axum's Multipart extractor. axum's own
-            // multipart ceiling is its 2 MiB `DefaultBodyLimit`; raise it to the
-            // SAME `MAX_BODY_SIZE` as the JSON/urlencoded paths so file uploads —
-            // the body kind most likely to be large — share ONE consistent limit
-            // instead of the smallest one. Applied per-request via `apply`, so it
-            // does not affect any other body extractor on the route.
-            let mut req = AxumRequest::from_parts(parts, body);
-            DefaultBodyLimit::max(MAX_BODY_SIZE).apply(&mut req);
-            let mut multipart = Multipart::from_request(req, state)
-                .await
-                .map_err(|e| RequestError::InvalidBody(e.to_string()))?;
-
-            while let Some(field) = multipart.next_field().await.map_err(map_multipart_error)? {
-                let Some(name) = field.name().map(str::to_string) else {
-                    continue;
-                };
-                let filename = field.file_name().map(str::to_string);
-                let field_content_type = field.content_type().map(str::to_string);
-
-                if filename.is_some() {
-                    // A file part: keep the raw bytes for later `.store()`. An
-                    // over-limit field surfaces here as a 413 (Payload Too Large),
-                    // not a generic 400, via `map_multipart_error`.
-                    let data = field.bytes().await.map_err(map_multipart_error)?;
-                    files.insert(
-                        name.clone(),
-                        UploadedFile::new(name, filename, field_content_type, data),
-                    );
-                } else {
-                    // A plain text field.
-                    let text = field.text().await.map_err(map_multipart_error)?;
-                    fields.insert(name, Value::String(text));
-                }
-            }
-        }
-        // Any other content type: no body fields (query params still apply).
-
-        // Rebuild the inner request (headers/method/uri/extensions preserved). For
-        // JSON and urlencoded bodies we RE-INSERT the buffered bytes so a
-        // downstream body extractor (axum `Json`, `ValidatedJson`) can still read
-        // the body — the two flagship body-reading primitives coexist on one
-        // router. The multipart path is drained field-by-field by axum's
-        // `Multipart` and cannot be losslessly reconstructed here, so it keeps an
-        // empty downstream body (multipart handlers use the parsed globals/context).
-        let downstream_body = match buffered_body {
-            Some(bytes) => Body::from(bytes),
-            None => Body::empty(),
-        };
-        let mut builder = HttpRequest::builder().method(method).uri(uri).version(version);
-        if let Some(dst) = builder.headers_mut() {
-            *dst = headers;
-        }
-        let mut http_req = builder
-            .body(downstream_body)
-            .map_err(|e| RequestError::InvalidBody(e.to_string()))?;
-        *http_req.extensions_mut() = extensions;
-
-        Ok((fields, files, http_req))
+        return Err(RequestError::InvalidBody(
+            "Multiple Content-Type headers".into(),
+        ));
     }
+    let content_type = parts
+        .headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut fields = HashMap::new();
+    if let Some(query) = parts.uri.query() {
+        merge_urlencoded(&mut fields, query);
+    }
+
+    // Body values override query on key collision. Read the entire body
+    // under both limits before parsing: Multipart can stop at the ending
+    // boundary while bytes after that boundary still count toward the limit.
+    let json = content_type == "application/json"
+        || content_type
+            .strip_prefix("application/")
+            .and_then(|subtype| subtype.strip_suffix("+json"))
+            .is_some_and(|subtype| !subtype.is_empty() && !subtype.contains('/'));
+    let form = content_type == "application/x-www-form-urlencoded";
+    let multipart = content_type == "multipart/form-data";
+    let mut files = HashMap::new();
+    if !(json || form || multipart) {
+        return Ok((fields, files, HttpRequest::from_parts(parts, body)));
+    }
+    let (parts, body) = AxumRequest::from_parts(parts, body)
+        .with_limited_body()
+        .into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_BODY_SIZE)
+        .await
+        .map_err(map_body_error)?;
+    let downstream_body = if json {
+        if !bytes.is_empty() {
+            let json: Value = serde_json::from_slice(&bytes)
+                .map_err(|error| RequestError::InvalidBody(error.to_string()))?;
+            match json {
+                Value::Object(map) => fields.extend(map),
+                _ => return Err(RequestError::InvalidBody("Expected JSON object".into())),
+            }
+        }
+        Body::from(bytes)
+    } else if form {
+        merge_urlencoded(&mut fields, &String::from_utf8_lossy(&bytes));
+        Body::from(bytes)
+    } else {
+        let request = AxumRequest::from_parts(parts.clone(), Body::from(bytes));
+        let mut multipart = Multipart::from_request(request, state)
+            .await
+            .map_err(|error| RequestError::InvalidBody(error.to_string()))?;
+
+        while let Some(field) = multipart.next_field().await.map_err(map_multipart_error)? {
+            let Some(name) = field.name().map(str::to_string) else {
+                continue;
+            };
+            if let Some(filename) = field.file_name().map(str::to_string) {
+                let content_type = field.content_type().map(str::to_string);
+                let data = field.bytes().await.map_err(map_multipart_error)?;
+                files.insert(
+                    name.clone(),
+                    UploadedFile::new(name, Some(filename), content_type, data),
+                );
+            } else {
+                let text = field.text().await.map_err(map_multipart_error)?;
+                fields.insert(name, Value::String(text));
+            }
+        }
+        Body::empty()
+    };
+
+    Ok((
+        fields,
+        files,
+        HttpRequest::from_parts(parts, downstream_body),
+    ))
 }
 
 impl<S> FromRequest<S> for Request
@@ -235,6 +200,52 @@ mod tests {
         let request = Request::from_request(http_req, &()).await.unwrap();
         assert_eq!(request.get::<String>("name").unwrap(), "John");
         assert_eq!(request.get::<u32>("age").unwrap(), 30);
+    }
+
+    #[tokio::test]
+    async fn opaque_requests_keep_the_stream_for_the_handler() {
+        for mime in [
+            None,
+            Some("application/octet-stream"),
+            Some("text/plain; note=application/json"),
+            Some("application/json-seq"),
+        ] {
+            let mut request = HttpRequest::builder().uri("/upload?token=one");
+            if let Some(mime) = mime {
+                request = request.header("content-type", mime);
+            }
+            let request = request.body(Body::from(vec![0, 123, 255])).unwrap();
+            let (fields, _, inner) = parse_request(request, &()).await.unwrap();
+            assert_eq!(fields["token"], "one");
+            assert_eq!(
+                &axum::body::to_bytes(inner.into_body(), 3).await.unwrap()[..],
+                &[0, 123, 255]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_json_is_replayed_and_ambiguous_media_types_are_rejected() {
+        let data = r#"{"name":"Zürich"}"#;
+        let request = HttpRequest::builder()
+            .header("content-type", "Application/Vnd.Api+Json; charset=utf-8")
+            .body(Body::from(data))
+            .unwrap();
+        let (fields, _, inner) = parse_request(request, &()).await.unwrap();
+        assert_eq!(fields["name"], "Zürich");
+        assert_eq!(
+            axum::body::to_bytes(inner.into_body(), 1024).await.unwrap(),
+            data
+        );
+        let duplicate = HttpRequest::builder()
+            .header("content-type", "text/plain")
+            .header("content-type", "application/json")
+            .body(Body::from(data))
+            .unwrap();
+        assert!(matches!(
+            parse_request(duplicate, &()).await,
+            Err(RequestError::InvalidBody(_))
+        ));
     }
 
     #[tokio::test]

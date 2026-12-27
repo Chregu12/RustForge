@@ -2,16 +2,20 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_routing::route::RouteBuilder;
-    use rf_routing::groups::{RouteGroup, RouteGroupBuilder};
-    use rf_routing::named_routes::{NamedRoute, RouteRegistry, RouteUrlBuilder, ParamValue};
-    use rf_routing::resource::{ResourceRouter, ResourceCollection, api_resource};
     use rf_routing::controller::ControllerAction;
-    use rf_routing::signed_urls::{SignedUrl, SignedUrlBuilder};
-    use rf_routing::url_generation::{UrlGenerator, UrlBuilder, QueryStringBuilder};
-    use rf_routing::middleware_pipeline::{MiddlewareRegistry, MiddlewarePipeline, MiddlewareGroup};
+    use rf_routing::groups::{RouteGroup, RouteGroupBuilder};
+    use rf_routing::middleware_pipeline::{
+        MiddlewareGroup, MiddlewarePipeline, MiddlewareRegistry,
+    };
     use rf_routing::middleware_stack::MiddlewareStackBuilder;
-    use rf_routing::versioning::{ApiVersion as RoutingApiVersion, VersionConfig, DefaultNegotiator, VersionNegotiator};
+    use rf_routing::named_routes::{NamedRoute, ParamValue, RouteRegistry, RouteUrlBuilder};
+    use rf_routing::resource::{api_resource, ResourceCollection, ResourceRouter};
+    use rf_routing::route::RouteBuilder;
+    use rf_routing::signed_urls::{SignedUrl, SignedUrlBuilder};
+    use rf_routing::url_generation::{QueryStringBuilder, UrlBuilder, UrlGenerator};
+    use rf_routing::versioning::{
+        ApiVersion as RoutingApiVersion, DefaultNegotiator, VersionConfig, VersionNegotiator,
+    };
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -28,9 +32,7 @@ mod tests {
 
     #[test]
     fn route_builder_post() {
-        let route = RouteBuilder::post("/users")
-            .name("users.store")
-            .build();
+        let route = RouteBuilder::post("/users").name("users.store").build();
         let _ = route;
     }
 
@@ -143,15 +145,13 @@ mod tests {
             .only(vec![ControllerAction::Index, ControllerAction::Show]);
         assert_eq!(resource.actions().len(), 2);
 
-        let resource2 = ResourceRouter::new("posts")
-            .except(vec![ControllerAction::Destroy]);
+        let resource2 = ResourceRouter::new("posts").except(vec![ControllerAction::Destroy]);
         assert!(!resource2.actions().contains(&ControllerAction::Destroy));
     }
 
     #[test]
     fn resource_nested() {
-        let resource = ResourceRouter::new("posts")
-            .nest(ResourceRouter::new("comments"));
+        let resource = ResourceRouter::new("posts").nest(ResourceRouter::new("comments"));
         assert_eq!(resource.nested_resources().len(), 1);
     }
 
@@ -190,8 +190,14 @@ mod tests {
 
     #[test]
     fn controller_action_from_str() {
-        assert_eq!(ControllerAction::from_str("index"), Some(ControllerAction::Index));
-        assert_eq!(ControllerAction::from_str("store"), Some(ControllerAction::Store));
+        assert_eq!(
+            ControllerAction::from_str("index"),
+            Some(ControllerAction::Index)
+        );
+        assert_eq!(
+            ControllerAction::from_str("store"),
+            Some(ControllerAction::Store)
+        );
         assert!(ControllerAction::from_str("invalid").is_none());
     }
 
@@ -295,9 +301,7 @@ mod tests {
 
     #[test]
     fn middleware_group() {
-        let group = MiddlewareGroup::new("web")
-            .add("csrf")
-            .add("session");
+        let group = MiddlewareGroup::new("web").add("csrf").add("session");
         assert_eq!(group.name(), "web");
         assert_eq!(group.middleware().len(), 2);
     }

@@ -6,17 +6,16 @@ This guide will help you install RustForge and create your first application.
 
 Before you begin, ensure you have the following installed:
 
-- **Rust 1.75+** - [Install Rust](https://rustup.rs/)
+- **Rust 1.96+** - [Install Rust](https://rustup.rs/)
 - **Git** - [Install Git](https://git-scm.com/)
-- **PostgreSQL, MySQL, or SQLite** - For database operations
 - **Redis** (optional) - For caching and queue features
 
 ## Installing the Forge CLI
 
-The Forge CLI is the command-line tool for creating and managing RustForge applications.
+Install the Forge CLI from a RustForge checkout.
 
 ```bash
-cargo install forge-cli
+cargo install --locked --path crates/forge-cli
 ```
 
 Verify the installation:
@@ -27,79 +26,31 @@ forge --version
 
 ## Creating a New Application
 
-### Option 1: Using Forge CLI (Recommended)
-
 ```bash
-# Create a new application
-forge new my-app
-
-# Navigate to your project
+forge new my-app --template api
 cd my-app
-
-# Run the application
-cargo run
+forge migrate run
+cargo test
+forge serve --host 127.0.0.1
 ```
 
-### Option 2: Using the Starter Template
-
-```bash
-# Clone the starter template
-git clone https://github.com/rustforge/rustforge-starter.git my-app
-
-# Navigate to your project
-cd my-app
-
-# Remove git history and reinitialize
-rm -rf .git
-git init
-
-# Copy environment file
-cp .env.example .env
-
-# Run the application
-cargo run
-```
+The API starter includes a SQLite-backed posts endpoint. Use `forge new my-app`
+for the web starter with a welcome page and health endpoint. Both produce a
+standalone Cargo application using the pinned RustForge Git release. Cargo
+needs access to the release repository. To build the starter against framework
+changes in a local checkout, pass `--framework-path /path/to/RustForge`.
 
 ## Configuration
 
-### Environment Setup
+The generated starter reads environment variables from its process.
+The `.env.example` file lists the available settings. Export `HOST` and `PORT`
+before running `cargo run` to change its listen address. `forge serve` accepts
+`--host` and `--port`.
 
-Edit your `.env` file to configure your application:
-
-```env
-APP_NAME="My RustForge App"
-APP_ENV=local
-APP_DEBUG=true
-APP_URL=http://localhost:3000
-
-DB_CONNECTION=postgres
-DB_HOST=127.0.0.1
-DB_PORT=5432
-DB_DATABASE=my_app
-DB_USERNAME=postgres
-DB_PASSWORD=
-```
-
-### Database Setup
-
-1. Create your database:
-```bash
-# PostgreSQL
-createdb my_app
-
-# Or use the forge command
-forge database:create
-```
-
-2. Run migrations:
-```bash
-forge migrate
-```
-
-3. (Optional) Seed the database:
-```bash
-forge db:seed
-```
+The starter uses SQLite at `database/app.sqlite`. Set `DATABASE_URL` to a
+different SQLite URL to change the database. From the application directory,
+use `forge migrate run` to apply pending migrations and `forge migrate status`
+to inspect them. The generated HTTP tests use their own SQLite database.
 
 ### Redis Setup
 

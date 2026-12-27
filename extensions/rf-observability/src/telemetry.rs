@@ -1,112 +1,105 @@
-//! OpenTelemetry telemetry initialization and management
+//! OpenTelemetry trace export over OTLP/gRPC.
 
-use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::config::OtelConfig;
-use anyhow::{Context, Result};
-use opentelemetry::{global, KeyValue};
-use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::{runtime, trace as sdktrace, Resource};
-use opentelemetry_semantic_conventions::resource::SERVICE_NAME;
-use tracing::info;
+use anyhow::{ensure, Context, Result};
+use once_cell::sync::OnceCell;
+use opentelemetry::{global, trace::TracerProvider};
+use opentelemetry_otlp::{SpanExporter, WithExportConfig, WithTonicConfig};
+use opentelemetry_sdk::{
+    error::OTelSdkError,
+    trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider},
+    Resource,
+};
+use tonic::transport::ClientTlsConfig;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Registry};
 
-/// Guard that ensures `init_telemetry` is a no-op on repeated calls.
-/// The first call sets this to `()` after the subscriber is installed.
-static TELEMETRY_INIT: OnceLock<()> = OnceLock::new();
+static PROVIDER: OnceCell<SdkTracerProvider> = OnceCell::new();
 
-/// Initialize a real OpenTelemetry OTLP tracing pipeline.
+/// Install a process-wide OTLP exporter and tracing subscriber once.
 ///
-/// This constructs a batch [`TracerProvider`](opentelemetry_sdk::trace::TracerProvider)
-/// with an OTLP/tonic span exporter pointed at `config.endpoint`, applies the configured
-/// sampling ratio, installs it as the process-wide global tracer provider, and wires the
-/// resulting tracer into the `tracing` subscriber via a `tracing-opentelemetry` layer so
-/// that `tracing` spans are actually exported over OTLP.
-///
-/// After this returns, spans created through either the `tracing` macros or the
-/// OpenTelemetry API are recorded and batched for export to the collector.
-///
-/// # Idempotency
-///
-/// Repeated calls (e.g. during tests or hot-reload) are a graceful no-op:
-/// only the first invocation installs the global subscriber.  Subsequent calls
-/// return `Ok(())` immediately without re-building the OTLP pipeline.
-///
-/// # Runtime
-///
-/// Must be called from within a Tokio runtime — the batch span processor spawns a
-/// background export task (this mirrors the `opentelemetry-otlp` `install_batch` contract).
+/// Call from a Tokio runtime before accepting traffic. A failed installation
+/// can be retried. Shutdown is terminal for this process.
 pub fn init_telemetry(config: &OtelConfig) -> Result<()> {
-    // Idempotency guard – return immediately on repeated calls so the process
-    // does not attempt to install a second global subscriber (which would
-    // error or panic).
-    if TELEMETRY_INIT.get().is_some() {
+    if !config.enabled {
         return Ok(());
     }
-    // Clamp the sample rate into the valid [0.0, 1.0] probability range so a
-    // misconfigured value can never panic or produce an invalid sampler.
-    let sample_rate = config.sample_rate.clamp(0.0, 1.0);
-
-    let service_name =
-        std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "rustforge".to_string());
-
-    // Build the OTLP/tonic exporter targeting the configured collector endpoint.
-    // The tonic transport connects lazily, so construction succeeds even when no
-    // collector is currently reachable.
-    let exporter = opentelemetry_otlp::new_exporter()
-        .tonic()
-        .with_endpoint(config.endpoint.clone())
-        .with_timeout(Duration::from_secs(config.timeout_seconds));
-
-    let trace_config = sdktrace::config()
-        .with_sampler(sdktrace::Sampler::ParentBased(Box::new(
-            sdktrace::Sampler::TraceIdRatioBased(sample_rate),
-        )))
-        .with_resource(Resource::new(vec![KeyValue::new(SERVICE_NAME, service_name)]));
-
-    // `install_batch` builds the provider, installs it as the global tracer
-    // provider, and returns a tracer bound to it.
-    let tracer = opentelemetry_otlp::new_pipeline()
-        .tracing()
-        .with_exporter(exporter)
-        .with_trace_config(trace_config)
-        .install_batch(runtime::Tokio)
-        .context("Failed to build OTLP batch tracing pipeline")?;
-
-    // Bridge `tracing` spans into the OpenTelemetry pipeline and install a
-    // subscriber that both prints logs and exports spans over OTLP.
-    let otel_layer = tracing_opentelemetry::layer().with_tracer(tracer);
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
-    Registry::default()
-        .with(env_filter)
-        .with(otel_layer)
-        .with(tracing_subscriber::fmt::layer())
-        .try_init()
-        .context("Failed to install OpenTelemetry tracing subscriber")?;
-
-    // Mark as initialised so subsequent calls short-circuit cleanly.
-    TELEMETRY_INIT.set(()).ok();
-
-    info!(
-        endpoint = %config.endpoint,
-        sample_rate,
-        "OpenTelemetry OTLP tracing pipeline installed"
-    );
-
+    PROVIDER.get_or_try_init(|| install_provider(config))?;
     Ok(())
 }
 
-/// Shutdown OpenTelemetry and flush all pending spans
+fn install_provider(config: &OtelConfig) -> Result<SdkTracerProvider> {
+    let endpoint: http::Uri = config.endpoint.parse().context("Invalid OTLP endpoint")?;
+    let https = endpoint.scheme_str() == Some("https");
+    ensure!(
+        (https || endpoint.scheme_str() == Some("http"))
+            && endpoint.host().is_some()
+            && !endpoint
+                .authority()
+                .is_some_and(|a| a.as_str().contains('@')),
+        "Expected an HTTP or HTTPS OTLP endpoint without user information"
+    );
+    ensure!(
+        !config.use_tls || https,
+        "OTLP TLS requires an HTTPS endpoint"
+    );
+    ensure!(config.sample_rate.is_finite(), "Invalid OTLP sample rate");
+    ensure!(config.timeout_seconds > 0, "OTLP timeout must be positive");
+    let batch = &config.batch_config;
+    ensure!(
+        batch.max_queue_size > 0
+            && batch.max_export_batch_size > 0
+            && batch.scheduled_delay_millis > 0,
+        "OTLP batch settings must be positive"
+    );
+    tokio::runtime::Handle::try_current().context("OTLP export requires a Tokio runtime")?;
+
+    let mut exporter = SpanExporter::builder()
+        .with_tonic()
+        .with_endpoint(config.endpoint.clone())
+        .with_timeout(Duration::from_secs(config.timeout_seconds));
+    if https {
+        exporter = exporter.with_tls_config(ClientTlsConfig::new().with_webpki_roots());
+    }
+    let processor =
+        BatchSpanProcessor::builder(exporter.build().context("Cannot build OTLP exporter")?)
+            .with_batch_config(
+                BatchConfigBuilder::default()
+                    .with_max_queue_size(batch.max_queue_size)
+                    .with_max_export_batch_size(batch.max_export_batch_size)
+                    .with_scheduled_delay(Duration::from_millis(batch.scheduled_delay_millis))
+                    .build(),
+            )
+            .build();
+    let service = std::env::var("OTEL_SERVICE_NAME").unwrap_or_else(|_| "rustforge".to_owned());
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(
+            config.sample_rate.clamp(0.0, 1.0),
+        ))))
+        .with_resource(Resource::builder().with_service_name(service).build())
+        .with_span_processor(processor)
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("rustforge"));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    Registry::default()
+        .with(env_filter)
+        .with(layer)
+        .with(tracing_subscriber::fmt::layer())
+        .try_init()
+        .context("Failed to install OpenTelemetry tracing subscriber")?;
+    global::set_tracer_provider(provider.clone());
+    Ok(provider)
+}
+
+/// Flush this process's spans without blocking the Tokio executor that runs gRPC.
 pub async fn shutdown_telemetry() -> Result<()> {
-    info!("Shutting down OpenTelemetry...");
-
-    // Shutdown global tracer provider
-    global::shutdown_tracer_provider();
-
-    info!("OpenTelemetry shutdown complete");
+    if let Some(provider) = PROVIDER.get() {
+        match tokio::task::spawn_blocking(|| provider.shutdown()).await? {
+            Ok(()) | Err(OTelSdkError::AlreadyShutdown) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     Ok(())
 }
 
@@ -114,8 +107,6 @@ pub async fn shutdown_telemetry() -> Result<()> {
 pub fn init_tracing_subscriber(env_filter: &str, json_format: bool) -> Result<()> {
     let filter = EnvFilter::try_new(env_filter).unwrap_or_else(|_| EnvFilter::new("info"));
 
-    // Simplified: JSON/text logging without OpenTelemetry layer for now
-    // Full integration requires compatible OpenTelemetry tracing-opentelemetry versions
     if json_format {
         Registry::default()
             .with(filter)

@@ -1,6 +1,6 @@
 //! Web dashboard for Horizon monitoring
 
-use crate::Horizon;
+use crate::{Horizon, LegacyGate};
 use axum::{
     extract::State,
     response::{Html, IntoResponse},
@@ -22,71 +22,104 @@ impl Dashboard {
         Self { horizon }
     }
 
-    /// Build the router
+    /// Build legacy dashboard routes with access denied.
     pub fn router(self) -> Router {
-        let state = Arc::new(self);
+        self.router_with_gate(LegacyGate::new(|_| false))
+    }
 
-        Router::new()
+    /// Build routes for locally recorded dashboard state with an explicit gate.
+    pub fn router_with_gate(self, gate: LegacyGate) -> Router {
+        if !self.horizon.config.enable_dashboard {
+            return Router::new();
+        }
+        let router = Router::new()
             .route("/", get(index_handler))
             .route("/api/status", get(status_handler))
             .route("/api/batches", get(batches_handler))
             .route("/api/failed-jobs", get(failed_jobs_handler))
             .route("/api/metrics", get(metrics_handler))
-            .with_state(state)
+            .with_state(Arc::new(self));
+        gate.protect(router)
     }
 }
 
-/// Start the dashboard server
-pub async fn serve(horizon: Horizon, addr: &str) -> anyhow::Result<()> {
-    let dashboard = Dashboard::new(horizon);
-    let app = dashboard.router();
+/// Starting the standalone legacy dashboard requires a request gate.
+pub async fn serve(_horizon: Horizon, _addr: &str) -> anyhow::Result<()> {
+    anyhow::bail!("The legacy Horizon dashboard requires an explicit request gate")
+}
 
+/// Serve the dashboard for locally recorded state with an explicit request gate.
+pub async fn serve_with_gate(horizon: Horizon, addr: &str, gate: LegacyGate) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        horizon.config.enable_dashboard,
+        "The legacy Horizon dashboard is disabled"
+    );
+    serve_router(Dashboard::new(horizon).router_with_gate(gate), addr).await
+}
+
+pub(crate) async fn serve_router(app: Router, addr: &str) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("Horizon dashboard running on http://{}", addr);
-
+    println!(
+        "Horizon dashboard running on http://{}",
+        listener.local_addr()?
+    );
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-/// Index page handler
 async fn index_handler() -> impl IntoResponse {
     Html(DASHBOARD_HTML)
 }
 
-/// Status API handler
 async fn status_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let state = dashboard.horizon.state().await;
-
+    let state = dashboard.horizon.state.read().await;
     Json(json!({
-        "status": "running",
         "total_batches": state.batches.len(),
         "failed_jobs": state.failed_jobs.len(),
         "monitored_queues": dashboard.horizon.config.monitored_queues,
     }))
 }
 
-/// Batches API handler
 async fn batches_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let state = dashboard.horizon.state().await;
-    Json(json!({
-        "batches": state.batches,
-    }))
+    let state = dashboard.horizon.state.read().await;
+    Json(json!({ "batches": state.batches }))
 }
 
-/// Failed jobs API handler
 async fn failed_jobs_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let state = dashboard.horizon.state().await;
-    Json(json!({
-        "failed_jobs": state.failed_jobs,
-    }))
+    let state = dashboard.horizon.state.read().await;
+    let jobs: Vec<_> = state
+        .failed_jobs
+        .iter()
+        .map(|job| {
+            json!({
+                "id": job.id,
+                "queue": job.queue,
+                "job_name": job.job_name,
+                "failed_at": job.failed_at,
+            })
+        })
+        .collect();
+    Json(json!({ "failed_jobs": jobs }))
 }
 
-/// Metrics API handler
 async fn metrics_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let state = dashboard.horizon.state().await;
-    Json(json!({
-        "metrics": state.metrics,
-    }))
+    let state = dashboard.horizon.state.read().await;
+    let metrics: serde_json::Map<_, _> = state
+        .metrics
+        .iter()
+        .map(|(queue, metric)| {
+            (
+                queue.clone(),
+                json!({
+                    "jobs_processed": metric.jobs_processed,
+                    "jobs_failed": metric.jobs_failed,
+                    "jobs_pending": metric.jobs_pending,
+                    "updated_at": metric.updated_at,
+                }),
+            )
+        })
+        .collect();
+    Json(json!({ "metrics": metrics }))
 }
 
 /// Dashboard HTML template
@@ -298,8 +331,8 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
 <body>
     <div class="container">
         <div class="header">
-            <h1>🚀 Horizon</h1>
-            <p>Queue Dashboard & Monitoring</p>
+            <h1>Horizon</h1>
+            <p>Locally recorded queue state</p>
         </div>
 
         <div class="stats-grid">
@@ -314,10 +347,6 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
             <div class="stat-card">
                 <h3>Monitored Queues</h3>
                 <div class="value" id="monitored-queues">0</div>
-            </div>
-            <div class="stat-card">
-                <h3>Status</h3>
-                <div class="value" id="status">Running</div>
             </div>
         </div>
 
@@ -351,117 +380,50 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     </div>
 
     <script>
+        async function getJson(path) {
+            const response = await fetch(path);
+            if (!response.ok) throw new Error('Horizon status unavailable');
+            return response.json();
+        }
+
+        function render(id, items, empty, tag) {
+            const rows = (items.length ? items : [empty]).map(text => {
+                const row = document.createElement(tag);
+                row.textContent = text;
+                return row;
+            });
+            document.getElementById(id).replaceChildren(...rows);
+        }
+
         async function loadData() {
             try {
-                // Load status
-                const statusRes = await fetch('/api/status');
-                const statusData = await statusRes.json();
-                document.getElementById('total-batches').textContent = statusData.total_batches;
-                document.getElementById('failed-jobs').textContent = statusData.failed_jobs;
-                document.getElementById('monitored-queues').textContent = statusData.monitored_queues.length;
-
-                // Load batches
-                const batchesRes = await fetch('/api/batches');
-                const batchesData = await batchesRes.json();
-                renderBatches(batchesData.batches);
-
-                // Load failed jobs
-                const failedRes = await fetch('/api/failed-jobs');
-                const failedData = await failedRes.json();
-                renderFailedJobs(failedData.failed_jobs);
-
-                // Load metrics
-                const metricsRes = await fetch('/api/metrics');
-                const metricsData = await metricsRes.json();
-                renderMetrics(metricsData.metrics);
-            } catch (error) {
-                console.error('Error loading data:', error);
+                const [status, batches, failures, metrics] = await Promise.all(
+                    ['/api/status', '/api/batches', '/api/failed-jobs', '/api/metrics'].map(getJson)
+                );
+                document.getElementById('total-batches').textContent = status.total_batches;
+                document.getElementById('failed-jobs').textContent = status.failed_jobs;
+                document.getElementById('monitored-queues').textContent = status.monitored_queues.length;
+                render('batch-list', Object.values(batches.batches).map(batch =>
+                    `${batch.name} · ${batch.status} · ${batch.pending_jobs} pending`
+                ), 'No recorded batches', 'li');
+                render('job-list', failures.failed_jobs.map(job =>
+                    `${job.job_name} · ${job.queue} · ${job.failed_at}`
+                ), 'No recorded failed jobs', 'li');
+                render('metrics-container', Object.entries(metrics.metrics).map(([queue, metric]) =>
+                    `${queue} · ${metric.jobs_pending} pending · ${metric.jobs_processed} processed · ${metric.jobs_failed} failed`
+                ), 'No recorded metrics', 'p');
+            } catch {
+                for (const id of ['total-batches', 'failed-jobs', 'monitored-queues']) {
+                    document.getElementById(id).textContent = '—';
+                }
+                render('batch-list', [], 'Horizon status unavailable', 'li');
+                render('job-list', [], 'Horizon status unavailable', 'li');
+                render('metrics-container', [], 'Horizon status unavailable', 'p');
             }
         }
 
-        function renderBatches(batches) {
-            const list = document.getElementById('batch-list');
-
-            if (Object.keys(batches).length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No active batches</div></li>';
-                return;
-            }
-
-            list.innerHTML = Object.values(batches).map(batch => `
-                <li class="batch-item">
-                    <div class="batch-name">${batch.name}</div>
-                    <div class="batch-progress">
-                        <div class="progress-bar">
-                            <div class="progress-fill" style="width: ${(batch.total_jobs - batch.pending_jobs) / batch.total_jobs * 100}%"></div>
-                        </div>
-                        <div class="progress-text">${batch.total_jobs - batch.pending_jobs} / ${batch.total_jobs} jobs</div>
-                    </div>
-                    <span class="status ${batch.status.toLowerCase()}">${batch.status}</span>
-                </li>
-            `).join('');
-        }
-
-        function renderFailedJobs(jobs) {
-            const list = document.getElementById('job-list');
-
-            if (jobs.length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No failed jobs</div></li>';
-                return;
-            }
-
-            list.innerHTML = jobs.map(job => `
-                <li class="job-item">
-                    <div>
-                        <div class="job-name">${job.job_name}</div>
-                        <div style="font-size: 0.875rem; color: #718096; margin-top: 0.25rem;">
-                            Queue: ${job.queue} • Failed: ${new Date(job.failed_at).toLocaleString()}
-                        </div>
-                    </div>
-                    <span class="status failed">Failed</span>
-                </li>
-            `).join('');
-        }
-
-        function renderMetrics(metrics) {
-            const container = document.getElementById('metrics-container');
-
-            if (Object.keys(metrics).length === 0) {
-                container.innerHTML = '<div class="empty-state">No metrics available</div>';
-                return;
-            }
-
-            container.innerHTML = Object.entries(metrics).map(([queue, metric]) => `
-                <div style="margin-bottom: 2rem;">
-                    <h3 style="color: #667eea; margin-bottom: 1rem;">Queue: ${queue}</h3>
-                    <div class="metric-row">
-                        <span class="metric-label">Jobs Processed</span>
-                        <span class="metric-value">${metric.jobs_processed}</span>
-                    </div>
-                    <div class="metric-row">
-                        <span class="metric-label">Jobs Failed</span>
-                        <span class="metric-value">${metric.jobs_failed}</span>
-                    </div>
-                    <div class="metric-row">
-                        <span class="metric-label">Jobs Pending</span>
-                        <span class="metric-value">${metric.jobs_pending}</span>
-                    </div>
-                    <div class="metric-row">
-                        <span class="metric-label">Avg Processing Time</span>
-                        <span class="metric-value">${metric.average_processing_time_ms.toFixed(2)}ms</span>
-                    </div>
-                    <div class="metric-row">
-                        <span class="metric-label">Throughput</span>
-                        <span class="metric-value">${metric.throughput_per_minute.toFixed(2)} jobs/min</span>
-                    </div>
-                </div>
-            `).join('');
-        }
-
-        // Load data on page load
         loadData();
-
-        // Auto-refresh every 5 seconds
-        setInterval(loadData, 5000);
+        setInterval(loadData, 10000);
     </script>
 </body>
 </html>

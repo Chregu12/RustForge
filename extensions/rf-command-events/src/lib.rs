@@ -43,14 +43,14 @@
 //! }
 //! ```
 
-mod events;
-mod dispatcher;
-mod listener;
 mod context;
+mod dispatcher;
 mod error;
+mod events;
+mod listener;
 
-pub use events::*;
-pub use dispatcher::EventDispatcher;
-pub use listener::{EventListener, ListenerPriority};
 pub use context::EventContext;
+pub use dispatcher::EventDispatcher;
 pub use error::{EventError, Result};
+pub use events::*;
+pub use listener::{EventListener, ListenerPriority};

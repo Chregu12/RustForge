@@ -1,0 +1,152 @@
+--- a/src/connection/establish.rs
++++ b/src/connection/establish.rs
+@@ -12,6 +12,15 @@
+ 
+ impl MySqlConnection {
+     pub(crate) async fn establish(options: &MySqlConnectOptions) -> Result<Self, Error> {
++        if matches!(options.ssl_options.ssl_mode, MySqlSslMode::Disabled)
++            && options.socket.is_none()
++            && !crate::net::tls::is_loopback_host(options.host.stripped())
++        {
++            return Err(Error::Tls(
++                "plaintext MySQL requires a loopback address or Unix socket".into(),
++            ));
++        }
++
+         let do_handshake = DoHandshake::new(options)?;
+ 
+         let handshake = match &options.socket {
+@@ -42,10 +51,7 @@
+ impl<'a> DoHandshake<'a> {
+     fn new(options: &'a MySqlConnectOptions) -> Result<Self, Error> {
+         if options.enable_cleartext_plugin
+-            && matches!(
+-                options.ssl_options.ssl_mode,
+-                MySqlSslMode::Disabled | MySqlSslMode::Preferred
+-            )
++            && matches!(options.ssl_options.ssl_mode, MySqlSslMode::Disabled)
+         {
+             log::warn!("Security warning: sending cleartext passwords without requiring SSL");
+         }
+--- a/src/connection/tls.rs
++++ b/src/connection/tls.rs
+@@ -18,53 +18,22 @@
+     mut stream: MySqlStream<S>,
+     options: &MySqlConnectOptions,
+ ) -> Result<MySqlStream, Error> {
+-    let server_supports_tls = stream.capabilities.contains(Capabilities::SSL);
+-
+-    if matches!(options.ssl_options.ssl_mode, MySqlSslMode::Disabled) || !tls::available() {
+-        // remove the SSL capability if SSL has been explicitly disabled
++    if matches!(options.ssl_options.ssl_mode, MySqlSslMode::Disabled) {
+         stream.capabilities.remove(Capabilities::SSL);
++        return Ok(stream.boxed_socket());
+     }
+ 
+-    // https://www.postgresql.org/docs/12/libpq-ssl.html#LIBPQ-SSL-SSLMODE-STATEMENTS
+-    match options.ssl_options.ssl_mode {
+-        MySqlSslMode::Disabled => return Ok(stream.boxed_socket()),
+-
+-        MySqlSslMode::Preferred => {
+-            if !tls::available() {
+-                // Client doesn't support TLS
+-                tracing::debug!("not performing TLS upgrade: TLS support not compiled in");
+-                return Ok(stream.boxed_socket());
+-            }
+-
+-            if !server_supports_tls {
+-                // Server doesn't support TLS
+-                tracing::debug!("not performing TLS upgrade: unsupported by server");
+-                return Ok(stream.boxed_socket());
+-            }
+-        }
+-
+-        MySqlSslMode::Required | MySqlSslMode::VerifyIdentity | MySqlSslMode::VerifyCa => {
+-            tls::error_if_unavailable()?;
+-
+-            if !server_supports_tls {
+-                // upgrade failed, die
+-                return Err(Error::Tls("server does not support TLS".into()));
+-            }
+-        }
++    tls::error_if_unavailable()?;
++    if !stream.capabilities.contains(Capabilities::SSL) {
++        return Err(Error::Tls("server does not support TLS".into()));
+     }
+ 
+     let connector = if let Some(c) = options.ssl_options.cached_connector.get() {
+         c
+     } else {
+         let tls_config = TlsConfig {
+-            accept_invalid_certs: !matches!(
+-                options.ssl_options.ssl_mode,
+-                MySqlSslMode::VerifyCa | MySqlSslMode::VerifyIdentity
+-            ),
+-            accept_invalid_hostnames: !matches!(
+-                options.ssl_options.ssl_mode,
+-                MySqlSslMode::VerifyIdentity
+-            ),
++            accept_invalid_certs: false,
++            accept_invalid_hostnames: false,
+             root_cert_path: options.ssl_options.ssl_ca.as_ref(),
+             client_cert_path: options.ssl_options.ssl_client_cert.as_ref(),
+             client_key_path: options.ssl_options.ssl_client_key.as_ref(),
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -71,3 +71,6 @@
+ 
+ // required because some databases have a different handling of NULL
+ impl_encode_for_option!(MySql);
++
++/// Identifies the RustForge database TLS policy at compile time.
++pub const RUSTFORGE_MLKEM_POLICY: () = sqlx_core::net::tls::RUSTFORGE_MLKEM_POLICY;
+--- a/src/options/mod.rs
++++ b/src/options/mod.rs
+@@ -201,8 +201,9 @@
+     /// Sets whether or with what priority a secure SSL TCP/IP connection will be negotiated
+     /// with the server.
+     ///
+-    /// By default, the SSL mode is [`Preferred`](MySqlSslMode::Preferred), and the client will
+-    /// first attempt an SSL connection but fallback to a non-SSL connection on failure.
++    /// Every mode other than `Disabled` requires TLS 1.3 with ML-KEM-768
++    /// and verifies the certificate chain and server name.
++    /// Use `Disabled` explicitly for loopback TCP or a Unix socket.
+     ///
+     /// # Example
+     ///
+--- a/src/options/ssl_mode.rs
++++ b/src/options/ssl_mode.rs
+@@ -6,28 +6,20 @@
+ /// It is used by the [`ssl_mode`](super::MySqlConnectOptions::ssl_mode) method.
+ #[derive(Debug, Clone, Copy, Default)]
+ pub enum MySqlSslMode {
+-    /// Establish an unencrypted connection.
++    /// Explicitly allow local plaintext.
+     Disabled,
+ 
+-    /// Establish an encrypted connection if the server supports encrypted connections, falling
+-    /// back to an unencrypted connection if an encrypted connection cannot be established.
+-    ///
+-    /// This is the default if `ssl_mode` is not specified.
++    /// Require verified TLS. This is the default.
+     #[default]
+     Preferred,
+ 
+-    /// Establish an encrypted connection if the server supports encrypted connections.
+-    /// The connection attempt fails if an encrypted connection cannot be established.
++    /// Require verified TLS.
+     Required,
+ 
+-    /// Like `Required`, but additionally verify the server Certificate Authority (CA)
+-    /// certificate against the configured CA certificates. The connection attempt fails
+-    /// if no valid matching CA certificates are found.
++    /// Require verified TLS.
+     VerifyCa,
+ 
+-    /// Like `VerifyCa`, but additionally perform host name identity verification by
+-    /// checking the host name the client uses for connecting to the server against the
+-    /// identity in the certificate that the server sends to the client.
++    /// Require verified TLS.
+     VerifyIdentity,
+ }
+ 

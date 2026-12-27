@@ -1,51 +1,49 @@
-# rf-collections
+# Collections
 
-rf collections for RustForge
-
-## Overview
-
-This crate is part of the RustForge framework, providing essential functionality for building modern web applications in Rust.
-
-## Features
-
-- Type-safe and performant
-- Async/await support with Tokio
-- Seamless integration with other RustForge components
-- Production-ready implementations
-
-## Installation
-
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-rf-collections = { path = "../rf-collections" }
-```
-
-## Usage
+`rf::collect` wraps an iterator in `Collection<T>`. Use `KeyedCollection<K, V>`
+to preserve insertion order and application keys. Use `rf_collections::collect_lazy`
+to keep work deferred.
 
 ```rust
-use rf-collections::*;
+use rf_collections::{collect, collect_lazy};
 
-// Example usage here
+let active = collect(1..=10).where_between(|x| *x, 3..=7).sort_desc();
+assert_eq!(active.sole_where(|x| *x == 6), Ok(&6));
+assert_eq!(active.split(2).iter().map(|group| group.count()).collect::<Vec<_>>(), [3, 2]);
+
+let pages = collect_lazy(0..).filter(|n| n % 2 == 0).take(6).remember();
+assert_eq!(pages.iter().take(3).collect::<Vec<_>>(), [0, 2, 4]);
+assert_eq!(pages.iter().count(), 6);
 ```
 
-## Documentation
+`sole` and `sole_where` return distinct errors for zero and multiple matches.
+`split(n)` balances items across up to `n` groups. For the earlier fixed-size
+behavior, call `chunk(size)`. `remember()` retains values read so far. Bound an
+unending source with `take` or `take_until_timeout` before replaying it. The
+deadline is checked before polling the iterator. It cannot interrupt a blocking
+iterator after polling has started.
 
-For detailed documentation, run:
+## Structured data
 
-```bash
-cargo doc --package rf-collections --open
+```rust
+use rf_collections::data::{data_get, data_fill, data_forget, dot, undot};
+use serde_json::json;
+
+let mut data = json!({"users":[{"name":"Ada"},{"name":"Emil","timezone":"UTC"}]});
+data_fill(&mut data, "users.*.timezone", "Europe/Zurich")?;
+assert_eq!(data_get(&data, "users.*.timezone"), Some(json!(["Europe/Zurich","UTC"])));
+data_forget(&mut data, "users.0.name")?;
+assert_eq!(undot(&dot(&data))?, data);
+# Ok::<(),rf_collections::data::DataError>(())
 ```
 
-## License
+Use `get` for a borrowed lookup and `data_get` for a projection. Paths support
+wildcards, `{first}`, `{last}` and escaped field names. A failed write to a
+multi-target path leaves the original value intact. The
+[structured-data tests](tests/data_paths.rs) exercise both errors and
+round trips. [Operation tests](tests/operations.rs) cover pairing, grouping,
+ordered keys, lazy replay and collection pipelines.
 
-This project is licensed under the MIT OR Apache-2.0 license.
-
-## Contributing
-
-Contributions are welcome! Please see the main RustForge repository for guidelines.
-
-## Part of RustForge
-
-This crate is part of [RustForge](https://github.com/RustForge/RustForge), a comprehensive full-stack application framework for Rust.
+```sh
+cargo test --locked -p rf-collections
+```

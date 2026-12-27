@@ -1,0 +1,2 @@
+# Vendor verification compares the published crate bytes exactly.
+* -text

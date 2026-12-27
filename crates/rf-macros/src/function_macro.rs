@@ -56,7 +56,11 @@ impl Parse for FunctionInput {
 }
 
 pub fn function_impl(input: TokenStream) -> TokenStream {
-    let FunctionInput { args, output, mut body } = parse_macro_input!(input as FunctionInput);
+    let FunctionInput {
+        args,
+        output,
+        mut body,
+    } = parse_macro_input!(input as FunctionInput);
 
     // Apply auto-await transformation to the body
     let mut transformer = AwaitTransformer::new();

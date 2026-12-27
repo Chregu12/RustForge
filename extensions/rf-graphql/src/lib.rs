@@ -67,12 +67,12 @@
 //! # }
 //! ```
 
-pub use async_graphql::dataloader::DataLoader;
 pub use async_graphql::{
     self, Context, EmptyMutation, EmptySubscription, Error, ErrorExtensions, InputObject, Object,
     Result, Schema, SimpleObject, Subscription, ID,
 };
 pub use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
+pub use dataloader::DataLoader;
 
 use axum::{
     extract::{FromRequest, Request as AxumRequest, State},
@@ -200,10 +200,7 @@ where
     let state = (Arc::new(schema), Arc::new(context_fn));
 
     Router::new()
-        .route(
-            "/graphql",
-            post(graphql_handler_with_context::<Q, M, S, F>),
-        )
+        .route("/graphql", post(graphql_handler_with_context::<Q, M, S, F>))
         .with_state(state)
 }
 

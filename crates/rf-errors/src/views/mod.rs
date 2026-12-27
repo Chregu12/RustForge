@@ -2,12 +2,11 @@
 //!
 //! Provides customizable error pages for different HTTP status codes.
 
-use crate::error::RustForgeError;
+use crate::{error::RustForgeError, prod_mode::public_error_id};
 use std::collections::HashMap;
 
 /// Error pages handler
 pub struct ErrorPages {
-    environment: String,
     custom_pages: HashMap<u16, String>,
 }
 
@@ -15,7 +14,6 @@ impl ErrorPages {
     /// Create a new error pages handler
     pub fn new() -> Self {
         Self {
-            environment: std::env::var("APP_ENV").unwrap_or_else(|_| "production".to_string()),
             custom_pages: HashMap::new(),
         }
     }
@@ -28,103 +26,72 @@ impl ErrorPages {
 
     /// Render error page for the given error
     pub fn render(&self, error: &RustForgeError) -> String {
-        let status_code = error.status_code();
-
-        // Check if custom page exists
-        if let Some(template_path) = self.custom_pages.get(&status_code) {
-            // In a real implementation, this would render the Blade template
-            return self.render_custom_template(template_path, error);
+        #[cfg(feature = "error-pages")]
+        if self.custom_pages.contains_key(&error.status_code()) {
+            // Run the async engine on a separate runtime when called from
+            // synchronous middleware, including current-thread Tokio runtimes.
+            if let Some(html) = std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .name("rf-error-page".into())
+                    .spawn_scoped(scope, || {
+                        tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .ok()?
+                            .block_on(self.render_custom_template(error))
+                    })
+                    .ok()?
+                    .join()
+                    .ok()?
+            }) {
+                return html;
+            }
         }
-
-        // Use default error page
-        self.render_default_page(error)
+        self.render_prod_page(error)
     }
 
-    /// Render custom template (placeholder - would use rf-blade in real impl)
-    fn render_custom_template(&self, _template_path: &str, error: &RustForgeError) -> String {
-        // This would integrate with rf-blade when feature is enabled
-        self.render_default_page(error)
-    }
-
-    /// Render default error page
-    fn render_default_page(&self, error: &RustForgeError) -> String {
-        let _status_code = error.status_code();
-        let is_dev = self.environment == "development" || self.environment == "local";
-
-        if is_dev {
-            self.render_dev_page(error)
-        } else {
-            self.render_prod_page(error)
+    /// Render with Blade without blocking an async server thread.
+    pub async fn render_async(&self, error: &RustForgeError) -> String {
+        #[cfg(feature = "error-pages")]
+        if let Some(html) = self.render_custom_template(error).await {
+            return html;
         }
+        self.render_prod_page(error)
     }
 
-    /// Render development error page
-    fn render_dev_page(&self, error: &RustForgeError) -> String {
-        let status_code = error.status_code();
-        let title = get_status_title(status_code);
-        let error_id = error
-            .context()
-            .map(|c| c.error_id.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    #[cfg(feature = "error-pages")]
+    async fn render_custom_template(&self, error: &RustForgeError) -> Option<String> {
+        use std::path::Path;
 
-        format!(
-            r#"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Error {status_code} - {title}</title>
-    <style>
-        {dev_styles}
-    </style>
-</head>
-<body>
-    <div class="error-container">
-        <div class="error-header">
-            <div class="error-code">{status_code}</div>
-            <div class="error-title">{title}</div>
-        </div>
-
-        <div class="error-details">
-            <div class="section">
-                <h3>Error Details</h3>
-                <div class="detail-item">
-                    <span class="label">Error ID:</span>
-                    <span class="value">{error_id}</span>
-                </div>
-                <div class="detail-item">
-                    <span class="label">Error Code:</span>
-                    <span class="value">{error_code}</span>
-                </div>
-                <div class="detail-item">
-                    <span class="label">Message:</span>
-                    <span class="value">{message}</span>
-                </div>
-            </div>
-
-            {context_section}
-
-            <div class="section">
-                <h3>Stack Trace</h3>
-                <pre class="stack-trace">{stack_trace}</pre>
-            </div>
-        </div>
-
-        <div class="footer">
-            <a href="/" class="btn">← Go to Homepage</a>
-        </div>
-    </div>
-</body>
-</html>"#,
-            status_code = status_code,
-            title = title,
-            error_id = error_id,
-            error_code = error.code().code(),
-            message = html_escape(&error.to_string()),
-            context_section = self.render_context_section(error),
-            stack_trace = "Enable RUST_BACKTRACE=1 for full trace",
-            dev_styles = include_str!("styles/dev.css"),
-        )
+        // The path is host application configuration. Blade templates are trusted
+        // code and receive only the values the built-in public page uses.
+        let status = error.status_code();
+        let path = Path::new(self.custom_pages.get(&status)?);
+        let filename = path.file_name()?.to_str()?;
+        let name = filename
+            .strip_suffix(".blade.html")
+            .or_else(|| filename.strip_suffix(".html"))?;
+        if name.is_empty() || name.contains('.') || !tokio::fs::metadata(path).await.ok()?.is_file()
+        {
+            return None;
+        }
+        let directory = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let blade = rf_blade::BladeEngine::new(directory).ok()?;
+        blade
+            .render(
+                name,
+                serde_json::json!({
+                    "status": status,
+                    "title": get_status_title(status),
+                    "message": get_user_friendly_message(status),
+                    "error_id": public_error_id(error),
+                }),
+            )
+            .await
+            .ok()
     }
 
     /// Render production error page
@@ -132,10 +99,7 @@ impl ErrorPages {
         let status_code = error.status_code();
         let title = get_status_title(status_code);
         let message = get_user_friendly_message(status_code);
-        let error_id = error
-            .context()
-            .map(|c| c.error_id.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let error_id = public_error_id(error);
 
         format!(
             r#"<!DOCTYPE html>
@@ -156,7 +120,6 @@ impl ErrorPages {
         <p class="request-id">Request ID: {error_id}</p>
         <div class="actions">
             <a href="/" class="btn btn-primary">Go to Homepage</a>
-            <a href="javascript:history.back()" class="btn btn-secondary">Go Back</a>
         </div>
     </div>
 </body>
@@ -167,39 +130,6 @@ impl ErrorPages {
             error_id = error_id,
             prod_styles = include_str!("styles/prod.css"),
         )
-    }
-
-    /// Render context section for dev mode
-    fn render_context_section(&self, error: &RustForgeError) -> String {
-        let Some(ctx) = error.context() else {
-            return String::new();
-        };
-
-        let mut html = String::from(r#"<div class="section"><h3>Request Context</h3>"#);
-
-        if let Some(ref path) = ctx.path {
-            html.push_str(&format!(
-                r#"<div class="detail-item"><span class="label">Path:</span><span class="value">{}</span></div>"#,
-                html_escape(path)
-            ));
-        }
-
-        if let Some(ref method) = ctx.method {
-            html.push_str(&format!(
-                r#"<div class="detail-item"><span class="label">Method:</span><span class="value">{}</span></div>"#,
-                html_escape(method)
-            ));
-        }
-
-        if let Some(ref user_id) = ctx.user_id {
-            html.push_str(&format!(
-                r#"<div class="detail-item"><span class="label">User ID:</span><span class="value">{}</span></div>"#,
-                html_escape(user_id)
-            ));
-        }
-
-        html.push_str("</div>");
-        html
     }
 }
 
@@ -245,15 +175,6 @@ fn get_user_friendly_message(status: u16) -> &'static str {
         504 => "The server took too long to respond. Please try again.",
         _ => "An error occurred while processing your request.",
     }
-}
-
-/// Escape HTML special characters
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#x27;")
 }
 
 #[cfg(test)]
@@ -308,24 +229,51 @@ mod tests {
         assert_eq!(get_status_title(403), "Forbidden");
     }
 
-    #[test]
-    fn test_html_escape() {
-        assert_eq!(html_escape("<script>"), "&lt;script&gt;");
-        assert_eq!(html_escape("A & B"), "A &amp; B");
-        assert_eq!(html_escape("\"quoted\""), "&quot;quoted&quot;");
+    #[cfg(feature = "error-pages")]
+    #[tokio::test]
+    async fn blade_and_fallback_only_receive_public_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("database.blade.html");
+        std::fs::write(&path, "<h1>Custom {{ status }}</h1><p>{{ error_id }}</p>").unwrap();
+        let pages = ErrorPages::new().set_page(500, path.to_str().unwrap());
+        let mut context = crate::ErrorContext::new();
+        context.error_id = "<script>private</script>".into();
+        let error = RustForgeError::Database(
+            DatabaseError::connection("private-host", "private-db", "private-user")
+                .with_context(context),
+        );
+        for html in [pages.render(&error), pages.render_async(&error).await] {
+            assert!(html.contains("Custom 500"));
+            assert!(!html.contains("private"));
+            assert!(!html.contains("<script>"));
+        }
+        std::fs::remove_file(path).unwrap();
+        let html = pages.render_async(&error).await;
+        assert!(html.contains("<!DOCTYPE html>"));
+        assert!(!html.contains("private"));
     }
 
     #[test]
-    fn test_dev_vs_prod_rendering() {
-        std::env::set_var("APP_ENV", "production");
-        let pages = ErrorPages::new();
-        let err = HttpError::not_found("Page");
-        let rf_err = RustForgeError::Http(err);
-
-        let html = pages.render(&rf_err);
-        // Production page should not contain stack trace section
-        assert!(!html.contains("Stack Trace"));
-
-        std::env::remove_var("APP_ENV");
+    fn public_pages_replace_untrusted_correlation_ids() {
+        let mut context = crate::ErrorContext::new();
+        context.error_id = "<script>secret-id</script>".into();
+        let error = RustForgeError::Database(
+            DatabaseError::connection("private-host", "private-db", "private-user")
+                .with_context(context),
+        );
+        for html in [
+            ErrorPages::new().render(&error),
+            crate::ProdErrorDisplay::new(&error).to_html_response(),
+        ] {
+            for secret in [
+                "<script>",
+                "secret-id",
+                "private-host",
+                "private-db",
+                "private-user",
+            ] {
+                assert!(!html.contains(secret));
+            }
+        }
     }
 }

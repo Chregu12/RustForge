@@ -1,14 +1,10 @@
-mod aliases;
-mod commands;
-mod completion;
-mod config;
-mod errors;
-mod help;
-mod interactive;
-mod progress;
-
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
+use forge_cli::{
+    aliases, commands, commands::migrate::MigrateCommands, completion, config, errors, help,
+    interactive,
+};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "forge")]
@@ -21,39 +17,65 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Format project sources or check them without writing
+    #[command(visible_alias = "fmt")]
+    Pint(commands::format::FormatOptions),
+    /// Run and manage a long-lived HTTP worker pool
+    #[command(subcommand)]
+    Octane(commands::octane::OctaneCommands),
     /// Create a new RustForge project
     New {
         /// Name of the new project
         name: String,
+        /// Use a local RustForge checkout
+        #[arg(long)]
+        framework_path: Option<PathBuf>,
+        /// Generate an old rc.2 project without the ML-KEM policy for compatibility testing only
+        #[arg(long, conflicts_with = "framework_path")]
+        legacy: bool,
+        /// Starter template
+        #[arg(long, value_enum, default_value = "web")]
+        template: commands::new::Template,
     },
+
+    /// Install or check pure ML-KEM database overrides at the Cargo workspace root
+    #[command(subcommand)]
+    Tls(commands::tls::TlsCommands),
 
     /// Generate code scaffolding
     #[command(subcommand)]
     Make(MakeCommands),
 
-    /// Run database migrations
+    /// Discover service providers exported by Cargo dependencies
     #[command(subcommand)]
-    Migrate(MigrateCommands),
+    Package(commands::package::PackageCommands),
+
+    /// Copy declared assets from installed packages into this application
+    #[command(subcommand)]
+    Vendor(commands::package::Vendor),
+
+    /// Run database migrations
+    Migrate {
+        #[command(subcommand)]
+        command: MigrateCommands,
+        /// Confirm data-changing operations in production
+        #[arg(long, global = true)]
+        force: bool,
+    },
 
     /// Database operations
     #[command(subcommand)]
     Db(DbCommands),
 
-    /// Route management
-    #[command(subcommand)]
-    Route(RouteCommands),
+    #[command(flatten)]
+    Console(commands::project::ConsoleCommand),
 
-    /// Cache management
-    #[command(subcommand)]
-    Cache(CacheCommands),
-
-    /// Configuration management
-    #[command(subcommand)]
-    Config(ConfigCommands),
-
-    /// Queue management
-    #[command(subcommand)]
-    Queue(QueueCommands),
+    /// List or run application commands, for example forge app:list or forge app:reports:send
+    #[command(disable_help_flag = true)]
+    App {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 
     /// Start the development server
     Serve {
@@ -62,15 +84,16 @@ enum Commands {
         port: u16,
 
         /// Host to bind to
-        #[arg(long, default_value = "0.0.0.0")]
+        #[arg(long, default_value = "127.0.0.1")]
         host: String,
     },
 
-    /// Interactive REPL for the application
-    Tinker,
-
-    /// Optimize the application for better performance
-    Optimize,
+    /// Run trusted Rust expressions with the application's dependencies
+    Tinker {
+        /// Execute one Rust expression or block in a fresh process
+        #[arg(long)]
+        execute: Option<String>,
+    },
 
     /// Display an inspiring quote
     Inspire,
@@ -114,7 +137,13 @@ enum MakeCommands {
     /// Generate a new model
     Model {
         /// Name of the model (e.g., User, Post)
-        name: String,
+        name: Option<String>,
+        /// Omit created_at and updated_at in the record and migration
+        #[arg(long, requires = "name")]
+        without_timestamps: bool,
+        /// Hide deleted records and generate restore and force_delete methods
+        #[arg(long, requires = "name")]
+        soft_deletes: bool,
 
         /// Also create a migration
         #[arg(short, long)]
@@ -124,7 +153,10 @@ enum MakeCommands {
     /// Generate a new controller
     Controller {
         /// Name of the controller (e.g., UserController)
-        name: String,
+        name: Option<String>,
+        /// Add the controller's REST endpoints to this starter's route inventory
+        #[arg(long, requires_all=["api","name"])]
+        routes: bool,
 
         /// Generate an API controller
         #[arg(long)]
@@ -134,13 +166,16 @@ enum MakeCommands {
     /// Generate a new migration
     Migration {
         /// Name of the migration (e.g., create_users_table)
-        name: String,
+        name: Option<String>,
     },
 
     /// Generate a new command
     Command {
         /// Name of the command (e.g., SendEmails)
         name: String,
+        /// Override the CLI name, e.g. mail:send
+        #[arg(long)]
+        command: Option<String>,
     },
 
     /// Generate a new factory
@@ -205,6 +240,9 @@ enum MakeCommands {
     Mail {
         /// Name of the mailable (e.g., PostPublished)
         name: String,
+        /// Render the message body as Markdown
+        #[arg(long)]
+        markdown: bool,
     },
 
     /// Generate a new notification
@@ -221,6 +259,10 @@ enum MakeCommands {
         /// Also generate a resource collection
         #[arg(short, long)]
         collection: bool,
+
+        /// Generate a JSON:API resource projection
+        #[arg(short = 'j', long)]
+        json_api: bool,
     },
 
     /// Generate a new test
@@ -241,38 +283,6 @@ enum MakeCommands {
 }
 
 #[derive(Subcommand)]
-enum MigrateCommands {
-    /// Run pending migrations
-    Run,
-
-    /// Rollback the last batch of migrations
-    Rollback {
-        /// Number of batches to rollback (defaults to 1)
-        #[arg(long)]
-        step: Option<usize>,
-    },
-
-    /// Rollback a specific batch
-    RollbackBatch {
-        /// Batch number to rollback
-        batch: usize,
-    },
-
-    /// Drop all tables and re-run all migrations
-    Fresh {
-        /// Also seed the database after migrating
-        #[arg(long)]
-        seed: bool,
-    },
-
-    /// Reset and re-run all migrations
-    Reset,
-
-    /// Show the status of each migration
-    Status,
-}
-
-#[derive(Subcommand)]
 enum DbCommands {
     /// Seed the database with records
     Seed {
@@ -287,191 +297,89 @@ enum DbCommands {
 }
 
 #[derive(Subcommand)]
-enum RouteCommands {
-    /// List all registered routes
-    List {
-        /// Filter by method (GET, POST, etc.)
-        #[arg(long)]
-        method: Option<String>,
-
-        /// Filter by path pattern
-        #[arg(long)]
-        path: Option<String>,
-    },
-
-    /// Cache routes for faster registration
-    Cache,
-
-    /// Clear the route cache
-    Clear,
-}
-
-#[derive(Subcommand)]
-enum CacheCommands {
-    /// Clear all cache
-    Clear {
-        /// Clear specific store
-        #[arg(long)]
-        store: Option<String>,
-    },
-
-    /// Forget a specific cache key
-    Forget {
-        /// Key to forget
-        key: String,
-
-        /// Store to use
-        #[arg(long)]
-        store: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-enum ConfigCommands {
-    /// Cache the configuration files
-    Cache,
-
-    /// Clear the config cache
-    Clear,
-}
-
-#[derive(Subcommand)]
-enum QueueCommands {
-    /// Start processing jobs on the queue
-    Work {
-        /// Queue to process
-        #[arg(long)]
-        queue: Option<String>,
-
-        /// Number of times to try a job
-        #[arg(long)]
-        tries: Option<u32>,
-
-        /// Maximum seconds a job may run
-        #[arg(long)]
-        timeout: Option<u64>,
-
-        /// Number of jobs to process before stopping
-        #[arg(long)]
-        max_jobs: Option<u32>,
-
-        /// Memory limit in MB
-        #[arg(long)]
-        memory: Option<u32>,
-    },
-
-    /// Listen to the queue and process jobs
-    Listen {
-        /// Queue to listen to
-        #[arg(long)]
-        queue: Option<String>,
-    },
-
-    /// Retry a failed job
-    Retry {
-        /// ID of the job to retry (use 'all' to retry all)
-        id: String,
-
-        /// Queue name
-        #[arg(long)]
-        queue: Option<String>,
-    },
-
-    /// List failed jobs
-    Failed {
-        /// Queue name
-        #[arg(long)]
-        queue: Option<String>,
-    },
-
-    /// Flush all failed jobs
-    Flush {
-        /// Hours ago to flush
-        #[arg(long)]
-        hours: Option<u32>,
-
-        /// Queue name
-        #[arg(long)]
-        queue: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
 enum DeployCommands {
-    /// Generate deployment artifact files (Dockerfile, docker-compose.yml, and
-    /// optionally Kubernetes manifests) in the current project directory.
-    ///
-    /// The generated Kubernetes manifests probe GET /health/live (liveness) and
-    /// GET /health/ready (readiness).  Your app must serve those routes (e.g.
-    /// via rf-health) or pass --liveness-path / --readiness-path to customise.
-    Generate {
-        /// Application name used in service names and image tags
-        #[arg(long, default_value = "app")]
-        name: String,
-
-        /// Port exposed by the application
-        #[arg(short, long, default_value = "8000")]
-        port: u16,
-
-        /// Add a PostgreSQL service (provide version, e.g. "16")
-        #[arg(long)]
-        postgres: Option<String>,
-
-        /// Add a Redis service
-        #[arg(long)]
-        redis: bool,
-
-        /// Also generate Kubernetes deployment + service manifests in k8s/
-        #[arg(long)]
-        kubernetes: bool,
-
-        /// Container image name for Kubernetes manifests (default: <name>:latest)
-        #[arg(long)]
-        image: Option<String>,
-
-        /// Liveness probe HTTP path (default: /health/live)
-        #[arg(long, default_value = "/health/live")]
-        liveness_path: String,
-
-        /// Readiness probe HTTP path (default: /health/ready)
-        #[arg(long, default_value = "/health/ready")]
-        readiness_path: String,
-    },
+    /// Write Dockerfile, Compose and optional Kubernetes files for this project.
+    Generate(commands::deploy::Generate),
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<std::process::ExitCode> {
     // Load configuration
     let config = config::ForgeConfig::load().unwrap_or_default();
 
-    let cli = Cli::parse();
+    let args = aliases::normalize(
+        std::env::args_os().collect(),
+        &config.aliases,
+        &Cli::command(),
+    );
+    let cli = Cli::parse_from(&args);
 
     match cli.command {
-        Commands::New { name } => {
-            commands::new::run(&name).await?;
-        }
-        Commands::Make(make_cmd) => match make_cmd {
-            MakeCommands::Model { name, migration } => {
-                if name.is_empty() && config.cli.interactive {
-                    // Interactive mode
-                    commands::make::model_interactive().await?;
+        Commands::Pint(options) => {
+            if let Err(error) = commands::format::run(options) {
+                let code = if error.is::<commands::format::FormatChanges>() {
+                    1
                 } else {
-                    commands::make::model(&name, migration).await?;
+                    2
+                };
+                eprintln!("{error:#}");
+                return Ok(std::process::ExitCode::from(code));
+            }
+        }
+        Commands::New {
+            name,
+            framework_path,
+            template,
+            legacy,
+        } => commands::new::run_with_template(&name, framework_path.as_deref(), template, legacy)?,
+        Commands::Tls(commands::tls::TlsCommands::Install(options)) => commands::tls::run(options)?,
+        Commands::Octane(command) => commands::octane::run(command).await?,
+        Commands::Package(command) => commands::package::run(command)?,
+        Commands::Vendor(command) => commands::package::vendor(command)?,
+        Commands::Make(make_cmd) => match make_cmd {
+            MakeCommands::Model {
+                name,
+                migration,
+                without_timestamps,
+                soft_deletes,
+            } => {
+                if let Some(name) = name {
+                    commands::make::model(&name, migration, !without_timestamps, soft_deletes)
+                        .await?;
+                } else {
+                    anyhow::ensure!(
+                        config.cli.interactive,
+                        "Model name required in non-interactive mode"
+                    );
+                    commands::make::model_interactive(migration).await?;
                 }
             }
-            MakeCommands::Controller { name, api } => {
-                if name.is_empty() && config.cli.interactive {
-                    // Interactive mode
-                    commands::make::controller_interactive().await?;
+            MakeCommands::Controller { name, api, routes } => {
+                if let Some(name) = name {
+                    commands::make::controller(&name, api, routes.then_some(true), false).await?;
                 } else {
-                    commands::make::controller(&name, api).await?;
+                    anyhow::ensure!(
+                        config.cli.interactive,
+                        "Controller name required in non-interactive mode"
+                    );
+                    commands::make::controller_interactive(api).await?;
                 }
             }
             MakeCommands::Migration { name } => {
+                let name = match name {
+                    Some(name) => name,
+                    None => {
+                        anyhow::ensure!(
+                            config.cli.interactive,
+                            "Migration name required in non-interactive mode"
+                        );
+                        interactive::prompt_migration_config()?.name
+                    }
+                };
                 commands::make::migration(&name).await?;
             }
-            MakeCommands::Command { name } => {
-                commands::make::command(&name).await?;
+            MakeCommands::Command { name, command } => {
+                commands::make::command_with_signature(&name, command.as_deref())?;
             }
             MakeCommands::Factory { name, model } => {
                 commands::make::factory(&name, model.as_deref()).await?;
@@ -494,14 +402,22 @@ async fn main() -> Result<()> {
             MakeCommands::Job { name, queue } => {
                 commands::make::job(&name, queue.as_deref()).await?;
             }
-            MakeCommands::Mail { name } => {
-                commands::make::mail(&name).await?;
+            MakeCommands::Mail { name, markdown } => {
+                commands::mail::make_mail(&name, markdown).await?;
             }
             MakeCommands::Notification { name } => {
                 commands::make::notification(&name).await?;
             }
-            MakeCommands::Resource { name, collection } => {
-                commands::make::resource(&name, collection).await?;
+            MakeCommands::Resource {
+                name,
+                collection,
+                json_api,
+            } => {
+                if json_api {
+                    commands::make::json_api_resource(&name, collection)?;
+                } else {
+                    commands::make::resource(&name, collection).await?;
+                }
             }
             MakeCommands::Test { name, unit } => {
                 commands::make::test(&name, unit).await?;
@@ -510,113 +426,22 @@ async fn main() -> Result<()> {
                 commands::make::middleware(&name).await?;
             }
         },
-        Commands::Migrate(migrate_cmd) => match migrate_cmd {
-            MigrateCommands::Run => {
-                commands::migrate::run().await?;
-            }
-            MigrateCommands::Rollback { step } => {
-                commands::migrate::rollback(step).await?;
-            }
-            MigrateCommands::RollbackBatch { batch } => {
-                commands::migrate::rollback_batch(batch).await?;
-            }
-            MigrateCommands::Fresh { seed } => {
-                commands::migrate::fresh(seed).await?;
-            }
-            MigrateCommands::Reset => {
-                commands::migrate::reset().await?;
-            }
-            MigrateCommands::Status => {
-                commands::migrate::status().await?;
-            }
-        },
+        Commands::Migrate { command, force } => commands::migrate::execute(command, force)?,
         Commands::Db(db_cmd) => match db_cmd {
             DbCommands::Seed { class, force } => {
-                commands::make::seed(class.as_deref(), force).await?;
+                commands::migrate::seed(class.as_deref(), force)?;
             }
         },
-        Commands::Route(route_cmd) => match route_cmd {
-            RouteCommands::List { method, path } => {
-                commands::route::list(method.as_deref(), path.as_deref()).await?;
-            }
-            RouteCommands::Cache => {
-                commands::route::cache().await?;
-            }
-            RouteCommands::Clear => {
-                commands::route::clear().await?;
-            }
-        },
-        Commands::Cache(cache_cmd) => match cache_cmd {
-            CacheCommands::Clear { store } => {
-                commands::cache::clear(store.as_deref()).await?;
-            }
-            CacheCommands::Forget { key, store } => {
-                commands::cache::forget(&key, store.as_deref()).await?;
-            }
-        },
-        Commands::Config(config_cmd) => match config_cmd {
-            ConfigCommands::Cache => {
-                commands::config::cache().await?;
-            }
-            ConfigCommands::Clear => {
-                commands::config::clear().await?;
-            }
-        },
-        Commands::Queue(queue_cmd) => match queue_cmd {
-            QueueCommands::Work {
-                queue,
-                tries,
-                timeout,
-                max_jobs,
-                memory,
-            } => {
-                commands::queue::work(queue.as_deref(), tries, timeout, max_jobs, memory).await?;
-            }
-            QueueCommands::Listen { queue } => {
-                commands::queue::listen(queue.as_deref()).await?;
-            }
-            QueueCommands::Retry { id, queue } => {
-                commands::queue::retry(&id, queue.as_deref()).await?;
-            }
-            QueueCommands::Failed { queue } => {
-                commands::queue::failed(queue.as_deref()).await?;
-            }
-            QueueCommands::Flush { hours, queue } => {
-                commands::queue::flush(hours, queue.as_deref()).await?;
-            }
-        },
+        Commands::App { args } => return commands::project::application(&args),
+        Commands::Console(command) => commands::project::run(&command, &args[1..])?,
         Commands::Deploy(deploy_cmd) => match deploy_cmd {
-            DeployCommands::Generate {
-                name,
-                port,
-                postgres,
-                redis,
-                kubernetes,
-                image,
-                liveness_path,
-                readiness_path,
-            } => {
-                commands::deploy::generate(
-                    &name,
-                    port,
-                    postgres.as_deref(),
-                    redis,
-                    kubernetes,
-                    &liveness_path,
-                    &readiness_path,
-                    image.as_deref(),
-                )
-                .await?;
-            }
+            DeployCommands::Generate(options) => options.run()?,
         },
         Commands::Serve { port, host } => {
             commands::serve::run(&host, port).await?;
         }
-        Commands::Tinker => {
-            commands::tinker::run().await?;
-        }
-        Commands::Optimize => {
-            commands::optimize::run().await?;
+        Commands::Tinker { execute } => {
+            commands::tinker::run_with_expression(execute.as_deref())?;
         }
         Commands::Inspire => {
             commands::inspire::run();
@@ -657,5 +482,5 @@ async fn main() -> Result<()> {
         },
     }
 
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }

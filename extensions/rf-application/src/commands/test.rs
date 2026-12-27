@@ -2,11 +2,15 @@ use async_trait::async_trait;
 use rf_domain::{CommandDescriptor, CommandKind};
 use rf_plugins::{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand};
 use serde_json::json;
-use std::process::Command;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 use tracing::{info, warn};
 
 pub struct TestCommand {
     descriptor: CommandDescriptor,
+    project: Option<PathBuf>,
 }
 
 impl Default for TestCommand {
@@ -26,7 +30,16 @@ impl TestCommand {
             .category(CommandKind::Utility)
             .build();
 
-        Self { descriptor }
+        Self {
+            descriptor,
+            project: None,
+        }
+    }
+
+    /// Run Cargo in a specific project without changing the server process directory.
+    pub fn in_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.project = Some(directory.into());
+        self
     }
 
     /// Parst Command-Line Args und gibt (filter, verbose, coverage) zurück
@@ -57,8 +70,15 @@ impl TestCommand {
     }
 
     /// Führt cargo test aus und sammelt Output
-    fn run_cargo_test(filter: Option<&str>, verbose: bool) -> Result<TestRunOutput, CommandError> {
-        let mut cmd = Command::new("cargo");
+    fn run_cargo_test(
+        project: Option<&Path>,
+        filter: Option<&str>,
+        verbose: bool,
+    ) -> Result<TestRunOutput, CommandError> {
+        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        if let Some(project) = project {
+            cmd.current_dir(project);
+        }
         cmd.arg("test");
 
         if verbose {
@@ -66,6 +86,11 @@ impl TestCommand {
         }
 
         if let Some(pattern) = filter {
+            if pattern.starts_with('-') {
+                return Err(CommandError::Message(
+                    "Expected a test name, got a Cargo flag".into(),
+                ));
+            }
             cmd.arg(pattern);
         }
 
@@ -114,19 +139,19 @@ impl TestCommand {
         let mut filtered = 0;
 
         for line in combined.lines() {
-            if line.contains("test result:") {
+            if line.starts_with("test result: ") {
                 // Try to extract numbers
                 if let Some(p) = Self::extract_number(line, "passed") {
-                    passed = p;
+                    passed += p;
                 }
                 if let Some(f) = Self::extract_number(line, "failed") {
-                    failed = f;
+                    failed += f;
                 }
                 if let Some(i) = Self::extract_number(line, "ignored") {
-                    ignored = i;
+                    ignored += i;
                 }
                 if let Some(filt) = Self::extract_number(line, "filtered out") {
-                    filtered = filt;
+                    filtered += filt;
                 }
             }
         }
@@ -218,8 +243,13 @@ impl FoundryCommand for TestCommand {
             warn!("Code-Coverage ist noch nicht vollständig implementiert");
         }
 
-        // Run cargo test
-        let output = Self::run_cargo_test(filter.as_deref(), verbose)?;
+        let project = self.project.clone();
+        let test_filter = filter.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            Self::run_cargo_test(project.as_deref(), test_filter.as_deref(), verbose)
+        })
+        .await
+        .map_err(|error| CommandError::Message(error.to_string()))??;
 
         let status = if output.success {
             CommandStatus::Success
@@ -228,9 +258,7 @@ impl FoundryCommand for TestCommand {
         };
 
         let message = match ctx.format {
-            rf_plugins::ResponseFormat::Human => {
-                Some(Self::format_human_output(&output, coverage))
-            }
+            rf_plugins::ResponseFormat::Human => Some(Self::format_human_output(&output, coverage)),
             rf_plugins::ResponseFormat::Json => None,
         };
 
@@ -272,10 +300,10 @@ mod tests {
             metadata: Value::Null,
             config: Value::Null,
             options: Default::default(),
-            artifacts: std::sync::Arc::new(crate::stubs::LocalArtifactPort::default()),
-            migrations: std::sync::Arc::new(crate::stubs::SeaOrmMigrationService::default()),
-            seeds: std::sync::Arc::new(crate::stubs::SeaOrmSeedService::default()),
-            validation: std::sync::Arc::new(crate::stubs::SimpleValidationService::default()),
+            artifacts: std::sync::Arc::new(crate::stubs::LocalArtifactPort),
+            migrations: std::sync::Arc::new(crate::stubs::SeaOrmMigrationService),
+            seeds: std::sync::Arc::new(crate::stubs::SeaOrmSeedService),
+            validation: std::sync::Arc::new(crate::stubs::SimpleValidationService),
             storage: std::sync::Arc::new(crate::stubs::InMemoryStorage::default()),
             cache: std::sync::Arc::new(crate::stubs::InMemoryCacheStore::default()),
             queue: std::sync::Arc::new(crate::stubs::InMemoryQueue::default()),
@@ -395,26 +423,41 @@ mod tests {
         assert_eq!(descriptor.category, CommandKind::Utility);
     }
 
-    // Ignored: this test invokes the real `cargo test` binary with no filter, which
-    // under `cargo test --workspace` recursively re-runs the entire suite (fork-bomb:
-    // each child spawns another workspace test run) and never terminates. Run manually
-    // with `cargo test -p rf-application -- --ignored test_execute_runs_tests`.
     #[tokio::test]
-    #[ignore = "spawns a recursive `cargo test`; would fork-bomb the workspace suite"]
     async fn test_execute_runs_tests() {
-        let command = TestCommand::new();
-        let ctx = create_test_context(vec![]);
-
-        // This will actually run cargo test, which should pass for this project
-        let result = command.execute(ctx).await;
-        assert!(result.is_ok());
-
-        let cmd_result = result.unwrap();
-        // Verify we have data
-        assert!(cmd_result.data.is_some());
-
-        let data = cmd_result.data.unwrap();
-        assert!(data.get("statistics").is_some());
-        assert!(data.get("exit_code").is_some());
+        // An independent workspace avoids asking Cargo to run this test recursively.
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("Cargo.toml"),
+            r#"
+[package]
+name = "rustforge-test-probe"
+version = "0.0.0"
+edition = "2021"
+[workspace]
+"#,
+        )
+        .unwrap();
+        std::fs::create_dir(project.path().join("src")).unwrap();
+        std::fs::write(
+            project.path().join("src/lib.rs"),
+            r#"
+#[test] fn green_probe() { assert_eq!(1 + 1, 2); }
+#[test] fn red_probe() { panic!("controlled test failure"); }
+"#,
+        )
+        .unwrap();
+        let command = TestCommand::new().in_directory(project.path());
+        let run = |filter: &str| create_test_context(vec!["--filter".into(), filter.into()]);
+        let success = command.execute(run("green_probe")).await.unwrap();
+        assert!(matches!(success.status, CommandStatus::Success));
+        let data = success.data.unwrap();
+        assert_eq!(data["exit_code"], 0);
+        assert_eq!(data["statistics"]["passed"], 1);
+        assert_eq!(data["statistics"]["filtered"], 1);
+        let failure = command.execute(run("red_probe")).await.unwrap();
+        assert!(matches!(failure.status, CommandStatus::Failure));
+        assert_eq!(failure.data.unwrap()["statistics"]["failed"], 1);
+        assert!(command.execute(run("--workspace")).await.is_err());
     }
 }

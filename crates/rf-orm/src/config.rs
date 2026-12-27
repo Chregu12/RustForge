@@ -22,7 +22,7 @@ use std::time::Duration;
 ///     log_level: "debug".to_string(),
 /// };
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DatabaseConfig {
     /// Database URL
     ///
@@ -72,6 +72,32 @@ pub struct DatabaseConfig {
     /// SQL log level (off, error, warn, info, debug, trace)
     #[serde(default = "default_log_level")]
     pub log_level: String,
+}
+
+impl DatabaseConfig {
+    /// A log-safe label. Even a URL with no password may carry private query parameters.
+    pub(crate) fn driver_label(&self) -> &'static str {
+        match self.url.split_once(':').map(|parts| parts.0) {
+            Some("postgres" | "postgresql") => "postgresql",
+            Some("mysql") => "mysql",
+            Some("sqlite") => "sqlite",
+            _ => "unknown",
+        }
+    }
+}
+
+impl std::fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("driver", &self.driver_label())
+            .field("max_connections", &self.max_connections)
+            .field("min_connections", &self.min_connections)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("acquire_timeout", &self.acquire_timeout)
+            .field("log_queries", &self.log_queries)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for DatabaseConfig {

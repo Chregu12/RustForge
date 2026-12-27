@@ -155,6 +155,11 @@ impl View {
     /// # }
     /// ```
     pub async fn render(&self) -> ViewResult<String> {
+        self.render_now()
+    }
+
+    /// Render the in-memory template without starting or blocking a Tokio runtime.
+    pub fn render_now(&self) -> ViewResult<String> {
         // Add sections to context
         let mut context = self.data.clone();
         for (name, content) in &self.sections {
@@ -200,9 +205,11 @@ impl View {
     /// - "pages.home" -> "pages/home.tera"
     /// - "layouts.app" -> "layouts/app.tera"
     /// - "welcome.tera" -> "welcome.tera" (unchanged)
-    fn normalize_template_name(name: &str) -> String {
-        // If already has .tera extension, return as-is
-        if name.ends_with(".tera") {
+    pub(crate) fn normalize_template_name(name: &str) -> String {
+        if [".tera", ".html", ".htm", ".xml"]
+            .iter()
+            .any(|ext| name.ends_with(ext))
+        {
             return name.to_string();
         }
 

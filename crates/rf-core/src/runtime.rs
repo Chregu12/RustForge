@@ -10,9 +10,7 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 
 /// Get or initialize the global runtime
 fn runtime() -> &'static Runtime {
-    RUNTIME.get_or_init(|| {
-        Runtime::new().expect("Failed to create Tokio runtime")
-    })
+    RUNTIME.get_or_init(|| Runtime::new().expect("Failed to create Tokio runtime"))
 }
 
 /// Execute an async block synchronously using the global runtime

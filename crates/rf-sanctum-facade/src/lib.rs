@@ -151,7 +151,7 @@ pub use manager::{SanctumManager, GLOBAL_SANCTUM};
 pub use rf_sanctum::{
     Ability, AbilityChecker, AuthMethod, HashAlgorithm, LoadFromToken, NewToken,
     PersonalAccessToken, PersonalAccessTokenModel, SanctumAuth, SanctumConfig, SanctumError,
-    SanctumGuard, Tokenable, TokenRepository, TokenStats, TransientTokenBuilder,
+    SanctumGuard, TokenRepository, TokenStats, Tokenable, TransientTokenBuilder,
     TransientTokenStore,
 };
 

@@ -45,14 +45,14 @@ pub enum Token {
     /// Standalone directive: @csrf, @yield('name'), @section('name', 'value')
     Directive(DirectiveType, String), // (type, arguments)
 
-    /// Component opening tag: <x-alert type="danger">
+    /// Component opening tag: `<x-alert type="danger">`
     ComponentStart {
         name: String,
         attributes: Vec<(String, String)>,
         self_closing: bool,
     },
 
-    /// Component closing tag: </x-alert>
+    /// Component closing tag: `</x-alert>`
     ComponentEnd(String),
 
     /// End of file
@@ -66,8 +66,17 @@ pub enum DirectiveType {
     ElseIf,
     Else,
     EndIf,
+    Unless,
+    EndUnless,
+    Isset,
+    EndIsset,
+    Empty,
+    EndEmpty,
     ForEach,
     EndForEach,
+    ForElse,
+    ForElseEmpty,
+    EndForElse,
     For,
     EndFor,
     While,
@@ -83,9 +92,11 @@ pub enum DirectiveType {
     EndGuest,
     Csrf,
     Method,
+    BooleanAttribute(&'static str),
     Json,
     Dump,
     Error,
+    EndError,
     Slot,
     EndSlot,
     Props,
@@ -101,8 +112,16 @@ impl DirectiveType {
             "elseif" => Self::ElseIf,
             "else" => Self::Else,
             "endif" => Self::EndIf,
+            "unless" => Self::Unless,
+            "endunless" => Self::EndUnless,
+            "isset" => Self::Isset,
+            "endisset" => Self::EndIsset,
+            "empty" => Self::Empty,
+            "endempty" => Self::EndEmpty,
             "foreach" => Self::ForEach,
             "endforeach" => Self::EndForEach,
+            "forelse" => Self::ForElse,
+            "endforelse" => Self::EndForElse,
             "for" => Self::For,
             "endfor" => Self::EndFor,
             "while" => Self::While,
@@ -118,9 +137,15 @@ impl DirectiveType {
             "endguest" => Self::EndGuest,
             "csrf" => Self::Csrf,
             "method" => Self::Method,
+            "checked" => Self::BooleanAttribute("checked"),
+            "selected" => Self::BooleanAttribute("selected"),
+            "disabled" => Self::BooleanAttribute("disabled"),
+            "readonly" => Self::BooleanAttribute("readonly"),
+            "required" => Self::BooleanAttribute("required"),
             "json" => Self::Json,
             "dump" => Self::Dump,
             "error" => Self::Error,
+            "enderror" => Self::EndError,
             "slot" => Self::Slot,
             "endslot" => Self::EndSlot,
             "props" => Self::Props,
@@ -133,13 +158,18 @@ impl DirectiveType {
         matches!(
             self,
             Self::EndIf
+                | Self::EndUnless
+                | Self::EndIsset
+                | Self::EndEmpty
                 | Self::EndForEach
+                | Self::EndForElse
                 | Self::EndFor
                 | Self::EndWhile
                 | Self::EndSection
                 | Self::EndAuth
                 | Self::EndGuest
                 | Self::EndSlot
+                | Self::EndError
         )
     }
 
@@ -148,13 +178,18 @@ impl DirectiveType {
         matches!(
             self,
             Self::If
+                | Self::Unless
+                | Self::Isset
+                | Self::Empty
                 | Self::ForEach
+                | Self::ForElse
                 | Self::For
                 | Self::While
                 | Self::Section
                 | Self::Auth
                 | Self::Guest
                 | Self::ElseIf
+                | Self::Error
                 | Self::Slot
         )
     }
@@ -163,12 +198,17 @@ impl DirectiveType {
     pub fn closing_directive(&self) -> Option<Self> {
         match self {
             Self::If => Some(Self::EndIf),
+            Self::Unless => Some(Self::EndUnless),
+            Self::Isset => Some(Self::EndIsset),
+            Self::Empty => Some(Self::EndEmpty),
             Self::ForEach => Some(Self::EndForEach),
+            Self::ForElse => Some(Self::EndForElse),
             Self::For => Some(Self::EndFor),
             Self::While => Some(Self::EndWhile),
             Self::Section => Some(Self::EndSection),
             Self::Auth => Some(Self::EndAuth),
             Self::Guest => Some(Self::EndGuest),
+            Self::Error => Some(Self::EndError),
             Self::Slot => Some(Self::EndSlot),
             _ => None,
         }
@@ -281,6 +321,10 @@ impl Lexer {
         // Check for @else (no arguments)
         if matches!(directive_type, DirectiveType::Else) {
             return Ok(Token::DirectiveStart(directive_type, String::new()));
+        }
+
+        if directive_type == DirectiveType::Empty && self.current != Some('(') {
+            return Ok(Token::DirectiveEnd(DirectiveType::ForElseEmpty));
         }
 
         // Read arguments if present
@@ -480,7 +524,7 @@ impl Lexer {
         // Read component name
         let mut name = String::new();
         while let Some(ch) = self.current {
-            if ch.is_alphanumeric() || ch == '-' || ch == '.' || ch == '_' {
+            if ch.is_alphanumeric() || ch == '-' || ch == '.' || ch == '_' || ch == ':' {
                 name.push(ch);
                 self.advance();
             } else {
@@ -600,7 +644,7 @@ impl Lexer {
         // Read component name
         let mut name = String::new();
         while let Some(ch) = self.current {
-            if ch.is_alphanumeric() || ch == '-' || ch == '.' || ch == '_' {
+            if ch.is_alphanumeric() || ch == '-' || ch == '.' || ch == '_' || ch == ':' {
                 name.push(ch);
                 self.advance();
             } else {

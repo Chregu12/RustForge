@@ -1,12 +1,59 @@
 //! DB facade providing Laravel-style static database API
 
 use crate::facade::db_manager::{
-    global_begin_transaction, global_commit, global_connection_name, global_delete,
-    global_insert, global_refresh, global_rollback, global_select, global_set_connection,
-    global_statement, global_update,
+    global_begin_transaction, global_commit, global_connection_name, global_delete, global_insert,
+    global_refresh, global_rollback, global_select, global_set_connection, global_statement,
+    global_update,
 };
 use crate::facade::query_builder::QueryBuilder;
 use serde_json::Value;
+
+/// The last phase reached by a failed scoped transaction. Only a failed
+/// start guarantees that the application closure never ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionPhase {
+    Start,
+    Work,
+    Savepoint,
+    Commit,
+    Rollback,
+}
+
+/// Display and Debug deliberately omit database diagnostics and user input.
+pub struct TransactionFailure {
+    phase: TransactionPhase,
+    detail: String,
+}
+
+impl TransactionFailure {
+    pub(super) fn at(phase: TransactionPhase) -> impl FnOnce(String) -> Self {
+        move |detail| Self { phase, detail }
+    }
+
+    pub fn phase(&self) -> TransactionPhase {
+        self.phase
+    }
+
+    /// Original diagnostic for callers that handle sensitive data. Never
+    /// forward this string to an HTTP response, metric or unfiltered log.
+    pub fn into_detail(self) -> String {
+        self.detail
+    }
+}
+
+impl std::fmt::Display for TransactionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "transaction failed in phase {:?}", self.phase)
+    }
+}
+
+impl std::fmt::Debug for TransactionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for TransactionFailure {}
 
 /// The DB facade providing a static-like API for database operations.
 ///
@@ -57,6 +104,14 @@ impl DB {
     /// ```
     pub fn select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
         global_select(query, bindings)
+    }
+
+    /// Read from the primary even when a named connection has a replica.
+    pub fn select_from_write_connection(
+        query: &str,
+        bindings: &[Value],
+    ) -> Result<Vec<Value>, String> {
+        super::db_manager::select_on(query, bindings, true)
     }
 
     /// Execute an insert query
@@ -177,7 +232,81 @@ impl DB {
         global_refresh()
     }
 
-    /// Begin a database transaction
+    /// Run a transaction scoped to this future. All DB facade calls polled
+    /// inside it share the same connection, even across yields. A separately
+    /// spawned task uses its own connection. Use [DB::savepoint] for a nested
+    /// unit of work on this connection.
+    ///
+    /// Return `Ok` to commit or `Err` to roll back. Dropping the future
+    /// before completion also triggers rollback.
+    ///
+    /// ```rust,no_run
+    /// use rf_orm::DB;
+    /// # async fn example() -> Result<(), String> {
+    /// DB::transaction(|| async {
+    ///     DB::table("users").where_eq("id", 3).increment("visits", 1).await?;
+    ///     Ok(())
+    /// }).await
+    /// # }
+    /// ```
+    pub async fn transaction<T, F>(work: impl FnOnce() -> F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
+        Self::transaction_detailed(work)
+            .await
+            .map_err(TransactionFailure::into_detail)
+    }
+
+    /// Same transaction and cancellation behavior as [DB::transaction],
+    /// with an explicit failure phase. A lost commit acknowledgement may
+    /// represent a committed change. Do not automatically replay the closure.
+    pub async fn transaction_detailed<T, F>(
+        work: impl FnOnce() -> F,
+    ) -> Result<T, TransactionFailure>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
+        super::db_manager::transaction(work).await
+    }
+
+    /// Run one nested unit inside [DB::transaction] on SQLite, PostgreSQL or
+    /// MySQL. Returning an error rolls back just that unit. A successful unit
+    /// remains subject to the outer commit or rollback. Savepoints can nest.
+    ///
+    /// Await each unit before using the transaction from a sibling future.
+    /// Dropping an unfinished unit in its parent rolls it back. If cleanup
+    /// fails or the unit escapes, the parent cannot commit. Avoid statements
+    /// that implicitly commit, such as many MySQL schema changes.
+    pub async fn savepoint<T, F>(work: impl FnOnce() -> F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
+        super::db_manager::savepoint::run(work).await
+    }
+
+    /// Current facade transaction depth. Zero outside a transaction, one in
+    /// the outer transaction, plus one for each enclosing savepoint.
+    pub fn transaction_level() -> usize {
+        super::db_manager::savepoint::level()
+    }
+
+    /// Run a synchronous callback once the outer facade transaction commits.
+    /// Without a transaction the callback runs immediately. Callbacks run
+    /// in registration order, after the connection is released and sticky
+    /// reads are updated. A failed commit, rollback or dropped scope discards
+    /// its pending callbacks, including those from nested savepoints.
+    ///
+    /// The callback runs on the caller's thread. A panic propagates after
+    /// the remaining callbacks run and cannot undo a committed write.
+    /// Use a transactional outbox for delivery across process failures.
+    pub fn after_commit(callback: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        super::db_manager::after_commit(callback)
+    }
+
+    /// Begin a manual transaction on this thread. Keep the entire operation
+    /// synchronous and always end it with `commit` or `rollback`. Spawned
+    /// Tokio tasks must use [DB::transaction] instead.
     ///
     /// # Examples
     ///
@@ -205,15 +334,35 @@ impl DB {
         global_rollback()
     }
 
-    /// Set the database connection to use
+    /// Set the database connection to use. On failure the previous connection
+    /// remains active and the error is returned to the caller.
     pub fn connection(name: &str) -> Result<(), String> {
-        global_set_connection(name.to_string());
-        Ok(())
+        global_set_connection(name.to_string())
     }
 
     /// Get the current connection name
     pub fn connection_name() -> String {
         global_connection_name()
+    }
+
+    /// The active driver, including the driver pinned to a scoped transaction.
+    /// This identifier contains no connection details or credentials.
+    pub fn driver_name() -> &'static str {
+        use super::db_manager::{dialect, Dialect};
+        match dialect() {
+            Dialect::Sqlite => "sqlite",
+            Dialect::Postgres => "pgsql",
+            Dialect::MySql => "mysql",
+            #[cfg(feature = "sqlserver")]
+            Dialect::SqlServer => "sqlserver",
+        }
+    }
+
+    /// Atomically drop ordinary SQL Server tables inside the confirmed
+    /// database and schema. The server rejects cross-schema dependencies.
+    #[cfg(feature = "sqlserver")]
+    pub fn wipe_sqlserver_schema(database: &str, schema: &str) -> Result<(), String> {
+        super::db_manager::wipe_sqlserver_schema(database, schema)
     }
 }
 
@@ -257,7 +406,12 @@ mod tests {
 
         let deleted = DB::delete("DELETE FROM facade_users WHERE id = ?", &[json!(1)]).unwrap();
         assert_eq!(deleted, 1);
-        assert_eq!(DB::select("SELECT id FROM facade_users", &[]).unwrap().len(), 0);
+        assert_eq!(
+            DB::select("SELECT id FROM facade_users", &[])
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -267,9 +421,7 @@ mod tests {
 
     #[test]
     fn test_db_table_builder_is_pure() {
-        let builder = DB::table("users")
-            .where_clause("active", "=", json!(true))
-            .limit(10);
+        let builder = DB::table("users").r#where("active", json!(true)).limit(10);
 
         assert_eq!(builder.table_name(), "users");
         assert_eq!(builder.limit_val(), Some(10));

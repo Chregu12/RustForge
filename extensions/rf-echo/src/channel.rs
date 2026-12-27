@@ -1,12 +1,17 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
-//! Channel implementations
+//! Public, private, and presence subscriptions.
 
-use crate::{Event, EventHandler, MemberHandler, PresenceHandler, PresenceMember};
+use crate::{
+    connection::SendSocket,
+    presence::{parse_member_added, parse_member_removed, parse_presence_members},
+    EchoError, EchoResult, Event, EventHandler, MemberHandler, PresenceHandler, PresenceMember,
+};
 use dashmap::DashMap;
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::broadcast;
 
-/// Channel type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelType {
     Public,
@@ -14,249 +19,426 @@ pub enum ChannelType {
     Presence,
 }
 
-/// Public channel
+#[derive(Default)]
+struct Listeners {
+    events: DashMap<String, Vec<EventHandler>>,
+    namespace: Option<Arc<str>>,
+}
+
+impl Listeners {
+    fn named(namespace: Option<Arc<str>>) -> Self {
+        Self {
+            events: DashMap::new(),
+            namespace,
+        }
+    }
+
+    fn key(&self, event: &str) -> String {
+        if let Some(name) = event.strip_prefix(['.', '\\']) {
+            return name.to_owned();
+        }
+        match &self.namespace {
+            Some(namespace) => format!("{namespace}\\{event}").replace('.', "\\"),
+            None => event.to_owned(),
+        }
+    }
+
+    fn listen(&self, event: &str, handler: EventHandler) {
+        self.events
+            .entry(self.key(event))
+            .or_default()
+            .push(handler);
+    }
+
+    fn remove(&self, event: &str) {
+        self.events.remove(&self.key(event));
+    }
+
+    fn dispatch(&self, event: Event) {
+        let handlers = self
+            .events
+            .get(&event.event)
+            .map(|entry| entry.clone())
+            .unwrap_or_default();
+        for handler in handlers {
+            run_callback(|| handler(event.clone()));
+        }
+    }
+}
+
+fn run_callback<F: FnOnce()>(callback: F) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)).is_err() {
+        tracing::warn!("Echo channel callback panicked");
+    }
+}
+
 pub struct Channel {
     pub name: String,
     pub channel_type: ChannelType,
-    event_rx: broadcast::Receiver<Event>,
-    handlers: Arc<DashMap<String, Vec<EventHandler>>>,
+    event_rx: Option<broadcast::Receiver<Event>>,
+    listeners: Listeners,
 }
 
 impl Channel {
-    pub fn new(name: String, channel_type: ChannelType, event_rx: broadcast::Receiver<Event>) -> Self {
+    /// Construct a manually driven channel. Subscriptions created through Echo
+    /// are driven by the connection automatically.
+    pub fn new(
+        name: String,
+        channel_type: ChannelType,
+        event_rx: broadcast::Receiver<Event>,
+    ) -> Self {
         Self {
             name,
             channel_type,
-            event_rx,
-            handlers: Arc::new(DashMap::new()),
+            event_rx: Some(event_rx),
+            listeners: Listeners::default(),
         }
     }
 
-    /// Listen to an event on this channel
-    pub fn listen<F>(&self, event: &str, handler: F) -> &Self
-    where
-        F: Fn(Event) + Send + Sync + 'static,
-    {
-        let event_name = self.format_event_name(event);
-        let handler = Arc::new(handler) as EventHandler;
+    pub(crate) fn connected(name: String, namespace: Option<Arc<str>>) -> Self {
+        Self {
+            name,
+            channel_type: ChannelType::Public,
+            event_rx: None,
+            listeners: Listeners::named(namespace),
+        }
+    }
 
-        self.handlers
-            .entry(event_name)
-            .or_insert_with(Vec::new)
-            .push(handler);
-
+    pub fn listen<F: Fn(Event) + Send + Sync + 'static>(&self, event: &str, handler: F) -> &Self {
+        self.listeners.listen(event, Arc::new(handler));
         self
     }
 
-    /// Stop listening to an event
     pub fn stop_listening(&self, event: &str) -> &Self {
-        let event_name = self.format_event_name(event);
-        self.handlers.remove(&event_name);
+        self.listeners.remove(event);
         self
     }
 
-    /// Format event name (add namespace if configured)
-    fn format_event_name(&self, event: &str) -> String {
-        if event.starts_with("pusher:") || event.starts_with('.') {
-            event.to_string()
-        } else {
-            event.to_string()
+    pub async fn start_listening(&mut self) {
+        let Some(receiver) = &mut self.event_rx else {
+            return;
+        };
+        loop {
+            match receiver.recv().await {
+                Ok(event) if event.channel.as_deref() == Some(&self.name) => {
+                    self.listeners.dispatch(event);
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+                _ => {}
+            }
         }
     }
 
-    /// Start processing events
-    pub async fn start_listening(&mut self) {
-        while let Ok(event) = self.event_rx.recv().await {
-            // Check if event is for this channel
-            if let Some(ref channel) = event.channel {
-                if channel != &self.name {
-                    continue;
-                }
-            }
-
-            // Call handlers for this event
-            if let Some(handlers) = self.handlers.get(&event.event) {
-                for handler in handlers.iter() {
-                    handler(event.clone());
-                }
-            }
-        }
+    pub(crate) fn dispatch(&self, event: Event) {
+        self.listeners.dispatch(event);
     }
 }
 
-/// Private channel
 pub struct PrivateChannel {
     pub name: String,
+    /// Proof for the subscription made on the initial socket.
     pub auth: String,
-    event_rx: broadcast::Receiver<Event>,
-    handlers: Arc<DashMap<String, Vec<EventHandler>>>,
+    listeners: Listeners,
+    sender: Option<SendSocket>,
+    #[cfg(feature = "encrypted-channels")]
+    encryption: Mutex<EncryptionState>,
+}
+
+#[cfg(feature = "encrypted-channels")]
+#[derive(Default)]
+struct EncryptionState {
+    key: Option<rf_broadcast::pusher_crypto::ChannelKey>,
+    next_refresh: Option<std::time::Instant>,
 }
 
 impl PrivateChannel {
-    pub fn new(name: String, event_rx: broadcast::Receiver<Event>, auth: String) -> Self {
+    pub fn new(name: String, _event_rx: broadcast::Receiver<Event>, auth: String) -> Self {
         Self {
             name,
             auth,
-            event_rx,
-            handlers: Arc::new(DashMap::new()),
+            listeners: Listeners::default(),
+            sender: None,
+            #[cfg(feature = "encrypted-channels")]
+            encryption: Mutex::default(),
         }
     }
 
-    /// Listen to an event on this channel
-    pub fn listen<F>(&self, event: &str, handler: F) -> &Self
-    where
-        F: Fn(Event) + Send + Sync + 'static,
-    {
-        let handler = Arc::new(handler) as EventHandler;
+    pub(crate) fn connected(
+        name: String,
+        auth: String,
+        namespace: Option<Arc<str>>,
+        sender: SendSocket,
+    ) -> Self {
+        Self {
+            name,
+            auth,
+            listeners: Listeners::named(namespace),
+            sender: Some(sender),
+            #[cfg(feature = "encrypted-channels")]
+            encryption: Mutex::default(),
+        }
+    }
 
-        self.handlers
-            .entry(event.to_string())
-            .or_insert_with(Vec::new)
-            .push(handler);
-
+    pub fn listen<F: Fn(Event) + Send + Sync + 'static>(&self, event: &str, handler: F) -> &Self {
+        self.listeners.listen(event, Arc::new(handler));
         self
     }
 
-    /// Stop listening to an event
     pub fn stop_listening(&self, event: &str) -> &Self {
-        self.handlers.remove(event);
+        self.listeners.remove(event);
         self
     }
 
-    /// Whisper an event to other users (client event)
-    pub fn whisper(&self, event: &str, _data: serde_json::Value) -> &Self {
-        // Client events are prefixed with "client-"
-        let _event_name = format!("client-{}", event);
-        // Would send via WebSocket
+    pub fn listen_for_whisper<F: Fn(Event) + Send + Sync + 'static>(
+        &self,
+        event: &str,
+        handler: F,
+    ) -> &Self {
+        self.listen(&format!(".client-{event}"), handler)
+    }
+
+    /// Queue a client event. Use [Self::try_whisper] to handle enqueue errors.
+    pub fn whisper(&self, event: &str, data: serde_json::Value) -> &Self {
+        if let Err(error) = self.try_whisper(event, data) {
+            tracing::debug!(%error, "Echo failed to queue client event");
+        }
         self
+    }
+
+    pub fn try_whisper(&self, event: &str, data: serde_json::Value) -> EchoResult<()> {
+        if self.name.starts_with("private-encrypted-") {
+            return Err(EchoError::ChannelError(
+                "Encrypted channels do not support client whispers".into(),
+            ));
+        }
+        send_whisper(&self.sender, &self.name, event, data)
+    }
+
+    #[cfg(feature = "encrypted-channels")]
+    pub(crate) fn set_key(&self, key: rf_broadcast::pusher_crypto::ChannelKey) {
+        self.encryption
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .key = Some(key);
+    }
+
+    #[cfg(feature = "encrypted-channels")]
+    pub(crate) fn decrypt(&self, data: &serde_json::Value) -> Option<serde_json::Value> {
+        let state = self
+            .encryption
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.key.as_ref()?.decrypt(data).ok()
+    }
+
+    #[cfg(feature = "encrypted-channels")]
+    pub(crate) fn take_refresh_slot(&self) -> bool {
+        let now = std::time::Instant::now();
+        let mut state = self
+            .encryption
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.next_refresh.is_some_and(|next| next > now) {
+            return false;
+        }
+        state.next_refresh = Some(now + std::time::Duration::from_secs(5));
+        true
+    }
+
+    pub(crate) fn dispatch(&self, event: Event) {
+        self.listeners.dispatch(event);
     }
 }
 
-/// Presence channel with member tracking
+#[derive(Default)]
+struct Presence {
+    members: HashMap<String, PresenceMember>,
+    ready: bool,
+    here: Option<PresenceHandler>,
+    joining: Option<MemberHandler>,
+    leaving: Option<MemberHandler>,
+}
+
 pub struct PresenceChannel {
     pub name: String,
+    /// Proof for the subscription made on the initial socket.
     pub auth: String,
+    /// Encoded presence identity used on the initial socket.
     pub channel_data: String,
-    event_rx: broadcast::Receiver<Event>,
-    handlers: Arc<DashMap<String, Vec<EventHandler>>>,
-    members: Arc<DashMap<String, PresenceMember>>,
-    here_handler: Arc<tokio::sync::RwLock<Option<PresenceHandler>>>,
-    joining_handler: Arc<tokio::sync::RwLock<Option<MemberHandler>>>,
-    leaving_handler: Arc<tokio::sync::RwLock<Option<MemberHandler>>>,
+    listeners: Listeners,
+    presence: Mutex<Presence>,
+    sender: Option<SendSocket>,
 }
 
 impl PresenceChannel {
-    pub fn new(name: String, event_rx: broadcast::Receiver<Event>, auth: String) -> Self {
+    pub fn new(name: String, _event_rx: broadcast::Receiver<Event>, auth: String) -> Self {
         Self {
             name,
             auth,
             channel_data: String::new(),
-            event_rx,
-            handlers: Arc::new(DashMap::new()),
-            members: Arc::new(DashMap::new()),
-            here_handler: Arc::new(tokio::sync::RwLock::new(None)),
-            joining_handler: Arc::new(tokio::sync::RwLock::new(None)),
-            leaving_handler: Arc::new(tokio::sync::RwLock::new(None)),
+            listeners: Listeners::default(),
+            presence: Mutex::new(Presence::default()),
+            sender: None,
         }
     }
 
-    /// Listen to an event on this channel
-    pub fn listen<F>(&self, event: &str, handler: F) -> &Self
-    where
-        F: Fn(Event) + Send + Sync + 'static,
-    {
-        let handler = Arc::new(handler) as EventHandler;
+    pub(crate) fn connected(
+        name: String,
+        auth: String,
+        channel_data: String,
+        namespace: Option<Arc<str>>,
+        sender: SendSocket,
+    ) -> Self {
+        Self {
+            name,
+            auth,
+            channel_data,
+            listeners: Listeners::named(namespace),
+            presence: Mutex::new(Presence::default()),
+            sender: Some(sender),
+        }
+    }
 
-        self.handlers
-            .entry(event.to_string())
-            .or_insert_with(Vec::new)
-            .push(handler);
-
+    pub fn listen<F: Fn(Event) + Send + Sync + 'static>(&self, event: &str, handler: F) -> &Self {
+        self.listeners.listen(event, Arc::new(handler));
         self
     }
 
-    /// Set handler for when subscription succeeds and we get initial member list
-    pub fn here<F>(&self, handler: F) -> &Self
-    where
-        F: Fn(Vec<PresenceMember>) + Send + Sync + 'static,
-    {
-        let handler = Arc::new(handler) as PresenceHandler;
-        let here_handler = self.here_handler.clone();
-
-        tokio::spawn(async move {
-            let mut guard = here_handler.write().await;
-            *guard = Some(handler);
-        });
-
+    pub fn here<F: Fn(Vec<PresenceMember>) + Send + Sync + 'static>(&self, handler: F) -> &Self {
+        let handler: PresenceHandler = Arc::new(handler);
+        let members = {
+            let mut state = self.state();
+            state.here = Some(handler.clone());
+            state
+                .ready
+                .then(|| state.members.values().cloned().collect())
+        };
+        if let Some(members) = members {
+            run_callback(|| handler(members));
+        }
         self
     }
 
-    /// Set handler for when a member joins
-    pub fn joining<F>(&self, handler: F) -> &Self
-    where
-        F: Fn(PresenceMember) + Send + Sync + 'static,
-    {
-        let handler = Arc::new(handler) as MemberHandler;
-        let joining_handler = self.joining_handler.clone();
-
-        tokio::spawn(async move {
-            let mut guard = joining_handler.write().await;
-            *guard = Some(handler);
-        });
-
+    pub fn joining<F: Fn(PresenceMember) + Send + Sync + 'static>(&self, handler: F) -> &Self {
+        self.state().joining = Some(Arc::new(handler));
         self
     }
 
-    /// Set handler for when a member leaves
-    pub fn leaving<F>(&self, handler: F) -> &Self
-    where
-        F: Fn(PresenceMember) + Send + Sync + 'static,
-    {
-        let handler = Arc::new(handler) as MemberHandler;
-        let leaving_handler = self.leaving_handler.clone();
-
-        tokio::spawn(async move {
-            let mut guard = leaving_handler.write().await;
-            *guard = Some(handler);
-        });
-
+    pub fn leaving<F: Fn(PresenceMember) + Send + Sync + 'static>(&self, handler: F) -> &Self {
+        self.state().leaving = Some(Arc::new(handler));
         self
     }
 
-    /// Stop listening to an event
     pub fn stop_listening(&self, event: &str) -> &Self {
-        self.handlers.remove(event);
+        self.listeners.remove(event);
         self
     }
 
-    /// Get current members
     pub fn members(&self) -> Vec<PresenceMember> {
-        self.members
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect()
+        self.state().members.values().cloned().collect()
     }
 
-    /// Get member count
     pub fn member_count(&self) -> usize {
-        self.members.len()
+        self.state().members.len()
     }
 
-    /// Whisper an event to other users (client event)
-    pub fn whisper(&self, event: &str, _data: serde_json::Value) -> &Self {
-        let _event_name = format!("client-{}", event);
-        // Would send via WebSocket
+    pub fn listen_for_whisper<F: Fn(Event) + Send + Sync + 'static>(
+        &self,
+        event: &str,
+        handler: F,
+    ) -> &Self {
+        self.listen(&format!(".client-{event}"), handler)
+    }
+
+    pub fn whisper(&self, event: &str, data: serde_json::Value) -> &Self {
+        if let Err(error) = self.try_whisper(event, data) {
+            tracing::debug!(%error, "Echo failed to queue client event");
+        }
         self
+    }
+
+    pub fn try_whisper(&self, event: &str, data: serde_json::Value) -> EchoResult<()> {
+        send_whisper(&self.sender, &self.name, event, data)
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Presence> {
+        self.presence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.state();
+        state.ready = false;
+        state.members.clear();
+    }
+
+    pub(crate) fn dispatch(&self, event: Event) {
+        match event.event.as_str() {
+            "pusher_internal:subscription_succeeded" | "pusher:subscription_succeeded" => {
+                let members = parse_presence_members(&event.data);
+                let here = {
+                    let mut state = self.state();
+                    state.ready = true;
+                    state.members = members
+                        .iter()
+                        .cloned()
+                        .map(|member| (member.user_id.clone(), member))
+                        .collect();
+                    state.here.clone()
+                };
+                if let Some(handler) = here {
+                    run_callback(|| handler(members));
+                }
+            }
+            "pusher_internal:member_added" | "pusher:member_added" => {
+                if let Some(member) = parse_member_added(&event.data) {
+                    let joining = {
+                        let mut state = self.state();
+                        let previous = state.members.insert(member.user_id.clone(), member.clone());
+                        if previous.is_none() {
+                            state.joining.clone()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(handler) = joining {
+                        run_callback(|| handler(member));
+                    }
+                }
+            }
+            "pusher_internal:member_removed" | "pusher:member_removed" => {
+                if let Some(id) = parse_member_removed(&event.data) {
+                    let (member, leaving) = {
+                        let mut state = self.state();
+                        (state.members.remove(&id), state.leaving.clone())
+                    };
+                    if let (Some(member), Some(handler)) = (member, leaving) {
+                        run_callback(|| handler(member));
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.listeners.dispatch(event);
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_channel_type() {
-        assert_eq!(ChannelType::Public, ChannelType::Public);
-        assert_ne!(ChannelType::Public, ChannelType::Private);
+fn send_whisper(
+    sender: &Option<SendSocket>,
+    channel: &str,
+    event: &str,
+    data: serde_json::Value,
+) -> EchoResult<()> {
+    if event.is_empty() || event.len() > 190 || event.chars().any(char::is_control) {
+        return Err(EchoError::ChannelError("Invalid whisper name".into()));
     }
+    let sender = sender
+        .as_ref()
+        .ok_or_else(|| EchoError::ConnectionError("No active websocket".into()))?;
+    sender.send_now(serde_json::json!({
+        "event": format!("client-{event}"),
+        "channel": channel,
+        "data": data.to_string(),
+    }))
 }

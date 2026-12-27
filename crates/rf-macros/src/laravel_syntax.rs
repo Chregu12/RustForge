@@ -32,7 +32,7 @@ use syn::{
     parse::{Parse, ParseStream},
     parse_macro_input,
     punctuated::Punctuated,
-    Ident, Token, Type, LitStr,
+    Ident, LitStr, Token, Type,
 };
 
 /// Custom keywords for Laravel-like syntax
@@ -136,7 +136,9 @@ impl Parse for LaravelClass {
                     let val: syn::LitBool = content.parse()?;
                     timestamps = val.value();
                 } else {
-                    return Err(content.error("Expected: fillable, hidden, guarded, table, or timestamps"));
+                    return Err(
+                        content.error("Expected: fillable, hidden, guarded, table, or timestamps")
+                    );
                 }
 
                 // Optional semicolon
@@ -178,37 +180,39 @@ pub fn laravel_impl(input: TokenStream) -> TokenStream {
     }
 
     // Generate field definitions
-    let field_defs: Vec<TokenStream2> = all_fields.iter().map(|f| {
-        let fname = &f.name;
-        let ftype = &f.ty;
-        let is_hidden = model.hidden.iter().any(|h| h.name == *fname);
+    let field_defs: Vec<TokenStream2> = all_fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            let ftype = &f.ty;
+            let is_hidden = model.hidden.iter().any(|h| h.name == *fname);
 
-        if is_hidden {
-            quote! {
-                #[serde(skip_serializing)]
-                pub #fname: #ftype
+            if is_hidden {
+                quote! {
+                    #[serde(skip_serializing)]
+                    pub #fname: #ftype
+                }
+            } else {
+                quote! {
+                    pub #fname: #ftype
+                }
             }
-        } else {
-            quote! {
-                pub #fname: #ftype
-            }
-        }
-    }).collect();
+        })
+        .collect();
 
     // Generate default field initializers
-    let field_defaults: Vec<TokenStream2> = all_fields.iter().map(|f| {
-        let fname = &f.name;
-        quote! { #fname: Default::default() }
-    }).collect();
+    let field_defaults: Vec<TokenStream2> = all_fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            quote! { #fname: Default::default() }
+        })
+        .collect();
 
     // Generate fillable list for runtime
-    let fillable_names: Vec<String> = model.fillable.iter()
-        .map(|f| f.name.to_string())
-        .collect();
+    let fillable_names: Vec<String> = model.fillable.iter().map(|f| f.name.to_string()).collect();
 
-    let hidden_names: Vec<String> = model.hidden.iter()
-        .map(|h| h.name.to_string())
-        .collect();
+    let hidden_names: Vec<String> = model.hidden.iter().map(|h| h.name.to_string()).collect();
 
     // Timestamp fields
     let (timestamp_fields, timestamp_defaults) = if model.timestamps {
@@ -220,7 +224,7 @@ pub fn laravel_impl(input: TokenStream) -> TokenStream {
             quote! {
                 created_at: None,
                 updated_at: None,
-            }
+            },
         )
     } else {
         (quote! {}, quote! {})

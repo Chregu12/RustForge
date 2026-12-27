@@ -14,7 +14,7 @@ pub mod health;
 
 use axum::{
     extract::MatchedPath,
-    http::{Request, StatusCode},
+    http::{Method, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Router,
@@ -127,14 +127,32 @@ pub async fn metrics_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let start = Instant::now();
-    let method = req.method().clone();
+    let method = match *req.method() {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => req.method().as_str().to_owned(),
+        _ => "OTHER".to_owned(),
+    };
     let path = req
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+        .unwrap_or_else(|| "<unmatched>".to_string());
 
+    struct ActiveRequest;
+    impl Drop for ActiveRequest {
+        fn drop(&mut self) {
+            ACTIVE_CONNECTIONS.dec();
+        }
+    }
     ACTIVE_CONNECTIONS.inc();
+    let _active_request = ActiveRequest;
 
     let response = next.run(req).await;
 
@@ -148,8 +166,6 @@ pub async fn metrics_middleware(
     HTTP_REQUEST_COUNT
         .with_label_values(&[method.as_str(), &path, &status])
         .inc();
-
-    ACTIVE_CONNECTIONS.dec();
 
     Ok(response)
 }

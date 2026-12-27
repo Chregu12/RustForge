@@ -13,6 +13,8 @@
 //! | `SMTP_PORT`           | `587`            | SMTP server port                          |
 //! | `SMTP_USERNAME`       | `""`             | SMTP username                             |
 //! | `SMTP_PASSWORD`       | `""`             | SMTP password                             |
+//! | `SMTP_ENCRYPTION`     | Inferred by port | `tls`, `starttls`, or `none` on loopback   |
+//! | `SMTP_TIMEOUT_SECONDS` | 30              | SMTP request timeout                      |
 //! | `SMTP_FROM_ADDRESS`   | `""`             | Default from address for SMTP             |
 //! | `SENDMAIL_PATH`       | (system default) | Path to sendmail binary                   |
 //! | `MAIL_LOG_PATH`       | `mail.log`       | File path for log driver                  |
@@ -55,11 +57,12 @@
 use crate::{
     backends::{LogMailer, MemoryMailer, MockMailer, SendmailMailer, SmtpConfig, SmtpMailer},
     mail::Mail,
-    MailError, Mailer,
+    Encryption, MailError, Mailer, SmtpEnvConfig, TransportPool,
 };
 use async_trait::async_trait;
 use std::env;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Unified mail manager that delegates to the configured backend driver.
 ///
@@ -89,6 +92,18 @@ impl MailManager {
         Self::new(MockMailer::new())
     }
 
+    /// Use these mailers in priority order with a cooldown for failed transports.
+    pub fn failover(mailers: Vec<Self>, retry_after: Duration) -> Result<Self, MailError> {
+        let members = mailers.into_iter().map(|mailer| mailer.inner).collect();
+        TransportPool::failover(members, retry_after).map(Self::new)
+    }
+
+    /// Rotate the first transport across messages and try other healthy members on failure.
+    pub fn round_robin(mailers: Vec<Self>, retry_after: Duration) -> Result<Self, MailError> {
+        let members = mailers.into_iter().map(|mailer| mailer.inner).collect();
+        TransportPool::round_robin(members, retry_after).map(Self::new)
+    }
+
     /// Create a manager using the log-to-file backend.
     pub fn log(path: impl Into<String>) -> Self {
         Self::new(LogMailer::new(path.into()))
@@ -96,15 +111,14 @@ impl MailManager {
 
     /// Create a manager using the sendmail backend with the system default path.
     pub fn sendmail() -> Result<Self, MailError> {
-        let m = SendmailMailer::new()
-            .map_err(|e| MailError::ConfigError(e.to_string()))?;
+        let m = SendmailMailer::new().map_err(|e| MailError::ConfigError(e.to_string()))?;
         Ok(Self::new(m))
     }
 
     /// Create a manager using the sendmail backend with a custom binary path.
     pub fn sendmail_with_path(path: impl Into<String>) -> Result<Self, MailError> {
-        let m = SendmailMailer::with_path(path)
-            .map_err(|e| MailError::ConfigError(e.to_string()))?;
+        let m =
+            SendmailMailer::with_path(path).map_err(|e| MailError::ConfigError(e.to_string()))?;
         Ok(Self::new(m))
     }
 
@@ -155,19 +169,23 @@ impl MailManager {
                     .unwrap_or_else(|_| "587".into())
                     .parse::<u16>()
                     .map_err(|_| MailError::ConfigError("SMTP_PORT must be a number".into()))?;
-                let username = env::var("SMTP_USERNAME").unwrap_or_default();
-                let password = env::var("SMTP_PASSWORD").unwrap_or_default();
-                let from_address = env::var("SMTP_FROM_ADDRESS").unwrap_or_default();
-
-                Self::smtp(SmtpConfig {
-                    host,
-                    port,
-                    username,
-                    password,
-                    from_address,
-                    from_name: env::var("MAIL_FROM_NAME").ok(),
-                })
-                .await
+                let mut config = SmtpEnvConfig::new(host, port);
+                config.username = env::var("SMTP_USERNAME").ok().filter(|value| !value.is_empty());
+                config.password = env::var("SMTP_PASSWORD").ok().filter(|value| !value.is_empty());
+                config.encryption = match env::var("SMTP_ENCRYPTION").ok().as_deref() {
+                    None => SmtpMailer::encryption_for_port(port),
+                    Some("tls") => Encryption::Tls,
+                    Some("starttls") => Encryption::StartTls,
+                    Some("none") => Encryption::None,
+                    Some(_) => return Err(MailError::ConfigError("SMTP_ENCRYPTION must be tls, starttls or none".into())),
+                };
+                if let Ok(value) = env::var("SMTP_TIMEOUT_SECONDS") {
+                    let seconds = value.parse::<u64>().map_err(|_| {
+                        MailError::ConfigError("SMTP_TIMEOUT_SECONDS must be a positive integer".into())
+                    })?;
+                    config.timeout = Duration::from_secs(seconds);
+                }
+                SmtpMailer::from_env_config(config).map(Self::new)
             }
 
             "sendmail" => {

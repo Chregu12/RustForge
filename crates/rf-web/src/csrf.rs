@@ -14,15 +14,17 @@
 //! request body, reads the token, and then **re-inserts** the original bytes
 //! as the new body so downstream handlers still receive the full payload.
 
+use crate::session_facade::{session_csrf_token, validate_session_csrf_token};
 use axum::{
     extract::Request,
-    http::StatusCode,
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tower::Layer;
@@ -33,6 +35,18 @@ use tower::Layer;
 /// path returns `None` and the request will be rejected unless the header
 /// path succeeds.
 const CSRF_BODY_LIMIT: usize = 4 * 1024 * 1024; // 4 MiB
+
+tokio::task_local! {
+    static CURRENT_CSRF_LIFETIME: Option<Duration>;
+}
+
+/// Get the token for the current session-protected request.
+pub fn current_csrf_token() -> Option<CsrfToken> {
+    let lifetime = CURRENT_CSRF_LIFETIME
+        .try_with(|lifetime| *lifetime)
+        .ok()??;
+    session_csrf_token(lifetime)
+}
 
 /// Decode a single `application/x-www-form-urlencoded` component.
 ///
@@ -98,11 +112,13 @@ fn parse_multipart_boundary(content_type: &str) -> Option<&str> {
         // Case-insensitive comparison for the parameter name.
         if seg.to_lowercase().starts_with("boundary=") {
             let val = &seg["boundary=".len()..].trim();
-            return Some(if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
-                &val[1..val.len() - 1]
-            } else {
-                val
-            });
+            return Some(
+                if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+                    &val[1..val.len() - 1]
+                } else {
+                    val
+                },
+            );
         }
     }
     None
@@ -196,14 +212,12 @@ fn parse_multipart_token(body: &[u8], boundary: &str, field_name: &str) -> Optio
 
         // Find the blank line that separates headers from body.
         // We accept both \r\n\r\n and \n\n.
-        let (header_end, body_start) =
-            if let Some(p) = memmem_find(body, b"\r\n\r\n", pos) {
-                (p, p + 4)
-            } else if let Some(p) = memmem_find(body, b"\n\n", pos) {
-                (p, p + 2)
-            } else {
-                return None;
-            };
+        let (header_end, body_start) = if let Some(p) = memmem_find(body, b"\r\n\r\n", pos) {
+            (p, p + 4)
+        } else {
+            let p = memmem_find(body, b"\n\n", pos)?;
+            (p, p + 2)
+        };
 
         let headers = std::str::from_utf8(&body[pos..header_end]).ok()?;
         pos = body_start;
@@ -247,9 +261,13 @@ impl CsrfToken {
 
     /// Verify a token using constant-time comparison
     pub fn verify(&self, input: &str) -> bool {
+        self.verify_with_lifetime(input, Duration::hours(2))
+    }
+
+    pub(crate) fn verify_with_lifetime(&self, input: &str, lifetime: Duration) -> bool {
         use subtle::ConstantTimeEq;
 
-        if self.is_expired() {
+        if self.is_expired_with_duration(lifetime) {
             return false;
         }
 
@@ -263,7 +281,7 @@ impl CsrfToken {
 
     /// Check if the token has expired with custom duration
     pub fn is_expired_with_duration(&self, duration: Duration) -> bool {
-        Utc::now() > self.created_at + duration
+        Utc::now().signed_duration_since(self.created_at) > duration
     }
 
     /// Get the token value
@@ -341,6 +359,85 @@ impl CsrfConfig {
         self.header_name = name.into();
         self
     }
+
+    fn token_lifetime(&self) -> Option<Duration> {
+        Duration::try_hours(self.token_lifetime_hours)
+            .filter(|duration| *duration > Duration::zero())
+    }
+}
+
+/// An invalid origin supplied to a CSRF origin policy.
+#[derive(Debug, thiserror::Error)]
+#[error("CSRF origin must be an HTTPS origin without credentials, a path, a query, or a fragment")]
+pub struct InvalidCsrfOrigin;
+
+/// Verifies browser Origin and Fetch Metadata on a trusted HTTPS deployment.
+///
+/// Set the public origin explicitly. Behind a TLS terminator, configure the
+/// client-facing HTTPS origin even if the application listens on internal HTTP.
+#[derive(Debug, Clone)]
+pub struct CsrfOriginPolicy {
+    origin: String,
+    same_site_origins: Vec<String>,
+    origin_only: bool,
+}
+
+impl CsrfOriginPolicy {
+    /// Use the application's public HTTPS origin, for example `https://app.example.com`.
+    pub fn new(origin: &str) -> Result<Self, InvalidCsrfOrigin> {
+        Ok(Self {
+            origin: https_origin(origin)?,
+            same_site_origins: Vec::new(),
+            origin_only: false,
+        })
+    }
+
+    /// Accept a specific HTTPS origin when the browser identifies it as same-site.
+    pub fn allow_same_site(mut self, origin: &str) -> Result<Self, InvalidCsrfOrigin> {
+        self.same_site_origins.push(https_origin(origin)?);
+        Ok(self)
+    }
+
+    /// Require browser origin verification for every protected request.
+    pub fn origin_only(mut self) -> Self {
+        self.origin_only = true;
+        self
+    }
+
+    fn allows(&self, headers: &HeaderMap) -> bool {
+        let mut origins = headers.get_all(header::ORIGIN).iter();
+        let mut sites = headers.get_all("sec-fetch-site").iter();
+        let (Some(origin), Some(site)) = (origins.next(), sites.next()) else {
+            return false;
+        };
+        if origins.next().is_some() || sites.next().is_some() {
+            return false;
+        }
+
+        match site.as_bytes() {
+            b"same-origin" => origin.as_bytes() == self.origin.as_bytes(),
+            b"same-site" => self
+                .same_site_origins
+                .iter()
+                .any(|allowed| origin.as_bytes() == allowed.as_bytes()),
+            _ => false,
+        }
+    }
+}
+
+fn https_origin(value: &str) -> Result<String, InvalidCsrfOrigin> {
+    let url = url::Url::parse(value).map_err(|_| InvalidCsrfOrigin)?;
+    if url.scheme() != "https"
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(InvalidCsrfOrigin);
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
 /// Server-side store for valid CSRF tokens.
@@ -371,14 +468,18 @@ impl CsrfTokenStore {
     /// Also purges expired tokens on every call.
     pub async fn validate(&self, submitted: &str, lifetime_hours: i64) -> bool {
         let mut store = self.tokens.write().await;
-        let duration = Duration::hours(lifetime_hours);
+        let Some(duration) =
+            Duration::try_hours(lifetime_hours).filter(|duration| *duration > Duration::zero())
+        else {
+            return false;
+        };
 
         // Purge expired tokens
         store.retain(|_, t| !t.is_expired_with_duration(duration));
 
         // Look up the submitted token
         if let Some(stored) = store.get(submitted) {
-            if stored.verify(submitted) {
+            if stored.verify_with_lifetime(submitted, duration) {
                 // One-time use: remove after successful validation
                 store.remove(submitted);
                 return true;
@@ -394,23 +495,19 @@ impl CsrfTokenStore {
 pub struct CsrfMiddleware {
     config: Arc<CsrfConfig>,
     token_store: CsrfTokenStore,
+    session_tokens: bool,
+    origin_policy: Option<CsrfOriginPolicy>,
 }
 
 impl CsrfMiddleware {
     /// Create a new CSRF middleware with default configuration
     pub fn new() -> Self {
-        Self {
-            config: Arc::new(CsrfConfig::default()),
-            token_store: CsrfTokenStore::new(),
-        }
+        Self::with_config(CsrfConfig::default())
     }
 
     /// Create a new CSRF middleware with custom configuration
     pub fn with_config(config: CsrfConfig) -> Self {
-        Self {
-            config: Arc::new(config),
-            token_store: CsrfTokenStore::new(),
-        }
+        Self::with_store(config, CsrfTokenStore::new())
     }
 
     /// Create a new CSRF middleware sharing an existing token store.
@@ -421,7 +518,30 @@ impl CsrfMiddleware {
         Self {
             config: Arc::new(config),
             token_store,
+            session_tokens: false,
+            origin_policy: None,
         }
+    }
+
+    /// Bind CSRF tokens to the session established by `session_scope`.
+    pub fn bind_to_session(mut self) -> Self {
+        self.session_tokens = true;
+        self
+    }
+
+    /// Check the configured HTTPS origin before falling back to a session token.
+    pub fn with_origin_policy(mut self, policy: CsrfOriginPolicy) -> Self {
+        self.session_tokens = true;
+        self.origin_policy = Some(policy);
+        self
+    }
+
+    /// Get or create the current session's token for a form or a token endpoint.
+    pub fn session_token(&self) -> Option<CsrfToken> {
+        if !self.session_tokens {
+            return None;
+        }
+        session_csrf_token(self.config.token_lifetime()?)
     }
 
     /// Get a reference to the token store so handlers can register tokens.
@@ -522,42 +642,54 @@ impl CsrfMiddleware {
         None
     }
 
-    /// Handle the CSRF validation
-    pub async fn handle(&self, mut req: Request, next: Next) -> Response {
-        let method = req.method().clone();
-        let path = req.uri().path().to_string();
-
-        // Skip CSRF for safe methods
-        if method == axum::http::Method::GET
-            || method == axum::http::Method::HEAD
-            || method == axum::http::Method::OPTIONS
+    async fn verify_request(&self, req: &mut Request) -> Result<(), &'static str> {
+        if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)
+            || self.is_exempt(req.uri().path())
         {
-            return next.run(req).await;
+            return Ok(());
         }
 
-        // Skip CSRF for exempt routes
-        if self.is_exempt(&path) {
-            return next.run(req).await;
-        }
-
-        // Extract token from request
-        let submitted = self.extract_token(&mut req).await;
-
-        // Validate submitted token against the server-side token store
-        let valid = match submitted {
-            Some(ref value) => {
-                self.token_store
-                    .validate(value, self.config.token_lifetime_hours)
-                    .await
+        if let Some(policy) = &self.origin_policy {
+            if policy.allows(req.headers()) {
+                return Ok(());
             }
-            None => false,
-        };
-
-        if !valid {
-            return (StatusCode::FORBIDDEN, "CSRF token mismatch").into_response();
+            if policy.origin_only {
+                return Err("Request origin could not be verified");
+            }
         }
 
-        next.run(req).await
+        let Some(submitted) = self.extract_token(req).await else {
+            return Err("CSRF token mismatch");
+        };
+        let valid = if self.session_tokens {
+            self.config
+                .token_lifetime()
+                .is_some_and(|lifetime| validate_session_csrf_token(&submitted, lifetime))
+        } else {
+            self.token_store
+                .validate(&submitted, self.config.token_lifetime_hours)
+                .await
+        };
+        valid.then_some(()).ok_or("CSRF token mismatch")
+    }
+
+    async fn with_token_scope<F: Future>(&self, request: F) -> F::Output {
+        if self.session_tokens {
+            CURRENT_CSRF_LIFETIME
+                .scope(self.config.token_lifetime(), request)
+                .await
+        } else {
+            request.await
+        }
+    }
+
+    /// Handle the CSRF validation.
+    pub async fn handle(&self, mut req: Request, next: Next) -> Response {
+        if let Err(message) = self.verify_request(&mut req).await {
+            return (StatusCode::FORBIDDEN, message).into_response();
+        }
+
+        self.with_token_scope(next.run(req)).await
     }
 }
 
@@ -586,6 +718,24 @@ impl CsrfLayer {
         Self {
             middleware: CsrfMiddleware::with_config(config),
         }
+    }
+
+    /// Bind tokens to the current request's session. Layer `session_scope` outside this layer.
+    pub fn bind_to_session(mut self) -> Self {
+        self.middleware = self.middleware.bind_to_session();
+        self
+    }
+
+    /// Enable HTTPS origin checks with session-token fallback by default.
+    /// Layer `session_scope` outside this layer.
+    pub fn with_origin_policy(mut self, policy: CsrfOriginPolicy) -> Self {
+        self.middleware = self.middleware.with_origin_policy(policy);
+        self
+    }
+
+    /// Get or generate the current session's token.
+    pub fn session_token(&self) -> Option<CsrfToken> {
+        self.middleware.session_token()
     }
 
     /// Get the shared token store so handlers can register generated tokens.
@@ -636,48 +786,17 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, req: Request) -> Self::Future {
+    fn call(&mut self, mut req: Request) -> Self::Future {
         let middleware = self.middleware.clone();
-        let mut inner = self.inner.clone();
+        let replacement = self.inner.clone();
+        let mut inner = std::mem::replace(&mut self.inner, replacement);
 
         Box::pin(async move {
-            let method = req.method().clone();
-            let path = req.uri().path().to_string();
-
-            // Skip CSRF for safe methods.
-            if method == axum::http::Method::GET
-                || method == axum::http::Method::HEAD
-                || method == axum::http::Method::OPTIONS
-            {
-                return inner.call(req).await;
+            if let Err(message) = middleware.verify_request(&mut req).await {
+                return Ok((StatusCode::FORBIDDEN, message).into_response());
             }
 
-            // Skip CSRF for exempt routes.
-            if middleware.is_exempt(&path) {
-                return inner.call(req).await;
-            }
-
-            // Extract token via header or form body (body is re-inserted when
-            // the form-body path is used so downstream sees the full payload).
-            let mut req = req;
-            let submitted = middleware.extract_token(&mut req).await;
-
-            let valid = match submitted {
-                Some(ref value) => {
-                    middleware
-                        .token_store
-                        .validate(value, middleware.config.token_lifetime_hours)
-                        .await
-                }
-                None => false,
-            };
-
-            if !valid {
-                let response = (StatusCode::FORBIDDEN, "CSRF token mismatch").into_response();
-                return Ok(response);
-            }
-
-            inner.call(req).await
+            middleware.with_token_scope(inner.call(req)).await
         })
     }
 }
@@ -771,7 +890,7 @@ mod tests {
 
         assert!(field.contains(r#"type="hidden""#));
         assert!(field.contains(r#"name="_token""#));
-        assert!(field.contains(&token.token()));
+        assert!(field.contains(token.token()));
     }
 
     #[test]
@@ -780,7 +899,7 @@ mod tests {
         let meta = csrf_meta(&token);
 
         assert!(meta.contains(r#"name="csrf-token""#));
-        assert!(meta.contains(&token.token()));
+        assert!(meta.contains(token.token()));
     }
 
     #[test]
@@ -865,28 +984,19 @@ mod tests {
     #[test]
     fn test_parse_form_token_middle_field() {
         let body = b"name=John&_token=abc123&age=30";
-        assert_eq!(
-            parse_form_token(body, "_token"),
-            Some("abc123".to_string())
-        );
+        assert_eq!(parse_form_token(body, "_token"), Some("abc123".to_string()));
     }
 
     #[test]
     fn test_parse_form_token_first_field() {
         let body = b"_token=abc123&name=John";
-        assert_eq!(
-            parse_form_token(body, "_token"),
-            Some("abc123".to_string())
-        );
+        assert_eq!(parse_form_token(body, "_token"), Some("abc123".to_string()));
     }
 
     #[test]
     fn test_parse_form_token_last_field() {
         let body = b"name=John&age=30&_token=abc123";
-        assert_eq!(
-            parse_form_token(body, "_token"),
-            Some("abc123".to_string())
-        );
+        assert_eq!(parse_form_token(body, "_token"), Some("abc123".to_string()));
     }
 
     #[test]
@@ -1151,10 +1261,7 @@ mod tests {
     #[test]
     fn test_parse_multipart_boundary_quoted() {
         let ct = r#"multipart/form-data; boundary="----FormBoundaryABC""#;
-        assert_eq!(
-            parse_multipart_boundary(ct),
-            Some("----FormBoundaryABC")
-        );
+        assert_eq!(parse_multipart_boundary(ct), Some("----FormBoundaryABC"));
     }
 
     #[test]
@@ -1172,7 +1279,10 @@ mod tests {
 
     /// Build a minimal multipart/form-data body with the given parts.
     /// `parts` is a list of (name, optional_filename, content_type, value).
-    fn make_multipart_body(boundary: &str, parts: &[(&str, Option<&str>, Option<&str>, &str)]) -> Vec<u8> {
+    fn make_multipart_body(
+        boundary: &str,
+        parts: &[(&str, Option<&str>, Option<&str>, &str)],
+    ) -> Vec<u8> {
         let mut body = Vec::new();
         for (name, filename, ct, value) in parts {
             body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
@@ -1196,9 +1306,7 @@ mod tests {
     #[test]
     fn test_parse_multipart_token_single_part() {
         let boundary = "TESTBOUNDARY";
-        let body = make_multipart_body(boundary, &[
-            ("_token", None, None, "tok_value_123"),
-        ]);
+        let body = make_multipart_body(boundary, &[("_token", None, None, "tok_value_123")]);
         assert_eq!(
             parse_multipart_token(&body, boundary, "_token"),
             Some("tok_value_123".to_string())
@@ -1208,11 +1316,19 @@ mod tests {
     #[test]
     fn test_parse_multipart_token_among_multiple_parts() {
         let boundary = "TESTBOUNDARY";
-        let body = make_multipart_body(boundary, &[
-            ("name", None, None, "Alice"),
-            ("_token", None, None, "secret_tok"),
-            ("file", Some("hello.txt"), Some("text/plain"), "file contents here"),
-        ]);
+        let body = make_multipart_body(
+            boundary,
+            &[
+                ("name", None, None, "Alice"),
+                ("_token", None, None, "secret_tok"),
+                (
+                    "file",
+                    Some("hello.txt"),
+                    Some("text/plain"),
+                    "file contents here",
+                ),
+            ],
+        );
         assert_eq!(
             parse_multipart_token(&body, boundary, "_token"),
             Some("secret_tok".to_string())
@@ -1222,21 +1338,27 @@ mod tests {
     #[test]
     fn test_parse_multipart_token_absent() {
         let boundary = "TESTBOUNDARY";
-        let body = make_multipart_body(boundary, &[
-            ("name", None, None, "Bob"),
-            ("file", Some("img.png"), Some("image/png"), "binarydata"),
-        ]);
+        let body = make_multipart_body(
+            boundary,
+            &[
+                ("name", None, None, "Bob"),
+                ("file", Some("img.png"), Some("image/png"), "binarydata"),
+            ],
+        );
         assert_eq!(parse_multipart_token(&body, boundary, "_token"), None);
     }
 
     #[test]
     fn test_parse_multipart_token_token_last() {
         let boundary = "TESTBOUNDARY";
-        let body = make_multipart_body(boundary, &[
-            ("name", None, None, "Carol"),
-            ("file", Some("f.txt"), Some("text/plain"), "content"),
-            ("_token", None, None, "last_token"),
-        ]);
+        let body = make_multipart_body(
+            boundary,
+            &[
+                ("name", None, None, "Carol"),
+                ("file", Some("f.txt"), Some("text/plain"), "content"),
+                ("_token", None, None, "last_token"),
+            ],
+        );
         assert_eq!(
             parse_multipart_token(&body, boundary, "_token"),
             Some("last_token".to_string())
@@ -1301,10 +1423,13 @@ mod tests {
         store.register(&token).await;
 
         let boundary = "----TestBoundaryXYZ";
-        let body_bytes = make_multipart_body(boundary, &[
-            ("_token", None, None, &token_value),
-            ("description", None, None, "hello world"),
-        ]);
+        let body_bytes = make_multipart_body(
+            boundary,
+            &[
+                ("_token", None, None, &token_value),
+                ("description", None, None, "hello world"),
+            ],
+        );
         let ct = format!("multipart/form-data; boundary={boundary}");
 
         let app = make_axum_fn_app_with_echo(store);
@@ -1334,10 +1459,13 @@ mod tests {
         store.register(&token).await;
 
         let boundary = "----TestBoundaryXYZ";
-        let body_bytes = make_multipart_body(boundary, &[
-            ("_token", None, None, "totally-wrong-token"),
-            ("description", None, None, "hello"),
-        ]);
+        let body_bytes = make_multipart_body(
+            boundary,
+            &[
+                ("_token", None, None, "totally-wrong-token"),
+                ("description", None, None, "hello"),
+            ],
+        );
         let ct = format!("multipart/form-data; boundary={boundary}");
 
         let app = make_axum_fn_app_with_echo(store);
@@ -1365,10 +1493,18 @@ mod tests {
         let store = CsrfTokenStore::new();
 
         let boundary = "----TestBoundaryXYZ";
-        let body_bytes = make_multipart_body(boundary, &[
-            ("description", None, None, "hello"),
-            ("file", Some("test.bin"), Some("application/octet-stream"), "binarydata"),
-        ]);
+        let body_bytes = make_multipart_body(
+            boundary,
+            &[
+                ("description", None, None, "hello"),
+                (
+                    "file",
+                    Some("test.bin"),
+                    Some("application/octet-stream"),
+                    "binarydata",
+                ),
+            ],
+        );
         let ct = format!("multipart/form-data; boundary={boundary}");
 
         let app = make_axum_fn_app_with_echo(store);
@@ -1402,10 +1538,13 @@ mod tests {
 
         let boundary = "----TestBoundaryABC";
         let file_content = "the contents of the uploaded file";
-        let body_bytes = make_multipart_body(boundary, &[
-            ("_token", None, None, &token_value),
-            ("file", Some("upload.txt"), Some("text/plain"), file_content),
-        ]);
+        let body_bytes = make_multipart_body(
+            boundary,
+            &[
+                ("_token", None, None, &token_value),
+                ("file", Some("upload.txt"), Some("text/plain"), file_content),
+            ],
+        );
         let expected_body = body_bytes.clone();
         let ct = format!("multipart/form-data; boundary={boundary}");
 
@@ -1450,9 +1589,8 @@ mod tests {
 
         let boundary = "----TestBoundaryDEF";
         // No _token in the multipart body; the valid token is in the header.
-        let body_bytes = make_multipart_body(boundary, &[
-            ("description", None, None, "no token in body"),
-        ]);
+        let body_bytes =
+            make_multipart_body(boundary, &[("description", None, None, "no token in body")]);
         let ct = format!("multipart/form-data; boundary={boundary}");
 
         let app = make_axum_fn_app_with_echo(store);

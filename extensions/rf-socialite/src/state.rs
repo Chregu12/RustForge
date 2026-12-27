@@ -1,27 +1,42 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
 //! State management for CSRF protection in OAuth2 flows
 //!
 //! The state parameter is used to prevent CSRF attacks by ensuring that
 //! the authorization callback comes from the same browser session that
 //! initiated the OAuth flow.
 
+use crate::{Driver, SocialiteError};
 use base64::Engine;
 use rand::Rng;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
-/// State storage entry
-#[derive(Debug, Clone)]
+const MAX_PENDING_BROWSER_FLOWS: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlowPurpose {
+    SignIn,
+    Link(i64),
+}
+
+pub(crate) type SessionBinding = [u8; 32];
+
+pub(crate) struct BrowserFlow {
+    pub(crate) provider: String,
+    pub(crate) session: SessionBinding,
+    pub(crate) purpose: FlowPurpose,
+    pub(crate) driver: Driver,
+}
+
 struct StateEntry {
-    value: String,
-    created_at: SystemTime,
+    flow: Option<Box<BrowserFlow>>,
+    created_at: Instant,
     expires_in: Duration,
 }
 
 impl StateEntry {
     fn is_expired(&self) -> bool {
-        self.created_at.elapsed().unwrap_or(Duration::from_secs(0)) > self.expires_in
+        self.created_at.elapsed() >= self.expires_in
     }
 }
 
@@ -75,17 +90,59 @@ impl StateManager {
         state
     }
 
-    /// Store a state token
+    /// Store a standalone state token. Browser routes use the separately bound entry type.
     fn store(&self, state: &str, ttl: Duration) {
         let mut states = self.states.lock().unwrap();
+        states.retain(|_, entry| !entry.is_expired());
         states.insert(
             state.to_string(),
             StateEntry {
-                value: state.to_string(),
-                created_at: SystemTime::now(),
+                flow: None,
+                created_at: Instant::now(),
                 expires_in: ttl,
             },
         );
+    }
+
+    pub(crate) fn store_browser_flow(
+        &self,
+        state: String,
+        flow: BrowserFlow,
+    ) -> Result<(), SocialiteError> {
+        let mut states = self.states.lock().unwrap();
+        states.retain(|_, entry| !entry.is_expired());
+        if states.values().filter(|entry| entry.flow.is_some()).count() >= MAX_PENDING_BROWSER_FLOWS
+        {
+            return Err(SocialiteError::OAuthError(
+                "Too many pending OAuth flows".into(),
+            ));
+        }
+        states.insert(
+            state,
+            StateEntry {
+                flow: Some(Box::new(flow)),
+                created_at: Instant::now(),
+                expires_in: self.default_ttl,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn consume_browser_flow(
+        &self,
+        state: &str,
+        provider: &str,
+        session: SessionBinding,
+        accepts: impl FnOnce(FlowPurpose) -> bool,
+    ) -> Option<(Driver, FlowPurpose)> {
+        let mut states = self.states.lock().unwrap();
+        states.retain(|_, entry| !entry.is_expired());
+        let flow = states.get(state)?.flow.as_ref()?;
+        if flow.provider != provider || flow.session != session || !accepts(flow.purpose) {
+            return None;
+        }
+        let flow = states.remove(state)?.flow?;
+        Some((flow.driver, flow.purpose))
     }
 
     /// Verify and consume a state token
@@ -98,19 +155,18 @@ impl StateManager {
         // Clean up expired states
         states.retain(|_, entry| !entry.is_expired());
 
-        // Verify and remove the state
-        if let Some(entry) = states.remove(state) {
-            !entry.is_expired()
+        if states.get(state).is_some_and(|entry| entry.flow.is_none()) {
+            states.remove(state);
+            true
         } else {
             false
         }
     }
 
     /// Generate a random token
-    fn generate_token() -> String {
-        let mut rng = rand::thread_rng();
-        let random_bytes: Vec<u8> = (0..32).map(|_| rng.gen()).collect();
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&random_bytes)
+    pub(crate) fn generate_token() -> String {
+        let bytes: [u8; 32] = rand::thread_rng().gen();
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     }
 
     /// Clean up expired states (should be called periodically)

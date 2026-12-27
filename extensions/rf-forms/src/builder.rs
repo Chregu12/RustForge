@@ -29,6 +29,10 @@ pub struct Form {
 }
 
 impl Form {
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "Preserve the public constructor that starts a fluent FormBuilder"
+    )]
     pub fn new(name: impl Into<String>) -> FormBuilder {
         FormBuilder::new(name)
     }

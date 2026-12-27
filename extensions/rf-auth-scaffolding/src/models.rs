@@ -4,16 +4,43 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn expiration(now: DateTime<Utc>, lifetime: i64) -> DateTime<Utc> {
+    chrono::Duration::try_seconds(lifetime)
+        .and_then(|duration| now.checked_add_signed(duration))
+        .unwrap_or(now)
+}
+
+macro_rules! private_debug {
+    ($model:ident) => {
+        impl std::fmt::Debug for $model {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($model))
+                    .field("id", &self.id)
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+private_debug!(User);
+private_debug!(Session);
+private_debug!(PasswordReset);
+private_debug!(EmailVerification);
+
 /// User Model
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: Uuid,
     pub name: String,
     pub email: String,
+    #[serde(skip_serializing)]
     pub password_hash: String,
     pub email_verified_at: Option<DateTime<Utc>>,
+    #[serde(skip_serializing)]
     pub two_factor_secret: Option<String>,
+    #[serde(skip_serializing)]
     pub two_factor_recovery_codes: Option<Vec<String>>,
+    #[serde(skip_serializing)]
     pub remember_token: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -68,10 +95,11 @@ impl User {
 }
 
 /// Session Model
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: Uuid,
     pub user_id: Uuid,
+    #[serde(skip_serializing)]
     pub token: String,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
@@ -90,14 +118,14 @@ impl Session {
             ip_address: None,
             user_agent: None,
             last_activity: now,
-            expires_at: now + chrono::Duration::seconds(lifetime),
+            expires_at: expiration(now, lifetime),
             created_at: now,
         }
     }
 
     /// Check if session is expired
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        Utc::now() >= self.expires_at
     }
 
     /// Update last activity
@@ -107,10 +135,11 @@ impl Session {
 }
 
 /// Password Reset Token
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasswordReset {
     pub id: Uuid,
     pub email: String,
+    #[serde(skip_serializing)]
     pub token: String,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -123,21 +152,22 @@ impl PasswordReset {
             id: Uuid::new_v4(),
             email,
             token,
-            expires_at: now + chrono::Duration::seconds(lifetime),
+            expires_at: expiration(now, lifetime),
             created_at: now,
         }
     }
 
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        Utc::now() >= self.expires_at
     }
 }
 
 /// Email Verification Token
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EmailVerification {
     pub id: Uuid,
     pub user_id: Uuid,
+    #[serde(skip_serializing)]
     pub token: String,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -150,13 +180,13 @@ impl EmailVerification {
             id: Uuid::new_v4(),
             user_id,
             token,
-            expires_at: now + chrono::Duration::seconds(lifetime),
+            expires_at: expiration(now, lifetime),
             created_at: now,
         }
     }
 
     pub fn is_expired(&self) -> bool {
-        Utc::now() > self.expires_at
+        Utc::now() >= self.expires_at
     }
 }
 

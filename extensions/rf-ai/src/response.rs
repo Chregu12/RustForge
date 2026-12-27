@@ -1,11 +1,11 @@
 //! The chat response type returned by providers.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::message::{ContentBlock, Role};
 
 /// Token usage reported by the provider.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Usage {
     /// Tokens in the prompt.
     #[serde(default)]
@@ -20,7 +20,7 @@ pub struct Usage {
 /// Mirrors the Anthropic Messages API response. Missing or absent fields are
 /// tolerated via serde defaults where reasonable so mock and partial payloads
 /// deserialize cleanly.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ChatResponse {
     /// Provider-assigned message id.
     #[serde(default)]

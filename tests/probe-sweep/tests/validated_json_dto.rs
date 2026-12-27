@@ -96,7 +96,11 @@ async fn test_validated_json_dto() {
     // Title too long (@ max(20)) -> 422.
     let long_title = "x".repeat(50);
     assert_eq!(
-        post_json(&valid_body().replace(r#""title":"Hello""#, &format!(r#""title":"{}""#, long_title))).await,
+        post_json(&valid_body().replace(
+            r#""title":"Hello""#,
+            &format!(r#""title":"{}""#, long_title)
+        ))
+        .await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
@@ -108,25 +112,41 @@ async fn test_validated_json_dto() {
 
     // Invalid url (@ url) -> 422.
     assert_eq!(
-        post_json(&valid_body().replace(r#""website":"https://example.com""#, r#""website":"not a url""#)).await,
+        post_json(&valid_body().replace(
+            r#""website":"https://example.com""#,
+            r#""website":"not a url""#
+        ))
+        .await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
     // Invalid uuid (@ uuid) -> 422.
     assert_eq!(
-        post_json(&valid_body().replace(&format!(r#""token":"{}""#, VALID_UUID), r#""token":"not-a-uuid""#)).await,
+        post_json(&valid_body().replace(
+            &format!(r#""token":"{}""#, VALID_UUID),
+            r#""token":"not-a-uuid""#
+        ))
+        .await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
     // Invalid ip (@ ip) -> 422.
     assert_eq!(
-        post_json(&valid_body().replace(r#""client_ip":"192.168.1.1""#, r#""client_ip":"999.999.999.999""#)).await,
+        post_json(&valid_body().replace(
+            r#""client_ip":"192.168.1.1""#,
+            r#""client_ip":"999.999.999.999""#
+        ))
+        .await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
 
     // Valid IPv6 (@ ip accepts v4 OR v6) -> 200.
     assert_eq!(
-        post_json(&valid_body().replace(r#""client_ip":"192.168.1.1""#, r#""client_ip":"2001:db8::8a2e:370:7334""#)).await,
+        post_json(&valid_body().replace(
+            r#""client_ip":"192.168.1.1""#,
+            r#""client_ip":"2001:db8::8a2e:370:7334""#
+        ))
+        .await,
         StatusCode::OK
     );
 
@@ -188,11 +208,13 @@ async fn test_validated_json_dto() {
 
     // @ ends_with: wrong suffix -> 422; correct suffix -> 200.
     assert_eq!(
-        post_json(&valid_body().replace(r#""filename":"report.txt""#, r#""filename":"report.md""#)).await,
+        post_json(&valid_body().replace(r#""filename":"report.txt""#, r#""filename":"report.md""#))
+            .await,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(
-        post_json(&valid_body().replace(r#""filename":"report.txt""#, r#""filename":"data.txt""#)).await,
+        post_json(&valid_body().replace(r#""filename":"report.txt""#, r#""filename":"data.txt""#))
+            .await,
         StatusCode::OK
     );
 
@@ -256,13 +278,15 @@ async fn test_validated_json_dto() {
     assert!(rf_validation::Validate::validate(&empty_update).is_ok());
 
     // Present-but-invalid uuid/ip on Update DTO must fail.
-    let mut bad_update = UpdateArticle::default();
-    bad_update.token = Some("not-a-uuid".to_string());
-    bad_update.client_ip = Some("999.1.1.1".to_string());
-    bad_update.zipcode = Some("bad".to_string());
-    bad_update.slug = Some("ab1".to_string());
-    bad_update.code = Some("XYZ-1".to_string());
-    bad_update.filename = Some("a.md".to_string());
+    let bad_update = UpdateArticle {
+        token: Some("not-a-uuid".to_string()),
+        client_ip: Some("999.1.1.1".to_string()),
+        zipcode: Some("bad".to_string()),
+        slug: Some("ab1".to_string()),
+        code: Some("XYZ-1".to_string()),
+        filename: Some("a.md".to_string()),
+        ..Default::default()
+    };
     let uerr = rf_validation::Validate::validate(&bad_update)
         .expect_err("present invalid uuid/ip on Update DTO must fail");
     let ufields = uerr.field_errors();
@@ -272,4 +296,32 @@ async fn test_validated_json_dto() {
     assert_eq!(ufields["slug"][0].code, "alpha");
     assert_eq!(ufields["code"][0].code, "starts_with");
     assert_eq!(ufields["filename"][0].code, "ends_with");
+}
+
+mod numeric_boundaries {
+    use super::*;
+
+    Model!(Reading {
+        validated,
+        sequence: i64 @ range(9007199254740993, 9007199254740995),
+        fraction: f64 @ range(-0.5, 0.5),
+    });
+
+    #[test]
+    fn integral_bounds_are_exact_and_nonfinite_values_are_rejected() {
+        for sequence in [9007199254740993_i64, 9007199254740995_i64] {
+            let reading = CreateReading {
+                sequence,
+                fraction: -0.5,
+            };
+            assert!(rf_validation::Validate::validate(&reading).is_ok());
+        }
+        let invalid = UpdateReading {
+            sequence: Some(9007199254740992),
+            fraction: Some(f64::NAN),
+        };
+        let errors = rf_validation::Validate::validate(&invalid).unwrap_err();
+        assert!(errors.field_errors().contains_key("sequence"));
+        assert!(errors.field_errors().contains_key("fraction"));
+    }
 }

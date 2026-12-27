@@ -25,4 +25,4 @@ async-trait     = { workspace = true }
 thiserror       = { workspace = true }
 anyhow          = { workspace = true }
 # Validate derive macro (validator = "0.18" with derive feature)
-validator       = { version = "0.18", features = ["derive"] }
+validator       = { version = "0.21.0", features = ["derive"] }

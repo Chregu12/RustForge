@@ -55,11 +55,9 @@ impl IntoResponse for RequestError {
             RequestError::InvalidBody(msg) => {
                 (StatusCode::BAD_REQUEST, Json(json!({"error": msg}))).into_response()
             }
-            RequestError::PayloadTooLarge(msg) => (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({"error": msg})),
-            )
-                .into_response(),
+            RequestError::PayloadTooLarge(msg) => {
+                (StatusCode::PAYLOAD_TOO_LARGE, Json(json!({"error": msg}))).into_response()
+            }
             RequestError::FieldNotFound(field) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({"error": format!("Field '{}' not found", field)})),
@@ -83,9 +81,11 @@ impl IntoResponse for RequestError {
                 Json(json!({"error": "No session available"})),
             )
                 .into_response(),
-            RequestError::Generic(msg) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": msg}))).into_response()
-            }
+            RequestError::Generic(msg) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": msg})),
+            )
+                .into_response(),
         }
     }
 }

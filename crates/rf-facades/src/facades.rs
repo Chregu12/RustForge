@@ -1,113 +1,161 @@
-//! Built-in facades
+//! Built-in adapters to the framework's shared service backends.
 
 use crate::create_facade;
+use rf_cache::{facade::Cache, CacheResult};
+use rf_config::Config;
+use rf_logging::{Log, Severity};
+use rf_orm::DB;
+use serde_json::Value;
+use std::{io, sync::RwLock};
 
-/// Database facade placeholder
+pub use rf_orm::facade::QueryBuilder;
+
 #[derive(Default)]
-pub struct DatabaseFacade {
-    connection_string: String,
-}
+pub struct DatabaseFacade;
 
 impl DatabaseFacade {
-    pub fn table(&self, _name: &str) -> QueryBuilder {
-        QueryBuilder
+    pub fn table(&self, name: &str) -> QueryBuilder {
+        DB::table(name)
     }
 
-    pub fn query(&self, _sql: &str) -> QueryBuilder {
-        QueryBuilder
+    pub fn query(&self, sql: &str) -> RawQuery {
+        RawQuery {
+            sql: sql.to_owned(),
+            bindings: Vec::new(),
+        }
     }
 
+    /// Current database driver identifier, such as `sqlite` or `pgsql`.
     pub fn connection(&self) -> &str {
-        &self.connection_string
+        DB::driver_name()
+    }
+
+    pub fn connect(&self, source: &str) -> Result<(), String> {
+        DB::connection(source)
+    }
+
+    pub fn statement(&self, sql: &str) -> Result<bool, String> {
+        DB::statement(sql)
+    }
+}
+
+pub struct RawQuery {
+    sql: String,
+    bindings: Vec<Value>,
+}
+
+impl RawQuery {
+    pub fn bind(mut self, value: impl Into<Value>) -> Self {
+        self.bindings.push(value.into());
+        self
+    }
+
+    pub async fn get(&self) -> Result<Vec<Value>, String> {
+        DB::select(&self.sql, &self.bindings)
+    }
+
+    pub async fn first(&self) -> Result<Option<Value>, String> {
+        self.get().await.map(|rows| rows.into_iter().next())
     }
 }
 
 #[derive(Default)]
-pub struct QueryBuilder;
-
-impl QueryBuilder {
-    pub async fn get(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    pub async fn first(&self) -> Option<String> {
-        None
-    }
-}
-
-/// Cache facade placeholder
-#[derive(Default)]
-pub struct CacheFacade {
-    prefix: String,
-}
+pub struct CacheFacade;
 
 impl CacheFacade {
-    pub async fn get(&self, _key: &str) -> Option<String> {
-        None
+    pub async fn get(&self, key: &str) -> CacheResult<Option<String>> {
+        Cache::get(key)
     }
 
-    pub async fn put(&self, _key: &str, _value: String, _ttl: u64) -> Result<(), ()> {
-        Ok(())
+    pub async fn put(&self, key: &str, value: String, ttl: u64) -> CacheResult<()> {
+        Cache::put(key, value, ttl)
     }
 
-    pub async fn forget(&self, _key: &str) -> Result<(), ()> {
-        Ok(())
+    pub async fn forget(&self, key: &str) -> CacheResult<()> {
+        Cache::forget(key)
     }
 
+    /// The shared default cache uses keys as supplied.
     pub fn prefix(&self) -> &str {
-        &self.prefix
+        ""
     }
 }
 
-/// Log facade placeholder
-#[derive(Default)]
 pub struct LogFacade {
-    level: String,
+    threshold: RwLock<Severity>,
+}
+
+impl Default for LogFacade {
+    fn default() -> Self {
+        Self {
+            threshold: RwLock::new(Severity::Debug),
+        }
+    }
 }
 
 impl LogFacade {
-    pub fn info(&self, _message: &str) {
-        // In real implementation, log the message
+    /// Set the minimum severity accepted by this adapter. Application log
+    /// channels and subscribers may apply their own thresholds afterward.
+    pub fn set_level(&self, level: Severity) {
+        *self.threshold.write().expect("log level lock poisoned") = level;
     }
 
-    pub fn error(&self, _message: &str) {
-        // In real implementation, log the error
+    pub fn write(&self, severity: Severity, message: &str) -> io::Result<()> {
+        if severity >= *self.threshold.read().expect("log level lock poisoned") {
+            Log::log(severity, message)?;
+        }
+        Ok(())
     }
 
-    pub fn debug(&self, _message: &str) {
-        // In real implementation, log the debug message
+    pub fn info(&self, message: &str) -> io::Result<()> {
+        self.write(Severity::Info, message)
     }
 
-    pub fn warning(&self, _message: &str) {
-        // In real implementation, log the warning
+    pub fn error(&self, message: &str) -> io::Result<()> {
+        self.write(Severity::Error, message)
+    }
+
+    pub fn debug(&self, message: &str) -> io::Result<()> {
+        self.write(Severity::Debug, message)
+    }
+
+    pub fn warning(&self, message: &str) -> io::Result<()> {
+        self.write(Severity::Warning, message)
     }
 
     pub fn level(&self) -> &str {
-        &self.level
+        match *self.threshold.read().expect("log level lock poisoned") {
+            Severity::Debug => "debug",
+            Severity::Info => "info",
+            Severity::Notice => "notice",
+            Severity::Warning => "warning",
+            Severity::Error => "error",
+            Severity::Critical => "critical",
+            Severity::Alert => "alert",
+            Severity::Emergency => "emergency",
+        }
     }
 }
 
-/// Config facade placeholder
 #[derive(Default)]
-pub struct ConfigFacade {
-    env: String,
-}
+pub struct ConfigFacade;
 
 impl ConfigFacade {
-    pub fn get(&self, _key: &str) -> Option<String> {
-        None
+    pub fn get(&self, key: &str) -> Option<String> {
+        Config::get(key)
     }
 
-    pub fn set(&self, _key: &str, _value: String) {
-        // In real implementation, set the config value
+    pub fn set(&self, key: &str, value: String) {
+        Config::set(key, value);
     }
 
-    pub fn env(&self) -> &str {
-        &self.env
+    pub fn env(&self) -> String {
+        Config::get("app.env")
+            .or_else(|| std::env::var("APP_ENV").ok())
+            .unwrap_or_else(|| "development".into())
     }
 }
 
-// Create facade accessors
 create_facade!(
     /// Access the database facade
     db => DatabaseFacade
@@ -127,33 +175,3 @@ create_facade!(
     /// Access the config facade
     config => ConfigFacade
 );
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_db_facade() {
-        let db = db();
-        let _builder = db.table("users");
-    }
-
-    #[test]
-    fn test_cache_facade() {
-        let cache = cache();
-        assert_eq!(cache.prefix(), "");
-    }
-
-    #[test]
-    fn test_log_facade() {
-        let log = log();
-        log.info("test message");
-        assert_eq!(log.level(), "");
-    }
-
-    #[test]
-    fn test_config_facade() {
-        let config = config();
-        assert_eq!(config.env(), "");
-    }
-}

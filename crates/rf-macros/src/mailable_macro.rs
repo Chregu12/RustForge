@@ -36,9 +36,9 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{
+    braced,
     parse::{Parse, ParseStream},
     parse_macro_input, Ident, ItemFn, ItemStruct, Token, Type, Visibility,
-    braced,
 };
 
 /// Parsed mailable definition
@@ -122,12 +122,16 @@ pub fn mailable_impl(input: TokenStream) -> TokenStream {
     let name = &def.name;
 
     // Generate struct fields
-    let struct_fields: Vec<_> = def.fields.iter().map(|f| {
-        let fvis = &f.vis;
-        let fname = &f.name;
-        let fty = &f.ty;
-        quote! { #fvis #fname: #fty }
-    }).collect();
+    let struct_fields: Vec<_> = def
+        .fields
+        .iter()
+        .map(|f| {
+            let fvis = &f.vis;
+            let fname = &f.name;
+            let fty = &f.ty;
+            quote! { #fvis #fname: #fty }
+        })
+        .collect();
 
     // Generate envelope implementation
     let envelope_impl = if let Some(func) = &def.envelope_fn {
@@ -279,7 +283,12 @@ pub fn mailable_attr_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
                 let _ = input.parse::<Token![,]>();
             }
 
-            Ok(MailableAttr { subject, view, from, markdown })
+            Ok(MailableAttr {
+                subject,
+                view,
+                from,
+                markdown,
+            })
         }
     }
 
@@ -292,7 +301,9 @@ pub fn mailable_attr_impl(attr: TokenStream, item: TokenStream) -> TokenStream {
     let fields = &input.fields;
 
     let subject = attrs.subject.unwrap_or_else(|| format!("{}", name));
-    let from = attrs.from.unwrap_or_else(|| "noreply@example.com".to_string());
+    let from = attrs
+        .from
+        .unwrap_or_else(|| "noreply@example.com".to_string());
 
     let content_impl = if let Some(view) = &attrs.view {
         quote! {
@@ -455,9 +466,13 @@ pub fn notification_impl(input: TokenStream) -> TokenStream {
     let vis = &def.vis;
     let name = &def.name;
 
-    let struct_fields: Vec<_> = def.fields.iter().map(|(fvis, fname, fty)| {
-        quote! { #fvis #fname: #fty }
-    }).collect();
+    let struct_fields: Vec<_> = def
+        .fields
+        .iter()
+        .map(|(fvis, fname, fty)| {
+            quote! { #fvis #fname: #fty }
+        })
+        .collect();
 
     let via_impl = if let Some(func) = &def.via_fn {
         let block = &func.block;

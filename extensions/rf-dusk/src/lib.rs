@@ -1,7 +1,10 @@
 //! Browser Testing Framework for RustForge
 //!
 //! This crate provides Laravel Dusk-like browser testing capabilities for Rust applications.
-//! It uses WebDriver (via fantoccini) to control browsers and perform end-to-end tests.
+//! It uses WebDriver through `thirtyfour` to control browsers and perform end-to-end tests.
+//! Run ChromeDriver separately, then run `cargo test -p rf-dusk --test chrome_http
+//! -- --ignored` to verify the headless browser against a local test app. The
+//! fixture uses `RUSTFORGE_WEBDRIVER_URL`, defaulting to `http://127.0.0.1:9515`.
 //!
 //! # Features
 //!
@@ -62,6 +65,7 @@ pub mod components;
 pub mod element;
 pub mod page;
 pub mod screenshot;
+mod transport;
 pub mod waits;
 
 pub use browser::{Browser, BrowserConfig, BrowserType};
@@ -127,7 +131,11 @@ pub trait DuskTestCase {
 #[async_trait]
 pub trait Authenticatable {
     /// Login as a user
-    async fn login_as(&self, browser: &Browser, user_id: impl Into<String> + Send) -> DuskResult<()>;
+    async fn login_as(
+        &self,
+        browser: &Browser,
+        user_id: impl Into<String> + Send,
+    ) -> DuskResult<()>;
 
     /// Logout
     async fn logout(&self, browser: &Browser) -> DuskResult<()>;
@@ -159,7 +167,7 @@ macro_rules! assert_visible {
 #[macro_export]
 macro_rules! assert_not_visible {
     ($browser:expr, $selector:expr) => {
-        $browser.assert_not_present($selector).await?
+        $browser.assert_not_visible($selector).await?
     };
 }
 
@@ -178,6 +186,8 @@ macro_rules! assert_dont_see {
         $browser.assert_dont_see($text).await?
     };
 }
+
+pub use thirtyfour::{Cookie, SameSite};
 
 #[cfg(test)]
 mod tests {

@@ -1,15 +1,7 @@
 //! # Query Helper Functions for Eloquent Relationships
 //!
-//! This module provides standalone query builder functions that execute REAL database queries
-//! for loading relationships. Unlike the stub implementations in `HasRelationships` trait,
-//! these functions actually query the database using SeaORM.
-//!
-//! ## Design Philosophy
-//!
-//! These functions are designed as a practical MVP approach:
-//! - They execute real SeaORM queries
-//! - They return actual data from the database
-//! - They provide a simple, functional API
+//! These functions load a relationship with the supplied SeaORM connection.
+//! Use `EagerLoader` to share a batch across multiple parent models.
 //!
 //! ## Example Usage
 //!
@@ -53,6 +45,8 @@
 //! ```
 
 use sea_orm::*;
+
+mod pivot_sync;
 
 /// Load has-one relationship
 ///
@@ -113,8 +107,8 @@ where
     K: Into<Value> + Clone,
     <E as EntityTrait>::Column: ColumnTrait,
 {
-    E::find()
-        .filter(foreign_key.eq(parent_id))
+    crate::scopes::scoped_select::<E>()
+        .filter(foreign_key.eq(crate::keys::binding(foreign_key, parent_id.into())?))
         .into_model::<M>()
         .one(db)
         .await
@@ -179,8 +173,8 @@ where
     K: Into<Value> + Clone,
     <E as EntityTrait>::Column: ColumnTrait,
 {
-    E::find()
-        .filter(foreign_key.eq(parent_id))
+    crate::scopes::scoped_select::<E>()
+        .filter(foreign_key.eq(crate::keys::binding(foreign_key, parent_id.into())?))
         .into_model::<M>()
         .all(db)
         .await
@@ -244,8 +238,8 @@ where
     K: Into<Value> + Clone,
     <E as EntityTrait>::Column: ColumnTrait,
 {
-    E::find()
-        .filter(primary_key.eq(foreign_key_value))
+    crate::scopes::scoped_select::<E>()
+        .filter(primary_key.eq(crate::keys::binding(primary_key, foreign_key_value.into())?))
         .into_model::<M>()
         .one(db)
         .await
@@ -329,30 +323,13 @@ where
     <PE as EntityTrait>::Column: ColumnTrait,
     PE::Model: ModelTrait,
 {
-    use sea_orm::sea_query::Query;
-
-    // Step 1: Query pivot table to get related IDs using a subquery approach
-    // We use the IN subquery pattern to load related models through the pivot table
-    // This is equivalent to:
-    // SELECT * FROM related WHERE id IN (SELECT related_id FROM pivot WHERE parent_id = ?)
-
-    // Execute the main query with IN (subquery)
-    let related_models = RE::find()
-        .filter(
-            related_primary_key.in_subquery(
-                Query::select()
-                    .expr(sea_orm::sea_query::Expr::col((
-                        PE::default(),
-                        related_pivot_key,
-                    )))
-                    .from(PE::default())
-                    .and_where(
-                        sea_orm::sea_query::Expr::col((PE::default(), foreign_pivot_key))
-                            .eq(parent_id.clone()),
-                    )
-                    .to_owned(),
-            ),
-        )
+    let keys = crate::scopes::scoped_select::<PE>()
+        .filter(foreign_pivot_key.eq(crate::keys::binding(foreign_pivot_key, parent_id.into())?))
+        .select_only()
+        .column(related_pivot_key)
+        .into_query();
+    let related_models = crate::scopes::scoped_select::<RE>()
+        .filter(related_primary_key.in_subquery(keys))
         .into_model::<M>()
         .all(db)
         .await?;
@@ -388,22 +365,18 @@ where
     RK: Into<Value> + Clone,
     <PE as EntityTrait>::Column: ColumnTrait,
 {
-    use sea_orm::sea_query::{Expr, Query};
-
-    // Build INSERT INTO pivot_table (foreign_key, related_key) VALUES (?, ?)
-    let insert_stmt = Query::insert()
-        .into_table(PE::default())
-        .columns([foreign_pivot_key, related_pivot_key])
-        .values_panic(vec![
-            Expr::value(parent_id.into()),
-            Expr::value(related_id.into()),
-        ])
-        .to_owned();
-
-    db.execute(db.get_database_backend().build(&insert_stmt))
-        .await?;
-
-    Ok(())
+    let parent = crate::keys::binding(foreign_pivot_key, parent_id.into())?;
+    let related = crate::keys::binding(related_pivot_key, related_id.into())?;
+    pivot_sync::validate::<PE>(&parent, foreign_pivot_key, related_pivot_key)?;
+    pivot_sync::require_id(&related)?;
+    pivot_sync::insert::<PE>(
+        db,
+        &parent,
+        &[related],
+        foreign_pivot_key,
+        related_pivot_key,
+    )
+    .await
 }
 
 /// Detach a relationship from a pivot table (many-to-many)
@@ -434,30 +407,25 @@ where
     RK: Into<Value> + Clone,
     <PE as EntityTrait>::Column: ColumnTrait,
 {
-    // If related_id is provided, delete specific relationship
-    // Otherwise, delete all relationships for this parent
-    if let Some(rid) = related_id {
-        PE::delete_many()
-            .filter(foreign_pivot_key.eq(parent_id.clone()))
-            .filter(related_pivot_key.eq(rid))
-            .exec(db)
-            .await?;
-    } else {
-        PE::delete_many()
-            .filter(foreign_pivot_key.eq(parent_id.clone()))
-            .exec(db)
-            .await?;
+    let parent = crate::keys::binding(foreign_pivot_key, parent_id.into())?;
+    pivot_sync::validate::<PE>(&parent, foreign_pivot_key, related_pivot_key)?;
+    let mut delete = PE::delete_many().filter(foreign_pivot_key.eq(parent));
+    if let Some(id) = related_id {
+        let id = crate::keys::binding(related_pivot_key, id.into())?;
+        pivot_sync::require_id(&id)?;
+        delete = delete.filter(related_pivot_key.eq(id));
     }
-
+    delete.exec(db).await?;
     Ok(())
 }
 
 /// Sync relationships in a pivot table (many-to-many)
 ///
-/// Replaces all existing relationships for a parent with a new set of relationships.
-/// This is done by:
-/// 1. Detaching all existing relationships
-/// 2. Attaching all new relationships
+/// Atomically replace the complete link set of one parent. Existing links keep
+/// their metadata. Repeated IDs are collapsed. An empty list detaches every link.
+/// Use distinct non-null ID columns with a unique constraint on the pair.
+/// Read scopes do not restrict writes. Authorize the complete parent first.
+/// Serialization failures are returned to the caller for retry.
 ///
 /// # Arguments
 ///
@@ -483,29 +451,14 @@ where
     RK: Into<Value> + Clone,
     <PE as EntityTrait>::Column: ColumnTrait,
 {
-    // Step 1: Detach all existing relationships
-    detach::<PE, _, RK>(
+    pivot_sync::replace::<PE>(
         db,
-        parent_id.clone(),
-        None,
+        parent_id.into(),
+        related_ids.into_iter().map(Into::into).collect(),
         foreign_pivot_key,
         related_pivot_key,
     )
-    .await?;
-
-    // Step 2: Attach all new relationships
-    for related_id in related_ids {
-        attach::<PE, _, _>(
-            db,
-            parent_id.clone(),
-            related_id,
-            foreign_pivot_key,
-            related_pivot_key,
-        )
-        .await?;
-    }
-
-    Ok(())
+    .await
 }
 
 /// Load has-many-through relationship
@@ -583,32 +536,15 @@ where
     <FE as EntityTrait>::Column: ColumnTrait,
     <TE as EntityTrait>::Column: ColumnTrait,
 {
-    use sea_orm::sea_query::Query;
-
-    // Implementation using subquery approach (same pattern as belongs_to_many):
-    // SELECT * FROM final_table
-    // WHERE final_foreign_key IN (
-    //     SELECT through_primary_key FROM through_table
-    //     WHERE through_foreign_key = parent_id
-    // )
-
-    // Query final table with subquery filtering
-    let final_models = FE::find()
+    let keys = crate::scopes::scoped_select::<TE>()
         .filter(
-            final_foreign_key.in_subquery(
-                Query::select()
-                    .expr(sea_orm::sea_query::Expr::col((
-                        TE::default(),
-                        through_primary_key,
-                    )))
-                    .from(TE::default())
-                    .and_where(
-                        sea_orm::sea_query::Expr::col((TE::default(), through_foreign_key))
-                            .eq(parent_id.clone()),
-                    )
-                    .to_owned(),
-            ),
+            through_foreign_key.eq(crate::keys::binding(through_foreign_key, parent_id.into())?),
         )
+        .select_only()
+        .column(through_primary_key)
+        .into_query();
+    let final_models = crate::scopes::scoped_select::<FE>()
+        .filter(final_foreign_key.in_subquery(keys))
         .into_model::<M>()
         .all(db)
         .await?;

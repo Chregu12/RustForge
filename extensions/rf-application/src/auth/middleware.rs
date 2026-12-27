@@ -188,11 +188,7 @@ where
         let _jwt_service = self.jwt_service.clone();
         let future = self.inner.call(request);
 
-        Box::pin(async move {
-            // This is a simplified version
-            // In production, you'd want proper error handling
-            future.await
-        })
+        Box::pin(future)
     }
 }
 

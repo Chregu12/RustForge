@@ -50,12 +50,7 @@ impl TestOutput {
     /// Print a passed test
     pub fn print_passed(&self, name: &str, duration: Duration) {
         let duration_str = format!("({:.2}ms)", duration.as_secs_f64() * 1000.0);
-        println!(
-            "  {} {} {}",
-            "✓".green(),
-            name,
-            duration_str.dimmed()
-        );
+        println!("  {} {} {}", "✓".green(), name, duration_str.dimmed());
     }
 
     /// Print a failed test
@@ -85,19 +80,11 @@ impl TestOutput {
         println!();
 
         if passed > 0 {
-            println!(
-                "    {} {} passed",
-                "✓".green(),
-                passed.to_string().green()
-            );
+            println!("    {} {} passed", "✓".green(), passed.to_string().green());
         }
 
         if failed > 0 {
-            println!(
-                "    {} {} failed",
-                "✗".red(),
-                failed.to_string().red()
-            );
+            println!("    {} {} failed", "✗".red(), failed.to_string().red());
         }
 
         if skipped > 0 {
@@ -124,7 +111,11 @@ impl TestOutput {
 
     /// Print progress bar (for long-running tests)
     pub fn print_progress(&self, current: usize, total: usize) {
-        let percentage = if total > 0 { (current as f64 / total as f64 * 100.0) as usize } else { 0 };
+        let percentage = if total > 0 {
+            (current as f64 / total as f64 * 100.0) as usize
+        } else {
+            0
+        };
         let filled = percentage / 5;
         let empty = 20 - filled;
 

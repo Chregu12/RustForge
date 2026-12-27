@@ -1,8 +1,13 @@
 //! Array/Vec helper functions (Laravel Arr::* equivalents)
 
+pub use crate::misc::head;
 use rand::seq::SliceRandom;
 use std::collections::HashMap;
 use std::hash::Hash;
+
+#[path = "array_ops.rs"]
+mod operations;
+pub use operations::*;
 
 /// Get only the specified items from an array
 pub fn only<T: Clone>(items: &[T], indices: &[usize]) -> Vec<T> {
@@ -80,8 +85,9 @@ pub fn shuffle<T: Clone>(mut items: Vec<T>) -> Vec<T> {
 
 /// Get a subset of items starting at an offset
 pub fn slice<T: Clone>(items: &[T], offset: usize, length: Option<usize>) -> Vec<T> {
+    let offset = offset.min(items.len());
     let end = length
-        .map(|l| (offset + l).min(items.len()))
+        .map(|l| offset.saturating_add(l).min(items.len()))
         .unwrap_or(items.len());
     items[offset..end].to_vec()
 }

@@ -15,9 +15,8 @@ use crate::types::AppConfig;
 ///
 /// Prefer using [`Config::typed`] for strongly-typed access when an
 /// [`AppConfig`] has been loaded via [`Config::init`].
-pub static GLOBAL_CONFIG: Lazy<RwLock<HashMap<String, Value>>> = Lazy::new(|| {
-    RwLock::new(HashMap::new())
-});
+pub static GLOBAL_CONFIG: Lazy<RwLock<HashMap<String, Value>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Typed application configuration (loaded once at startup).
 static TYPED_CONFIG: Lazy<RwLock<Option<AppConfig>>> = Lazy::new(|| RwLock::new(None));
@@ -37,9 +36,7 @@ impl Config {
     pub fn init(app_config: AppConfig) {
         // Store the typed config
         {
-            let mut typed = TYPED_CONFIG
-                .write()
-                .expect("TYPED_CONFIG lock poisoned");
+            let mut typed = TYPED_CONFIG.write().expect("TYPED_CONFIG lock poisoned");
             *typed = Some(app_config.clone());
         }
 
@@ -68,9 +65,7 @@ impl Config {
 
     /// Get the typed application configuration (requires prior [`Config::init`]).
     pub fn typed() -> Option<AppConfig> {
-        let typed = TYPED_CONFIG
-            .read()
-            .expect("TYPED_CONFIG lock poisoned");
+        let typed = TYPED_CONFIG.read().expect("TYPED_CONFIG lock poisoned");
         typed.clone()
     }
 
@@ -80,9 +75,7 @@ impl Config {
 
     /// Get a string configuration value.
     pub fn get(key: &str) -> Option<String> {
-        let config = GLOBAL_CONFIG
-            .read()
-            .expect("GLOBAL_CONFIG lock poisoned");
+        let config = GLOBAL_CONFIG.read().expect("GLOBAL_CONFIG lock poisoned");
         config.get(key).map(|v| match v {
             Value::String(s) => s.clone(),
             other => other.to_string(),
@@ -96,9 +89,7 @@ impl Config {
 
     /// Get a typed value by deserializing the stored JSON value.
     pub fn get_value<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
-        let config = GLOBAL_CONFIG
-            .read()
-            .expect("GLOBAL_CONFIG lock poisoned");
+        let config = GLOBAL_CONFIG.read().expect("GLOBAL_CONFIG lock poisoned");
         config
             .get(key)
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -111,33 +102,25 @@ impl Config {
 
     /// Set a string configuration value.
     pub fn set(key: impl Into<String>, value: impl Into<String>) {
-        let mut config = GLOBAL_CONFIG
-            .write()
-            .expect("GLOBAL_CONFIG lock poisoned");
+        let mut config = GLOBAL_CONFIG.write().expect("GLOBAL_CONFIG lock poisoned");
         config.insert(key.into(), Value::String(value.into()));
     }
 
     /// Set a JSON value directly.
     pub fn set_value(key: impl Into<String>, value: Value) {
-        let mut config = GLOBAL_CONFIG
-            .write()
-            .expect("GLOBAL_CONFIG lock poisoned");
+        let mut config = GLOBAL_CONFIG.write().expect("GLOBAL_CONFIG lock poisoned");
         config.insert(key.into(), value);
     }
 
     /// Check if a key exists.
     pub fn has(key: &str) -> bool {
-        let config = GLOBAL_CONFIG
-            .read()
-            .expect("GLOBAL_CONFIG lock poisoned");
+        let config = GLOBAL_CONFIG.read().expect("GLOBAL_CONFIG lock poisoned");
         config.contains_key(key)
     }
 
     /// Get all configuration as a flat map.
     pub fn all() -> HashMap<String, Value> {
-        let config = GLOBAL_CONFIG
-            .read()
-            .expect("GLOBAL_CONFIG lock poisoned");
+        let config = GLOBAL_CONFIG.read().expect("GLOBAL_CONFIG lock poisoned");
         config.clone()
     }
 }

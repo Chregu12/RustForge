@@ -177,22 +177,22 @@ macro_rules! partition_metric {
     (
         name: $name:expr,
         calculate: || $body:expr
-    ) => {
-        {
-            struct CustomPartitionMetric;
+    ) => {{
+        struct CustomPartitionMetric;
 
-            #[async_trait::async_trait]
-            impl $crate::metric::PartitionMetric for CustomPartitionMetric {
-                fn name(&self) -> &str {
-                    $name
-                }
-
-                async fn calculate(&self) -> Result<$crate::metric::PartitionData, $crate::metric::MetricError> {
-                    $body
-                }
+        #[async_trait::async_trait]
+        impl $crate::metric::PartitionMetric for CustomPartitionMetric {
+            fn name(&self) -> &str {
+                $name
             }
 
-            Box::new(CustomPartitionMetric) as Box<dyn $crate::metric::PartitionMetric>
+            async fn calculate(
+                &self,
+            ) -> Result<$crate::metric::PartitionData, $crate::metric::MetricError> {
+                $body
+            }
         }
-    };
+
+        Box::new(CustomPartitionMetric) as Box<dyn $crate::metric::PartitionMetric>
+    }};
 }

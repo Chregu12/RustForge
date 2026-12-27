@@ -95,7 +95,7 @@ impl ViewResponse {
     /// Render the template to an HTML string, or return a human-readable error.
     ///
     /// Supports `{{ var }}` interpolation plus Blade-style control flow and
-    /// layout inheritance — see the module-level [`render_document`] for the full
+    /// layout inheritance — see the module-level `render_document` for the full
     /// directive set (`@if`/`@foreach`/`@extends`/`@section`/`@yield`/`@include`).
     pub fn render(&self) -> Result<String, String> {
         // Prefer the real rf-view Tera engine when it has been initialized AND
@@ -201,14 +201,12 @@ impl IntoResponse for ViewResponse {
                 html,
             )
                 .into_response(),
-            Err(e) => {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-                    e,
-                )
-                    .into_response()
-            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                e,
+            )
+                .into_response(),
         }
     }
 }
@@ -329,8 +327,8 @@ fn render_block(
         if bytes[i] == b'@' {
             // @if( ... ) ... @endif
             if starts(tpl, i, "@if(") {
-                let (cond, after) = read_paren(tpl, i + 3)
-                    .ok_or_else(|| "unterminated @if(".to_string())?;
+                let (cond, after) =
+                    read_paren(tpl, i + 3).ok_or_else(|| "unterminated @if(".to_string())?;
                 let end = find_matching(tpl, after, "@if(", "@endif")
                     .ok_or_else(|| "missing @endif".to_string())?;
                 let body = &tpl[after..end];
@@ -343,13 +341,13 @@ fn render_block(
             }
             // @foreach(item in list) ... @endforeach
             if starts(tpl, i, "@foreach(") {
-                let (spec, after) = read_paren(tpl, i + 8)
-                    .ok_or_else(|| "unterminated @foreach(".to_string())?;
+                let (spec, after) =
+                    read_paren(tpl, i + 8).ok_or_else(|| "unterminated @foreach(".to_string())?;
                 let end = find_matching(tpl, after, "@foreach(", "@endforeach")
                     .ok_or_else(|| "missing @endforeach".to_string())?;
                 let body = &tpl[after..end];
-                let (var, list_path) = parse_foreach(&spec)
-                    .ok_or_else(|| format!("invalid @foreach spec: {spec}"))?;
+                let (var, list_path) =
+                    parse_foreach(&spec).ok_or_else(|| format!("invalid @foreach spec: {spec}"))?;
                 if let Some(Value::Array(items)) = resolve(data, &list_path) {
                     for (idx, item) in items.iter().enumerate() {
                         let scope = make_scope(data, &var, item, idx, items.len());
@@ -361,8 +359,8 @@ fn render_block(
             }
             // @include("partial") — render another template with the same data.
             if starts(tpl, i, "@include(") {
-                let (arg, after) = read_paren(tpl, i + 8)
-                    .ok_or_else(|| "unterminated @include(".to_string())?;
+                let (arg, after) =
+                    read_paren(tpl, i + 8).ok_or_else(|| "unterminated @include(".to_string())?;
                 let name = unquote(first_arg(&arg));
                 let partial = load_template(&name)?;
                 out.push_str(&render_document(&partial, data, depth + 1)?);
@@ -371,8 +369,8 @@ fn render_block(
             }
             // @yield("name") — insert the rendered child section (or nothing).
             if starts(tpl, i, "@yield(") {
-                let (arg, after) = read_paren(tpl, i + 6)
-                    .ok_or_else(|| "unterminated @yield(".to_string())?;
+                let (arg, after) =
+                    read_paren(tpl, i + 6).ok_or_else(|| "unterminated @yield(".to_string())?;
                 let name = unquote(first_arg(&arg));
                 if let Some(body) = sections.get(&name) {
                     out.push_str(&render_block(body, data, sections, depth + 1)?);
@@ -383,8 +381,8 @@ fn render_block(
             // @section(...) .. @endsection encountered outside a layout: render
             // the inner body inline (block form); drop inline `@section('a','b')`.
             if starts(tpl, i, "@section(") {
-                let (arg, after) = read_paren(tpl, i + 8)
-                    .ok_or_else(|| "unterminated @section(".to_string())?;
+                let (arg, after) =
+                    read_paren(tpl, i + 8).ok_or_else(|| "unterminated @section(".to_string())?;
                 if split_top_comma(&arg).is_some() {
                     // inline form `@section('name', 'value')` — no layout to
                     // receive it here; skip.
@@ -760,16 +758,25 @@ mod tests {
     #[test]
     fn if_equality_literals_and_negation() {
         assert_eq!(
-            render("@if(status == \"active\")ON@endif", json!({"status": "active"})),
+            render(
+                "@if(status == \"active\")ON@endif",
+                json!({"status": "active"})
+            ),
             "ON"
         );
         assert_eq!(
-            render("@if(status == \"active\")ON@endif", json!({"status": "off"})),
+            render(
+                "@if(status == \"active\")ON@endif",
+                json!({"status": "off"})
+            ),
             ""
         );
         assert_eq!(render("@if(count == 3)T@endif", json!({"count": 3})), "T");
         assert_eq!(render("@if(count != 3)T@endif", json!({"count": 4})), "T");
-        assert_eq!(render("@if(!disabled)EN@endif", json!({"disabled": false})), "EN");
+        assert_eq!(
+            render("@if(!disabled)EN@endif", json!({"disabled": false})),
+            "EN"
+        );
     }
 
     #[test]

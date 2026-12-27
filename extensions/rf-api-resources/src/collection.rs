@@ -17,18 +17,14 @@ pub struct PaginationMeta {
 impl PaginationMeta {
     /// Create new pagination metadata.
     pub fn new(current_page: u32, per_page: u32, total: u64) -> Self {
+        let current_page = current_page.max(1);
         let per_page = per_page.max(1);
-        let last_page = ((total as f64) / (per_page as f64)).ceil() as u32;
-        let from = if total > 0 {
-            Some(((current_page - 1) * per_page) as u64 + 1)
-        } else {
-            None
-        };
-        let to = if total > 0 {
-            Some(std::cmp::min(current_page as u64 * per_page as u64, total))
-        } else {
-            None
-        };
+        let last_page = total
+            .div_ceil(u64::from(per_page))
+            .clamp(1, u64::from(u32::MAX)) as u32;
+        let offset = u64::from(current_page - 1) * u64::from(per_page);
+        let from = (offset < total).then_some(offset + 1);
+        let to = from.map(|_| (offset + u64::from(per_page)).min(total));
 
         Self {
             current_page,
@@ -92,6 +88,11 @@ impl<T> Collection<T> {
         Self::new(items)
     }
 
+    /// Transform a collection of models into one resource per item.
+    pub fn transform<M>(items: impl IntoIterator<Item = M>, transform: impl FnMut(M) -> T) -> Self {
+        Self::new(items.into_iter().map(transform).collect())
+    }
+
     /// Get the number of items.
     pub fn count(&self) -> usize {
         self.data.len()
@@ -142,6 +143,15 @@ impl<T> PaginatedCollection<T> {
     /// Get pagination metadata.
     pub fn meta(&self) -> &PaginationMeta {
         &self.meta
+    }
+
+    /// Transform page items while preserving pagination metadata and links.
+    pub fn map<R>(self, transform: impl FnMut(T) -> R) -> PaginatedCollection<R> {
+        PaginatedCollection {
+            data: self.data.into_iter().map(transform).collect(),
+            meta: self.meta,
+            links: self.links,
+        }
     }
 }
 
@@ -246,6 +256,25 @@ mod tests {
     }
 
     #[test]
+    fn pagination_metadata_handles_large_offsets_and_empty_ranges() {
+        let page = PaginationMeta::new(u32::MAX, u32::MAX, u64::MAX);
+        let offset = u64::from(u32::MAX - 1) * u64::from(u32::MAX);
+        assert_eq!(page.from, Some(offset + 1));
+        assert_eq!(page.to, Some(offset + u64::from(u32::MAX)));
+        assert_eq!(page.last_page, u32::MAX);
+
+        let out_of_range = PaginationMeta::new(3, 10, 15);
+        assert_eq!((out_of_range.from, out_of_range.to), (None, None));
+
+        let empty = PaginationMeta::new(0, 0, 0);
+        assert_eq!(
+            (empty.current_page, empty.per_page, empty.last_page),
+            (1, 1, 1)
+        );
+        assert_eq!((empty.from, empty.to), (None, None));
+    }
+
+    #[test]
     fn test_collection() {
         let items = vec![
             TestItem {
@@ -306,8 +335,14 @@ mod tests {
     #[test]
     fn test_wrapped_collection_serialize_matches_to_json() {
         let items = vec![
-            TestItem { id: 1, name: "Item 1".to_string() },
-            TestItem { id: 2, name: "Item 2".to_string() },
+            TestItem {
+                id: 1,
+                name: "Item 1".to_string(),
+            },
+            TestItem {
+                id: 2,
+                name: "Item 2".to_string(),
+            },
         ];
         let collection = Collection::new(items);
         let wrapped = collection.wrap("items");
@@ -335,7 +370,10 @@ mod tests {
     /// Regression for paginated collection: wrapped form must produce {"data":{...meta+data...}}.
     #[test]
     fn test_wrapped_paginated_collection_serialize_matches_to_json() {
-        let items = vec![TestItem { id: 1, name: "Item 1".to_string() }];
+        let items = vec![TestItem {
+            id: 1,
+            name: "Item 1".to_string(),
+        }];
         let meta = PaginationMeta::new(1, 10, 1);
         let coll = PaginatedCollection::new(items, meta);
         let wrapped = coll.wrap("data");

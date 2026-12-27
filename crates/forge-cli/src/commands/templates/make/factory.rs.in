@@ -1,0 +1,28 @@
+use app::models::@MODEL@;
+
+pub struct @TYPE@;
+
+impl @TYPE@ {
+    pub fn make(id: i32) -> @MODEL@ {
+        @MODEL@ {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn make_many(count: i32) -> Vec<@MODEL@> {
+        (1..=count).map(Self::make).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_distinct_instances() {
+        let rows = @TYPE@::make_many(2);
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].id, rows[1].id);
+    }
+}

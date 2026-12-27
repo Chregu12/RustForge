@@ -148,11 +148,13 @@
 pub mod auth_code;
 pub mod client;
 pub mod config;
+mod credential;
 pub mod errors;
 pub mod facade;
 pub mod grants;
 pub mod handlers;
 pub mod middleware;
+pub mod oauth;
 pub mod personal_access_token;
 pub mod scope;
 pub mod token;
@@ -174,7 +176,14 @@ pub use handlers::{
     create_client, delete_client, list_clients, list_tokens, revoke_token, token_endpoint,
     ClientInfo, CreateClientRequest, CreateClientResponse, PassportState, TokenInfo,
 };
-pub use middleware::{check_any_scope, check_scopes, DatabaseExtension, PassportAuth};
+pub use middleware::{
+    check_any_scope, check_scopes, DatabaseExtension, PassportAuth, PassportClientAuth,
+    PassportUserAuth,
+};
+pub use oauth::{
+    authorization_endpoint, oauth_routes, oauth_routes_with_machine_clients, ApprovedAuthorization,
+    MachineClients,
+};
 pub use personal_access_token::HasApiTokens;
 pub use scope::{Scope, ScopeChecker, ScopeRepository};
 pub use token::{OAuthAccessToken, OAuthRefreshToken, TokenRepository};
@@ -213,7 +222,14 @@ mod tests {
             .enable_password_grant(false);
 
         assert_eq!(config.access_token_lifetime, 7200);
-        assert_eq!(config.enforce_pkce, true);
-        assert_eq!(config.enable_password_grant, false);
+        assert!(config.enforce_pkce);
+        assert!(!config.enable_password_grant);
     }
 }
+
+mod device;
+pub use device::{
+    decide_device_authorization, inspect_device_authorization, prune_device_authorizations,
+    DeviceAuthorization, DeviceConsent,
+};
+pub use oauth::{oauth_routes_with_device_clients, DeviceClients};

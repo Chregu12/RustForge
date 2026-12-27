@@ -38,7 +38,8 @@ impl ValidationRule {
                 Ok(())
             }
             Self::Email => {
-                let val = value.ok_or_else(|| ValidationError::field(field, "Email is required"))?;
+                let val =
+                    value.ok_or_else(|| ValidationError::field(field, "Email is required"))?;
                 static EMAIL_REGEX: OnceLock<Regex> = OnceLock::new();
                 let regex = EMAIL_REGEX.get_or_init(|| {
                     Regex::new(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$").unwrap()
@@ -52,9 +53,8 @@ impl ValidationRule {
             Self::Url => {
                 let val = value.ok_or_else(|| ValidationError::field(field, "URL is required"))?;
                 static URL_REGEX: OnceLock<Regex> = OnceLock::new();
-                let regex = URL_REGEX.get_or_init(|| {
-                    Regex::new(r"^https?://[^\s/$.?#].[^\s]*$").unwrap()
-                });
+                let regex =
+                    URL_REGEX.get_or_init(|| Regex::new(r"^https?://[^\s/$.?#].[^\s]*$").unwrap());
 
                 if !regex.is_match(val) {
                     return Err(ValidationError::field(field, "Invalid URL format"));
@@ -62,14 +62,16 @@ impl ValidationRule {
                 Ok(())
             }
             Self::Numeric => {
-                let val = value.ok_or_else(|| ValidationError::field(field, "Numeric value is required"))?;
+                let val = value
+                    .ok_or_else(|| ValidationError::field(field, "Numeric value is required"))?;
                 if !val.chars().all(|c| c.is_numeric() || c == '.' || c == '-') {
                     return Err(ValidationError::field(field, "Must be numeric"));
                 }
                 Ok(())
             }
             Self::MinLength(min) => {
-                let val = value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
+                let val =
+                    value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
                 if val.len() < *min {
                     return Err(ValidationError::field(
                         field,
@@ -79,7 +81,8 @@ impl ValidationRule {
                 Ok(())
             }
             Self::MaxLength(max) => {
-                let val = value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
+                let val =
+                    value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
                 if val.len() > *max {
                     return Err(ValidationError::field(
                         field,
@@ -89,17 +92,23 @@ impl ValidationRule {
                 Ok(())
             }
             Self::Regex(pattern) => {
-                let val = value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
-                let regex = Regex::new(pattern)
-                    .map_err(|e| ValidationError::custom(format!("Invalid regex pattern: {}", e)))?;
+                let val =
+                    value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
+                let regex = Regex::new(pattern).map_err(|e| {
+                    ValidationError::custom(format!("Invalid regex pattern: {}", e))
+                })?;
 
                 if !regex.is_match(val) {
-                    return Err(ValidationError::field(field, "Does not match required pattern"));
+                    return Err(ValidationError::field(
+                        field,
+                        "Does not match required pattern",
+                    ));
                 }
                 Ok(())
             }
             Self::InList(list) => {
-                let val = value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
+                let val =
+                    value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
                 if !list.contains(&val.to_string()) {
                     return Err(ValidationError::field(
                         field,
@@ -113,7 +122,8 @@ impl ValidationRule {
                 Ok(())
             }
             Self::Custom(f) => {
-                let val = value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
+                let val =
+                    value.ok_or_else(|| ValidationError::field(field, "Value is required"))?;
                 f(val)
             }
         }
@@ -165,7 +175,9 @@ mod tests {
     fn test_url_rule() {
         let rule = ValidationRule::Url;
         assert!(rule.validate("url", Some("https://example.com")).is_ok());
-        assert!(rule.validate("url", Some("http://example.com/path")).is_ok());
+        assert!(rule
+            .validate("url", Some("http://example.com/path"))
+            .is_ok());
         assert!(rule.validate("url", Some("invalid")).is_err());
         assert!(rule.validate("url", Some("ftp://example.com")).is_err());
     }
@@ -204,7 +216,11 @@ mod tests {
 
     #[test]
     fn test_in_list_rule() {
-        let rule = ValidationRule::InList(vec!["red".to_string(), "green".to_string(), "blue".to_string()]);
+        let rule = ValidationRule::InList(vec![
+            "red".to_string(),
+            "green".to_string(),
+            "blue".to_string(),
+        ]);
         assert!(rule.validate("color", Some("red")).is_ok());
         assert!(rule.validate("color", Some("green")).is_ok());
         assert!(rule.validate("color", Some("yellow")).is_err());

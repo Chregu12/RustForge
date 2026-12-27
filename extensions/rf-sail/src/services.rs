@@ -6,26 +6,37 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Service {
     /// PostgreSQL database
+    #[serde(alias = "postgres")]
     Postgres,
     /// MySQL database
+    #[serde(alias = "mysql")]
     Mysql,
     /// MariaDB database
+    #[serde(alias = "mariadb")]
     Mariadb,
     /// Redis cache
+    #[serde(alias = "redis")]
     Redis,
     /// Memcached cache
+    #[serde(alias = "memcached")]
     Memcached,
     /// MongoDB
+    #[serde(alias = "mongodb")]
     Mongodb,
     /// Meilisearch
+    #[serde(alias = "meilisearch")]
     Meilisearch,
     /// Mailhog (email testing)
+    #[serde(alias = "mailhog")]
     Mailhog,
     /// MinIO (S3 compatible storage)
+    #[serde(alias = "minio")]
     Minio,
     /// Selenium (browser testing)
+    #[serde(alias = "selenium")]
     Selenium,
     /// Soketi (WebSocket server)
+    #[serde(alias = "soketi")]
     Soketi,
 }
 

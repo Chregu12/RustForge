@@ -13,6 +13,8 @@ use super::{AuthorizationError, AuthorizationResult};
 
 /// Policy callback function type
 pub type PolicyCallback = Arc<dyn Fn(&dyn Any, &dyn Any) -> bool + Send + Sync>;
+type ResourceCheck = Arc<dyn Fn(&str, &dyn Any, &dyn Any) -> bool + Send + Sync>;
+type BeforeCheck = Arc<dyn Fn(&dyn Any, &str, &dyn Any) -> Option<bool> + Send + Sync>;
 
 /// Resource policy trait
 ///
@@ -66,10 +68,8 @@ pub trait ResourcePolicy<U, R>: Send + Sync {
 
 /// Policy registry for managing resource policies
 pub struct PolicyRegistry {
-    // Map: (TypeId of Resource) -> Map: (Action name) -> Callback
-    policies: RwLock<HashMap<TypeId, HashMap<String, PolicyCallback>>>,
-    before_callbacks:
-        RwLock<Vec<Arc<dyn Fn(&dyn Any, &str, &dyn Any) -> Option<bool> + Send + Sync>>>,
+    policies: RwLock<HashMap<TypeId, ResourceCheck>>,
+    before_callbacks: RwLock<Vec<BeforeCheck>>,
 }
 
 impl PolicyRegistry {
@@ -88,42 +88,21 @@ impl PolicyRegistry {
         R: 'static,
         P: ResourcePolicy<U, R> + 'static,
     {
-        let type_id = TypeId::of::<R>();
-        let policy = Arc::new(policy);
-
-        let mut policies = self.policies.write().await;
-        let resource_policies = policies.entry(type_id).or_insert_with(HashMap::new);
-
-        // Register standard CRUD actions
-        let policy_view = policy.clone();
-        resource_policies.insert(
-            "view".to_string(),
-            Arc::new(move |user: &dyn Any, resource: &dyn Any| {
-                let user = user.downcast_ref::<U>().unwrap();
-                let resource = resource.downcast_ref::<R>().unwrap();
-                policy_view.view(user, resource)
-            }),
-        );
-
-        let policy_update = policy.clone();
-        resource_policies.insert(
-            "update".to_string(),
-            Arc::new(move |user: &dyn Any, resource: &dyn Any| {
-                let user = user.downcast_ref::<U>().unwrap();
-                let resource = resource.downcast_ref::<R>().unwrap();
-                policy_update.update(user, resource)
-            }),
-        );
-
-        let policy_delete = policy.clone();
-        resource_policies.insert(
-            "delete".to_string(),
-            Arc::new(move |user: &dyn Any, resource: &dyn Any| {
-                let user = user.downcast_ref::<U>().unwrap();
-                let resource = resource.downcast_ref::<R>().unwrap();
-                policy_delete.delete(user, resource)
-            }),
-        );
+        let check: ResourceCheck = Arc::new(move |action, user, resource| {
+            let (Some(user), Some(model)) =
+                (user.downcast_ref::<U>(), resource.downcast_ref::<R>())
+            else {
+                return false;
+            };
+            match action {
+                "view" => policy.view(user, model),
+                "create" => policy.create(user),
+                "update" => policy.update(user, model),
+                "delete" => policy.delete(user, model),
+                other => policy.can(other, user, model),
+            }
+        });
+        self.policies.write().await.insert(TypeId::of::<R>(), check);
     }
 
     /// Add a before callback for all policy checks
@@ -140,23 +119,15 @@ impl PolicyRegistry {
         R: 'static,
     {
         // Run before callbacks
-        let before_callbacks = self.before_callbacks.read().await;
+        let before_callbacks = self.before_callbacks.read().await.clone();
         for callback in before_callbacks.iter() {
             if let Some(result) = callback(user, action, resource) {
                 return result;
             }
         }
-        drop(before_callbacks);
 
-        // Check the policy
-        let type_id = TypeId::of::<R>();
-        let policies = self.policies.read().await;
-
-        policies
-            .get(&type_id)
-            .and_then(|resource_policies| resource_policies.get(action))
-            .map(|callback| callback(user, resource))
-            .unwrap_or(false)
+        let check = self.policies.read().await.get(&TypeId::of::<R>()).cloned();
+        check.is_some_and(|callback| callback(action, user, resource))
     }
 
     /// Check if a user is denied from performing an action on a resource
@@ -267,6 +238,14 @@ mod tests {
     struct PostPolicy;
 
     impl ResourcePolicy<TestUser, TestPost> for PostPolicy {
+        fn create(&self, user: &TestUser) -> bool {
+            user.is_admin
+        }
+
+        fn can(&self, action: &str, user: &TestUser, post: &TestPost) -> bool {
+            action == "publish" && post.id > 0 && user.id == post.author_id
+        }
+
         fn view(&self, user: &TestUser, post: &TestPost) -> bool {
             post.is_published || user.id == post.author_id || user.is_admin
         }
@@ -278,6 +257,32 @@ mod tests {
         fn delete(&self, user: &TestUser, post: &TestPost) -> bool {
             user.id == post.author_id || user.is_admin
         }
+    }
+
+    #[tokio::test]
+    async fn typed_checks_cover_creation_custom_actions_and_unknown_principals() {
+        let registry = PolicyRegistry::new();
+        registry.register(PostPolicy).await;
+        let post = TestPost {
+            id: 3,
+            author_id: 4,
+            is_published: false,
+        };
+        let owner = TestUser {
+            id: 4,
+            is_admin: false,
+        };
+        let admin = TestUser {
+            id: 7,
+            is_admin: true,
+        };
+        assert!(registry.allows("publish", &owner, &post).await);
+        assert!(!registry.allows("publish", &admin, &post).await);
+        assert!(registry.allows("create", &admin, &post).await);
+        assert!(!registry.allows("create", &owner, &post).await);
+        assert!(!registry.allows("unknown", &owner, &post).await);
+        assert!(!registry.allows("view", &42_i64, &post).await);
+        assert!(!registry.allows("update", &owner, &"wrong resource").await);
     }
 
     #[tokio::test]

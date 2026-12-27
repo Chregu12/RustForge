@@ -21,21 +21,13 @@ pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
 
-/// Portable migration SQL for creating the notifications table.
+/// SQLite migration for creating the notifications table.
 ///
-/// Uses `TEXT` for the `data` column so the migration runs on both SQLite
-/// (the framework default) and PostgreSQL without modification.  SQLite maps
-/// any unknown type name such as `JSONB` to NUMERIC affinity, which is wrong
-/// for JSON string storage and can corrupt bare-number or boolean JSON values.
-/// `TEXT` gives the correct TEXT affinity on SQLite and is fully accepted by
-/// PostgreSQL as well (JSON is serialised as a text string either way).
-///
-/// If you are targeting PostgreSQL exclusively and want the native binary-JSON
-/// type with its indexing / operator benefits, use [`MIGRATION_SQL_POSTGRES`]
-/// instead.
+/// TEXT affinity preserves the JSON document for the SQLite driver.
+/// On PostgreSQL use [`MIGRATION_SQL_POSTGRES`] instead.
 pub const MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS notifications (
-    id UUID PRIMARY KEY,
+    id UUID PRIMARY KEY NOT NULL,
     type VARCHAR NOT NULL,
     notifiable_id BIGINT NOT NULL,
     notifiable_type VARCHAR NOT NULL,
@@ -44,32 +36,41 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
-CREATE INDEX idx_notifications_read_at ON notifications(read_at);
-CREATE INDEX idx_notifications_created_at ON notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
+CREATE INDEX IF NOT EXISTS idx_notifications_read_at ON notifications(read_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
 "#;
 
-/// PostgreSQL-specific migration SQL that uses the native `JSONB` column type
-/// for the `data` field.  Provides binary-JSON storage with GIN indexing
-/// support and PostgreSQL JSON operators.
+/// PostgreSQL migration with native JSON and UTC-capable timestamps.
 ///
-/// Do **not** run this on SQLite — `JSONB` is silently accepted there but
-/// gives NUMERIC affinity instead of the required TEXT affinity.  Use the
-/// portable [`MIGRATION_SQL`] on SQLite or when targeting multiple backends.
+/// Existing PostgreSQL installations created with the previous TIMESTAMP
+/// definitions can use [`MIGRATION_SQL_POSTGRES_LEGACY`] to align their schema.
 pub const MIGRATION_SQL_POSTGRES: &str = r#"
 CREATE TABLE IF NOT EXISTS notifications (
-    id UUID PRIMARY KEY,
+    id UUID PRIMARY KEY NOT NULL,
     type VARCHAR NOT NULL,
     notifiable_id BIGINT NOT NULL,
     notifiable_type VARCHAR NOT NULL,
     data JSONB NOT NULL,
-    read_at TIMESTAMP NULL,
-    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    read_at TIMESTAMPTZ NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
-CREATE INDEX idx_notifications_read_at ON notifications(read_at);
-CREATE INDEX idx_notifications_created_at ON notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
+CREATE INDEX IF NOT EXISTS idx_notifications_read_at ON notifications(read_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
+"#;
+
+/// One-time PostgreSQL upgrade for tables created by the previous SQL constants.
+///
+/// Run in a transaction on the previous schema with both timestamps declared
+/// as TIMESTAMP without a timezone. The conversion interprets those timestamps
+/// as UTC. Invalid legacy JSON aborts the migration.
+pub const MIGRATION_SQL_POSTGRES_LEGACY: &str = r#"
+ALTER TABLE notifications
+    ALTER COLUMN data TYPE JSONB USING data::jsonb,
+    ALTER COLUMN read_at TYPE TIMESTAMPTZ USING read_at AT TIME ZONE 'UTC',
+    ALTER COLUMN created_at TYPE TIMESTAMPTZ USING created_at AT TIME ZONE 'UTC';
 "#;
 
 #[cfg(test)]
@@ -85,7 +86,7 @@ mod tests {
             notifiable_type: "User".to_string(),
             data: serde_json::json!({"key": "value"}),
             read_at: None,
-            created_at: DateTimeUtc::from(chrono::Utc::now()),
+            created_at: chrono::Utc::now(),
         };
 
         assert_eq!(notification.notifiable_id, 1);
@@ -108,8 +109,12 @@ mod tests {
             .expect("in-memory SQLite must open");
 
         // Execute each statement individually — SQLite's C API is single-statement.
-        for raw in MIGRATION_SQL.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-            db.execute(Statement::from_string(DbBackend::Sqlite, raw.to_string()))
+        for raw in MIGRATION_SQL
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            db.execute_raw(Statement::from_string(DbBackend::Sqlite, raw.to_string()))
                 .await
                 .expect("every MIGRATION_SQL statement must succeed on SQLite");
         }
@@ -118,7 +123,7 @@ mod tests {
         //    Before fix: "JSONB" (NUMERIC affinity — wrong for JSON).
         //    After fix:  "TEXT" (TEXT affinity — correct, portable).
         let pragma_rows = db
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "PRAGMA table_info(notifications)".to_string(),
             ))
@@ -145,20 +150,21 @@ mod tests {
         //    back as the same string.  With correct TEXT affinity the value is
         //    stored and returned verbatim; with NUMERIC affinity a bare-number
         //    JSON value such as `42` would be coerced to an integer at rest.
-        let payload = r#"{"title":"Invoice Paid","message":"Invoice #7 paid","data":{"amount":99.99}}"#;
-        db.execute(Statement::from_sql_and_values(
+        let payload =
+            r#"{"title":"Invoice Paid","message":"Invoice #7 paid","data":{"amount":99.99}}"#;
+        db.execute_raw(Statement::from_sql_and_values(
             DbBackend::Sqlite,
             r#"INSERT INTO notifications
                    (id, type, notifiable_id, notifiable_type, data, read_at, created_at)
                VALUES
                    (lower(hex(randomblob(16))), 'Test', 1, 'User', ?, NULL, CURRENT_TIMESTAMP)"#,
-            [Value::String(Some(Box::new(payload.to_string())))],
+            [Value::String(Some(payload.to_string()))],
         ))
         .await
         .expect("INSERT must succeed");
 
         let result_row = db
-            .query_one(Statement::from_string(
+            .query_one_raw(Statement::from_string(
                 DbBackend::Sqlite,
                 "SELECT data FROM notifications WHERE notifiable_id = 1".to_string(),
             ))

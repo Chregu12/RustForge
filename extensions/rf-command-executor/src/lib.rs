@@ -9,9 +9,8 @@
 //! use rf_command_executor::{CommandExecutor, CommandRegistry};
 //! use std::sync::Arc;
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! let registry = Arc::new(CommandRegistry::new());
-//! let executor = CommandExecutor::new(registry);
+//! # async fn example(registry: Arc<CommandRegistry>, context: rf_plugins::CommandContext) -> Result<(), Box<dyn std::error::Error>> {
+//! let executor = CommandExecutor::new(registry).with_context(context);
 //! let result = executor.execute("migrate:run", vec!["--force".to_string()]).await?;
 //! println!("Exit code: {}", result.exit_code);
 //! # Ok(())

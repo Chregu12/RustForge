@@ -30,6 +30,10 @@ impl StubType {
         }
     }
 
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "The established parser returns Option while FromStr returns Result"
+    )]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "model" => Some(Self::Model),
@@ -43,6 +47,14 @@ impl StubType {
             "custom" => Some(Self::Custom),
             _ => None,
         }
+    }
+}
+
+impl std::str::FromStr for StubType {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::from_str(value).ok_or("unknown stub type")
     }
 }
 

@@ -87,23 +87,19 @@ fn test_sql_where_ne() {
 
 #[test]
 fn test_sql_multiple_and_wheres() {
-    let (s, b) = sql(
-        QB::new("users")
-            .filter("active", true)
-            .where_op("age", ">=", 18i64),
-    );
+    let (s, b) = sql(QB::new("users")
+        .filter("active", true)
+        .where_op("age", ">=", 18i64));
     assert_eq!(s, "SELECT * FROM users WHERE active = ? AND age >= ?");
     assert_eq!(b, vec![json!(true), json!(18i64)]);
 }
 
 #[test]
 fn test_sql_three_and_wheres() {
-    let (s, b) = sql(
-        QB::new("posts")
-            .filter("published", true)
-            .filter("featured", true)
-            .where_op("views", ">", 100i64),
-    );
+    let (s, b) = sql(QB::new("posts")
+        .filter("published", true)
+        .filter("featured", true)
+        .where_op("views", ">", 100i64));
     assert_eq!(
         s,
         "SELECT * FROM posts WHERE published = ? AND featured = ? AND views > ?"
@@ -139,11 +135,9 @@ fn test_sql_or_where_standalone() {
 
 #[test]
 fn test_sql_and_then_or_where() {
-    let (s, b) = sql(
-        QB::new("users")
-            .filter("role", "admin")
-            .orWhere("role", "moderator"),
-    );
+    let (s, b) = sql(QB::new("users")
+        .filter("role", "admin")
+        .orWhere("role", "moderator"));
     assert_eq!(s, "SELECT * FROM users WHERE role = ? OR role = ?");
     assert_eq!(b, vec![json!("admin"), json!("moderator")]);
 }
@@ -229,18 +223,19 @@ fn test_sql_where_not_between_chained_with_and_does_not_produce_wrong_or() {
     //   WHERE active = ? AND age < ? OR age > ?
     // After the fix (atomic NOT BETWEEN):
     //   WHERE active = ? AND age NOT BETWEEN ? AND ?
-    let (s, b) = sql(
-        QB::new("users")
-            .filter("active", true)
-            .whereNotBetween("age", 18i64, 65i64),
-    );
+    let (s, b) = sql(QB::new("users")
+        .filter("active", true)
+        .whereNotBetween("age", 18i64, 65i64));
     assert_eq!(
         s,
         "SELECT * FROM users WHERE active = ? AND age NOT BETWEEN ? AND ?"
     );
     assert_eq!(b, vec![json!(true), json!(18i64), json!(65i64)]);
     // The OR variant would incorrectly contain "OR" in the WHERE clause.
-    assert!(!s.contains("OR"), "NOT BETWEEN must not emit a stray OR: {s}");
+    assert!(
+        !s.contains("OR"),
+        "NOT BETWEEN must not emit a stray OR: {s}"
+    );
 }
 
 // ── ORDER BY ─────────────────────────────────────────────────────────────────
@@ -259,11 +254,9 @@ fn test_sql_order_by_desc() {
 
 #[test]
 fn test_sql_multiple_order_by() {
-    let (s, _) = sql(
-        QB::new("posts")
-            .order_by("published_at", "DESC")
-            .order_by_asc("id"),
-    );
+    let (s, _) = sql(QB::new("posts")
+        .order_by("published_at", "DESC")
+        .order_by_asc("id"));
     assert_eq!(s, "SELECT * FROM posts ORDER BY published_at DESC, id ASC");
 }
 
@@ -278,7 +271,8 @@ fn test_sql_limit_only() {
 #[test]
 fn test_sql_offset_only() {
     let (s, _) = sql(QB::new("users").offset(20));
-    assert_eq!(s, "SELECT * FROM users OFFSET 20");
+    // SQLite needs a LIMIT for an offset-only query. -1 means unbounded.
+    assert_eq!(s, "SELECT * FROM users LIMIT -1 OFFSET 20");
 }
 
 #[test]
@@ -305,15 +299,13 @@ fn test_sql_group_by() {
 
 #[test]
 fn test_sql_complex_chained_query() {
-    let (s, b) = sql(
-        QB::new("posts")
-            .select(&["id", "title", "views"])
-            .filter("published", true)
-            .where_op("views", ">=", 100i64)
-            .order_by_desc("published_at")
-            .limit(15)
-            .offset(0),
-    );
+    let (s, b) = sql(QB::new("posts")
+        .select(&["id", "title", "views"])
+        .filter("published", true)
+        .where_op("views", ">=", 100i64)
+        .order_by_desc("published_at")
+        .limit(15)
+        .offset(0));
     assert_eq!(
         s,
         "SELECT id, title, views FROM posts WHERE published = ? AND views >= ? ORDER BY published_at DESC LIMIT 15 OFFSET 0"

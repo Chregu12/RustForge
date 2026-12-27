@@ -2,8 +2,8 @@
 
 use crate::{BroadcastError, Broadcaster, Channel, ConnectionId, Event, PresenceInfo, UserId};
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Mutex;
 use tokio::sync::broadcast;
 
 /// Broadcast message sent through channel
@@ -47,14 +47,9 @@ pub struct BroadcastMessage {
 /// # }
 /// ```
 pub struct MemoryBroadcaster {
-    // Channel -> Set of connection IDs
-    subscriptions: Arc<Mutex<HashMap<Channel, HashSet<ConnectionId>>>>,
-
-    // Channel -> User presence info
-    presence: Arc<Mutex<HashMap<Channel, HashMap<UserId, PresenceInfo>>>>,
-
-    // Connection ID -> User ID mapping
-    connections: Arc<Mutex<HashMap<ConnectionId, Option<UserId>>>>,
+    // One record per channel and connection. This keeps presence and membership
+    // consistent when clients use multiple tabs or join several channels.
+    subscriptions: Mutex<HashMap<Channel, HashMap<ConnectionId, Option<PresenceInfo>>>>,
 
     // Broadcast channel for sending events to WebSocket handlers
     sender: broadcast::Sender<BroadcastMessage>,
@@ -66,9 +61,7 @@ impl MemoryBroadcaster {
         let (sender, _) = broadcast::channel(1000);
 
         Self {
-            subscriptions: Arc::new(Mutex::new(HashMap::new())),
-            presence: Arc::new(Mutex::new(HashMap::new())),
-            connections: Arc::new(Mutex::new(HashMap::new())),
+            subscriptions: Mutex::new(HashMap::new()),
             sender,
         }
     }
@@ -79,6 +72,21 @@ impl MemoryBroadcaster {
     /// for broadcast events.
     pub fn subscribe_to_events(&self) -> broadcast::Receiver<BroadcastMessage> {
         self.sender.subscribe()
+    }
+
+    #[cfg(feature = "redis-backend")]
+    pub(crate) fn has_connections(&self, channel: &Channel) -> bool {
+        self.subscriptions.lock().unwrap().contains_key(channel)
+    }
+
+    #[cfg(feature = "redis-backend")]
+    pub(crate) fn active_subscriptions(&self) -> Vec<(Channel, Vec<ConnectionId>)> {
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(channel, connections)| (channel.clone(), connections.keys().cloned().collect()))
+            .collect()
     }
 
     // ---- Synchronous core ------------------------------------------------
@@ -96,19 +104,24 @@ impl MemoryBroadcaster {
     // exactly the call a MediaFlow job makes after finishing an upload.
 
     /// Broadcast an event to a channel (synchronous core; see [`Broadcaster::broadcast`]).
-    pub fn broadcast_now(&self, channel: &Channel, event: &dyn Event) -> Result<(), BroadcastError> {
+    pub fn broadcast_now(
+        &self,
+        channel: &Channel,
+        event: &dyn Event,
+    ) -> Result<(), BroadcastError> {
         let connections = {
             let subs = self.subscriptions.lock().unwrap();
             subs.get(channel)
-                .map(|s| s.iter().cloned().collect::<Vec<_>>())
+                .map(|s| s.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default()
         };
 
+        let connection_count = connections.len();
         let message = BroadcastMessage {
             channel: channel.clone(),
             event_name: event.event_name().to_string(),
             data: event.to_json()?,
-            connections: connections.clone(),
+            connections,
         };
 
         // Ignore send errors (no receivers is ok).
@@ -117,7 +130,7 @@ impl MemoryBroadcaster {
         tracing::debug!(
             channel = %channel.name(),
             event = %event.event_name(),
-            connections = connections.len(),
+            connections = connection_count,
             "Event broadcasted"
         );
 
@@ -131,34 +144,20 @@ impl MemoryBroadcaster {
         connection_id: ConnectionId,
         user_id: Option<UserId>,
     ) -> Result<(), BroadcastError> {
-        {
-            let mut subs = self.subscriptions.lock().unwrap();
-            subs.entry(channel.clone())
-                .or_default()
-                .insert(connection_id.clone());
-        }
-
-        {
-            let mut conns = self.connections.lock().unwrap();
-            conns.insert(connection_id.clone(), user_id.clone());
-        }
-
-        if channel.is_presence() {
-            if let Some(ref uid) = user_id {
-                let mut pres = self.presence.lock().unwrap();
-                pres.entry(channel.clone())
-                    .or_default()
-                    .insert(uid.clone(), PresenceInfo::new(uid.clone()));
-            }
-        }
-
-        tracing::debug!(
-            channel = %channel.name(),
-            connection_id = %connection_id,
-            user_id = ?user_id,
-            "Connection subscribed"
-        );
-
+        let member = if channel.is_presence() {
+            let id = user_id.ok_or_else(|| {
+                BroadcastError::AuthorizationFailed("Presence requires a user ID".into())
+            })?;
+            Some(PresenceInfo::new(id))
+        } else {
+            None
+        };
+        self.subscriptions
+            .lock()
+            .unwrap()
+            .entry(channel.clone())
+            .or_default()
+            .insert(connection_id, member);
         Ok(())
     }
 
@@ -168,33 +167,13 @@ impl MemoryBroadcaster {
         channel: &Channel,
         connection_id: &ConnectionId,
     ) -> Result<(), BroadcastError> {
-        let user_id = {
-            let conns = self.connections.lock().unwrap();
-            conns.get(connection_id).cloned().flatten()
-        };
-
-        {
-            let mut subs = self.subscriptions.lock().unwrap();
-            if let Some(conns) = subs.get_mut(channel) {
-                conns.remove(connection_id);
+        let mut subscriptions = self.subscriptions.lock().unwrap();
+        if let Some(connections) = subscriptions.get_mut(channel) {
+            connections.remove(connection_id);
+            if connections.is_empty() {
+                subscriptions.remove(channel);
             }
         }
-
-        if channel.is_presence() {
-            if let Some(uid) = user_id {
-                let mut pres = self.presence.lock().unwrap();
-                if let Some(channel_pres) = pres.get_mut(channel) {
-                    channel_pres.remove(&uid);
-                }
-            }
-        }
-
-        tracing::debug!(
-            channel = %channel.name(),
-            connection_id = %connection_id,
-            "Connection unsubscribed"
-        );
-
         Ok(())
     }
 
@@ -203,7 +182,7 @@ impl MemoryBroadcaster {
         let subs = self.subscriptions.lock().unwrap();
         Ok(subs
             .get(channel)
-            .map(|s| s.iter().cloned().collect())
+            .map(|s| s.keys().cloned().collect())
             .unwrap_or_default())
     }
 
@@ -215,11 +194,13 @@ impl MemoryBroadcaster {
             ));
         }
 
-        let pres = self.presence.lock().unwrap();
-        Ok(pres
+        let subscriptions = self.subscriptions.lock().unwrap();
+        let records = subscriptions
             .get(channel)
-            .map(|p| p.values().cloned().collect())
-            .unwrap_or_default())
+            .into_iter()
+            .flat_map(|connections| connections.values())
+            .filter_map(Clone::clone);
+        Ok(crate::broadcaster::distinct_users(records))
     }
 
     /// Check whether a connection is subscribed to a channel (synchronous core).
@@ -231,7 +212,7 @@ impl MemoryBroadcaster {
         let subs = self.subscriptions.lock().unwrap();
         Ok(subs
             .get(channel)
-            .map(|s| s.contains(connection_id))
+            .map(|s| s.contains_key(connection_id))
             .unwrap_or(false))
     }
 
@@ -246,8 +227,6 @@ impl MemoryBroadcaster {
     #[cfg(test)]
     pub fn clear(&self) {
         self.subscriptions.lock().unwrap().clear();
-        self.presence.lock().unwrap().clear();
-        self.connections.lock().unwrap().clear();
     }
 }
 

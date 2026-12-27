@@ -1,0 +1,705 @@
+{
+  "source": "https://laravel.com/docs/13.x/validation#available-validation-rules",
+  "groups": {
+    "booleans": [
+      "accepted",
+      "accepted_if",
+      "boolean",
+      "declined",
+      "declined_if"
+    ],
+    "strings": [
+      "active_url",
+      "alpha",
+      "alpha_dash",
+      "alpha_num",
+      "ascii",
+      "confirmed",
+      "current_password",
+      "different",
+      "doesnt_start_with",
+      "doesnt_end_with",
+      "email",
+      "ends_with",
+      "enum",
+      "hex_color",
+      "in",
+      "ip",
+      "json",
+      "lowercase",
+      "mac_address",
+      "max",
+      "min",
+      "not_in",
+      "regex",
+      "not_regex",
+      "same",
+      "size",
+      "starts_with",
+      "string",
+      "uppercase",
+      "url",
+      "ulid",
+      "uuid"
+    ],
+    "numbers": [
+      "between",
+      "decimal",
+      "different",
+      "digits",
+      "digits_between",
+      "gt",
+      "gte",
+      "integer",
+      "lt",
+      "lte",
+      "max",
+      "max_digits",
+      "min",
+      "min_digits",
+      "multiple_of",
+      "numeric",
+      "same",
+      "size"
+    ],
+    "arrays": [
+      "array",
+      "array_keys",
+      "between",
+      "contains",
+      "doesnt_contain",
+      "distinct",
+      "in_array",
+      "in_array_keys",
+      "list",
+      "max",
+      "min",
+      "size"
+    ],
+    "dates": [
+      "after",
+      "after_or_equal",
+      "before",
+      "before_or_equal",
+      "date",
+      "date_equals",
+      "date_format",
+      "different",
+      "timezone"
+    ],
+    "files": [
+      "between",
+      "dimensions",
+      "encoding",
+      "extensions",
+      "file",
+      "image",
+      "max",
+      "min",
+      "mimetypes",
+      "mimes",
+      "size"
+    ],
+    "database": [
+      "exists",
+      "unique"
+    ],
+    "utilities": [
+      "any_of",
+      "bail",
+      "exclude",
+      "exclude_if",
+      "exclude_unless",
+      "exclude_with",
+      "exclude_without",
+      "filled",
+      "missing",
+      "missing_if",
+      "missing_unless",
+      "missing_with",
+      "missing_with_all",
+      "nullable",
+      "present",
+      "present_if",
+      "present_unless",
+      "present_with",
+      "present_with_all",
+      "prohibited",
+      "prohibited_if",
+      "prohibited_if_accepted",
+      "prohibited_if_declined",
+      "prohibited_unless",
+      "prohibits",
+      "required",
+      "required_if",
+      "required_if_accepted",
+      "required_if_declined",
+      "required_unless",
+      "required_with",
+      "required_with_all",
+      "required_without",
+      "required_without_all",
+      "required_array_keys",
+      "sometimes"
+    ]
+  },
+  "rules": {
+    "accepted": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "accepted_if": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "active_url": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Explicit DNS resolver; built-in Hickory adapter sends DNS only to a configured loopback service.",
+      "required_feature": "dns",
+      "probe": "dns"
+    },
+    "after": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "after_or_equal": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "alpha": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "alpha_dash": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "alpha_num": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Rust error-code alias: alpha_numeric.",
+      "probe": "native"
+    },
+    "any_of": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "array": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "array_keys": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. JSON object key allowlist via ScalarRule::AllowedArrayKeys.",
+      "probe": "native"
+    },
+    "ascii": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "bail": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "before": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "before_or_equal": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "between": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "boolean": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "confirmed": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "contains": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "current_password": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Application binds the verifier to the authenticated principal. Precognition skips this rule.",
+      "probe": "services"
+    },
+    "date": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "date_equals": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Chrono temporal types and IANA bundle. Applications select structured relative-day or field boundaries.",
+      "probe": "native"
+    },
+    "date_format": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "decimal": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs. Use JSON strings to retain exact lexical scale.",
+      "probe": "foundation"
+    },
+    "declined": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "declined_if": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "different": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "digits": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "digits_between": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "dimensions": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Optional raster metadata for PNG, JPEG, GIF, BMP and WebP, plus primary-image extent metadata for AVIF and HEIF. Controls include width, height and expected or bounded ratios with raster rounding.",
+      "required_feature": "image-content",
+      "probe": "image"
+    },
+    "distinct": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Array-wide and concrete wildcard rules with strict, numeric-equivalent or case-insensitive comparison.",
+      "probe": "native"
+    },
+    "doesnt_contain": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "doesnt_end_with": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "doesnt_start_with": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "email": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Syntax plus an opt-in DNS mail exchange rule with an address fallback and null MX rejection.",
+      "probe": "native"
+    },
+    "encoding": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. WHATWG codec labels plus strict ASCII and ISO-8859-1. Explicit bytes or representability of JSON text.",
+      "probe": "native"
+    },
+    "ends_with": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "enum": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "exclude": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. JSON array positions are preserved with null placeholders when an entire entry is removed.",
+      "probe": "exclude"
+    },
+    "exclude_if": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "exclude"
+    },
+    "exclude_unless": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "exclude"
+    },
+    "exclude_with": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "exclude"
+    },
+    "exclude_without": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "exclude"
+    },
+    "exists": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "services"
+    },
+    "extensions": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "upload"
+    },
+    "file": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "upload"
+    },
+    "filled": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "gt": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "gte": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "hex_color": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "image": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Content identification, including HEIF and AVIF MIME types. SVG must be enabled explicitly.",
+      "probe": "upload"
+    },
+    "in": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "in_array": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "in_array_keys": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "integer": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "ip": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "json": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "list": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "lowercase": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "lt": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "lte": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "mac_address": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "max": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "max_digits": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "mimes": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Content signature maps to an allowed extension/MIME type, independently of the filename.",
+      "probe": "upload"
+    },
+    "mimetypes": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs. Content signature classification using a bounded reader.",
+      "probe": "upload"
+    },
+    "min": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "min_digits": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "missing": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "missing_if": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "missing_unless": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "missing_with": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "missing_with_all": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "multiple_of": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs. DecimalMultipleRule handles exact bounded decimal multiples. ScalarRule preserves integer multiples.",
+      "probe": "foundation"
+    },
+    "not_in": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "not_regex": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "nullable": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "numeric": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "present": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "present_if": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "present_unless": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "present_with": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "present_with_all": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "prohibited": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "prohibited_if": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "prohibited_if_accepted": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "prohibited_if_declined": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "prohibited_unless": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "prohibits": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "regex": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "required": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "required_array_keys": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "required_if": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "required_if_accepted": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "required_if_declined": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "required_unless": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "required_with": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "required_with_all": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "required_without": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "required_without_all": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "same": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "size": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "sometimes": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "starts_with": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "string": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "timezone": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "ulid": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_rules.rs",
+      "probe": "foundation"
+    },
+    "unique": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "services"
+    },
+    "uppercase": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "url": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    },
+    "uuid": {
+      "status": "verified",
+      "evidence_or_gap": "tests/laravel_13_extended.rs",
+      "probe": "native"
+    }
+  }
+}

@@ -49,6 +49,9 @@ use async_trait::async_trait;
 use std::marker::PhantomData;
 use thiserror::Error;
 
+#[cfg(feature = "orm")]
+pub mod sql;
+
 /// Factory errors
 #[derive(Debug, Error)]
 pub enum FactoryError {
@@ -135,7 +138,7 @@ pub trait Factory: Sized + Send {
 /// Builder for creating multiple factory instances with shared state
 pub struct FactoryBuilder<F: Factory> {
     count: usize,
-    states: Vec<Box<dyn FnOnce(&mut F::Model) + Send>>,
+    states: Vec<Box<dyn Fn(&mut F::Model) + Send>>,
     _phantom: PhantomData<F>,
 }
 
@@ -150,9 +153,9 @@ impl<F: Factory + Default> FactoryBuilder<F> {
     }
 
     /// Add a state modifier that will be applied to all instances
-    pub fn state<Fn>(mut self, modifier: Fn) -> Self
+    pub fn state<S>(mut self, modifier: S) -> Self
     where
-        Fn: FnOnce(&mut F::Model) + Send + 'static,
+        S: Fn(&mut F::Model) + Send + 'static,
     {
         self.states.push(Box::new(modifier));
         self
@@ -160,7 +163,19 @@ impl<F: Factory + Default> FactoryBuilder<F> {
 
     /// Create all instances
     pub async fn create(self) -> Result<Vec<F::Model>, FactoryError> {
-        F::create_many(self.count).await
+        if self.states.is_empty() {
+            return F::create_many(self.count).await;
+        }
+        let mut results = Vec::with_capacity(self.count);
+        for _ in 0..self.count {
+            let using_state = F::default().state(|record| {
+                for state in &self.states {
+                    state(record);
+                }
+            });
+            results.push(using_state.create().await?);
+        }
+        Ok(results)
     }
 }
 

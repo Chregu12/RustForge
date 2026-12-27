@@ -108,7 +108,10 @@ fn parse_route_item(input: ParseStream) -> syn::Result<RouteDefinition> {
 
                 let middlewares_content;
                 syn::bracketed!(middlewares_content in input);
-                let middleware_list = syn::punctuated::Punctuated::<LitStr, Token![,]>::parse_terminated(&middlewares_content)?;
+                let middleware_list =
+                    syn::punctuated::Punctuated::<LitStr, Token![,]>::parse_terminated(
+                        &middlewares_content,
+                    )?;
                 let middlewares: Vec<LitStr> = middleware_list.into_iter().collect();
 
                 let nested_content;
@@ -214,7 +217,10 @@ fn generate_route_code(
                 #(#nested_code)*
             }
         }
-        RouteDefinition::Prefix { prefix: pfx, nested } => {
+        RouteDefinition::Prefix {
+            prefix: pfx,
+            nested,
+        } => {
             let new_prefix = if prefix.is_empty() {
                 pfx.value()
             } else {
@@ -689,13 +695,8 @@ struct ModelField {
 }
 
 enum Relationship {
-    BelongsTo {
-        model: Ident,
-        foreign_key: Ident,
-    },
-    HasMany {
-        model: Ident,
-    },
+    BelongsTo { model: Ident, foreign_key: Ident },
+    HasMany { model: Ident },
 }
 
 impl Parse for ModelInput {
@@ -828,22 +829,25 @@ pub fn request_impl(input: TokenStream) -> TokenStream {
                 .iter()
                 .filter_map(|rule| match rule {
                     ValidationRule::Email => Some(quote! {
-                        if !self.#field_name.contains('@') {
-                            errors.push(format!("{} must be a valid email", #field_str));
+                        {
+                            use rf_validation::ext_validator::ValidateEmail as _;
+                            if !__value.validate_email() {
+                                errors.push(format!("{} must be a valid email", #field_str));
+                            }
                         }
                     }),
                     ValidationRule::Length { min, max } => {
                         if let Some(min_val) = min {
                             if let Some(max_val) = max {
                                 Some(quote! {
-                                    let len = self.#field_name.len();
-                                    if len < #min_val || len > #max_val {
+                                    let len = __value.chars().count();
+                                    if !(#min_val..=#max_val).contains(&len) {
                                         errors.push(format!("{} must be between {} and {} characters", #field_str, #min_val, #max_val));
                                     }
                                 })
                             } else {
                                 Some(quote! {
-                                    if self.#field_name.len() < #min_val {
+                                    if __value.chars().count() < #min_val {
                                         errors.push(format!("{} must be at least {} characters", #field_str, #min_val));
                                     }
                                 })
@@ -853,19 +857,17 @@ pub fn request_impl(input: TokenStream) -> TokenStream {
                         }
                     }
                     ValidationRule::Range { min, max } => Some(quote! {
-                        if let Ok(val) = self.#field_name.parse::<i32>() {
-                            if val < #min || val > #max {
-                                errors.push(format!("{} must be between {} and {}", #field_str, #min, #max));
-                            }
+                        if !__value.parse::<i32>().is_ok_and(|val| (#min..=#max).contains(&val)) {
+                            errors.push(format!("{} must be between {} and {}", #field_str, #min, #max));
                         }
                     }),
                     ValidationRule::Uppercase => Some(quote! {
-                        if !self.#field_name.chars().any(|c| c.is_uppercase()) {
+                        if !__value.chars().any(|c| c.is_uppercase()) {
                             errors.push(format!("{} must contain at least one uppercase letter", #field_str));
                         }
                     }),
                     ValidationRule::Number => Some(quote! {
-                        if !self.#field_name.chars().any(|c| c.is_numeric()) {
+                        if !__value.chars().any(|c| c.is_numeric()) {
                             errors.push(format!("{} must contain at least one number", #field_str));
                         }
                     }),
@@ -873,16 +875,36 @@ pub fn request_impl(input: TokenStream) -> TokenStream {
                 })
                 .collect();
 
-            quote! {
-                #(#rules)*
+            if rules.is_empty() {
+                return quote! {};
+            }
+            if f.validations.iter().any(|v| matches!(v, ValidationRule::Optional)) {
+                quote! {
+                    if let Some(__value) = &self.#field_name {
+                        #(#rules)*
+                    }
+                }
+            } else {
+                quote! {
+                    {
+                        let __value = &self.#field_name;
+                        #(#rules)*
+                    }
+                }
             }
         })
         .collect();
 
     let expanded = quote! {
-        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+        #[derive(Clone, serde::Serialize, serde::Deserialize)]
         pub struct #name {
             #(#field_defs,)*
+        }
+
+        impl ::std::fmt::Debug for #name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                f.debug_struct(stringify!(#name)).finish_non_exhaustive()
+            }
         }
 
         impl #name {
@@ -913,8 +935,14 @@ struct RequestField {
 
 enum ValidationRule {
     Email,
-    Length { min: Option<usize>, max: Option<usize> },
-    Range { min: i32, max: i32 },
+    Length {
+        min: Option<usize>,
+        max: Option<usize>,
+    },
+    Range {
+        min: i32,
+        max: i32,
+    },
     Uppercase,
     Number,
     Optional,
@@ -957,6 +985,12 @@ impl Parse for RequestInput {
                         } else {
                             None
                         };
+                        if !args_content.is_empty() || min.zip(max).is_some_and(|(lo, hi)| lo > hi)
+                        {
+                            return Err(args_content.error(
+                                "Expected length(min) or length(min, max) with ordered bounds",
+                            ));
+                        }
                         ValidationRule::Length { min, max }
                     }
                     "range" => {
@@ -965,12 +999,21 @@ impl Parse for RequestInput {
                         let min_lit: syn::LitInt = args_content.parse()?;
                         args_content.parse::<Token![,]>()?;
                         let max_lit: syn::LitInt = args_content.parse()?;
-                        ValidationRule::Range {
-                            min: min_lit.base10_parse()?,
-                            max: max_lit.base10_parse()?,
+                        let min = min_lit.base10_parse()?;
+                        let max = max_lit.base10_parse()?;
+                        if min > max || !args_content.is_empty() {
+                            return Err(
+                                args_content.error("Expected range(min, max) with ordered bounds")
+                            );
                         }
+                        ValidationRule::Range { min, max }
                     }
-                    _ => ValidationRule::Email, // default fallback
+                    _ => {
+                        return Err(syn::Error::new(
+                            rule_name.span(),
+                            "Unknown request validation rule",
+                        ))
+                    }
                 };
 
                 validations.push(rule);
@@ -982,9 +1025,10 @@ impl Parse for RequestInput {
                 } else if content.peek(Token![|]) {
                     content.parse::<Token![|]>()?;
                     let opt: Ident = content.parse()?;
-                    if opt == "optional" {
-                        validations.push(ValidationRule::Optional);
+                    if opt != "optional" {
+                        return Err(syn::Error::new(opt.span(), "Expected optional"));
                     }
+                    validations.push(ValidationRule::Optional);
                     break;
                 } else {
                     break;
@@ -996,7 +1040,7 @@ impl Parse for RequestInput {
                 validations,
             });
 
-            if content.peek(Token![,]) {
+            if !content.is_empty() {
                 content.parse::<Token![,]>()?;
             }
         }

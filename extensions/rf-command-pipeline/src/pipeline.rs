@@ -98,13 +98,23 @@ impl<E: CommandExecutor> PipelineBuilder<E> {
             match self.executor.execute(&cmd.name, cmd.args.clone()).await {
                 Ok(output) => {
                     let duration = start.elapsed();
-                    let result = CommandResult::success(cmd.name.clone(), cmd.args.clone(), output, duration);
+                    let result = CommandResult::success(
+                        cmd.name.clone(),
+                        cmd.args.clone(),
+                        output,
+                        duration,
+                    );
                     summary.add_result(result);
                     last_success = true;
                 }
                 Err(error) => {
                     let duration = start.elapsed();
-                    let result = CommandResult::failure(cmd.name.clone(), cmd.args.clone(), error.clone(), duration);
+                    let result = CommandResult::failure(
+                        cmd.name.clone(),
+                        cmd.args.clone(),
+                        error.clone(),
+                        duration,
+                    );
                     summary.add_result(result);
                     last_success = false;
 
@@ -129,7 +139,10 @@ impl<E: CommandExecutor> PipelineBuilder<E> {
     }
 
     /// Execute multiple commands in parallel
-    pub async fn execute_parallel(&self, commands: Vec<(&str, Vec<String>)>) -> PipelineResult<ExecutionSummary>
+    pub async fn execute_parallel(
+        &self,
+        commands: Vec<(&str, Vec<String>)>,
+    ) -> PipelineResult<ExecutionSummary>
     where
         E: 'static,
     {
@@ -227,7 +240,10 @@ impl<E: CommandExecutor> Pipeline<E> {
     }
 
     /// Execute commands in parallel
-    pub async fn parallel(&self, commands: Vec<(&str, Vec<String>)>) -> PipelineResult<ExecutionSummary>
+    pub async fn parallel(
+        &self,
+        commands: Vec<(&str, Vec<String>)>,
+    ) -> PipelineResult<ExecutionSummary>
     where
         E: 'static,
     {
@@ -281,11 +297,7 @@ mod tests {
         let executor = DummyExecutor;
         let pipeline = Pipeline::new(executor);
 
-        let commands = vec![
-            ("cmd1", vec![]),
-            ("cmd2", vec![]),
-            ("cmd3", vec![]),
-        ];
+        let commands = vec![("cmd1", vec![]), ("cmd2", vec![]), ("cmd3", vec![])];
 
         let result = pipeline.parallel(commands).await;
         assert!(result.is_ok());

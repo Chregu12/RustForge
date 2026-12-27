@@ -2,9 +2,9 @@
 
 #[cfg(test)]
 mod tests {
+    use rf_auth::auth_manager::with_auth_scope_sync;
     use rf_auth::prelude::*;
     use rf_auth::{Auth, AuthManager, Guard};
-    use rf_auth::auth_manager::with_auth_scope_sync;
     use serde::{Deserialize, Serialize};
 
     // ── Password Hashing ─────────────────────────────────────────
@@ -69,7 +69,12 @@ mod tests {
 
     #[test]
     fn jwt_role_checks() {
-        let claims = Claims::new(1, "u@e.com".into(), vec!["admin".into(), "editor".into()], 1);
+        let claims = Claims::new(
+            1,
+            "u@e.com".into(),
+            vec!["admin".into(), "editor".into()],
+            1,
+        );
         assert!(claims.has_any_role(&["admin", "superadmin"]));
         assert!(!claims.has_any_role(&["superadmin", "guest"]));
         assert!(claims.has_all_roles(&["admin", "editor"]));
@@ -135,7 +140,10 @@ mod tests {
             assert!(!auth.check());
             assert!(auth.guest());
 
-            let user = TestUser { id: 1, email: "test@test.com".into() };
+            let user = TestUser {
+                id: 1,
+                email: "test@test.com".into(),
+            };
             auth.login(user).expect("login");
 
             assert!(auth.check());
@@ -167,7 +175,10 @@ mod tests {
     fn auth_manager_remember() {
         with_auth_scope_sync(|| {
             let auth = AuthManager::new();
-            let user = TestUser { id: 1, email: "t@t.com".into() };
+            let user = TestUser {
+                id: 1,
+                email: "t@t.com".into(),
+            };
             auth.login_with_remember(user, true).expect("login");
             assert!(auth.via_remember());
         });
@@ -197,7 +208,10 @@ mod tests {
             assert!(!Auth::check());
             assert!(Auth::guest());
 
-            let user = TestUser { id: 5, email: "facade@test.com".into() };
+            let user = TestUser {
+                id: 5,
+                email: "facade@test.com".into(),
+            };
             Auth::login(user).expect("login");
             assert!(Auth::check());
             assert_eq!(Auth::id(), Some(5));
@@ -211,7 +225,6 @@ mod tests {
 
     #[derive(Clone)]
     struct GateUser {
-        id: i64,
         roles: Vec<String>,
     }
 
@@ -223,8 +236,12 @@ mod tests {
             async move { has }
         });
 
-        let admin = GateUser { id: 1, roles: vec!["admin".into()] };
-        let user = GateUser { id: 2, roles: vec!["user".into()] };
+        let admin = GateUser {
+            roles: vec!["admin".into()],
+        };
+        let user = GateUser {
+            roles: vec!["user".into()],
+        };
 
         assert!(gate.allows(&admin, "admin").await);
         assert!(gate.denies(&user, "admin").await);
@@ -239,11 +256,15 @@ mod tests {
             async move { is_admin }
         });
 
-        let admin = GateUser { id: 1, roles: vec!["admin".into()] };
+        let admin = GateUser {
+            roles: vec!["admin".into()],
+        };
         assert!(gate.any(&admin, &["edit", "delete"]).await);
         assert!(gate.all(&admin, &["edit", "delete"]).await);
 
-        let user = GateUser { id: 2, roles: vec!["user".into()] };
+        let user = GateUser {
+            roles: vec!["user".into()],
+        };
         assert!(gate.any(&user, &["edit", "delete"]).await);
         assert!(!gate.all(&user, &["edit", "delete"]).await);
     }
@@ -272,7 +293,9 @@ mod tests {
     fn auth_error_variants() {
         let _e1 = AuthError::InvalidCredentials;
         let _e2 = AuthError::TokenExpired;
-        let _e3 = AuthError::WeakPassword { reason: "too short".into() };
+        let _e3 = AuthError::WeakPassword {
+            reason: "too short".into(),
+        };
         let _e4 = AuthError::UserNotFound;
         let _e5 = AuthError::EmailExists;
         let _e6 = AuthError::InvalidSecret;
@@ -320,7 +343,9 @@ mod tests {
     #[test]
     fn email_verification_url() {
         let ev = EmailVerification::with_default_ttl("email-verify-secret-url-test!".into());
-        let url = ev.generate_url("https://example.com", 1, "u@t.com").expect("url");
+        let url = ev
+            .generate_url("https://example.com", 1, "u@t.com")
+            .expect("url");
         assert!(url.starts_with("https://example.com"));
         assert!(url.contains("token="));
     }
@@ -339,7 +364,9 @@ mod tests {
     #[test]
     fn password_reset_url() {
         let pr = PasswordReset::with_default_ttl("password-reset-secret-url-test!".into());
-        let url = pr.generate_url("https://app.com/reset", 1, "u@t.com").expect("url");
+        let url = pr
+            .generate_url("https://app.com/reset", 1, "u@t.com")
+            .expect("url");
         assert!(url.starts_with("https://app.com/reset"));
     }
 

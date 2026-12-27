@@ -45,7 +45,7 @@ pub trait Resource: Send + Sync {
 
     /// Get resource plural name
     fn plural() -> &'static str {
-        Self::name()  // Override this method to provide custom plural
+        Self::name() // Override this method to provide custom plural
     }
 
     /// Get resource group (for sidebar navigation)
@@ -189,7 +189,10 @@ pub trait Resource: Send + Sync {
     }
 
     /// Hook called before updating a record
-    async fn before_update(_model: &Self::Model, _data: &mut HashMap<String, Value>) -> ResourceResult<()> {
+    async fn before_update(
+        _model: &Self::Model,
+        _data: &mut HashMap<String, Value>,
+    ) -> ResourceResult<()> {
         Ok(())
     }
 

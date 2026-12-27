@@ -3,7 +3,7 @@
 //! ## Why this exists
 //!
 //! RustForge's `Mail` facade is a **synchronous** API (`Mail::to(..).send(..)`),
-//! but the real SMTP driver is `async` (lettre's [`AsyncSmtpTransport`]). Bridging
+//! but the real SMTP driver is `async` (lettre's [`lettre::AsyncSmtpTransport`]). Bridging
 //! sync → async naively is a well-known footgun:
 //!
 //! - [`tokio::runtime::Runtime::block_on`] from a thread already inside a Tokio
@@ -218,10 +218,17 @@ mod tests {
         mailer.deliver(sample_mail("sync")).unwrap();
 
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
-        assert_eq!(entries.len(), 1, "bridge must have delivered exactly one .eml");
+        assert_eq!(
+            entries.len(),
+            1,
+            "bridge must have delivered exactly one .eml"
+        );
         let eml = std::fs::read_to_string(entries[0].as_ref().unwrap().path()).unwrap();
         assert!(eml.contains("Subject: Bridged sync"), "eml:\n{eml}");
-        assert!(eml.contains("Hello through the deadlock-safe bridge"), "eml:\n{eml}");
+        assert!(
+            eml.contains("Hello through the deadlock-safe bridge"),
+            "eml:\n{eml}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

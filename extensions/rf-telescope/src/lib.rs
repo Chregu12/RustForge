@@ -35,15 +35,24 @@
 
 pub mod dashboard;
 pub mod middleware;
+#[cfg(feature = "distributed-pulse")]
+pub mod pulse;
 pub mod storage;
 pub mod watchers;
 
 pub use dashboard::Dashboard;
 pub use middleware::telescope_layer;
 pub use storage::{Entry, EntryType, Storage};
+#[cfg(feature = "runtime-watchers")]
+pub use watchers::runtime::{LogWatcher, RuntimeSink, RuntimeWriter};
 pub use watchers::{
-    cache::CacheWatcher, exception::ExceptionWatcher, job::JobWatcher, mail::MailWatcher,
-    query::QueryWatcher, request::RequestWatcher,
+    cache::CacheWatcher,
+    exception::ExceptionWatcher,
+    job::JobWatcher,
+    mail::MailWatcher,
+    operations::{ObservedOperation, ObservedOutcome},
+    query::QueryWatcher,
+    request::RequestWatcher,
 };
 
 use anyhow::Result;
@@ -54,6 +63,8 @@ use std::sync::Arc;
 pub struct Telescope {
     config: Arc<TelescopeConfig>,
     storage: Storage,
+    #[cfg(feature = "distributed-pulse")]
+    pulse: Option<pulse::Pulse>,
 }
 
 /// Telescope configuration
@@ -87,10 +98,31 @@ impl Default for TelescopeConfig {
 impl Telescope {
     /// Create a new Telescope instance
     pub fn new() -> Self {
+        let config = TelescopeConfig::default();
+        let mut storage = Storage::new();
+        storage.set_retention(config.retention_hours);
         Self {
-            config: Arc::new(TelescopeConfig::default()),
-            storage: Storage::new(),
+            config: Arc::new(config),
+            storage,
+            #[cfg(feature = "distributed-pulse")]
+            pulse: None,
         }
+    }
+
+    /// Use file-backed telemetry with the configured retention window.
+    pub async fn with_sqlite(mut self, path: impl AsRef<std::path::Path>) -> Result<Self> {
+        self.storage = Storage::sqlite(path, self.config.retention_hours).await?;
+        #[cfg(feature = "distributed-pulse")]
+        self.storage.set_pulse(self.pulse.clone());
+        Ok(self)
+    }
+
+    /// Mirror measured requests into the shared Pulse database.
+    #[cfg(feature = "distributed-pulse")]
+    pub fn with_distributed_pulse(mut self, pulse: pulse::Pulse) -> Self {
+        self.storage.set_pulse(Some(pulse.clone()));
+        self.pulse = Some(pulse);
+        self
     }
 
     /// Enable request watching
@@ -139,7 +171,37 @@ impl Telescope {
     pub fn retention_hours(mut self, hours: u32) -> Self {
         let config = Arc::make_mut(&mut self.config);
         config.retention_hours = hours;
+        self.storage.set_retention(hours);
         self
+    }
+
+    /// Prune old data even during quiet periods. The shutdown signal stops
+    /// scheduling new pruning operations.
+    pub async fn run_retention_until(
+        &self,
+        interval: std::time::Duration,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !interval.is_zero(),
+            "Telescope retention interval must be positive"
+        );
+        let mut timer = tokio::time::interval(interval);
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(()),
+                _ = timer.tick() => {
+                    self.storage.try_prune(i64::from(self.config.retention_hours)).await?;
+                    #[cfg(feature = "distributed-pulse")]
+                    if let Some(pulse) = &self.pulse {
+                        pulse.prune_configured().await?;
+                    }
+                }
+            }
+        }
     }
 
     /// Get the storage instance
@@ -154,7 +216,13 @@ impl Telescope {
 
     /// Check if Telescope is enabled
     pub fn is_enabled(&self) -> bool {
-        self.config.enabled
+        let production = ["APP_ENV", "RUST_ENV"].iter().any(|key| {
+            std::env::var(key).is_ok_and(|value| {
+                let value = value.trim();
+                value.eq_ignore_ascii_case("production") || value.eq_ignore_ascii_case("prod")
+            })
+        });
+        self.config.enabled && (!production || self.config.enabled_in_production)
     }
 
     /// Create middleware for Axum

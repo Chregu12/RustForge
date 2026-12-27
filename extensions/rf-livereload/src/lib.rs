@@ -34,8 +34,8 @@ use std::sync::Arc;
 
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use std::sync::RwLock;
+use thiserror::Error;
 use tokio::sync::broadcast;
 
 /// Live reload errors

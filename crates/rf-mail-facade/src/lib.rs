@@ -23,9 +23,11 @@
 //! ```rust
 //! use rf_mail_facade::Mail;
 //! ```
+//!
+//! Enable the `queue` feature to dispatch drafts to an actual background queue.
 
 // One source of truth: the real Mail facade lives in `rf-mail`.
-pub use rf_mail::facade::{Mail, Mailer, GLOBAL_MAILER};
+pub use rf_mail::facade::{DraftMail, Mail, Mailer, GLOBAL_MAILER};
 
 // Re-export commonly used types from rf-mail (kept for API stability).
 pub use rf_mail::{MailResult, Mailable, MemoryMailer};
