@@ -256,7 +256,6 @@ fn kubernetes_postgres_uses_external_secret_and_separate_job() {
     let pod = &deploy["spec"]["template"]["spec"];
     let job_pod = &job["spec"]["template"]["spec"];
     assert!(pod.get("initContainers").is_none());
-    assert!(pod.get("volumes").is_none());
     assert_eq!(job["kind"].as_str(), Some("Job"));
     assert_eq!(job["metadata"]["name"].as_str(), Some("forge-web-migrate"));
     assert_eq!(job["metadata"]["namespace"].as_str(), Some("production"));
@@ -266,7 +265,42 @@ fn kubernetes_postgres_uses_external_secret_and_separate_job() {
         (job_pod, &["DATABASE_URL"][..]),
     ] {
         assert_eq!(spec["securityContext"]["runAsUser"].as_u64(), Some(10001));
+        let volumes = spec["volumes"].as_sequence().unwrap();
+        assert_eq!(volumes.len(), 1);
+        let volume = &volumes[0];
+        assert_eq!(volume["name"].as_str(), Some("postgres-ca"));
+        let projection = &volume["secret"];
+        assert_eq!(projection["secretName"].as_str(), Some("forge-web-secrets"));
+        assert_eq!(projection["optional"].as_bool(), Some(true));
+        let items = projection["items"].as_sequence().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["key"].as_str(), Some("POSTGRES_CA_PEM"));
+        assert_eq!(items[0]["path"].as_str(), Some("ca.pem"));
+
         let container = &spec["containers"][0];
+        let mounts = container["volumeMounts"].as_sequence().unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0]["name"], volume["name"]);
+        assert_eq!(
+            mounts[0]["mountPath"].as_str(),
+            Some("/run/forge-postgres-ca")
+        );
+        assert_eq!(mounts[0]["readOnly"].as_bool(), Some(true));
+        assert!(container.get("envFrom").is_none());
+        let secret_keys: Vec<_> = container["env"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| {
+                entry
+                    .get("valueFrom")?
+                    .get("secretKeyRef")?
+                    .get("key")?
+                    .as_str()
+            })
+            .collect();
+        assert_eq!(secret_keys, keys);
+
         for &key in keys {
             let secret = &env(container, key)["valueFrom"]["secretKeyRef"];
             assert_eq!(secret["name"].as_str(), Some("forge-web-secrets"));

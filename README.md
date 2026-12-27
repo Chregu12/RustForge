@@ -28,13 +28,20 @@ fn build_app() -> Application {
 }
 ```
 
-Install [Rust](https://rustup.rs/) and run the example.
+Install [Rust](https://rustup.rs/). On Linux x86-64, install `clang` and `lld`.
+On Windows, use the MSVC toolchain with the C++ Build Tools.
+
+Clone the repository or unpack a [release](https://github.com/Chregu12/RustForge/releases)
+as `RustForge` and skip the clone step.
 
 ```sh
 git clone --depth 1 https://github.com/Chregu12/RustForge.git
 cd RustForge
 cargo run --locked -p blog-slice
 ```
+
+If port 3000 is busy, run `cargo run --locked -p blog-slice -- --port 3100`
+and use 3100 in the URLs below.
 
 In a second terminal, create a post and read it back with curl.
 

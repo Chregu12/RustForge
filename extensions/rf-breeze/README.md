@@ -27,7 +27,10 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 rf-auth-scaffolding = { path = "../RustForge/extensions/rf-auth-scaffolding" }
 ```
 
-Expose the generated modules in your crate:
+For an SQLite starter with `default-features = false`, add
+`features = ["sqlite"]` to `rf-auth-scaffolding`.
+
+Expose the generated modules in your crate.
 
 ```rust
 mod controllers {

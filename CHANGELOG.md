@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [1.0.0-rc.3] - Unreleased
+## [1.0.0-rc.3] - 2026-12-27
 
 ### Release candidate highlights
 
@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web or API starter with Forge. The [quickstart](README.md) covers both paths.
 - RustForge-managed TLS connections use pure ML-KEM-768 by default. Check
   [peer requirements](crates/rf-tls/README.md) before upgrading.
+- The generated Kubernetes PostgreSQL starter can mount a private CA in
+  both the application and migration job. See [connection settings](extensions/rf-deploy/README.md#kubernetes).
 - The reference API includes private uploads, durable job delivery and
   [Linux recovery drills](docs/LINUX_VM_STAGING.md). Check the
   [release evidence](docs/RELEASE_VERIFICATION.md) before deployment.

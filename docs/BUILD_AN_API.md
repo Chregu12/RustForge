@@ -4,7 +4,9 @@ This guide covers the Forge starter, a standalone SQLite application and tests f
 
 ## Create an application
 
-Use the complete checkout, including `vendor/`. By default Forge uses the
+Use the complete checkout, including `vendor/`. For a source archive, rename
+the unpacked directory to `RustForge` so the paths below resolve.
+By default Forge uses the
 checkout it was built from. Select another checkout with `RF_FRAMEWORK_PATH`
 or an explicit `--framework-path`. The old Git tag is available only with
 `--legacy` for compatibility tests.

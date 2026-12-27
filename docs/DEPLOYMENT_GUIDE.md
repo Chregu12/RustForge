@@ -8,47 +8,48 @@ uses in-memory storage and allows public writes.
 
 ## Prerequisites
 
-Use the [pinned Rust toolchain](../rust-toolchain.toml) and the repository
-root for these commands. Choose a [build profile](../examples/reference-app/README.md#build-profiles)
-before requesting credentials or provisioning storage. PostgreSQL and
-local files work in every build. The default build also includes SQLite
-and S3.
+Run these commands at the repository root with the
+[pinned Rust toolchain](../rust-toolchain.toml). The default
+[reference app](../examples/reference-app/README.md#build-profiles)
+includes SQLite for development. Production mode requires PostgreSQL in
+all profiles. Add `--features reference-app/s3` for S3 storage.
 
-For PostgreSQL with local files, build and test the release binary on
-disposable services first. The check needs PostgreSQL server tools,
-Redis, Python and `cargo-audit`.
+Build the PostgreSQL and local file profile with its HTTPS probe.
 
 ```sh
-bash scripts/production_check.sh --postgres-local
+cargo build --locked --release --no-default-features -p reference-app -p rf-transport
 ```
 
-For an independently packaged application, see the [Forge deployment
-recipe](COOKBOOK.md#16-deploy-artifacts). The commands below target the
-reference application.
+Use [Forge deployment recipes](COOKBOOK.md#16-deploy-artifacts) for an
+independently packaged application.
 
 ## Environment configuration
 
-Inject configuration into the process through your deployment environment.
-Keep passwords and signing material outside source control. This command
-assumes that the PostgreSQL URL and signing secret have already been set
-and the service account can write to both data directories.
+This example binds HTTPS to loopback. Mount the files below outside the
+checkout, restrict their permissions to the service account and create
+the private uploads directory. Set these variables in each terminal.
 
 ```sh
-: "${DATABASE_URL:?Set the PostgreSQL URL}"
-: "${JWT_SECRET:?Set a deployment-specific signing secret}"
-export DATABASE_URL JWT_SECRET
-APP_ENV=production HOST=127.0.0.1 PORT=3000 \
-  RF_STORAGE_ROOT=./data/uploads MAIL_MAILBOX=./data/mailbox \
-  ./target/release/reference-app
+export DATABASE_URL_FILE=/run/secrets/database-url
+export JWT_SECRET_FILE=/run/secrets/jwt
+export RF_TLS_CERT_FILE=/run/secrets/app-cert
+export RF_TLS_KEY_FILE=/run/secrets/app-key
+export RF_TLS_CA_FILE=/run/secrets/ca
+export RF_STORAGE_ROOT=/var/lib/rustforge/uploads
+export HOST=127.0.0.1 PORT=3000 APP_ENV=production
 ```
+
+Run `./target/release/reference-app` as an unprivileged user. Adjust the
+path if you set `CARGO_TARGET_DIR`.
 
 | Setting | Behavior |
 | --- | --- |
-| `APP_ENV=production` | Checks persistent SQL configuration and rejects development signing keys. Use a randomly generated secret of at least 32 bytes. |
-| `HOST`, `PORT` | Bind to loopback for a local reverse proxy. In a container use an address reachable from the service network. |
-| `RF_STORAGE_DISK` | Defaults to local files. For `s3` use an S3-enabled binary and the [private bucket settings](../examples/reference-app/README.md#private-uploads). |
-| `MAIL_MAILBOX` | Directory for local welcome messages. For external delivery configure the [TLS relay](../examples/reference-app/README.md#smtp-delivery) and an approved sender. |
-| `RF_QUEUE_WORKER` | Defaults to `true`. When disabled, another instance serving the same database must handle pending jobs. |
+| `DATABASE_URL_FILE` | A one-line PostgreSQL URL. Use [verified TLS over TCP](PRODUCTION_BACKENDS.md#verify-transport-first) or a protected local socket. |
+| `JWT_SECRET_FILE` | A single line of 64 random hexadecimal characters. Generate it once with `openssl rand -hex 32` and keep it across restarts. Never set a secret and its `_FILE` variant together. |
+| `RF_TLS_CERT_FILE`, `RF_TLS_KEY_FILE` | The server certificate chain and private key. Include `127.0.0.1` and the service DNS name in the certificate. The probe trusts the CA from `RF_TLS_CA_FILE`. |
+| `RF_STORAGE_ROOT` | Absolute, writable, persistent directory. For `RF_STORAGE_DISK=s3` follow the [private bucket guide](../examples/reference-app/README.md#private-uploads). |
+| `SMTP_HOST` | Production registration queues welcome messages only with [SMTP configured](../examples/reference-app/README.md#smtp-delivery). `MAIL_MAILBOX` is for development. |
+| `RF_QUEUE_WORKER` | Defaults to `true`. If you disable it, run a worker against the same database to deliver queued mail. |
 | `RF_POSTS_REDIS_URL` | Enables a shared post-list cache. A SQL version check detects stale results across replicas. |
 
 ## Database setup
@@ -62,9 +63,8 @@ temporary services. Run them only against disposable data.
 python3 scripts/check-service-tests.py --postgres-bin "$(pg_config --bindir)" --rounds 3
 ```
 
-Keep the database, private files and mailbox in your backup plan. A
-database restore can bring pending jobs back. The local mailbox deduplicates
-by message key. An SMTP retry can send a second message. Reconcile
+Back up database records and private files together. A restore can bring
+pending jobs back. SMTP retries can deliver a message twice. Reconcile
 unpublished files and legacy uploads before enabling downloads.
 
 ## Redis setup
@@ -77,13 +77,14 @@ SQL. Check that the database can handle the traffic during a cache outage.
 
 ## Health checks
 
-Run these probes from a second terminal. Adjust the address if needed.
+From the second terminal, run the loopback probes against the service
+above. They require a trusted certificate and pure ML-KEM-768.
 
 ```sh
-curl -fsS http://127.0.0.1:3000/health/live
-curl -fsS http://127.0.0.1:3000/health/ready
-curl -fsS http://127.0.0.1:3000/posts
-curl -fsS http://127.0.0.1:3000/metrics
+for path in /health/live /health/ready /posts /metrics; do
+  ./target/release/rf-transport get --ca "$RF_TLS_CA_FILE" \
+    --peer "$HOST:$PORT" --path "$path" || exit 1
+done
 ```
 
 Route traffic only after readiness returns 200. A working process can
@@ -94,19 +95,12 @@ test inbox before enabling the worker for real users.
 
 ## Docker deployment
 
-The [container walkthrough](deployment/docker.md) covers the repository
-build context, Docker Compose and persistent volumes. Use the supplied
-Compose credentials only for local testing. With BuildKit and a dedicated
-test daemon, check both runtime images using these commands.
-
-```sh
-bash scripts/reference-container-smoke.sh
-bash scripts/reference-container-smoke.sh --postgres
-```
-
-These checks use a disposable volume, run as a non-root user, test a clean
-shutdown, then replace the container and read the previous data. Neither
-test exposes host ports.
+The [container walkthrough](deployment/docker.md) covers the Docker build,
+private credentials and persistent volumes. With BuildKit and an isolated
+test daemon, run `bash scripts/reference-container-smoke.sh`. It creates a
+temporary Compose project with PostgreSQL, publishes HTTPS on loopback,
+and checks graceful shutdown, replacement and data recovery. Set
+`SMOKE_PORT` to choose a free loopback port.
 
 ## Kubernetes deployment
 
@@ -117,8 +111,8 @@ real credentials through the cluster's secret management and check the
 volume's ownership before the first rollout.
 
 For [several replicas](../examples/reference-app/README.md#running-several-instances),
-use shared PostgreSQL and shared storage or a private bucket. With file
-mailboxes, workers must also share the mailbox. Update the rollout strategy
+use shared PostgreSQL and shared storage or a private bucket. Configure the same
+SMTP relay for each mail worker. Update the rollout strategy
 only after verifying overlapping old and new processes against the same
 schema. Test failover and SIGTERM with requests and jobs in progress.
 

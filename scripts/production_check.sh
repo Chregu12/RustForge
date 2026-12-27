@@ -207,8 +207,13 @@ fi
 # 21. Check Docker support
 print_check "Checking for Dockerfile..."
 if [ -f "Dockerfile" ]; then
-    if cmp -s Dockerfile examples/reference-app/Dockerfile; then
-        print_success "Dockerfile matches the reference application"
+    # ZIP tools and Windows checkouts can materialize the symlink as text.
+    alias_path=examples/reference-app/Dockerfile
+    if cmp -s Dockerfile "$alias_path" || {
+        [[ ! -L "$alias_path" && -f "$alias_path" ]] &&
+            [[ "$(cat "$alias_path")" == "../../Dockerfile" ]]
+    }; then
+        print_success "Reference application points to the root Dockerfile"
     else
         print_error "Root Dockerfile differs from examples/reference-app/Dockerfile"
     fi

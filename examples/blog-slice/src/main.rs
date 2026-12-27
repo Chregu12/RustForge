@@ -66,18 +66,33 @@ fn build_app() -> Application {
     Application::from_routes(rf::global_router())
 }
 
+fn listen_port(args: &[std::ffi::OsString]) -> Option<u16> {
+    match args {
+        [] => Some(3000),
+        [flag, value] if flag == "--port" => value.to_str()?.parse().ok(),
+        _ => None,
+    }
+}
+
 #[tokio::main]
-async fn main() {
+async fn main() -> std::io::Result<()> {
+    let Some(port) = listen_port(&std::env::args_os().skip(1).collect::<Vec<_>>()) else {
+        eprintln!("Usage: blog-slice [--port 0..65535]");
+        std::process::exit(2);
+    };
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .inspect_err(|_| {
+            eprintln!("Cannot listen on 127.0.0.1:{port}. Try --port 0 for a free port.")
+        })?;
+
     DB::statement(
         "CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
     )
-    .expect("create table");
+    .map_err(std::io::Error::other)?;
     let app = build_app();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
-        .await
-        .expect("bind");
-    println!("blog-slice listening on http://127.0.0.1:3000");
-    app.serve(listener).await.expect("serve");
+    println!("blog-slice listening on http://{}", listener.local_addr()?);
+    app.serve(listener).await
 }
 
 #[cfg(test)]
@@ -138,6 +153,18 @@ mod tests {
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    }
+
+    #[test]
+    fn blog_port_defaults_to_3000_and_supports_an_available_port() {
+        assert_eq!(listen_port(&[]), Some(3000));
+        assert_eq!(listen_port(&["--port".into(), "3100".into()]), Some(3100));
+        assert_eq!(listen_port(&["--port".into(), "0".into()]), Some(0));
+        for value in ["-1", "65536", "localhost:3000", ""] {
+            assert_eq!(listen_port(&["--port".into(), value.into()]), None);
+        }
+        assert_eq!(listen_port(&["--port".into()]), None);
+        assert_eq!(listen_port(&["--host".into(), "0.0.0.0".into()]), None);
     }
 
     #[test]

@@ -111,6 +111,29 @@ const DATABASE_MOUNT: &str = "        volumeMounts:
           mountPath: /app/database
 ";
 
+const POSTGRES_CA_MOUNT: &str = "        volumeMounts:
+        - name: postgres-ca
+          mountPath: /run/forge-postgres-ca
+          readOnly: true
+";
+
+fn postgres_ca_volume(yaml: &mut String, app_name: &str) {
+    // The CA is optional when the server uses a public root. SQLx will reject
+    // a missing or invalid CA if the URL explicitly selects its file.
+    let _ = write!(
+        yaml,
+        r#"      volumes:
+      - name: postgres-ca
+        secret:
+          secretName: "{app_name}-secrets"
+          optional: true
+          items:
+          - key: POSTGRES_CA_PEM
+            path: ca.pem
+"#
+    );
+}
+
 pub(super) fn deployment(builder: &KubernetesBuilder, starter: Starter) -> String {
     let name = &builder.app_name;
     let namespace = &builder.namespace;
@@ -195,7 +218,10 @@ spec:
 "#
     );
 
-    if !starter.postgres {
+    if starter.postgres {
+        yaml.push_str(POSTGRES_CA_MOUNT);
+        postgres_ca_volume(&mut yaml, name);
+    } else {
         yaml.push_str(DATABASE_MOUNT);
         let _ = write!(
             yaml,
@@ -231,7 +257,7 @@ pub(super) fn job(builder: &KubernetesBuilder, starter: Starter) -> String {
             ..starter
         },
     );
-    format!(
+    let mut yaml = format!(
         r#"apiVersion: batch/v1
 kind: Job
 metadata:
@@ -247,8 +273,10 @@ spec:
       - name: migrate
         image: "{image}"
         args: ["--forge-migrate", "run", "--force"]
-{CONTAINER_SECURITY}{env}"#
-    )
+{CONTAINER_SECURITY}{env}{POSTGRES_CA_MOUNT}"#
+    );
+    postgres_ca_volume(&mut yaml, name);
+    yaml
 }
 
 fn environment(builder: &KubernetesBuilder, starter: Starter) -> String {

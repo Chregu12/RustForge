@@ -155,15 +155,16 @@ whole checkout.
 
 Before tagging a candidate, repeat the [dependency review](PRODUCTION_READINESS.md#dependency-review)
 on the exact lockfile. Run the following commands independently with
-`cargo-audit`, `cargo-deny`, Node.js 20+, PostgreSQL server tools and a Docker engine with BuildKit.
+`cargo-audit`, `cargo-deny`, Node.js 20+, PostgreSQL server tools, Python 3.11+,
+`jq`, a Docker engine with BuildKit and Compose v2, and the OpenSSL CLI
+required by the [Linux staging guide](LINUX_STAGING.md#prepare-the-host).
 
 ```sh
 cargo audit
 cargo deny --locked check
 python3 scripts/check-reference-dependencies.py --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
 python3 scripts/check-guide-examples.py --http --postgres-bin "$(pg_config --bindir)"
-bash scripts/reference-container-smoke.sh
-bash scripts/reference-container-smoke.sh --postgres
+cargo e2e-check --postgres --compose
 ```
 
 The profile check examines the four [driver combinations](../examples/reference-app/README.md#build-profiles)

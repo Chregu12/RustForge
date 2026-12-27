@@ -120,8 +120,12 @@ send_json() {
 
 start
 original_app_id="$(container_id app)"
+image="$(docker inspect --format '{{.Image}}' "$original_app_id")"
+if [[ "${APP_IMAGE:-}" == sha256:* && "$image" != "$APP_IMAGE" ]]; then
+    echo "Reference container does not use the selected image" >&2
+    exit 1
+fi
 if [[ -n "${SMOKE_IMAGE_PLATFORM:-}" ]]; then
-    image="$(docker inspect --format '{{.Image}}' "$original_app_id")"
     platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
     if [[ "$platform" != "$SMOKE_IMAGE_PLATFORM" ]]; then
         echo "Reference image platform is $platform, expected $SMOKE_IMAGE_PLATFORM" >&2

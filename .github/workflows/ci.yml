@@ -1472,7 +1472,15 @@ jobs:
           --test mail_flows_http --test persistent_password_reset_http --test persistent_email_verification_http
 
       - name: Test authorization, persisted data, replacement and recovery
-        run: bash scripts/reference-app-smoke.sh
+        run: |
+          if [[ "$SMOKE_CONTAINER" != "1" ]]; then
+            bash scripts/reference-app-smoke.sh
+          elif [[ "$SMOKE_IMAGE_PLATFORM" == "linux/amd64" ]]; then
+            bash scripts/reference-container-smoke.sh
+          else
+            docker build --iidfile "$RUNNER_TEMP/reference.id" .
+            bash scripts/reference-container-smoke.sh --postgres "$(cat "$RUNNER_TEMP/reference.id")"
+          fi
         env:
           SMOKE_PORT: "3838"
           SMOKE_WAIT: "90"

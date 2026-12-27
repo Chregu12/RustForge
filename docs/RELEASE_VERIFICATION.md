@@ -1,23 +1,32 @@
 # RustForge release verification
 
-**Decision on 27 December 2026 — hold public launch.** Use this checkout as a
-release candidate. The candidate still needs native Windows validation and a
-deployment rehearsal with the actual operating configuration. The
-[Laravel 13 coverage matrix](LARAVEL_13_PARITY.md) records the features that
-have a Rust counterpart, along with the remaining gaps. It is not a blanket
-compatibility guarantee.
+**RustForge 1.0.0-rc.3 is a release candidate.** Before opening public
+traffic, verify the selected revision on the target operating system and
+rehearse the deployment with the actual ingress, credentials and providers.
+Check the [release notes](https://github.com/Chregu12/RustForge/releases),
+[platform checks](https://github.com/Chregu12/RustForge/actions) and
+[Laravel 13 coverage matrix](LARAVEL_13_PARITY.md) for scope and gaps.
 
 ## Release candidate status, 27 December
 
-At `ad7844de`, GitHub Actions passed the PostgreSQL deployment tests on
-[Linux x86-64](https://github.com/Chregu12/RustForge/actions/runs/52163080681/job/161300342286)
-and [Linux ARM64](https://github.com/Chregu12/RustForge/actions/runs/52163080681/job/161300342302).
+At `24413bf9`, GitHub Actions passed the PostgreSQL deployment tests on
+[Linux x86-64](https://github.com/Chregu12/RustForge/actions/runs/52165235236/job/161307257851)
+and [Linux ARM64](https://github.com/Chregu12/RustForge/actions/runs/52165235236/job/161307258205).
 Both runs replaced the application and database containers, restored a
 backup, verified rows and upload contents, and tested graceful shutdown.
-Each TLS probe verified the ingress, PostgreSQL and SMTP endpoints with
-ML-KEM-768 and ML-DSA-65 and rejected X25519 and X25519MLKEM768.
-The [generated Forge application](https://github.com/Chregu12/RustForge/actions/runs/52163080681/job/161300342518)
-also passed its Compose test. These results cover individual jobs.
+Both runs rotated certificates and verified the ingress, API, PostgreSQL
+and SMTP endpoints with ML-KEM-768 and ML-DSA-65. The negative probes
+rejected X25519 and X25519MLKEM768.
+The [generated Forge application](https://github.com/Chregu12/RustForge/actions/runs/52165235236/job/161307257863)
+also passed its Compose test.
+
+On that revision the [default workspace suite](https://github.com/Chregu12/RustForge/actions/runs/52165235236/job/161307257918)
+reported 5,914 passed and 588 ignored. The [MySQL job](https://github.com/Chregu12/RustForge/actions/runs/52165235236/job/161307258037)
+reported MLKEM768 for the live connection. The [backend run](https://github.com/Chregu12/RustForge/actions/runs/52165235236/job/161307257830)
+then exposed a missing SQLite feature in the isolated Breeze browser fixture.
+The [fixture](../extensions/rf-breeze/tests/generated_browser.rs) now selects
+the driver explicitly. Local Chrome tests passed for both the basic and Vite
+starters, including login, restart and logout.
 
 The integrated reference application passed the following checks on macOS
 ARM64 with Rust 1.96. These results cover the integration checkout.
@@ -33,14 +42,14 @@ ARM64 with Rust 1.96. These results cover the integration checkout.
 | [Database backup](../scripts/staging_backup.py) | A PostgreSQL 16 dump and restore preserved all seven table digests. The legacy six-table inventory passed. A missing private upload with the wrong owner failed verification. |
 | [Staging checks](../scripts/test-staging.py) | 24 Compose tests and 14 [VM tests](../scripts/test-staging-vm.py) passed. They exercise the control scripts separately from a live deployment. |
 
-An optimized [Debian 12 ARM64 deployment](LINUX_VM_STAGING.md) ran in a
-private VM with PostgreSQL 15 over a local socket. The test switched releases,
+An optimized [Debian 12 ARM64 deployment](LINUX_VM_STAGING.md) built from
+`24413bf9` ran in a private VM with PostgreSQL 15 over a local socket. The test switched releases,
 rolled back and upgraded again. Accounts, posts, private uploads and session
 revocations survived. The database outage and restart drill passed. A second
 VM restored the encrypted backup and repeated the access and mail checks.
 The HTTPS probe negotiated TLS 1.3, ML-KEM-768 and ML-DSA-65. It rejected
 both X25519MLKEM768 and X25519. A local mixed load of 2,400 requests from
-12 clients measured 37.33 ms at p95 and 81.83 ms at p99. Production capacity
+12 clients measured 12.78 ms at p95 and 22.09 ms at p99. Production capacity
 depends on the actual host and network.
 
 | Linux staging artifact | SHA-256 |

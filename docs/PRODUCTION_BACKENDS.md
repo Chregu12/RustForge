@@ -15,8 +15,8 @@ version and client library together. Run [Forge TLS verification](../crates/forg
 in the final workspace and keep the transport patches in its manifest.
 
 For PostgreSQL over TCP choose `sslmode=verify-full`, supply a readable CA
-and use the server's DNS name. The [Linux staging stack](LINUX_STAGING.md)
-enforces this for PostgreSQL 18. For Redis use `rediss://` with verification
+with `sslrootcert` and use the server's DNS name from the certificate.
+The [Linux staging stack](LINUX_STAGING.md) enforces this for PostgreSQL 18. For Redis use `rediss://` with verification
 enabled. Loopback-only emulators in the backend suites are explicit
 fixtures. The AWS client requires a numeric loopback IP for a plaintext
 fixture URL. A local Compose project can keep supported backends on
@@ -103,8 +103,9 @@ async fn reports<J: Job + 'static>(url: &str) -> Result<Worker, QueueError> {
 ```
 
 Use `Jobs::enqueue(job, None, Duration::ZERO).await?` in an async handler
-after routing the concrete job type. `Jobs::dispatch(job)` is the synchronous
-bridge. `Jobs::dispatch_after_response(job)` runs short work in the HTTP
+after routing the concrete job type. For ordinary async dispatch, call
+`Jobs::dispatch(job).await?`. Synchronous callers can use
+`rf::QueueJobs::dispatch(job)?`. `Jobs::dispatch_after_response(job)` runs short work in the HTTP
 process with no durable delivery or retries. Use a persistent queue whenever
 work must survive process replacement. In the worker
 process, call `worker.start_until(shutdown).await` with a future that
@@ -176,8 +177,9 @@ fn enqueue_during_transaction<J: Job>(job: J) -> Result<String, String> {
 }
 ```
 
-Call `enqueue_during_transaction` inside `DB::transaction` on its owning
-thread. Propagate any error to roll back both writes. Outside the transaction,
+Call `enqueue_during_transaction` directly inside the async closure passed
+to `DB::transaction`. Propagate errors to roll back both writes. A separately
+spawned task does not share the transaction. Outside the transaction,
 use `Jobs::dispatch(job).await`. A lease can expire after a side effect but
 before acknowledgement. Use an idempotency key for external effects. The
 driver rejects unsupported uniqueness and debounce options. The reference
@@ -203,12 +205,17 @@ flow](../examples/reference-app/README.md#private-uploads).
 
 ## Mail delivery
 
-Configure the relay and a validated sender before the worker accepts jobs.
-Use a trusted PEM CA bundle for an internal relay. SMTP connections require
-a peer that supports the configured post-quantum transport.
+Configure the relay and a validated sender through `MAIL_FROM` before the
+worker accepts jobs. Use a trusted PEM CA bundle for an internal relay.
+Set `.with_starttls()` or `.with_encryption(Encryption::Tls)` on the
+`SmtpEnvConfig` for a network relay. Verify that the peer supports the
+configured post-quantum transport.
 
 ```rust
-use rf::{Mail, services::mail::{MailError, SmtpEnvConfig, SmtpMailer}};
+use rf::{
+    services::mail::{MailError, SmtpEnvConfig, SmtpMailer},
+    Mail,
+};
 
 fn configure_relay(settings: SmtpEnvConfig, pem: &[u8]) -> Result<(), MailError> {
     let relay = SmtpMailer::from_env_config_with_roots(settings, pem)?;

@@ -142,7 +142,7 @@ edition = "2021"
 
 [dependencies]
 axum = "0.8"
-rf-auth-scaffolding = {{ path = {auth}, default-features = false }}
+rf-auth-scaffolding = {{ path = {auth}, default-features = false, features = ["sqlite"] }}
 {frontend_dependencies}
 tokio = {{ version = "1", features = ["macros", "net", "rt-multi-thread"] }}
 "#

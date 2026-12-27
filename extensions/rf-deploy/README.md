@@ -96,10 +96,23 @@ a real image reference, ideally a digest, and provision the required keys in
 `<service>-secrets` in the deployment namespace. The API reads `JWT_SECRET`.
 The migration containers only need the database configuration.
 
-- PostgreSQL requires an external database. Set `DATABASE_URL` in the Secret.
-  Run `k8s/migrate.yaml` as a one-off Job and wait for success before
-  deployment. Use a new Job name for subsequent images or retire the
-  completed Job before creating the next one.
+- PostgreSQL requires an external database that supports pure ML-KEM-768
+  over TLS 1.3. Set `DATABASE_URL` in the Secret using the DNS name on the
+  server certificate and `sslmode=verify-full`.
+  For a private CA, store only the public CA PEM bundle under
+  `POSTGRES_CA_PEM` in `<service>-secrets`. The Deployment and migration
+  Job project that one key as the read-only file
+  `/run/forge-postgres-ca/ca.pem`. Append
+  `&sslrootcert=/run/forge-postgres-ca/ca.pem` to the URL.
+  A missing or malformed file fails configuration. A private certificate
+  chain must validate against the provided CA or another root trusted by
+  the driver. Hostname verification remains required. If the server uses
+  a public CA already trusted by the driver, omit both
+  `POSTGRES_CA_PEM` and `sslrootcert`. Keep `sslmode=verify-full`.
+  The migration Job receives the database URL and optional CA, and does
+  not receive `JWT_SECRET`. Run `k8s/migrate.yaml` as a one-off Job and
+  wait for success before deployment. Use a new Job name for subsequent
+  images or retire the completed Job before creating the next one.
 - SQLite uses one replica, the Recreate strategy, a migration init container
   and a PersistentVolumeClaim for the database. The cluster needs a
   compatible storage class. Application storage outside that claim is
