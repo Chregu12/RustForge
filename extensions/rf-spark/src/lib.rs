@@ -1,23 +1,12 @@
 //! Stripe billing for RustForge applications.
 //!
-//! # Using a Stripe customer
-//!
-//! ```no_run
-//! use rf_spark::{Spark, SparkConfig};
-//!
-//! - **Stripe Integration**: Full Stripe API support
-//! - **Subscriptions**: Create, update, cancel, resume subscriptions
-//! - **Payment Methods**: Manage credit cards and payment sources
-//! - **Invoices**: Generate and send invoices
-//! - **Webhooks**: Handle Stripe webhook events
-//! - **Metered Billing**: Usage-based billing support
-//! - **Trials**: Free trial periods
-//! - **Coupons**: Discount codes and promotions
+//! Manage customer subscriptions, trials, coupons, payment methods,
+//! metered usage, invoices and webhooks.
 //!
 //! # Stripe SDK migration
 //!
-//! Client arguments and `Spark::stripe()` use `stripe::Client` from
-//! `async-stripe` 1.0.0-rc.10. Import converted SDK status types from
+//! `Spark::stripe()` exposes the SDK's `stripe::Client`. [`StripeClient`]
+//! also supports customer coupons. Import converted SDK status types from
 //! `stripe_core::PaymentIntentStatus` and
 //! `stripe_billing::{InvoiceStatus, SubscriptionStatus}`. Exhaustive matches
 //! on Spark's status enums must handle the new `Unknown` variant.
@@ -27,7 +16,7 @@
 //! ## Customer coupons
 //!
 //! `customer::apply_coupon` sends the legacy customer-level `coupon` parameter
-//! through the caller’s SDK client. `BillableContext::apply_coupon` uses
+//! through the authenticated customer client. `BillableContext::apply_coupon` uses
 //! Stripe API version `2024-06-20` and requires confirmation from Stripe.
 //! Subscription coupons use the current `discounts` field.
 //!

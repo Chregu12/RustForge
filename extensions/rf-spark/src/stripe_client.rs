@@ -233,6 +233,12 @@ mod tests {
                     "items": {"object": "list", "data": [], "has_more": false, "url": "/v1/subscription_items"},
                     "start_date": 123, "status": "trialing"
                 });
+                // Provider responses can include an unrelated account. Its
+                // timestamp must never affect or appear in this account's result.
+                let mut unrelated = subscription.clone();
+                unrelated["customer"] = json!("cus_other");
+                unrelated["created"] = json!(i64::MAX);
+                subscription["customer"] = json!(query["customer"]);
                 match query["customer"].as_str() {
                     "cus_created" => subscription["created"] = json!(i64::MAX),
                     "cus_trial" => subscription["trial_end"] = json!(i64::MAX),
@@ -240,7 +246,7 @@ mod tests {
                     _ => {}
                 }
                 Json(json!({
-                    "object": "list", "data": [subscription], "has_more": false,
+                    "object": "list", "data": [unrelated, subscription], "has_more": false,
                     "url": "/v1/subscriptions"
                 }))
             }),
@@ -249,6 +255,7 @@ mod tests {
         let found = crate::subscription::list_subscriptions(spark.stripe(), "cus_valid")
             .await
             .unwrap();
+        assert_eq!(found.len(), 1);
         assert_eq!(found[0].created_at.as_second(), 123);
         assert!(found[0].trial_ends_at.is_none());
         assert!(found[0].ends_at.is_none());

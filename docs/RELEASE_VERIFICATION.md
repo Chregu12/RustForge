@@ -22,10 +22,26 @@ ARM64 with Rust 1.96. These results cover the integration checkout.
 | [TLS](../scripts/reference-app-e2e.py) | Implicit TLS and required STARTTLS delivered mail. Unknown roots, mismatched identities and a relay omitting STARTTLS failed closed. |
 | [Staging checks](../scripts/test-staging.py) | 24 Compose tests and 14 [VM tests](../scripts/test-staging-vm.py) passed. They exercise the control scripts separately from a live deployment. |
 
-The [first Windows candidate](https://github.com/Chregu12/RustForge/actions/runs/52152836045)
-uses commit `5050da00`, before integration with `1f4e3257`. Use the
-[Windows workflow](https://github.com/Chregu12/RustForge/actions/workflows/windows.yml)
-to check the actual release revision.
+An optimized [Debian 12 ARM64 deployment](LINUX_VM_STAGING.md) ran in a
+private VM with PostgreSQL 15 over a local socket. The test switched releases,
+rolled back and upgraded again. Accounts, posts, private uploads and session
+revocations survived. The database outage and restart drill passed. A second
+VM restored the encrypted backup and repeated the access and mail checks.
+The HTTPS probe negotiated TLS 1.3, ML-KEM-768 and ML-DSA-65. It rejected
+both X25519MLKEM768 and X25519. A local mixed load of 2,400 requests from
+12 clients measured 37.33 ms at p95 and 81.83 ms at p99. Production capacity
+depends on the actual host and network.
+
+| Linux staging artifact | SHA-256 |
+| --- | --- |
+| `reference-app` | `cb6cceecac78b0a24add77910c94db76f7b4769b11e096436e859660765b7789` |
+| `rf-transport` | `09c8774bc1b45a8e612cd472b2af0682627212f029f1977a9ecf49611ede66db` |
+
+The [first native Windows run](https://github.com/Chregu12/RustForge/actions/runs/52152836045)
+on `5050da00` stopped at a queue doctest. The [corrected example](../crates/rf-queue/README.md)
+uses an async context. Check the [Windows workflow](https://github.com/Chregu12/RustForge/actions/workflows/windows.yml)
+and [Linux jobs](https://github.com/Chregu12/RustForge/actions/workflows/ci.yml)
+on the exact revision you plan to deploy.
 
 The following are observations from development snapshots. Record a green
 run for the commit you deploy. Test results from an earlier build do not

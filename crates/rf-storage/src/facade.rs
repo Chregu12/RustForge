@@ -253,7 +253,15 @@ mod tests {
         StorageFacade::configure_local_disk("test-uploads", &uploads).unwrap();
         StorageFacade::configure_local_disk("test-archives", &archives).unwrap();
 
-        let path = "facade_named_shared.txt";
+        // Keep the real default disk active while isolating the fixture per run.
+        let root = StorageFacade::root();
+        std::fs::create_dir_all(&root).unwrap();
+        let fixture = tempfile::tempdir_in(&root).unwrap();
+        let relative = format!(
+            "{}/shared.txt",
+            fixture.path().file_name().unwrap().to_str().unwrap()
+        );
+        let path = relative.as_str();
         StorageFacade::put(path, b"default".to_vec()).unwrap();
         let upload_disk = StorageFacade::disk("test-uploads");
         let archive_disk = StorageFacade::disk("test-archives");

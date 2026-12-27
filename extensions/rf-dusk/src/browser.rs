@@ -140,7 +140,7 @@ impl Browser {
             }),
         );
         let transport = crate::transport::DriverTransport::connect(&config.webdriver_url)?;
-        let client = WebDriver::builder(config.webdriver_url.as_str(), caps)
+        let client = WebDriver::builder(transport.base_url(), caps)
             .client(transport)
             .await
             .map_err(|_| DuskError::WebDriverError("Could not start WebDriver session".into()))?;

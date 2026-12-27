@@ -7,7 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## Unreleased
+## [1.0.0-rc.3] - Unreleased
+
+### Release candidate highlights
+
+- Run the SQLite blog with `cargo run --locked -p blog-slice` or generate a
+  web or API starter with Forge. The [quickstart](README.md) covers both paths.
+- RustForge-managed TLS connections use pure ML-KEM-768 by default. Check
+  [peer requirements](crates/rf-tls/README.md) before upgrading.
+- The reference API includes private uploads, durable job delivery and
+  [Linux recovery drills](docs/LINUX_VM_STAGING.md). Check the
+  [release evidence](docs/RELEASE_VERIFICATION.md) before deployment.
+
+### Framework changes
 
 - Model and facade macros resolve renamed `rf` and `rf-full` dependencies.
   [One standalone application](scripts/fixtures/public_facades.rs) exercises
@@ -231,9 +243,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [1.0.0-rc.3] - 2026-07-19
-
-### Phase 3 umbrella split — the stable core is now a closed dep set (BREAKING)
+### Stable core dependency split, 19 July 2026 (breaking change)
 
 The `rf` and `rustforge` umbrella crates no longer depend on any `extensions/`
 crate. Previously they carried 25 and 11 non-optional extension dependencies

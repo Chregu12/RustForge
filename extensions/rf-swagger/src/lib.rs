@@ -12,7 +12,7 @@
 //!
 //! ```rust
 //! use rf_swagger::swagger_ui;
-//! use utoipa::OpenApi as UtoipaOpenApi;
+//! use rf_swagger::utoipa::{self, OpenApi};
 //!
 //! // 1. Annotate your handlers with #[utoipa::path] and collect them:
 //! #[utoipa::path(get, path = "/health", responses((status = 200, description = "ok")))]

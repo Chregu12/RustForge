@@ -127,10 +127,10 @@ impl DockerfileBuilder {
 COPY --from=rustforge /crates /opt/rustforge/crates
 COPY --from=rustforge /vendor /opt/rustforge/vendor
 COPY --from=rustforge /extensions /opt/rustforge/extensions
-RUN sed -E 's@^(rf(-cache)?) = \{ path = .*, features = @\1 = { path = "/opt/rustforge/crates/\1", features = @;s@^rf-scheduler = \{ path = .*, features = @rf-scheduler = { path = "/opt/rustforge/extensions/rf-scheduler", features = @;s@^(sqlx-(core|postgres|mysql)|mongodb) = \{ path = .* \}$@\1 = { path = "/opt/rustforge/vendor/\1" }@' Cargo.toml > Cargo.linux \
+RUN sed -E 's@^(rf(-cache)?) = \{ path = .*, features = @\1 = { path = "/opt/rustforge/crates/\1", features = @;s@^rf-scheduler = \{ path = .*, features = @rf-scheduler = { path = "/opt/rustforge/extensions/rf-scheduler", features = @;s@^(sqlx-(core|postgres|mysql)|mongodb|tiberius) = \{ path = .* \}$@\1 = { path = "/opt/rustforge/vendor/\1" }@' Cargo.toml > Cargo.linux \
     && mv Cargo.linux Cargo.toml \
     && grep -Fq 'rf = { path = "/opt/rustforge/crates/rf",' Cargo.toml \
-    && test "$(grep -Ec '^(sqlx-(core|postgres|mysql)|mongodb) = .*"/opt/rustforge/vendor/' Cargo.toml)" = 4 \
+    && test "$(grep -Ec '^(sqlx-(core|postgres|mysql)|mongodb|tiberius) = .*"/opt/rustforge/vendor/' Cargo.toml)" = 5 \
     && grep -Fq 'rf-cache = { path = "/opt/rustforge/crates/rf-cache",' Cargo.toml \
     && { ! grep -q '^rf-scheduler .* path = ' Cargo.toml || grep -Fq 'rf-scheduler = { path = "/opt/rustforge/extensions/rf-scheduler",' Cargo.toml; }
 "#);

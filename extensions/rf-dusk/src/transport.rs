@@ -19,7 +19,7 @@ pub(crate) struct DriverTransport {
 
 impl DriverTransport {
     pub(crate) fn connect(endpoint: &str) -> DuskResult<Self> {
-        let endpoint = reqwest::Url::parse(endpoint).map_err(|_| endpoint_error())?;
+        let mut endpoint = reqwest::Url::parse(endpoint).map_err(|_| endpoint_error())?;
         if !rf_tls::allows_http_endpoint(&endpoint)
             || !endpoint.username().is_empty()
             || endpoint.password().is_some()
@@ -28,9 +28,21 @@ impl DriverTransport {
         {
             return Err(endpoint_error());
         }
+        // WebDriver resolves commands relative to its server URL. A grid endpoint
+        // such as /wd/hub is a directory even without the final slash.
+        if !endpoint.path().ends_with('/') {
+            endpoint
+                .path_segments_mut()
+                .map_err(|_| endpoint_error())?
+                .push("");
+        }
         Self::new_client(endpoint, Duration::from_secs(120)).map_err(|_| {
             DuskError::WebDriverError("Could not configure WebDriver transport".into())
         })
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        self.endpoint.as_str()
     }
 
     fn new_client(endpoint: reqwest::Url, timeout: Duration) -> Result<Self, rf_tls::Error> {

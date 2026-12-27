@@ -126,6 +126,45 @@ fn deploy_uses_the_real_binary_and_an_independent_service_name() {
     assert_eq!(read("Dockerfile"), image);
 }
 
+#[cfg(unix)]
+#[test]
+fn generated_dockerfile_relocates_every_transport_patch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = project(tmp.path(), true);
+    success(generate(&dir, &[]));
+    let dockerfile = fs::read_to_string(dir.join("Dockerfile")).unwrap();
+    let (_, rewrite) = dockerfile.split_once("\nRUN sed -E ").unwrap();
+    let (rewrite, _) = rewrite.split_once("\nARG CARGO_BUILD_JOBS=").unwrap();
+
+    let image = tempfile::tempdir().unwrap();
+    fs::copy(dir.join("Cargo.toml"), image.path().join("Cargo.toml")).unwrap();
+    success(
+        Command::new("sh")
+            .current_dir(image.path())
+            .args(["-ec", &format!("sed -E {rewrite}")])
+            .output()
+            .unwrap(),
+    );
+    let manifest = fs::read_to_string(image.path().join("Cargo.toml"))
+        .unwrap()
+        .parse::<toml::Value>()
+        .unwrap();
+    let patches = manifest["patch"]["crates-io"].as_table().unwrap();
+    assert_eq!(patches.len(), 5);
+    for name in [
+        "sqlx-core",
+        "sqlx-postgres",
+        "sqlx-mysql",
+        "mongodb",
+        "tiberius",
+    ] {
+        assert_eq!(
+            patches[name]["path"].as_str().unwrap(),
+            format!("/opt/rustforge/vendor/{name}")
+        );
+    }
+}
+
 #[test]
 fn default_starter_needs_no_external_source_or_api_secret() {
     let tmp = tempfile::tempdir().unwrap();

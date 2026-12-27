@@ -760,7 +760,7 @@ jobs:
       - name: Start backend services
         run: |
           docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
-            up -d redis memcached mailhog minio postgres
+            up -d redis memcached mailhog seaweedfs postgres
 
       # Wait on the raw TCP ports rather than the compose healthchecks: the
       # MailHog / S3 images do not all ship nc/curl, and the tests probe the
@@ -784,14 +784,17 @@ jobs:
             fi
           done
 
-      - name: Wait for the S3 endpoint to respond
+      - name: Wait for an authenticated S3 write
         run: |
-          # An anonymous request can return 403. Expect an HTTP response
-          # before the authenticated put/get/delete round trip below.
+          url=http://127.0.0.1:9000/test-bucket/ci-readiness
+          opts=(--noproxy '*' --fail --silent --max-time 3
+                --aws-sigv4 aws:amz:us-east-1:s3 --user minioadmin:minioadmin)
           for i in {1..60}; do
-            if curl -s --max-time 3 -o /dev/null http://127.0.0.1:9000/; then exit 0; fi
+            if curl "${opts[@]}" -X PUT --data-binary ready "$url" &&
+               curl "${opts[@]}" -X DELETE "$url"; then exit 0; fi
             sleep 1
           done
+          echo "The disposable SeaweedFS bucket did not become writable." >&2
           exit 1
 
       - name: Scheduled jobs, queue and broadcasting on Redis
@@ -1197,7 +1200,7 @@ jobs:
           bash scripts/run-required-test.sh --lib -p rf-mail \
             -- --ignored --nocapture --exact backends::smtp::tests::test_smtp_send_via_mailhog
 
-      - name: rf-storage S3 round-trip via MinIO (live)
+      - name: rf-storage S3 round-trip via SeaweedFS (live)
         env:
           RF_S3_TEST_ADDR: 127.0.0.1:9000
         run: |
@@ -1324,6 +1327,8 @@ jobs:
         run: |
           cargo fetch --locked
           cargo build --locked -p forge-cli
+          bash scripts/run-required-test.sh -p forge-cli --test deploy \
+            -- --exact generated_dockerfile_relocates_every_transport_patch
           docker compose version
           export RF_DEPLOY_COMPOSE_BIN="$RUNNER_TEMP/compose"
           printf '#!/bin/sh\nexec "%s" compose "$@"\n' "$(command -v docker)" > "$RF_DEPLOY_COMPOSE_BIN"

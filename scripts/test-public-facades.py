@@ -18,6 +18,9 @@ def main():
     parser.add_argument("--release", action="store_true")
     args = parser.parse_args()
     dependency = json.dumps(PACKAGES[args.package].as_posix(), ensure_ascii=False)
+    # The fixture uses a file-backed SQLite database. The lean rf dependency
+    # intentionally omits this driver. rf-full already enables it through rf.
+    database = ', features = ["sqlite"]' if args.package == "rf" else ""
     overrides = "\n".join(
         f"{name} = {{ path = {json.dumps((ROOT / 'vendor' / name).as_posix())} }}"
         for name in ("sqlx-core", "sqlx-postgres", "sqlx-mysql", "mongodb", "tiberius")
@@ -40,7 +43,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-kit = {{ package = "{args.package}", path = {dependency}, default-features = false }}
+kit = {{ package = "{args.package}", path = {dependency}, default-features = false{database} }}
 
 [patch.crates-io]
 {overrides}

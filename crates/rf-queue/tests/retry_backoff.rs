@@ -179,16 +179,16 @@ mod database {
     }
 
     #[tokio::test]
-    async fn sqlite_rejects_retry_dates_with_unordered_expanded_years_at_dispatch() {
+    async fn sqlite_rejects_retry_dates_outside_the_four_digit_year_range() {
         let db = Database::connect("sqlite::memory:").await.unwrap();
         db.execute_unprepared(get_migration_sql("sqlite"))
             .await
             .unwrap();
         let queue = DatabaseQueue::new(db, "sqlite".into());
-        let metadata = JobMetadata::new(&RetryJob {
-            delays: vec![300_000_000_000],
-        })
-        .unwrap();
+        let mut metadata = JobMetadata::new(&RetryJob { delays: vec![1] }).unwrap();
+        // Imported metadata can bypass the normal constructor. The backend
+        // still rejects a retry deadline beyond SQLite's four-digit calendar.
+        metadata.backoff_secs = vec![300_000_000_000];
         assert!(matches!(
             queue.push(metadata).await,
             Err(QueueError::ConfigError(_))

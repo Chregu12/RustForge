@@ -176,8 +176,11 @@ jq -e --argjson id "$post_id" 'any(.[]; .id == $id and .title == "Published")' "
 printf '%s' 'rustforge upload verification' > "$work/upload.txt"
 expect 401 POST /upload --upload "$work/upload.txt"
 expect 400 POST /upload --header "$owner_auth" --other
-dd if=/dev/zero of="$work/oversized-upload.bin" bs=1048576 count=2 2>/dev/null
-expect 413 POST /upload --header "$owner_auth" --upload "$work/oversized-upload.bin"
+# The limit applies to file bytes, excluding the multipart envelope.
+dd if=/dev/zero of="$work/limit.bin" bs=1048576 count=2 2>/dev/null
+expect 201 POST /upload --header "$owner_auth" --upload "$work/limit.bin"
+printf x >> "$work/limit.bin"
+expect 413 POST /upload --header "$owner_auth" --upload "$work/limit.bin"
 expect 201 POST /upload --header "$owner_auth" --upload "$work/upload.txt"
 upload_path="$(jq -er --arg id "$owner_id" '.path | select(test("^uploads/" + $id + "/[a-f0-9-]+$"))' "$response")"
 
