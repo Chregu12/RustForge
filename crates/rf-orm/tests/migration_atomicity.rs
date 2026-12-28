@@ -84,15 +84,14 @@ async fn table_exists(db: &DatabaseConnection, table: &str) -> bool {
         .is_some()
 }
 
-async fn exercise_atomicity(options: ConnectOptions) {
+async fn exercise_atomicity(connect: impl AsyncFn() -> DatabaseConnection) {
     // SeaORM's mock feature removes Clone from DatabaseConnection in the
     // full workspace. Open independent pools for the observer and each runner.
-    let connect = || Database::connect(options.clone());
-    let db = connect().await.unwrap();
+    let db = connect().await;
     // Independent pools must coordinate a simultaneous first run, including
     // creating the ledger. A conflicting CREATE TABLE detects a duplicate run.
-    let mut first = Migrator::new(connect().await.unwrap());
-    let mut second = Migrator::new(connect().await.unwrap());
+    let mut first = Migrator::new(connect().await);
+    let mut second = Migrator::new(connect().await);
     first.add_migration(Box::new(TableMigration::new("rf_atomic_kept")));
     second.add_migration(Box::new(TableMigration::new("rf_atomic_kept")));
     let (a, b) = tokio::join!(first.run(), second.run());
@@ -101,7 +100,7 @@ async fn exercise_atomicity(options: ConnectOptions) {
     assert_eq!(a.migrations_run + b.migrations_run, 1);
     assert_eq!(first.status().await.unwrap()[0].batch, Some(1));
 
-    let mut migrator = Migrator::new(connect().await.unwrap());
+    let mut migrator = Migrator::new(connect().await);
     migrator.add_migration(Box::new(TableMigration {
         fail_down: true,
         ..TableMigration::new("rf_atomic_kept")
@@ -138,7 +137,7 @@ async fn exercise_atomicity(options: ConnectOptions) {
             .unwrap(),
         _ => unreachable!("migration test needs SQLite or PostgreSQL"),
     };
-    let mut ledger_failure = Migrator::new(connect().await.unwrap());
+    let mut ledger_failure = Migrator::new(connect().await);
     ledger_failure.add_migration(Box::new(TableMigration::new("rf_atomic_unrecorded")));
     let report = ledger_failure.run().await.unwrap();
     assert_eq!(report.failed[0].0, "rf_atomic_unrecorded");
@@ -159,7 +158,7 @@ async fn exercise_atomicity(options: ConnectOptions) {
     assert!(status[0].executed);
     assert!(!status[1].executed);
 
-    let mut ledger_delete = Migrator::new(connect().await.unwrap());
+    let mut ledger_delete = Migrator::new(connect().await);
     ledger_delete.add_migration(Box::new(TableMigration::new("rf_atomic_delete_denied")));
     let batch = ledger_delete.run_checked().await.unwrap().batch;
     let deny_delete = match backend {
@@ -182,14 +181,33 @@ async fn exercise_atomicity(options: ConnectOptions) {
     assert_eq!(report.failed[0].0, "rf_atomic_delete_denied");
     assert!(ledger_delete.status().await.unwrap()[0].executed);
     assert!(table_exists(&db, "rf_atomic_delete_denied").await);
+
+    for runner in [&first, &second, &migrator, &ledger_failure, &ledger_delete] {
+        runner.connection().close_by_ref().await.unwrap();
+    }
+    db.close().await.unwrap();
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_migrations_are_atomic_and_serialized() {
-    let path = std::env::temp_dir().join(format!("{}.db", unique_name()));
-    let url = format!("sqlite://{}?mode=rwc", path.display());
-    exercise_atomicity(ConnectOptions::new(url)).await;
-    std::fs::remove_file(path).unwrap();
+    use sea_orm::SqlxSqliteConnector;
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("test migrations Zürich.sqlite");
+    exercise_atomicity(async || {
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap();
+        SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
+    })
+    .await;
+    directory.close().unwrap();
 }
 
 #[tokio::test]
@@ -204,7 +222,7 @@ async fn postgres_migrations_are_atomic_and_serialized() {
         .unwrap();
     let mut options = ConnectOptions::new(url);
     options.set_schema_search_path(schema.clone());
-    exercise_atomicity(options).await;
+    exercise_atomicity(async || Database::connect(options.clone()).await.unwrap()).await;
     admin
         .execute_unprepared(&format!("DROP SCHEMA {schema} CASCADE"))
         .await

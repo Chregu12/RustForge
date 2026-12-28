@@ -1,12 +1,9 @@
 #![cfg(feature = "beanstalkd")]
 
-use rf_queue::{BeanstalkdQueue, Job, JobMetadata, JobOutcome, Queue, QueueError};
+use rf_queue::{BeanstalkdQueue, Job, JobMetadata, JobOutcome, JobReservation, Queue, QueueError};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    sync::oneshot,
-    time::{sleep, timeout},
-};
+use tokio::{sync::oneshot, time::timeout};
 use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
@@ -36,6 +33,21 @@ fn fixture(tube: &str) -> BeanstalkdQueue {
         BeanstalkdQueue::loopback(socket, tube).unwrap()
     };
     queue.with_poll_seconds(1).unwrap()
+}
+
+async fn wait_for_reservation(
+    queue: &BeanstalkdQueue,
+    deadline: Duration,
+) -> Option<JobReservation> {
+    timeout(deadline, async {
+        loop {
+            if let Some(receipt) = queue.reserve_job("default").await.unwrap() {
+                return receipt;
+            }
+        }
+    })
+    .await
+    .ok()
 }
 
 #[tokio::test]
@@ -88,8 +100,7 @@ async fn beanstalkd_delays_releases_and_delivers_to_the_dead_letter_tube() {
 async fn beanstalkd_recovers_after_worker_abort_and_fences_expired_receipts() {
     let tube = format!("fixture-{}", Uuid::new_v4().simple());
     let queue = Arc::new(fixture(&tube));
-    let metadata = JobMetadata::new(&Work).unwrap();
-    let mut metadata = metadata;
+    let mut metadata = JobMetadata::new(&Work).unwrap();
     metadata.timeout_secs = 0;
     metadata.max_retries = 8;
     queue.push(metadata.clone()).await.unwrap();
@@ -109,20 +120,23 @@ async fn beanstalkd_recovers_after_worker_abort_and_fences_expired_receipts() {
     assert!(waiting.await.unwrap_err().is_cancelled());
 
     let worker = fixture(&tube);
-    let second = timeout(Duration::from_secs(3), worker.reserve_job("default"))
+    // Closing the aborted worker's connection releases the job before its TTR.
+    let second = wait_for_reservation(&worker, Duration::from_secs(3))
         .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+        .expect("job should become available when the cancelled connection closes");
     assert_eq!(second.attempt_number(), 2);
     assert_eq!(second.metadata().id, metadata.id);
-    sleep(Duration::from_secs(6)).await;
-    let third = queue.reserve_job("default").await.unwrap().unwrap();
-    assert_eq!(third.attempt_number(), 3);
-    assert!(worker
-        .finish_job(second, JobOutcome::Completed)
+
+    // Keep the second connection alive and poll until Beanstalkd expires its TTR.
+    let third = wait_for_reservation(&queue, Duration::from_secs(12))
         .await
-        .is_err());
+        .expect("job should become available after the second reservation expires");
+    assert_eq!(third.attempt_number(), 3);
+    assert_eq!(third.metadata().id, metadata.id);
+    assert!(matches!(
+        worker.finish_job(second, JobOutcome::Completed).await,
+        Err(QueueError::JobNotFound(_))
+    ));
     queue
         .finish_job(third, JobOutcome::Completed)
         .await

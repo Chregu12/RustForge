@@ -5,8 +5,10 @@ use rf_queue::drivers::database::{get_migration_sql, job_entry};
 use rf_queue::drivers::DatabaseQueue;
 use rf_queue::{Job, JobMetadata, Jobs, MemoryQueue, Queue, QueueError, Worker};
 use sea_orm::{
-    sea_query::Expr, ColumnTrait, ConnectionTrait, Database, EntityTrait, PaginatorTrait,
-    QueryFilter,
+    sea_query::Expr,
+    sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    SqlxSqliteConnector,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -22,11 +24,15 @@ impl TestDirectory {
         Self(path)
     }
 
-    fn url(&self) -> String {
-        format!(
-            "sqlite://{}?mode=rwc",
-            self.0.join("queue.sqlite").display()
-        )
+    async fn connect(&self) -> DatabaseConnection {
+        let options = SqliteConnectOptions::new()
+            .filename(self.0.join("test queue Zürich.sqlite"))
+            .create_if_missing(true);
+        let pool = SqlitePoolOptions::new()
+            .connect_with(options)
+            .await
+            .unwrap();
+        SqlxSqliteConnector::from_sqlx_sqlite_pool(pool)
     }
 }
 
@@ -71,9 +77,7 @@ impl Job for SuccessfulJob {
 #[tokio::test(flavor = "current_thread")]
 async fn database_queue_preserves_retry_across_reopen_and_acknowledges_jobs() {
     let directory = TestDirectory::new();
-    let url = directory.url();
-
-    let db = Database::connect(&url).await.unwrap();
+    let db = directory.connect().await;
     db.execute_unprepared(get_migration_sql("sqlite"))
         .await
         .unwrap();
@@ -97,7 +101,7 @@ async fn database_queue_preserves_retry_across_reopen_and_acknowledges_jobs() {
     Jobs::set_queue(Arc::new(MemoryQueue::new()));
     db.close().await.unwrap();
 
-    let db = Database::connect(&url).await.unwrap();
+    let db = directory.connect().await;
     let queue = Arc::new(DatabaseQueue::new(db.clone(), "test".into()));
     Jobs::set_queue(queue.clone());
     let worker = Worker::new(Jobs::queue())
@@ -125,8 +129,7 @@ async fn database_queue_preserves_retry_across_reopen_and_acknowledges_jobs() {
 #[tokio::test]
 async fn recovery_after_reopen_releases_only_old_reservations_in_the_named_queue() {
     let directory = TestDirectory::new();
-    let url = directory.url();
-    let db = Database::connect(&url).await.unwrap();
+    let db = directory.connect().await;
     db.execute_unprepared(get_migration_sql("sqlite"))
         .await
         .unwrap();
@@ -160,7 +163,7 @@ async fn recovery_after_reopen_releases_only_old_reservations_in_the_named_queue
 
     drop(queue);
     db.close().await.unwrap();
-    let db = Database::connect(&url).await.unwrap();
+    let db = directory.connect().await;
     let queue = DatabaseQueue::new(db.clone(), "test".into());
     assert!(queue.reserve("default").await.unwrap().is_none());
     assert!(queue
