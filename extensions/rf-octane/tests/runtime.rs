@@ -323,6 +323,17 @@ async fn control_acknowledges_the_correct_pool_and_ignores_a_stale_status() {
         let copy = control.clone();
         tokio::task::spawn_blocking(move || copy.submit(action, Duration::from_secs(5)))
     };
+    let observer_control = control.clone();
+    let observer = tokio::spawn(async move {
+        // Keep reading status while the server publishes its reload and stop replies.
+        let mut poll = tokio::time::interval(Duration::from_millis(2));
+        loop {
+            poll.tick().await;
+            if observer_control.status()?.is_none() {
+                return Ok::<(), anyhow::Error>(());
+            }
+        }
+    });
     issue(Action::Reload).await.unwrap().unwrap();
     let current = live().await;
     assert_eq!(current.instance, before.instance);
@@ -338,6 +349,11 @@ async fn control_acknowledges_the_correct_pool_and_ignores_a_stale_status() {
     assert_eq!(response[1], 2);
     issue(Action::Stop).await.unwrap().unwrap();
     first.await.unwrap().unwrap();
+    timeout(Duration::from_secs(2), observer)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(control.status().unwrap().is_none());
     assert!(issue(Action::Stop).await.unwrap().is_err());
     let next = launch(control.clone());

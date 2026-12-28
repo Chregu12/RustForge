@@ -102,6 +102,13 @@ impl Control {
             Err(TryLockError::Error(e)) => Err(e.into()),
         }
     }
+    fn lock_probe(&self) -> Result<File> {
+        // The same short lock protects the lifetime-lock handoff and control
+        // files. Windows can refuse to replace a file while a reader has it open.
+        let probe = self.open_lock("probe.lock")?;
+        probe.lock()?;
+        Ok(probe)
+    }
     fn read<T: DeserializeOwned>(&self, name: &str) -> Result<Option<T>> {
         let path = self.file(name)?;
         match File::open(path) {
@@ -113,7 +120,7 @@ impl Control {
                 Ok(Some(serde_json::from_reader(file)?))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(e).with_context(|| format!("opening Octane control file {name}")),
         }
     }
     fn write(&self, name: &str, value: &impl Serialize) -> Result<()> {
@@ -121,14 +128,15 @@ impl Control {
         let mut temp = tempfile::NamedTempFile::new_in(&self.0)?;
         serde_json::to_writer(&mut temp, value)?;
         temp.flush()?;
-        temp.persist(path).map_err(|e| e.error)?;
+        temp.persist(path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("replacing Octane control file {name}"))?;
         Ok(())
     }
     fn record(&self) -> Result<Option<Record>> {
         // A status probe must not briefly take the lifetime lock while a
         // worker is starting. Serialize only that short handoff.
-        let probe = self.open_lock("probe.lock")?;
-        probe.lock()?;
+        let _probe = self.lock_probe()?;
         if self.lock("server.lock")?.is_some() {
             return Ok(None);
         }
@@ -151,7 +159,10 @@ impl Control {
             instance: current.instance,
         };
         let start = Instant::now();
-        self.write("command.json", &request)?;
+        {
+            let _probe = self.lock_probe()?;
+            self.write("command.json", &request)?;
+        }
         while start.elapsed() < timeout {
             if let Some(next) = self.record()? {
                 ensure!(
@@ -170,6 +181,7 @@ impl Control {
                     }
                 }
             } else if action == Action::Stop {
+                let _probe = self.lock_probe()?;
                 let completed = self.read::<Record>("status.json")?;
                 ensure!(
                     completed.is_some_and(|r| r.status.instance == request.instance
@@ -188,8 +200,7 @@ impl Control {
 
     #[cfg(feature = "server")]
     pub(crate) fn acquire(&self) -> Result<File> {
-        let probe = self.open_lock("probe.lock")?;
-        probe.lock()?;
+        let _probe = self.lock_probe()?;
         let guard = self
             .lock("server.lock")?
             .context("an HTTP worker server is already running for this project")?;
@@ -201,10 +212,12 @@ impl Control {
     }
     #[cfg(feature = "server")]
     pub(crate) fn request(&self) -> Result<Option<Request>> {
+        let _probe = self.lock_probe()?;
         self.read("command.json")
     }
     #[cfg(feature = "server")]
     pub(crate) fn publish(&self, status: Status, reply: Option<(Uuid, bool)>) -> Result<()> {
+        let _probe = self.lock_probe()?;
         self.write("status.json", &Record { status, reply })
     }
 }
