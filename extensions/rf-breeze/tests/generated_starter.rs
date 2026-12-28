@@ -77,6 +77,7 @@ reqwest = {{ version = "0.12", default-features = false, features = ["json"] }}
 tempfile = "3"
 serde_json = "1"
 tokio = {{ version = "1", features = ["macros", "rt", "net", "time"] }}
+urlencoding = "2.1"
 "#
         ),
     )

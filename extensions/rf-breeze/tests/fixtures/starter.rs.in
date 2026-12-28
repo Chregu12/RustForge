@@ -345,8 +345,13 @@ mod tests {
     #[tokio::test]
     async fn sqlite_browser_workflow() {
         let temporary = tempfile::tempdir().unwrap();
-        let file = temporary.path().join("breeze.sqlite");
-        browser_flow(&format!("sqlite://{}?mode=rwc", file.display())).await;
+        let file = temporary.path().join("Breeze Zürich #1.sqlite");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            urlencoding::encode(file.to_str().unwrap())
+        );
+        browser_flow(&url).await;
+        assert!(file.is_file());
     }
 
     #[tokio::test]
