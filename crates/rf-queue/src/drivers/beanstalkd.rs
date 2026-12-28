@@ -8,7 +8,8 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::Mutex,
-    time::{timeout, Instant},
+    task::AbortHandle,
+    time::{sleep_until, timeout, Instant},
 };
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
@@ -132,7 +133,44 @@ pub(crate) struct Delivery {
     server_id: u64,
     metadata: JobMetadata,
     until: Instant,
-    state: Mutex<Option<Connection>>,
+    state: Arc<Mutex<Option<Connection>>>,
+    expiry: AbortHandle,
+}
+
+impl Delivery {
+    fn new(
+        owner: Uuid,
+        server_id: u64,
+        metadata: JobMetadata,
+        until: Instant,
+        connection: Connection,
+    ) -> Self {
+        let state = Arc::new(Mutex::new(Some(connection)));
+        let reservation = Arc::downgrade(&state);
+        // The dedicated connection releases the job on close, even if the
+        // broker has missed the reservation's timeout and a receipt is retained.
+        let expiry = tokio::spawn(async move {
+            sleep_until(until).await;
+            if let Some(reservation) = reservation.upgrade() {
+                reservation.lock().await.take();
+            }
+        })
+        .abort_handle();
+        Self {
+            owner,
+            server_id,
+            metadata,
+            until,
+            state,
+            expiry,
+        }
+    }
+}
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        self.expiry.abort();
+    }
 }
 
 /// A Beanstalkd queue. Clone via an outer Arc and use receipt-based workers
@@ -300,13 +338,13 @@ impl BeanstalkdQueue {
         }
         let now = Instant::now();
         connection.expect(&format!("touch {id}"), "TOUCHED").await?;
-        let delivery = Arc::new(Delivery {
-            owner: self.owner,
-            server_id: id,
+        let delivery = Arc::new(Delivery::new(
+            self.owner,
+            id,
             metadata,
-            until: now + Duration::from_secs(u64::from(ttr)),
-            state: Mutex::new(Some(connection)),
-        });
+            now + Duration::from_secs(u64::from(ttr)),
+            connection,
+        ));
         if delivery.metadata.attempts > delivery.metadata.max_retries
             || delivery
                 .metadata
@@ -347,9 +385,9 @@ impl BeanstalkdQueue {
         } else {
             None
         };
-        let mut state = delivery.state.lock().await;
-        let mut connection = state
-            .take()
+        let connection = delivery.state.lock().await.take();
+        delivery.expiry.abort();
+        let mut connection = connection
             .filter(|_| Instant::now() < delivery.until)
             .ok_or_else(|| QueueError::JobNotFound("Beanstalkd reservation expired".into()))?;
         let id = delivery.server_id;
@@ -567,4 +605,48 @@ fn config(message: &str) -> QueueError {
 }
 fn backend(message: &str) -> QueueError {
     QueueError::Backend(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct TestJob;
+
+    #[async_trait]
+    impl crate::Job for TestJob {
+        fn job_type(&self) -> &'static str {
+            "beanstalk-lease-fixture"
+        }
+
+        async fn handle(&self) -> QueueResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn releases_the_connection_at_expiry_even_with_a_live_receipt() {
+        let (socket, mut broker) = tokio::io::duplex(64);
+        let delivery = Delivery::new(
+            Uuid::new_v4(),
+            1,
+            JobMetadata::new(&TestJob).unwrap(),
+            Instant::now() + Duration::from_secs(5),
+            Connection(BufReader::new(Box::new(socket))),
+        );
+
+        assert!(timeout(Duration::from_secs(4), broker.read_u8())
+            .await
+            .is_err());
+        let mut buffer = [0];
+        assert_eq!(
+            timeout(Duration::from_secs(2), broker.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap(),
+            0
+        );
+        drop(delivery);
+    }
 }
