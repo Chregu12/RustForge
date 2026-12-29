@@ -23,7 +23,8 @@ jobs:
   native:
     name: Windows x64 MSVC, SQLite and PostgreSQL
     runs-on: windows-2022
-    timeout-minutes: 180
+    # A cold build on a hosted runner can outlast three hours during PostgreSQL E2E.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
