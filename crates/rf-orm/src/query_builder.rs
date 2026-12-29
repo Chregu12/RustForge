@@ -1,12 +1,12 @@
-use sea_orm::ExprTrait;
 use sea_orm::{
-    sea_query::{
-        Expr, LockBehavior, LockType,
-    },
-    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, Order, PrimaryKeyToColumn,
-    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, Value,
+    sea_query::{Expr, ExprTrait, IntoCondition, LockBehavior, LockType, Query, UnionType},
+    ColumnTrait, Condition, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, ModelTrait,
+    Order, PrimaryKeyToColumn, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Select, Value,
 };
-use std::marker::PhantomData;
+mod cursor;
+mod expressions;
+pub use cursor::{paginate_keyset, KeysetCursor, KeysetOrder, KeysetPage};
+use expressions::{comparison, date_part, date_value, identifier, join_clause, order_expr};
 use std::sync::Arc;
 
 /// Laravel-like Query Builder for Eloquent-style queries
@@ -49,19 +49,53 @@ where
 {
     select: Select<E>,
     db: std::sync::Arc<DatabaseConnection>,
-    _phantom: PhantomData<E>,
+    predicates: Option<Condition>,
+    having: Option<Condition>,
+    skip: u64,
+    take: Option<u64>,
+}
+
+// Keep a builder's predicates separate from any conditions already applied
+// to its Select (e.g. an authorization scope). An OR in the application
+// may only expand the predicates inside that scope.
+fn combine(slot: &mut Option<Condition>, predicate: impl IntoCondition, disjunction: bool) {
+    let added = predicate.into_condition();
+    *slot = Some(match slot.take() {
+        Some(previous) if disjunction => Condition::any().add(previous).add(added),
+        Some(previous) => Condition::all().add(previous).add(added),
+        None => added,
+    });
 }
 
 impl<E> QueryBuilder<E>
 where
     E: EntityTrait,
 {
+    fn batch_size(&self, size: u64, consumed: u64) -> u64 {
+        self.take.map_or(size, |limit| {
+            std::cmp::min(size, limit.saturating_sub(consumed))
+        })
+    }
+
+    fn materialize(mut self) -> Self {
+        if let Some(predicates) = self.predicates.take() {
+            self.select = self.select.filter(predicates);
+        }
+        if let Some(having) = self.having.take() {
+            self.select = self.select.having(having);
+        }
+        self
+    }
+
     /// Create a new query builder
     pub fn new(db: impl Into<Arc<DatabaseConnection>>) -> Self {
         Self {
             select: E::find(),
             db: db.into(),
-            _phantom: PhantomData,
+            predicates: None,
+            having: None,
+            skip: 0,
+            take: None,
         }
     }
 
@@ -70,7 +104,10 @@ where
         Self {
             select,
             db: db.into(),
-            _phantom: PhantomData,
+            predicates: None,
+            having: None,
+            skip: 0,
+            take: None,
         }
     }
 
@@ -99,7 +136,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        self.select = self.select.filter(column.eq(value));
+        combine(&mut self.predicates, column.eq(value), false);
         self
     }
 
@@ -109,7 +146,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        self.select = self.select.filter(column.ne(value));
+        combine(&mut self.predicates, column.ne(value), false);
         self
     }
 
@@ -119,7 +156,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        self.select = self.select.filter(column.gt(value));
+        combine(&mut self.predicates, column.gt(value), false);
         self
     }
 
@@ -129,7 +166,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        self.select = self.select.filter(column.gte(value));
+        combine(&mut self.predicates, column.gte(value), false);
         self
     }
 
@@ -139,7 +176,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        self.select = self.select.filter(column.lt(value));
+        combine(&mut self.predicates, column.lt(value), false);
         self
     }
 
@@ -149,7 +186,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        self.select = self.select.filter(column.lte(value));
+        combine(&mut self.predicates, column.lte(value), false);
         self
     }
 
@@ -159,7 +196,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        self.select = self.select.filter(column.is_in(values));
+        combine(&mut self.predicates, column.is_in(values), false);
         self
     }
 
@@ -169,7 +206,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        self.select = self.select.filter(column.is_not_in(values));
+        combine(&mut self.predicates, column.is_not_in(values), false);
         self
     }
 
@@ -178,7 +215,7 @@ where
     where
         C: ColumnTrait,
     {
-        self.select = self.select.filter(column.like(pattern));
+        combine(&mut self.predicates, column.like(pattern), false);
         self
     }
 
@@ -187,7 +224,7 @@ where
     where
         C: ColumnTrait,
     {
-        self.select = self.select.filter(column.is_null());
+        combine(&mut self.predicates, column.is_null(), false);
         self
     }
 
@@ -196,7 +233,7 @@ where
     where
         C: ColumnTrait,
     {
-        self.select = self.select.filter(column.is_not_null());
+        combine(&mut self.predicates, column.is_not_null(), false);
         self
     }
 
@@ -205,7 +242,7 @@ where
     where
         F: FnOnce() -> Condition,
     {
-        self.select = self.select.filter(f());
+        combine(&mut self.predicates, f(), true);
         self
     }
 
@@ -262,12 +299,14 @@ where
 
     /// Add a LIMIT clause
     pub fn limit(mut self, limit: u64) -> Self {
+        self.take = Some(limit);
         self.select = self.select.limit(limit);
         self
     }
 
     /// Add an OFFSET clause
     pub fn offset(mut self, offset: u64) -> Self {
+        self.skip = offset;
         self.select = self.select.offset(offset);
         self
     }
@@ -277,7 +316,7 @@ where
     where
         C: ColumnTrait,
     {
-        self.select = self.select.columns(columns);
+        self.select = self.select.select_only().columns(columns);
         self
     }
 
@@ -302,7 +341,8 @@ where
     /// # }
     /// ```
     pub async fn first(self) -> Result<Option<E::Model>, sea_orm::DbErr> {
-        self.select.one(self.db.as_ref()).await
+        let (select, db) = self.into_select();
+        select.one(db.as_ref()).await
     }
 
     /// Get all results
@@ -326,14 +366,16 @@ where
     /// # }
     /// ```
     pub async fn get(self) -> Result<Vec<E::Model>, sea_orm::DbErr> {
-        self.select.all(self.db.as_ref()).await
+        let (select, db) = self.into_select();
+        select.all(db.as_ref()).await
     }
 
     /// Get the underlying Select for advanced usage
     ///
     /// You can use this to access SeaORM's full query API
     pub fn into_select(self) -> (Select<E>, Arc<DatabaseConnection>) {
-        (self.select, Arc::clone(&self.db))
+        let query = self.materialize();
+        (query.select, query.db)
     }
 
     /// Get a reference to the database connection
@@ -384,9 +426,11 @@ where
         E2: EntityTrait,
     {
         let (sub_select, _) = subquery.into_select();
-        self.select = self
-            .select
-            .filter(column.in_subquery(sub_select.into_query()));
+        combine(
+            &mut self.predicates,
+            column.in_subquery(sub_select.into_query()),
+            false,
+        );
         self
     }
 
@@ -397,9 +441,11 @@ where
         E2: EntityTrait,
     {
         let (sub_select, _) = subquery.into_select();
-        self.select = self
-            .select
-            .filter(column.not_in_subquery(sub_select.into_query()));
+        combine(
+            &mut self.predicates,
+            column.not_in_subquery(sub_select.into_query()),
+            false,
+        );
         self
     }
 
@@ -443,7 +489,11 @@ where
         E2: EntityTrait,
     {
         let (sub_select, _) = subquery.into_select();
-        self.select = self.select.filter(Expr::exists(sub_select.into_query()));
+        combine(
+            &mut self.predicates,
+            Expr::exists(sub_select.into_query()),
+            false,
+        );
         self
     }
 
@@ -453,9 +503,11 @@ where
         E2: EntityTrait,
     {
         let (sub_select, _) = subquery.into_select();
-        self.select = self
-            .select
-            .filter(Expr::exists(sub_select.into_query()).not());
+        combine(
+            &mut self.predicates,
+            Expr::exists(sub_select.into_query()).not(),
+            false,
+        );
         self
     }
 
@@ -484,24 +536,26 @@ where
     /// # }
     /// ```
     ///
-    /// Note: Union operations require raw SQL in current SeaORM version.
-    /// This is a placeholder API for future implementation.
-    pub fn union<E2>(self, _other: QueryBuilder<E2>) -> Self
+    /// Both selects run on the first builder's connection as a single statement.
+    pub fn union<E2>(self, other: QueryBuilder<E2>) -> Self
     where
         E2: EntityTrait<Model = E::Model>,
     {
-        // Placeholder - SeaORM doesn't have direct union support on Select
-        // Would need to use raw SQL for full implementation
-        self
+        let mut query = self.materialize();
+        let (right, _) = other.into_select();
+        QueryTrait::query(&mut query.select).union(UnionType::Distinct, right.into_query());
+        query
     }
 
     /// Combine this query with another using UNION ALL (includes duplicates)
-    pub fn union_all<E2>(self, _other: QueryBuilder<E2>) -> Self
+    pub fn union_all<E2>(self, other: QueryBuilder<E2>) -> Self
     where
         E2: EntityTrait<Model = E::Model>,
     {
-        // Placeholder - similar to union()
-        self
+        let mut query = self.materialize();
+        let (right, _) = other.into_select();
+        QueryTrait::query(&mut query.select).union(UnionType::All, right.into_query());
+        query
     }
 
     // ----- Raw Expressions -----
@@ -531,11 +585,9 @@ where
     /// # }
     /// ```
     pub fn select_raw(mut self, raw_sql: &str) -> Self {
-        // Use expr_as for raw SELECT with custom expression
-        // Note: SeaORM has limitations with raw selects in Select<E>
-        // For true raw selects, users should use Statement::from_sql_and_values
-        // This is a workaround that adds the expression to the query
-        self.select = self.select.column_as(Expr::cust(raw_sql.to_owned()), raw_sql.to_owned());
+        QueryTrait::query(&mut self.select)
+            .clear_selects()
+            .expr(Expr::cust(raw_sql.to_owned()));
         self
     }
 
@@ -563,7 +615,7 @@ where
     /// # }
     /// ```
     pub fn where_raw(mut self, raw_sql: &str) -> Self {
-        self.select = self.select.filter(Expr::cust(raw_sql.to_owned()));
+        combine(&mut self.predicates, Expr::cust(raw_sql.to_owned()), false);
         self
     }
 
@@ -593,7 +645,7 @@ where
     /// ```
     pub fn or_where_raw(mut self, raw_sql: &str) -> Self {
         let condition = Condition::any().add(Expr::cust(raw_sql.to_owned()));
-        self.select = self.select.filter(condition);
+        combine(&mut self.predicates, condition, true);
         self
     }
 
@@ -625,12 +677,8 @@ where
     /// # }
     /// ```
     pub fn where_raw_with_bindings(mut self, raw_sql: &str, bindings: Vec<Value>) -> Self {
-        // Create custom expression with bindings
-        let mut expr = Expr::cust(raw_sql.to_owned());
-        for binding in bindings {
-            expr = expr.add(binding);
-        }
-        self.select = self.select.filter(expr);
+        let expr = Expr::cust_with_values(raw_sql.to_owned(), bindings);
+        combine(&mut self.predicates, expr, false);
         self
     }
 
@@ -658,10 +706,10 @@ where
     /// # }
     /// ```
     pub fn order_by_raw(mut self, raw_sql: &str) -> Self {
-        // Use custom expression for ORDER BY
-        // SeaORM's order_by expects a ColumnTrait, not a SimpleExpr
-        // This is a documented limitation - for complex ORDER BY use raw SQL
-        self.select = self.select.order_by(Expr::cust(raw_sql.to_owned()), Order::Asc);
+        let (expression, direction) = order_expr(raw_sql);
+        self.select = self
+            .select
+            .order_by(Expr::cust(expression.to_owned()), direction);
         self
     }
 
@@ -699,9 +747,6 @@ where
     /// # }
     /// ```
     pub fn group_by_raw(mut self, raw_sql: &str) -> Self {
-        // Use custom expression for GROUP BY
-        // SeaORM's group_by expects a ColumnTrait, not a SimpleExpr
-        // This is a documented limitation - for complex GROUP BY use raw SQL
         self.select = self.select.group_by(Expr::cust(raw_sql.to_owned()));
         self
     }
@@ -731,16 +776,19 @@ where
     /// # }
     /// ```
     ///
-    /// Note: This is a limited implementation. For complex joins, consider using
-    /// raw SQL queries directly via the database connection.
-    pub fn join_raw(self, _raw_sql: &str) -> Self {
-        // SeaORM's Select doesn't have direct raw JOIN support
-        // We'll use a workaround with from_raw if needed in the future
-        // For now, this is a documented limitation
-        // Users should use where_raw for join conditions as a workaround:
-        // .where_raw("EXISTS (SELECT 1 FROM users WHERE users.id = posts.user_id)")
-        eprintln!("Warning: join_raw has limited support in SeaORM. Consider using where_raw with subqueries or raw SQL.");
-        self
+    /// Accepts one trusted JOIN clause with a table, optional alias and ON condition.
+    /// Use [`Self::try_join_raw`] for a recoverable error on unsupported syntax.
+    ///
+    /// # Panics
+    /// Panics if the clause has unsupported syntax.
+    pub fn join_raw(self, raw_sql: &str) -> Self {
+        self.try_join_raw(raw_sql).expect("invalid raw JOIN clause")
+    }
+
+    /// Add a single trusted JOIN clause. Never pass untrusted expressions here.
+    pub fn try_join_raw(mut self, raw_sql: &str) -> Result<Self, DbErr> {
+        join_clause(QueryTrait::query(&mut self.select), raw_sql)?;
+        Ok(self)
     }
 
     /// Add a HAVING clause
@@ -748,7 +796,7 @@ where
     where
         C: ColumnTrait,
     {
-        self.select = self.select.having(column.eq(true));
+        combine(&mut self.having, column.eq(true), false);
         self
     }
 
@@ -776,10 +824,19 @@ where
     /// # }
     /// ```
     pub async fn count(self) -> Result<u64, DbErr> {
-        // Simple implementation: get all results and count them
-        // For better performance in production, use raw SQL for counting
-        let results = self.select.all(self.db.as_ref()).await?;
-        Ok(results.len() as u64)
+        let (select, db) = self.into_select();
+        // Count the result of the complete query, including DISTINCT, grouped
+        // expressions and any caller-provided window, without decoding models.
+        let statement = Query::select()
+            .expr_as(Expr::cust("COUNT(*)"), "num_items")
+            .from_subquery(select.into_query(), "rf_count")
+            .to_owned();
+        let row = db
+            .query_one(&statement)
+            .await?
+            .ok_or_else(|| DbErr::Custom("COUNT returned no row".into()))?;
+        let count = row.try_get::<i64>("", "num_items")?;
+        u64::try_from(count).map_err(|_| DbErr::Custom("invalid row count".into()))
     }
 
     /// Sum a column
@@ -820,16 +877,13 @@ where
     /// Executes the current query's filters wrapped in the given SQL aggregate
     /// function, returning the scalar result (or `None` when there are no
     /// matching rows / the aggregate is SQL `NULL`).
-    async fn aggregate(
-        self,
-        func: sea_orm::sea_query::FunctionCall,
-    ) -> Result<Option<f64>, DbErr> {
-        let result: Option<Option<f64>> = self
-            .select
+    async fn aggregate(self, func: sea_orm::sea_query::FunctionCall) -> Result<Option<f64>, DbErr> {
+        let (select, db) = self.into_select();
+        let result: Option<Option<f64>> = select
             .select_only()
             .expr_as(func, "aggregate")
             .into_tuple::<Option<f64>>()
-            .one(self.db.as_ref())
+            .one(db.as_ref())
             .await?;
         Ok(result.flatten())
     }
@@ -947,25 +1001,35 @@ where
         F: FnMut(Vec<E::Model>) -> Fut,
         Fut: std::future::Future<Output = Result<(), DbErr>>,
     {
-        let mut page = 0u64;
-        let db = self.db.clone();
-
+        let query = self.materialize();
+        if chunk_size == 0 {
+            return Err(DbErr::Custom("chunk size must be positive".into()));
+        }
+        let mut consumed = 0;
         loop {
-            let offset = page * chunk_size;
-            let chunk_query = Self::from_select(self.select.clone(), db.clone())
-                .limit(chunk_size)
-                .offset(offset);
-
-            let chunk = chunk_query.get().await?;
-
-            if chunk.is_empty() {
+            let size = query.batch_size(chunk_size, consumed);
+            if size == 0 {
                 break;
             }
-
+            let offset = query
+                .skip
+                .checked_add(consumed)
+                .ok_or_else(|| DbErr::Custom("chunk offset overflow".into()))?;
+            let chunk = Self::from_select(query.select.clone(), query.db.clone())
+                .limit(size)
+                .offset(offset)
+                .get()
+                .await?;
+            let len = chunk.len() as u64;
+            if len == 0 {
+                break;
+            }
             callback(chunk).await?;
-            page += 1;
+            if len < size {
+                break;
+            }
+            consumed += len;
         }
-
         Ok(())
     }
 
@@ -1006,38 +1070,47 @@ where
     where
         F: FnMut(Vec<E::Model>) -> Fut,
         Fut: std::future::Future<Output = Result<(), DbErr>>,
-        C: ColumnTrait + Clone,
+        C: ColumnTrait,
+        E: EntityTrait<Column = C>,
     {
-        let mut last_id: Option<i64> = None;
-        let db = self.db.clone();
-
+        if chunk_size == 0 {
+            return Err(DbErr::Custom("chunk size must be positive".into()));
+        }
+        // Cursor pagination requires one unique, non-null, stable key. The
+        // key also determines ordering, including after the caller edits rows.
+        let mut query = self.materialize();
+        QueryTrait::query(&mut query.select)
+            .clear_order_by()
+            .reset_offset();
+        let mut last_id: Option<Value> = None;
+        let mut consumed = 0;
         loop {
-            let mut chunk_query = Self::from_select(self.select.clone(), db.clone());
-
-            if let Some(id) = last_id {
-                chunk_query = chunk_query.where_gt(id_column, id);
-            }
-
-            chunk_query = chunk_query
-                .order_by_asc(id_column)
-                .limit(chunk_size);
-
-            let chunk = chunk_query.get().await?;
-
-            if chunk.is_empty() {
+            let size = query.batch_size(chunk_size, consumed);
+            if size == 0 {
                 break;
             }
-
-            // Store the last ID for next iteration
-            // Note: This assumes the model has an id field, which should be generic
-            // In a real implementation, you'd need a way to extract the ID from the model
-
-            callback(chunk).await?;
-
-            // Increment last_id (simplified - would need actual ID extraction)
-            last_id = Some(last_id.unwrap_or(0) + chunk_size as i64);
+            let mut page = Self::from_select(query.select.clone(), query.db.clone());
+            if let Some(id) = &last_id {
+                page = page.where_gt(id_column, id.clone());
+            } else if query.skip > 0 {
+                page = page.offset(query.skip);
+            }
+            let rows = page.order_by_asc(id_column).limit(size).get().await?;
+            let Some(last) = rows.last() else { break };
+            let next = ModelTrait::get(last, id_column);
+            if !next.is_some() || last_id.as_ref() == Some(&next) {
+                return Err(DbErr::Custom(
+                    "chunk cursor is null or did not advance".into(),
+                ));
+            }
+            let len = rows.len() as u64;
+            last_id = Some(next);
+            callback(rows).await?;
+            if len < size {
+                break;
+            }
+            consumed += len;
         }
-
         Ok(())
     }
 
@@ -1070,9 +1143,9 @@ where
     /// ```
     pub fn lazy(self, chunk_size: u64) -> LazyIterator<E> {
         LazyIterator {
-            query_builder: self,
+            query_builder: self.materialize(),
             chunk_size,
-            current_page: 0,
+            consumed: 0,
             current_chunk: Vec::new(),
             current_index: 0,
             exhausted: false,
@@ -1233,7 +1306,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value> + Clone,
     {
-        self.select = self.select.filter(column.between(min, max));
+        combine(&mut self.predicates, column.between(min, max), false);
         self
     }
 
@@ -1265,7 +1338,7 @@ where
         C: ColumnTrait,
         V: Into<sea_orm::Value> + Clone,
     {
-        self.select = self.select.filter(column.not_between(min, max));
+        combine(&mut self.predicates, column.not_between(min, max), false);
         self
     }
 
@@ -1292,8 +1365,10 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn where_date(self, column: &str, date: &str) -> Self {
-        self.where_raw(&format!("DATE({}) = '{}'", column, date))
+    pub fn where_date(mut self, column: &str, date: &str) -> Self {
+        let expr = date_value(self.db.get_database_backend(), column, "date", date);
+        combine(&mut self.predicates, expr, false);
+        self
     }
 
     /// Add a WHERE MONTH clause
@@ -1319,8 +1394,15 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn where_month(self, column: &str, month: u8) -> Self {
-        self.where_raw(&format!("MONTH({}) = {}", column, month))
+    pub fn where_month(mut self, column: &str, month: u8) -> Self {
+        let expr = date_part(
+            self.db.get_database_backend(),
+            column,
+            "month",
+            i32::from(month),
+        );
+        combine(&mut self.predicates, expr, false);
+        self
     }
 
     /// Add a WHERE DAY clause
@@ -1346,8 +1428,15 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn where_day(self, column: &str, day: u8) -> Self {
-        self.where_raw(&format!("DAY({}) = {}", column, day))
+    pub fn where_day(mut self, column: &str, day: u8) -> Self {
+        let expr = date_part(
+            self.db.get_database_backend(),
+            column,
+            "day",
+            i32::from(day),
+        );
+        combine(&mut self.predicates, expr, false);
+        self
     }
 
     /// Add a WHERE YEAR clause
@@ -1373,8 +1462,10 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn where_year(self, column: &str, year: i32) -> Self {
-        self.where_raw(&format!("YEAR({}) = {}", column, year))
+    pub fn where_year(mut self, column: &str, year: i32) -> Self {
+        let expr = date_part(self.db.get_database_backend(), column, "year", year);
+        combine(&mut self.predicates, expr, false);
+        self
     }
 
     /// Add a WHERE TIME clause (compares time part only)
@@ -1400,8 +1491,10 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn where_time(self, column: &str, time: &str) -> Self {
-        self.where_raw(&format!("TIME({}) = '{}'", column, time))
+    pub fn where_time(mut self, column: &str, time: &str) -> Self {
+        let expr = date_value(self.db.get_database_backend(), column, "time", time);
+        combine(&mut self.predicates, expr, false);
+        self
     }
 
     /// Add a WHERE column comparison clause
@@ -1427,8 +1520,10 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn where_column(self, col1: &str, op: &str, col2: &str) -> Self {
-        self.where_raw(&format!("{} {} {}", col1, op, col2))
+    pub fn where_column(mut self, col1: &str, op: &str, col2: &str) -> Self {
+        let expr = comparison(identifier(col1), op, identifier(col2));
+        combine(&mut self.predicates, expr, false);
+        self
     }
 
     /// Add a raw HAVING clause
@@ -1457,8 +1552,7 @@ where
     /// # }
     /// ```
     pub fn having_raw(mut self, raw_sql: &str) -> Self {
-        // Use custom expression for HAVING clause
-        self.select = self.select.having(Expr::cust(raw_sql.to_owned()));
+        combine(&mut self.having, Expr::cust(raw_sql.to_owned()), false);
         self
     }
 
@@ -1489,9 +1583,7 @@ where
     /// # }
     /// ```
     pub fn or_having_raw(mut self, raw_sql: &str) -> Self {
-        // Use OR condition for HAVING
-        let condition = Condition::any().add(Expr::cust(raw_sql.to_owned()));
-        self.select = self.select.having(condition);
+        combine(&mut self.having, Expr::cust(raw_sql.to_owned()), true);
         self
     }
 
@@ -1751,8 +1843,10 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn having_op(self, column: &str, op: &str, value: i64) -> Self {
-        self.having_raw(&format!("{} {} {}", column, op, value))
+    pub fn having_op(mut self, column: &str, op: &str, value: i64) -> Self {
+        let expr = comparison(identifier(column), op, Expr::val(value));
+        combine(&mut self.having, expr, false);
+        self
     }
 
     /// Find a model by ID
@@ -1779,19 +1873,21 @@ where
     /// ```
     pub async fn find<C, V>(mut self, id: V) -> Result<Option<E::Model>, sea_orm::DbErr>
     where
+        E: EntityTrait<Column = C>,
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
-        // Resolve the entity's primary-key column dynamically and filter on it so
-        // that `find(id)` returns the row whose primary key equals `id` (not just
-        // the first row in the table).
-        let pk_column = <E::PrimaryKey as sea_orm::Iterable>::iter()
+        let mut keys = <E::PrimaryKey as sea_orm::Iterable>::iter();
+        let column = keys
             .next()
-            .ok_or_else(|| {
-                sea_orm::DbErr::Custom("Entity has no primary key column".to_string())
-            })?
+            .ok_or_else(|| DbErr::Custom("Entity has no primary key".into()))?
             .into_column();
-        self.select = self.select.filter(pk_column.eq(id));
+        if keys.next().is_some() {
+            return Err(DbErr::Custom(
+                "find requires a single-column primary key".into(),
+            ));
+        }
+        self.select = self.select.filter(column.eq(id));
         self.first().await
     }
 
@@ -1819,6 +1915,7 @@ where
     /// ```
     pub async fn find_or_fail<C, V>(self, id: V) -> Result<E::Model, sea_orm::DbErr>
     where
+        E: EntityTrait<Column = C>,
         C: ColumnTrait,
         V: Into<sea_orm::Value>,
     {
@@ -1883,14 +1980,22 @@ where
         page: u64,
         per_page: u64,
     ) -> Result<PaginatedResults<E::Model>, sea_orm::DbErr> {
-        let per_page = Ord::max(per_page, 1);
-        // Calculate total count
-        let count_query = Self::from_select(self.select.clone(), self.db.clone());
+        let page = std::cmp::max(page, 1);
+        let per_page = std::cmp::max(per_page, 1);
+        self = self.materialize();
+        let mut count_query = Self::from_select(self.select.clone(), self.db.clone());
+        QueryTrait::query(&mut count_query.select)
+            .reset_limit()
+            .reset_offset()
+            .clear_order_by();
         let total = count_query.count().await?;
 
         // Calculate pagination
-        let total_pages = (total as f64 / per_page as f64).ceil() as u64;
-        let offset = (page.saturating_sub(1)) * per_page;
+        let total_pages = total.div_ceil(per_page);
+        let offset = page
+            .saturating_sub(1)
+            .checked_mul(per_page)
+            .ok_or_else(|| DbErr::Custom("page offset overflow".into()))?;
 
         // Get page data
         self = self.limit(per_page).offset(offset);
@@ -1906,7 +2011,7 @@ where
             total,
             total_pages,
             from: if is_empty { 0 } else { offset + 1 },
-            to: offset + data_len,
+            to: if is_empty { 0 } else { offset + data_len },
         })
     }
 
@@ -1937,7 +2042,11 @@ where
         page: u64,
         per_page: u64,
     ) -> Result<Vec<E::Model>, sea_orm::DbErr> {
-        let offset = (page.saturating_sub(1)) * per_page;
+        let per_page = std::cmp::max(per_page, 1);
+        let offset = page
+            .saturating_sub(1)
+            .checked_mul(per_page)
+            .ok_or_else(|| DbErr::Custom("page offset overflow".into()))?;
         self = self.limit(per_page).offset(offset);
         self.get().await
     }
@@ -1966,8 +2075,15 @@ where
     /// # }
     /// ```
     pub async fn exists(self) -> Result<bool, sea_orm::DbErr> {
-        let count = self.count().await?;
-        Ok(count > 0)
+        let (select, db) = self.into_select();
+        let query = Query::select()
+            .expr_as(Expr::exists(select.into_query()), "present")
+            .to_owned();
+        let row = db
+            .query_one(&query)
+            .await?
+            .ok_or_else(|| DbErr::Custom("EXISTS returned no row".into()))?;
+        row.try_get("", "present")
     }
 
     /// Check if no records exist
@@ -2053,7 +2169,7 @@ where
 {
     query_builder: QueryBuilder<E>,
     chunk_size: u64,
-    current_page: u64,
+    consumed: u64,
     current_chunk: Vec<E::Model>,
     current_index: usize,
     exhausted: bool,
@@ -2080,29 +2196,34 @@ where
         if self.exhausted {
             return Ok(None);
         }
-
-        // Load next chunk if current is exhausted
+        if self.chunk_size == 0 {
+            return Err(DbErr::Custom("chunk size must be positive".into()));
+        }
         if self.current_index >= self.current_chunk.len() {
-            let offset = self.current_page * self.chunk_size;
-            let db = self.query_builder.db.clone();
-
-            let chunk_query = QueryBuilder::from_select(self.query_builder.select.clone(), db)
-                .limit(self.chunk_size)
-                .offset(offset);
-
-            self.current_chunk = chunk_query.get().await?;
+            let query = &self.query_builder;
+            let size = query.batch_size(self.chunk_size, self.consumed);
+            if size == 0 {
+                self.exhausted = true;
+                return Ok(None);
+            }
+            let offset = query
+                .skip
+                .checked_add(self.consumed)
+                .ok_or_else(|| DbErr::Custom("chunk offset overflow".into()))?;
+            self.current_chunk = QueryBuilder::from_select(query.select.clone(), query.db.clone())
+                .limit(size)
+                .offset(offset)
+                .get()
+                .await?;
             self.current_index = 0;
-            self.current_page += 1;
-
             if self.current_chunk.is_empty() {
                 self.exhausted = true;
                 return Ok(None);
             }
         }
-
         let item = self.current_chunk.get(self.current_index).cloned();
         self.current_index += 1;
-
+        self.consumed += 1;
         Ok(item)
     }
 }
@@ -2110,71 +2231,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Note: Full integration tests would require a real database connection
-    // These tests verify the API structure and method chaining
-
-    #[test]
-    fn test_query_builder_creation() {
-        // Verify QueryBuilder can be instantiated
-        // (Would need actual DB in integration tests)
-    }
-
-    #[test]
-    fn test_method_chaining() {
-        // Verify all methods return Self for chaining
-        // Example:
-        // let query = Post::query(db)
-        //     .where_eq("published", true)
-        //     .where_gt("views", 100)
-        //     .order_by_desc("created_at")
-        //     .limit(10);
-    }
-
-    #[test]
-    fn test_subquery_api() {
-        // Verify subquery methods exist and compile
-        // Example:
-        // Post::query(db)
-        //     .where_in_subquery("user_id", User::query(db2).where_eq("active", true))
-    }
-
-    #[test]
-    fn test_union_api() {
-        // Verify union methods exist and compile
-        // Example:
-        // let q1 = Post::query(db.clone()).where_eq("published", true);
-        // let q2 = Post::query(db).where_eq("featured", true);
-        // q1.union(q2)
-    }
-
-    #[test]
-    fn test_aggregate_api() {
-        // Verify aggregate methods exist and compile
-        // Example:
-        // Post::query(db).count().await
-        // Post::query(db).sum("views").await
-        // Post::query(db).avg("rating").await
-    }
-
-    #[test]
-    fn test_locking_api() {
-        // Verify locking methods exist and compile
-        // Example:
-        // Post::query(db)
-        //     .lock_for_update()
-        //     .skip_locked()
-        //     .get()
-    }
-
-    #[test]
-    fn test_raw_expressions_api() {
-        // Verify raw expression methods exist and compile
-        // Example:
-        // Post::query(db)
-        //     .select_raw("COUNT(*) as total")
-        //     .where_raw("DATE(created_at) = CURDATE()")
-    }
 
     #[test]
     fn test_paginated_results() {
@@ -2232,37 +2288,6 @@ mod tests {
         assert_eq!(results.next_page(), Some(2));
         assert_eq!(results.previous_page(), None);
     }
-
-    // Phase 19: New method tests
-
-    #[test]
-    fn test_conditional_methods_compile() {
-        // Verify when/when_else/tap methods compile correctly
-        // These methods are higher-order functions that should be type-checked
-    }
-
-    #[test]
-    fn test_date_query_methods() {
-        // Verify date query methods create proper SQL
-        // where_date, where_month, where_day, where_year, where_time
-    }
-
-    #[test]
-    fn test_convenience_methods() {
-        // Verify latest(), oldest(), lock() are proper aliases
-    }
 }
-
-// Integration tests (require database connection)
-#[cfg(all(test, feature = "integration-tests"))]
-mod integration_tests {
-
-    // TODO: Add full integration tests with actual database
-    // These would test:
-    // - Actual query execution
-    // - Subquery SQL generation
-    // - Union query results
-    // - Aggregate calculations
-    // - Chunking with real data
-    // - Locking behavior under concurrency
-}
+#[cfg(test)]
+mod database_tests;

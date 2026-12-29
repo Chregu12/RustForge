@@ -124,7 +124,7 @@ pub struct ControllerOptions {
 /// Options for project scaffolding
 #[derive(Debug, Clone)]
 pub struct ProjectOptions<'a> {
-    /// Project name
+    /// Cargo package name and final directory component. The parent path is set on the engine.
     pub name: &'a str,
 
     /// Project type

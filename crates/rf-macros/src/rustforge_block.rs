@@ -60,9 +60,7 @@ pub fn rustforge_block_impl(input: TokenStream) -> TokenStream {
         match item {
             Item::Fn(mut func) => {
                 // Check if function has #[sync] attribute
-                let has_sync = func.attrs.iter().any(|attr| {
-                    attr.path().is_ident("sync")
-                });
+                let has_sync = func.attrs.iter().any(|attr| attr.path().is_ident("sync"));
 
                 if has_sync {
                     // Remove #[sync] attribute and keep function as-is
@@ -80,12 +78,15 @@ pub fn rustforge_block_impl(input: TokenStream) -> TokenStream {
             }
             Item::Impl(mut impl_block) => {
                 // Check for #[sync] on impl block
-                let has_sync = impl_block.attrs.iter().any(|attr| {
-                    attr.path().is_ident("sync")
-                });
+                let has_sync = impl_block
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("sync"));
 
                 if has_sync {
-                    impl_block.attrs.retain(|attr| !attr.path().is_ident("sync"));
+                    impl_block
+                        .attrs
+                        .retain(|attr| !attr.path().is_ident("sync"));
                     output_items.push(quote! { #impl_block });
                 } else {
                     output_items.push(quote! {
@@ -96,9 +97,7 @@ pub fn rustforge_block_impl(input: TokenStream) -> TokenStream {
             }
             Item::Mod(mut module) => {
                 // Check for #[sync] on module
-                let has_sync = module.attrs.iter().any(|attr| {
-                    attr.path().is_ident("sync")
-                });
+                let has_sync = module.attrs.iter().any(|attr| attr.path().is_ident("sync"));
 
                 if has_sync {
                     module.attrs.retain(|attr| !attr.path().is_ident("sync"));

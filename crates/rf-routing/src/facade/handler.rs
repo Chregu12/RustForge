@@ -3,10 +3,7 @@
 //! This module provides a flexible handler system that supports closures,
 //! async functions, and controller methods.
 
-use axum::{
-    response::IntoResponse,
-    extract::Request,
-};
+use axum::{extract::Request, response::IntoResponse};
 use std::future::Future;
 use std::pin::Pin;
 
@@ -99,9 +96,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_handler_func() {
-        let handler = handler_fn(|_req: Request| async {
-            (StatusCode::OK, "Hello, World!")
-        });
+        let handler = handler_fn(|_req: Request| async { (StatusCode::OK, "Hello, World!") });
 
         let req = Request::new(Body::empty());
         let response = handler.call(req).await;
@@ -111,9 +106,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_into_handler() {
-        let func = |_req: Request| async {
-            "Test response"
-        };
+        let func = |_req: Request| async { "Test response" };
 
         let handler = func.into_handler();
         let req = Request::new(Body::empty());

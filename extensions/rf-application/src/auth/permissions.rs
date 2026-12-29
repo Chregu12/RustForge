@@ -21,8 +21,10 @@ pub struct Permission {
     pub name: String,
     pub slug: String,
     pub description: Option<String>,
+
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
 }
@@ -55,8 +57,10 @@ pub struct Role {
     pub name: String,
     pub slug: String,
     pub description: Option<String>,
+
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
 }
@@ -321,9 +325,12 @@ impl PermissionService {
         let values = [
             Value::String(Some(name.to_string())),
             Value::String(Some(slug.to_string())),
-            Value::String(description.clone()),
-            Value::TimeDateTimeWithTimeZone(Some(now)),
-            Value::TimeDateTimeWithTimeZone(Some(now)),
+            match description {
+                Some(d) => Value::String(Some(d.clone())),
+                None => Value::String(None),
+            },
+            now.into(),
+            now.into(),
         ];
         if self.backend() == DatabaseBackend::Postgres {
             let sql = format!(

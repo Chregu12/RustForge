@@ -135,21 +135,29 @@ reporter.report(&error, &context).await;
 #### Sentry Integration
 
 ```rust
-use rf_errors::reporting::SentryReporter;
+use rf_errors::reporting::{ErrorLevel, ErrorReporter, SentryReporter};
 
 let reporter = SentryReporter::new(
-    "https://key@sentry.io/project",
+    "https://key@sentry.io/123",
     "production"
 )
 .with_release("1.0.0")
 .with_level(ErrorLevel::Error);
 
 // Initialize Sentry
-let _guard = reporter.init();
+reporter.init().expect("configure Sentry");
 
 // Report errors
 reporter.report(&error, &context).await;
 ```
+
+The reporter is disabled until `init()` succeeds with a configured DSN.
+Initialization builds a dedicated pure ML-KEM transport. It leaves the global
+Rustls provider and global Sentry client alone. Delivery is best effort, with
+a bounded queue and no automatic retries. `flush(timeout)` waits for queued
+attempts. Use HTTPS for real collectors. Explicit loopback HTTP is available
+for local fixtures. Events contain the HTTP status and a validated correlation
+ID. The logging reporter also omits provider and request details.
 
 ### Error Pages
 
@@ -157,12 +165,22 @@ reporter.report(&error, &context).await;
 use rf_errors::ErrorPages;
 
 let pages = ErrorPages::new()
-    .set_page(404, "errors/404.blade.php")
-    .set_page(500, "errors/500.blade.php");
+    .set_page(404, "errors/404.blade.html")
+    .set_page(500, "errors/500.blade.html");
 
 // Render error page
-let html = pages.render(&error);
+let html = pages.render_async(&error).await;
 ```
+
+Custom Blade files are trusted application templates. They receive `status`,
+`title`, `message` and `error_id`, and should interpolate text with
+`{{ variable }}`. Missing or invalid templates fall back to the built-in
+public page. HTML remains public-safe in every environment.
+
+For local terminal diagnostics, construct `DevErrorDisplay` and explicitly call
+`with_source_root` with a trusted Rust source directory or `with_backtrace`.
+The trace starts at the reporting call. Keep terminal diagnostics off public
+responses and external reporters.
 
 ## Error Codes
 
@@ -254,32 +272,22 @@ let data = json!({
 
 ## Testing
 
-Run tests:
-```bash
-cargo test --package rf-errors
+Run the package tests with each integration enabled.
+
+```sh
+cargo test --locked -p rf-errors --all-features
+cargo check --locked -p rf-errors --no-default-features
 ```
 
-The crate includes **90 comprehensive tests** covering:
-- Error code formatting (4 tests)
-- Error context tracking (7 tests)
-- Database errors (3 tests)
-- Validation errors (2 tests)
-- Friendly error messages (5 tests)
-- Development mode display (3 tests)
-- Production mode display (10 tests)
-- Error reporting (3 tests)
-- Error pages (3 tests)
-- Integration tests (35 tests)
-- Plus additional tests in submodules
-
-## Examples
-
-See the [crate documentation](src/lib.rs) for usage examples.
+The [public page tests](src/views/mod.rs) exercise custom templates and the
+safe fallback. The [reporter tests](src/reporting.rs) inspect the envelope
+received by a local collector. The [application tests](../rf/tests/exception_channels_http.rs)
+cover panics, error responses and request-local logging over HTTP.
 
 ## Documentation
 
-- [Error Codes Reference](../../docs/ERROR_CODES.md) - Complete error code documentation
-- [API Documentation](https://docs.rustforge.dev/errors) - Full API reference
+See the [error codes reference](../../docs/ERROR_CODES.md). Build local API
+documentation with `cargo doc --locked -p rf-errors --all-features --no-deps`.
 
 ## License
 

@@ -155,16 +155,23 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod facade;
+mod joined_delete;
 pub mod manager;
 pub mod migrations;
 pub mod model;
+#[cfg(feature = "mongodb")]
+pub mod mongo;
 pub mod polymorphic;
 pub mod query;
 pub mod query_builder;
+#[cfg(feature = "redis")]
+pub mod redis_db;
 pub mod relationships;
 pub mod schema_builder;
 pub mod scopes;
 pub mod soft_delete;
+#[cfg(feature = "sqlserver")]
+pub mod sqlserver;
 pub mod transaction;
 
 // Advanced features
@@ -184,18 +191,21 @@ pub use config::DatabaseConfig;
 pub use error::{DbError, DbResult};
 
 // Facade re-exports (Laravel-style static API)
+pub use events::{EventObserver, ModelEvent, ModelEvents};
 pub use facade::{
-    db::DB,
+    db::{TransactionFailure, TransactionPhase, DB},
     db_manager::{DBManager, GLOBAL_DB},
     model::Model as ModelFacade,
-    query_builder::{escape_like, LazyCollection, PaginatedResult, QueryBuilder as QueryBuilderFacade},
-    LookupError,
+    query_builder::{
+        escape_like, Creation, LazyCollection, PaginatedResult, QueryBuilder as QueryBuilderFacade,
+    },
+    LookupError, ReplicaFallback,
 };
-pub use events::{EventObserver, ModelEvent, ModelEvents};
+pub use joined_delete::DeleteBuilder;
 pub use manager::DatabaseManager;
 pub use migrations::{
     BatchResult, Migration, MigrationError, MigrationResult, MigrationStatus, Migrator,
-    SchemaContext,
+    SchemaContext, WipeOptions, WipeTarget,
 };
 pub use model::Model;
 pub use polymorphic::{
@@ -222,13 +232,13 @@ pub use transaction::{IsolationLevel, IsolationLevelExt, Savepoint, Transaction,
 pub use advanced_migrations::{
     AdvancedMigrationBuilder, AdvancedMigrationError, AdvancedMigrationResult, ForeignKeyAction,
 };
-pub use sharding::{
-    manager::{ShardError, ShardManager, ShardResult, ShardStrategy},
-    strategies::{GeographicStrategy, HashStrategy, RangeStrategy, TenantStrategy},
-};
 pub use query_cache::{
     InMemoryQueryCacheStore, QueryCache, QueryCacheConfig, QueryCacheError, QueryCacheResult,
     QueryCacheStats, QueryCacheStore, QueryFingerprint,
+};
+pub use sharding::{
+    manager::{ShardError, ShardManager, ShardResult, ShardStrategy},
+    strategies::{GeographicStrategy, HashStrategy, RangeStrategy, TenantStrategy},
 };
 
 // Re-export SeaORM types for convenience
@@ -243,6 +253,7 @@ pub use rf_model_macro::{model, relations};
 
 // Re-export commonly used types
 pub mod prelude {
+    pub use super::DeleteBuilder;
     pub use super::{
         eager_load, morph_many, morph_one, morph_to, AdvancedMigrationBuilder,
         AdvancedMigrationError, AdvancedMigrationResult, BatchResult, Blueprint, Collection,
@@ -251,9 +262,9 @@ pub mod prelude {
         Index, IntoCollection, IsolationLevel, IsolationLevelExt, Migration, MigrationError,
         MigrationResult, MigrationStatus, Migrator, Model, ModelEvent, ModelEvents, MorphMany,
         MorphOne, MorphTo, MorphToMany, Morphable, PolymorphicQueryBuilder, PolymorphicResult,
-        QueryBuilder, RangeStrategy, RelationshipHelpers, Savepoint, Schema, SchemaContext,
-        ScopeExt, ScopeFn, ScopeRegistry, ShardError, ShardManager, ShardResult, ShardStrategy,
-        SoftDelete, TenantStrategy, Transaction, TransactionExt,
+        QueryBuilder, RangeStrategy, RelationshipHelpers, ReplicaFallback, Savepoint, Schema,
+        SchemaContext, ScopeExt, ScopeFn, ScopeRegistry, ShardError, ShardManager, ShardResult,
+        ShardStrategy, SoftDelete, TenantStrategy, Transaction, TransactionExt, WipeTarget,
     };
     pub use sea_orm::{
         ActiveModelBehavior, ActiveModelTrait, ColumnTrait, DatabaseConnection,
@@ -263,3 +274,14 @@ pub mod prelude {
     // Re-export model macros
     pub use rf_model_macro::{model, relations};
 }
+
+#[cfg(test)]
+mod test_entities;
+
+// Cargo only honors patches from the root manifest. Require the policy-marked
+// drivers even when rf-orm itself is consumed by a different Cargo workspace.
+const _: () = sqlx::postgres::RUSTFORGE_MLKEM_POLICY;
+#[cfg(feature = "mysql")]
+const _: () = sqlx::mysql::RUSTFORGE_MLKEM_POLICY;
+#[cfg(feature = "mongodb")]
+const _: () = mongodb::RUSTFORGE_MLKEM_POLICY;

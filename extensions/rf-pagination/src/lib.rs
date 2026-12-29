@@ -6,9 +6,18 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
 
+mod view;
+pub use view::{PaginationTheme, PaginationUrl, PaginationView};
+
 /// Pagination errors
 #[derive(Debug, Error)]
 pub enum PaginationError {
+    #[error("Invalid pagination URL or parameter name")]
+    InvalidUrl,
+
+    #[error("Invalid total item count: {0}")]
+    InvalidTotal(i64),
+
     #[error("Invalid page number: {0}")]
     InvalidPage(i64),
 
@@ -37,6 +46,9 @@ pub struct Paginator {
 impl Paginator {
     /// Create a new paginator
     pub fn new(total: i64, per_page: i64, current_page: i64) -> PaginationResult<Self> {
+        if total < 0 {
+            return Err(PaginationError::InvalidTotal(total));
+        }
         if per_page <= 0 {
             return Err(PaginationError::InvalidPerPage(per_page));
         }
@@ -45,7 +57,7 @@ impl Paginator {
             return Err(PaginationError::InvalidPage(current_page));
         }
 
-        let last_page = (total as f64 / per_page as f64).ceil() as i64;
+        let last_page = (total / per_page + i64::from(total % per_page != 0)).max(1);
 
         Ok(Self {
             total,
@@ -95,7 +107,7 @@ impl Paginator {
 
     /// Get starting item number (1-indexed)
     pub fn from(&self) -> i64 {
-        if self.total == 0 {
+        if self.offset() >= self.total {
             0
         } else {
             self.offset() + 1
@@ -104,6 +116,9 @@ impl Paginator {
 
     /// Get ending item number (1-indexed)
     pub fn to(&self) -> i64 {
+        if self.offset() >= self.total {
+            return 0;
+        }
         let end = self.offset().saturating_add(self.per_page);
         if end > self.total {
             self.total
@@ -149,20 +164,23 @@ pub struct PaginationLinks {
 impl PaginationLinks {
     /// Create pagination links with a base URL
     pub fn new(base_url: &str, paginator: &Paginator) -> Self {
-        let first = Some(format!("{}?page=1", base_url));
-        let last = Some(format!("{}?page={}", base_url, paginator.last_page));
-        let prev = paginator
-            .prev_page()
-            .map(|p| format!("{}?page={}", base_url, p));
-        let next = paginator
-            .next_page()
-            .map(|p| format!("{}?page={}", base_url, p));
+        PaginationUrl::new(base_url, "page")
+            .map(|url| Self::for_url(&url, paginator))
+            .unwrap_or(Self {
+                first: None,
+                last: None,
+                prev: None,
+                next: None,
+            })
+    }
 
+    /// Create links using an explicit URL and page parameter.
+    pub fn for_url(url: &PaginationUrl, paginator: &Paginator) -> Self {
         Self {
-            first,
-            last,
-            prev,
-            next,
+            first: Some(url.link("1")),
+            last: Some(url.link(paginator.last_page.to_string())),
+            prev: paginator.prev_page().map(|p| url.link(p.to_string())),
+            next: paginator.next_page().map(|p| url.link(p.to_string())),
         }
     }
 }

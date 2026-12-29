@@ -22,10 +22,15 @@ uuid.workspace = true
 serde_urlencoded = "0.7"
 redis.workspace = true
 rf-mail = { path = "../../crates/rf-mail" }
+rf-core = { path = "../../crates/rf-core", features = ["process"] }
+sea-orm = { workspace = true, optional = true }
 
 [dev-dependencies]
 rf = { path = "../../crates/rf" }
 tokio = { workspace = true, features = ["test-util", "macros"] }
+
+[features]
+orm = ["dep:sea-orm"]
 
 [package.metadata.rustforge]
 tier = "beta"

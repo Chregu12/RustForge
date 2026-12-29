@@ -2,11 +2,11 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_events::{EventFacade, EventDispatcher, Event, EventListenerFor, EventResult};
     use async_trait::async_trait;
+    use rf_events::{Event, EventDispatcher, EventFacade, EventListenerFor, EventResult};
     use serde_json::json;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
 
     /// Serializes every EventFacade test. All tests share the process-global event
     /// manager: a concurrent `forget_all()` removes listeners registered by another

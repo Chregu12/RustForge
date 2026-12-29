@@ -97,13 +97,66 @@ where
 impl<T, I> LazyCollection<T, I>
 where
     I: Iterator<Item = T>,
-    T: Clone,
 {
+    /// Stop without asking the producer for another item after the deadline.
+    /// A running producer is cooperative and may finish after it.
+    pub fn take_until_timeout(
+        mut self,
+        deadline: std::time::Instant,
+    ) -> LazyCollection<T, impl Iterator<Item = T>> {
+        LazyCollection::new(std::iter::from_fn(move || {
+            if std::time::Instant::now() >= deadline {
+                None
+            } else {
+                self.iterator.next()
+            }
+        }))
+    }
+
+    pub fn take_while(
+        self,
+        test: impl FnMut(&T) -> bool,
+    ) -> LazyCollection<T, impl Iterator<Item = T>> {
+        LazyCollection::new(self.iterator.take_while(test))
+    }
+
+    pub fn skip_while(
+        self,
+        test: impl FnMut(&T) -> bool,
+    ) -> LazyCollection<T, impl Iterator<Item = T>> {
+        LazyCollection::new(self.iterator.skip_while(test))
+    }
+
+    pub fn flat_map<U, J: IntoIterator<Item = U>>(
+        self,
+        map: impl FnMut(T) -> J,
+    ) -> LazyCollection<U, impl Iterator<Item = U>> {
+        LazyCollection::new(self.iterator.flat_map(map))
+    }
+
+    pub fn values(self) -> crate::Collection<T> {
+        self.iterator.collect()
+    }
+
+    /// Replay the consumed prefix from memory. New cursors share one producer
+    /// and start at index zero. Use only with a bounded source.
+    pub fn remember(self) -> Remember<T, I>
+    where
+        T: Clone,
+    {
+        Remember {
+            state: std::sync::Arc::new(std::sync::Mutex::new(Replay {
+                producer: self.iterator.fuse(),
+                cache: Vec::new(),
+            })),
+        }
+    }
+
     /// Chunk the collection into smaller collections.
     pub fn chunk(self, size: usize) -> ChunkedIterator<T, I> {
         ChunkedIterator {
             iterator: self.iterator,
-            size,
+            size: size.max(1),
         }
     }
 }
@@ -124,7 +177,7 @@ where
     type Item = Vec<T>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let mut chunk = Vec::with_capacity(self.size);
+        let mut chunk = Vec::with_capacity(self.size.min(1024));
 
         for _ in 0..self.size {
             if let Some(item) = self.iterator.next() {
@@ -139,6 +192,40 @@ where
         } else {
             Some(chunk)
         }
+    }
+}
+
+impl<T, I: Iterator<Item = T>> IntoIterator for LazyCollection<T, I> {
+    type Item = T;
+    type IntoIter = I;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iterator
+    }
+}
+
+struct Replay<T, I> {
+    producer: std::iter::Fuse<I>,
+    cache: Vec<T>,
+}
+
+pub struct Remember<T, I> {
+    state: std::sync::Arc<std::sync::Mutex<Replay<T, I>>>,
+}
+
+impl<T: Clone, I: Iterator<Item = T>> Remember<T, I> {
+    pub fn iter(&self) -> impl Iterator<Item = T> {
+        let state = self.state.clone();
+        let mut at = 0usize;
+        std::iter::from_fn(move || {
+            let mut state = state.lock().expect("lazy collection source panicked");
+            if state.cache.len() == at {
+                let next = state.producer.next()?;
+                state.cache.push(next);
+            }
+            let item = state.cache[at].clone();
+            at += 1;
+            Some(item)
+        })
     }
 }
 

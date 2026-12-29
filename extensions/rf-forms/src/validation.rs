@@ -79,7 +79,7 @@ impl ValidationErrors {
     pub fn add(&mut self, field: impl Into<String>, message: impl Into<String>) {
         self.errors
             .entry(field.into())
-            .or_insert_with(Vec::new)
+            .or_default()
             .push(message.into());
     }
 
@@ -227,17 +227,15 @@ impl ValidationRuleTrait for RequiredIf {
         data: &ValidationData,
     ) -> Result<(), ValidationError> {
         if let Some(other_value) = data.get(&self.other_field) {
-            if other_value == self.value {
-                if value.is_none() || value.unwrap().trim().is_empty() {
-                    return Err(ValidationError::new(
-                        field,
-                        format!(
-                            "The {} field is required when {} is {}.",
-                            field, self.other_field, self.value
-                        ),
-                        "required_if",
-                    ));
-                }
+            if other_value == self.value && (value.is_none() || value.unwrap().trim().is_empty()) {
+                return Err(ValidationError::new(
+                    field,
+                    format!(
+                        "The {} field is required when {} is {}.",
+                        field, self.other_field, self.value
+                    ),
+                    "required_if",
+                ));
             }
         }
         Ok(())
@@ -269,17 +267,15 @@ impl ValidationRuleTrait for RequiredWith {
         value: Option<&str>,
         data: &ValidationData,
     ) -> Result<(), ValidationError> {
-        if data.has(&self.other_field) {
-            if value.is_none() || value.unwrap().trim().is_empty() {
-                return Err(ValidationError::new(
-                    field,
-                    format!(
-                        "The {} field is required when {} is present.",
-                        field, self.other_field
-                    ),
-                    "required_with",
-                ));
-            }
+        if data.has(&self.other_field) && (value.is_none() || value.unwrap().trim().is_empty()) {
+            return Err(ValidationError::new(
+                field,
+                format!(
+                    "The {} field is required when {} is present.",
+                    field, self.other_field
+                ),
+                "required_with",
+            ));
         }
         Ok(())
     }
@@ -363,14 +359,12 @@ impl ValidationRuleTrait for Ip {
         _data: &ValidationData,
     ) -> Result<(), ValidationError> {
         if let Some(v) = value {
-            if !v.is_empty() {
-                if v.parse::<std::net::IpAddr>().is_err() {
-                    return Err(ValidationError::new(
-                        field,
-                        format!("The {} field must be a valid IP address.", field),
-                        "ip",
-                    ));
-                }
+            if !v.is_empty() && v.parse::<std::net::IpAddr>().is_err() {
+                return Err(ValidationError::new(
+                    field,
+                    format!("The {} field must be a valid IP address.", field),
+                    "ip",
+                ));
             }
         }
         Ok(())
@@ -1116,10 +1110,9 @@ impl ValidationRuleTrait for Before {
         value: Option<&str>,
         _data: &ValidationData,
     ) -> Result<(), ValidationError> {
-        if let Some(v) = value.filter(|s| !s.is_empty()) {
-            if !form_date(v)
-                .zip(form_date(&self.date))
-                .is_some_and(|(date, bound)| date < bound)
+        if let Some(v) = value {
+            if !v.is_empty()
+                && !matches!((form_date(v), form_date(&self.date)), (Some(date), Some(bound)) if date < bound)
             {
                 return Err(ValidationError::new(
                     field,
@@ -1155,10 +1148,9 @@ impl ValidationRuleTrait for After {
         value: Option<&str>,
         _data: &ValidationData,
     ) -> Result<(), ValidationError> {
-        if let Some(v) = value.filter(|s| !s.is_empty()) {
-            if !form_date(v)
-                .zip(form_date(&self.date))
-                .is_some_and(|(date, bound)| date > bound)
+        if let Some(v) = value {
+            if !v.is_empty()
+                && !matches!((form_date(v), form_date(&self.date)), (Some(date), Some(bound)) if date > bound)
             {
                 return Err(ValidationError::new(
                     field,

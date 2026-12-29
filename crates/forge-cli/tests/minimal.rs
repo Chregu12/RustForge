@@ -5,12 +5,19 @@ use tempfile::tempdir;
 
 fn forge(cwd: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_forge"));
-    cmd.current_dir(cwd).args(["new", "--minimal"]);
+    cmd.current_dir(cwd)
+        .env_remove("RF_FRAMEWORK_PATH")
+        .args(["new", "--minimal"]);
     cmd
 }
 
 #[test]
-fn minimal_matches_the_readme_and_uses_a_relative_rf_dependency() {
+fn minimal_uses_the_blog_example_and_relative_transport_dependencies() {
+    // On Windows the system temporary directory can be on another drive.
+    // Use the checkout volume for the explicitly relative-path case.
+    #[cfg(windows)]
+    let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    #[cfg(not(windows))]
     let temp = tempdir().unwrap();
     let parent = temp.path().join("work space");
     fs::create_dir(&parent).unwrap();
@@ -43,19 +50,55 @@ fn minimal_matches_the_readme_and_uses_a_relative_rf_dependency() {
         project.join(path).canonicalize().unwrap(),
         root.join("crates/rf").canonicalize().unwrap()
     );
-    let readme = fs::read_to_string(root.join("README.md")).unwrap();
-    let example = readme
-        .split_once("```rust")
+    assert_eq!(
+        manifest["dependencies"]["rf"]["features"]
+            .as_array()
+            .unwrap(),
+        &[toml::Value::String("sqlite".to_owned())]
+    );
+    let patches = manifest["patch"]["crates-io"].as_table().unwrap();
+    assert_eq!(patches.len(), 5);
+    for name in [
+        "sqlx-core",
+        "sqlx-postgres",
+        "sqlx-mysql",
+        "mongodb",
+        "tiberius",
+    ] {
+        let path = Path::new(patches[name]["path"].as_str().unwrap());
+        assert!(path.is_relative());
+        assert_eq!(
+            project.join(path).canonicalize().unwrap(),
+            root.join("vendor").join(name).canonicalize().unwrap()
+        );
+    }
+    let example = fs::read_to_string(root.join("examples/blog-slice/src/main.rs"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let handlers = example
+        .split_once("Model!(Post: title, body);")
         .unwrap()
         .1
-        .split_once("```")
+        .split_once("\n/// Wire the routes")
         .unwrap()
-        .0;
+        .0
+        .replace("axum::response::IntoResponse", "IntoResponse");
+    let source = fs::read_to_string(project.join("src/main.rs")).unwrap();
+    assert!(source.starts_with("use rf::prelude::*;"));
+    assert!(source.contains(handlers.trim()));
+    for route in [
+        "post(\"/posts\", create_post)",
+        "get(\"/posts\", list_posts)",
+        "get(\"/posts/{id}\", show_post)",
+    ] {
+        assert!(source.contains(route));
+    }
+    assert!(source.contains("rf::run((\"127.0.0.1\", port))"));
+    assert!(!source.contains("#[cfg(test)]"));
+    assert!(!source.contains("fn listen_port("));
     assert_eq!(
-        fs::read_to_string(project.join("src/main.rs"))
-            .unwrap()
-            .trim(),
-        example.trim()
+        fs::read(project.join("Cargo.lock")).unwrap(),
+        fs::read(root.join("Cargo.lock")).unwrap()
     );
     assert_eq!(
         fs::read(project.join("rust-toolchain.toml")).unwrap(),
@@ -85,8 +128,30 @@ fn postgres_uses_the_same_handlers_without_the_default_drivers() {
         manifest["dependencies"]["rf"]["default-features"].as_bool(),
         Some(false)
     );
+    assert!(manifest["dependencies"]["rf"].get("features").is_none());
+    // The system temporary directory exercises cross-volume paths on hosted Windows.
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let from_manifest =
+        |path: &toml::Value| project.join(path.as_str().unwrap()).canonicalize().unwrap();
+    assert_eq!(
+        from_manifest(&manifest["dependencies"]["rf"]["path"]),
+        checkout.join("crates/rf").canonicalize().unwrap()
+    );
+    let patches = manifest["patch"]["crates-io"].as_table().unwrap();
+    assert_eq!(patches.len(), 5);
+    for (package, pin) in patches {
+        assert_eq!(
+            from_manifest(&pin["path"]),
+            checkout
+                .join("vendor")
+                .join(package)
+                .canonicalize()
+                .unwrap()
+        );
+    }
     let source = fs::read_to_string(project.join("src/main.rs")).unwrap();
     assert!(source.contains("DATABASE_URL"));
+    assert!(source.contains("id BIGSERIAL PRIMARY KEY"));
     assert!(!source.contains("never-embed-this"));
     assert!(!project.join(".env").exists());
     assert!(forge(temp.path())
@@ -142,4 +207,28 @@ fn minimal_rejects_invalid_input_and_preserves_existing_work() {
         .status
         .success());
     assert!(!root.path().join("app").exists());
+    for option in ["--legacy", "--template=api"] {
+        assert!(!forge(root.path())
+            .args(["app", option])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(!root.path().join("app").exists());
+    }
+}
+
+#[test]
+fn version_matches_the_release_package() {
+    for argument in ["--version", "version"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_forge"))
+            .arg(argument)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            format!("forge {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
 }

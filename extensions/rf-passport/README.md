@@ -1,422 +1,138 @@
-# rf-passport
-
-Laravel Passport-style OAuth2 server implementation for RustForge.
-
-## Features
-
-- **Complete OAuth2 Server**: Full RFC 6749 implementation
-- **Multiple Grant Types**:
-  - Authorization Code with PKCE (RFC 7636)
-  - Password Grant (Resource Owner Password Credentials)
-  - Client Credentials
-  - Implicit (deprecated but included for compatibility)
-  - Refresh Token
-- **PKCE Support**: Enhanced security for public clients
-- **Personal Access Tokens**: Issue tokens without full OAuth flow
-- **Scope Management**: Fine-grained permission control
-- **Client Management**: Create and manage OAuth clients
-- **Token Lifecycle**: Complete token management with revocation
-- **Axum Integration**: Built-in middleware and extractors
-- **SeaORM Models**: Database-backed persistence
-
-## Installation
-
-Add to your `Cargo.toml`:
-
-```toml
-[dependencies]
-rf-passport = { path = "../rf-passport" }
-```
-
-## Quick Start
-
-### 1. Configure Passport
-
-```rust
-use rf_passport::{PassportConfig, register_scopes};
-
-let config = PassportConfig::new()
-    .access_token_lifetime(3600)      // 1 hour
-    .refresh_token_lifetime(2592000)  // 30 days
-    .enforce_pkce(true)               // Require PKCE
-    .enable_password_grant(false);    // Disable password grant
-
-// Register available scopes
-register_scopes! {
-    "read:posts" => "Read blog posts",
-    "write:posts" => "Create and edit blog posts",
-    "delete:posts" => "Delete blog posts",
-}
-```
-
-### 2. Setup Database Tables
-
-Create migrations for:
-- `oauth_clients`
-- `oauth_access_tokens`
-- `oauth_refresh_tokens`
-- `oauth_auth_codes`
-
-### 3. Personal Access Tokens
-
-```rust
-use rf_passport::HasApiTokens;
-
-// Implement trait for your User model
-#[async_trait]
-impl HasApiTokens for User {
-    fn get_id(&self) -> i64 {
-        self.id
-    }
-}
-
-// Create a token
-let token = user.create_token(
-    "mobile-app",
-    vec!["read:posts".to_string(), "write:posts".to_string()],
-    &db,
-    &config
-).await?;
-```
-
-### 4. Protect Routes
-
-```rust
-use rf_passport::PassportAuth;
-use axum::{response::IntoResponse, Json};
-
-// Basic authentication
-async fn protected_route(
-    PassportAuth(user_id, token): PassportAuth
-) -> impl IntoResponse {
-    Json(json!({
-        "user_id": user_id,
-        "scopes": token.get_scopes()
-    }))
-}
-
-// With scope checking
-async fn write_post(
-    PassportAuth(user_id, token): PassportAuth
-) -> Result<impl IntoResponse, PassportError> {
-    check_scopes(&token, &["write:posts"]).await?;
-
-    // Create post
-    Ok(Json(json!({ "post_id": 123 })))
-}
-```
-
-## OAuth2 Flows
-
-### Authorization Code Flow (with PKCE)
-
-**Step 1: Authorization Request**
-
-```rust
-use rf_passport::{AuthorizationCodeGrant, AuthorizationRequest};
-
-let request = AuthorizationRequest {
-    response_type: "code".to_string(),
-    client_id: 1,
-    redirect_uri: "http://localhost:3000/callback".to_string(),
-    scope: Some("read:posts write:posts".to_string()),
-    state: Some("random-state".to_string()),
-    code_challenge: Some(challenge),
-    code_challenge_method: Some("S256".to_string()),
-};
-
-let grant = AuthorizationCodeGrant::new(&db, &config);
-let response = grant.authorize(user_id, request).await?;
-// Returns: { code: "...", state: "..." }
-```
-
-**Step 2: Token Exchange**
-
-```rust
-let token_request = AuthorizationCodeTokenRequest {
-    grant_type: "authorization_code".to_string(),
-    code: response.code,
-    redirect_uri: "http://localhost:3000/callback".to_string(),
-    client_id: 1,
-    client_secret: Some("secret".to_string()),
-    code_verifier: Some(verifier),
-};
-
-let tokens = grant.exchange_token(token_request).await?;
-// Returns: { access_token, refresh_token, expires_in, ... }
-```
-
-### Password Grant
-
-```rust
-use rf_passport::{PasswordGrant, PasswordVerifier};
-
-// Implement password verifier
-struct MyPasswordVerifier;
-
-#[async_trait]
-impl PasswordVerifier for MyPasswordVerifier {
-    async fn verify(&self, username: &str, password: &str) -> PassportResult<i64> {
-        // Verify credentials and return user ID
-        let user = find_user_by_email(username).await?;
-        verify_password(&user, password)?;
-        Ok(user.id)
-    }
-}
-
-// Issue token
-let grant = PasswordGrant::new(&db, &config);
-let tokens = grant.issue_token(request, &MyPasswordVerifier).await?;
-```
-
-### Client Credentials
-
-```rust
-use rf_passport::ClientCredentialsGrant;
-
-let request = ClientCredentialsRequest {
-    grant_type: "client_credentials".to_string(),
-    client_id: 1,
-    client_secret: "secret".to_string(),
-    scope: Some("api:read".to_string()),
-};
-
-let grant = ClientCredentialsGrant::new(&db, &config);
-let tokens = grant.issue_token(request).await?;
-```
-
-### Refresh Token
-
-```rust
-use rf_passport::RefreshTokenGrant;
-
-let request = RefreshTokenRequest {
-    grant_type: "refresh_token".to_string(),
-    refresh_token: "old-refresh-token".to_string(),
-    client_id: 1,
-    client_secret: Some("secret".to_string()),
-    scope: None, // Use same scopes as original token
-};
-
-let grant = RefreshTokenGrant::new(&db, &config);
-let tokens = grant.refresh(request).await?;
-```
-
-## PKCE (Proof Key for Code Exchange)
-
-PKCE enhances security for public clients (mobile/SPA apps):
-
-```rust
-use rf_passport::{generate_code_verifier, generate_code_challenge, CodeChallengeMethod};
-
-// Step 1: Generate verifier and challenge
-let verifier = generate_code_verifier();
-let challenge = generate_code_challenge(&verifier, &CodeChallengeMethod::S256)?;
-
-// Step 2: Use challenge in authorization request
-// (send challenge to server)
-
-// Step 3: Use verifier in token request
-// (send verifier to server for verification)
-```
-
-## Scope Management
-
-```rust
-use rf_passport::{Scope, ScopeRepository, register_scopes};
-
-// Method 1: Register with macro
-register_scopes! {
-    "read:posts" => "Read blog posts",
-    "write:posts" => "Create and edit blog posts",
-}
-
-// Method 2: Register manually
-ScopeRepository::register(Scope::new("admin", "Full admin access"));
-
-// Validate scopes
-let valid = ScopeRepository::validate(&["read:posts", "write:posts"])?;
-```
-
-## Client Management
-
-```rust
-use rf_passport::ClientRepository;
-
-let client_repo = ClientRepository::new(&db);
-
-// Create confidential client
-let (client, secret) = client_repo.create(
-    Some(user_id),
-    "My Application",
-    vec!["http://localhost:3000/callback".to_string()],
-    false, // not personal access client
-    false, // not password client
-    true,  // confidential
-).await?;
-
-// Create password grant client
-let (client, secret) = client_repo.create(
-    None,
-    "Password Client",
-    vec![],
-    false,
-    true,  // password client
-    true,
-).await?;
-```
-
-## Token Management
-
-```rust
-use rf_passport::TokenRepository;
-
-let token_repo = TokenRepository::new(&db);
-
-// Find token
-let token = token_repo.find_valid_access_token("token-id").await?;
-
-// Revoke token
-token_repo.revoke_access_token("token-id").await?;
-
-// Revoke all user tokens
-token_repo.revoke_all_user_tokens(user_id).await?;
-
-// Cleanup expired tokens
-let count = token_repo.cleanup_expired_access_tokens().await?;
-```
-
-## Route Handlers
-
-rf-passport provides ready-to-use Axum handlers:
-
-```rust
-use rf_passport::handlers::*;
-use axum::{Router, routing::{get, post, delete}};
-
-let app = Router::new()
-    // OAuth endpoints
-    .route("/oauth/token", post(token_endpoint))
-    .route("/oauth/tokens", get(list_tokens))
-    .route("/oauth/tokens/:id", delete(revoke_token))
-    .route("/oauth/clients", get(list_clients))
-    .route("/oauth/clients", post(create_client))
-    .route("/oauth/clients/:id", delete(delete_client))
-    .with_state(passport_state);
-```
-
-## Configuration Options
-
-```rust
-PassportConfig {
-    access_token_lifetime: 3600,           // 1 hour
-    refresh_token_lifetime: 2592000,       // 30 days
-    auth_code_lifetime: 600,               // 10 minutes
-    personal_access_token_lifetime: None,  // Never expires
-    enforce_pkce: true,                    // Require PKCE
-    allow_plain_pkce: false,               // Only S256
-    default_scopes: vec![],                // No default scopes
-    enable_password_grant: false,          // Disabled (security)
-    enable_implicit_grant: false,          // Deprecated
-    enable_client_credentials_grant: true,
-    enable_authorization_code_grant: true,
-    enable_refresh_token_grant: true,
-    require_client_authentication: true,
-    token_length: 80,
-}
-```
-
-## Security Best Practices
-
-1. **Always use PKCE** for authorization code flow
-2. **Disable password grant** in production (use authorization code instead)
-3. **Never use implicit grant** (deprecated by OAuth 2.1)
-4. **Use S256 for PKCE** (not plain)
-5. **Rotate refresh tokens** (automatic in rf-passport)
-6. **Set appropriate token lifetimes**
-7. **Validate redirect URIs strictly**
-8. **Use HTTPS in production**
-
-## Database Schema
-
-### oauth_clients
+# RustForge Passport
+
+Passport issues opaque OAuth 2.0 credentials for an authenticated, consenting
+user. The supported HTTP flow uses an authorization code with S256 PKCE, a
+PostgreSQL-backed access token, rotating refresh tokens, and token revocation.
+
+## Database setup
+
+Apply [the initial PostgreSQL schema](migrations/postgres.sql) to a new database.
+For an existing installation, apply the [token family upgrade](migrations/upgrade_token_families.sql)
+during deployment. Stop the old application instances before migrating. Existing
+codes, access tokens, and refresh tokens are invalidated. Clients must obtain
+fresh authorization. Existing client IDs and client secrets continue to work.
+The migration retains old rows as revoked records. Apply your normal retention
+policy to those records.
+
+If you used the earlier README schema with `TIMESTAMP` columns, migrate
+`created_at` and `updated_at` on all four OAuth tables, and `expires_at` on
+`oauth_auth_codes`, `oauth_access_tokens`, and `oauth_refresh_tokens` to
+`TIMESTAMPTZ`. Use the timezone in which the original values were written.
+For example, for values originally written in UTC:
 
 ```sql
-CREATE TABLE oauth_clients (
-    id BIGSERIAL PRIMARY KEY,
-    user_id BIGINT,
-    name VARCHAR(255) NOT NULL,
-    secret VARCHAR(255),
-    provider VARCHAR(255),
-    redirect JSON NOT NULL,
-    personal_access_client BOOLEAN NOT NULL DEFAULT FALSE,
-    password_client BOOLEAN NOT NULL DEFAULT FALSE,
-    revoked BOOLEAN NOT NULL DEFAULT FALSE,
-    created_at TIMESTAMP NOT NULL,
-    updated_at TIMESTAMP NOT NULL
-);
+ALTER TABLE oauth_access_tokens
+    ALTER COLUMN expires_at TYPE TIMESTAMPTZ USING expires_at AT TIME ZONE 'UTC',
+    ALTER COLUMN created_at TYPE TIMESTAMPTZ USING created_at AT TIME ZONE 'UTC',
+    ALTER COLUMN updated_at TYPE TIMESTAMPTZ USING updated_at AT TIME ZONE 'UTC';
 ```
 
-### oauth_access_tokens
+## Integrating with an application
 
-```sql
-CREATE TABLE oauth_access_tokens (
-    id VARCHAR(255) PRIMARY KEY,
-    user_id BIGINT,
-    client_id BIGINT NOT NULL,
-    name VARCHAR(255),
-    scopes JSON NOT NULL,
-    revoked BOOLEAN NOT NULL DEFAULT FALSE,
-    expires_at TIMESTAMP NOT NULL,
-    created_at TIMESTAMP NOT NULL,
-    updated_at TIMESTAMP NOT NULL
-);
+Create a `PassportState` with the application's PostgreSQL connection and
+`PassportConfig`. Register clients with `ClientRepository` and register the
+available scopes with `ScopeRepository::register`. Configure default scopes
+explicitly. Clients are public when registered without a secret. A registered
+confidential client must authenticate on token exchange, refresh, and revocation
+even if the older `require_client_authentication` setting is disabled.
+
+1. Mount `authorization_endpoint` on the application's consent submission
+   route. Use your session authentication and CSRF protection there. After the
+   authenticated user approves the client and exact scope, insert
+   `ApprovedAuthorization { user_id, request }` into the request extensions.
+   Build this value from the approved server-side state. The handler expects
+   S256, returns a 303 to the exact registered redirect URI, and returns the
+   client-provided state as an encoded query parameter. Redirects support HTTPS
+   and HTTP at literal loopback IP addresses. The registered URI must be exact,
+   including port, path, and any existing query parameters. URI fragments,
+   userinfo and preexisting OAuth response parameters are rejected.
+2. Merge `oauth_routes(state.clone())` into the Axum application. It serves
+   `POST /oauth/token` and `POST /oauth/revoke` with URL-encoded form bodies.
+   The token endpoint accepts `grant_type=authorization_code` with `code`,
+   `redirect_uri` and `code_verifier`, or `grant_type=refresh_token` with
+   `refresh_token` and optional narrower `scope`. Use `client_id` for a public
+   client. Confidential clients can send HTTP Basic or the `client_id` and
+   `client_secret` form fields. Clients should verify the returned `state`
+   against the value they stored when starting authorization.
+3. Add `Extension(DatabaseExtension(state.db.clone()))` to protected Axum routes.
+   Use `PassportAuth` for bearer authentication and enforce scopes in application
+   handlers with `check_scopes` or `check_any_scope`. Token repository lookups and
+   the token list return stored identifiers. An identifier from a list or
+   database row cannot authenticate as a bearer token.
+4. Revoke a grant by posting its `token` to `/oauth/revoke` with the same client
+   authentication. The endpoint returns 200 for unknown or other clients'
+   tokens and changes nothing in those cases. Revoking an access token revokes
+   its refresh family when present. A verified replay of a code revokes its
+   linked refresh family when one was issued. Replay of a rotated refresh token
+   invalidates the family. Serialize refresh calls in your client and store the
+   replacement token before using it again. A refresh may narrow the scopes,
+   and a grant's refresh expiration does not slide on rotation.
+
+Run browser-facing OAuth endpoints over HTTPS. The application supplies user
+authentication, consent records or UI, and CSRF protection. These endpoints
+cover one PostgreSQL-backed authorization service. Issuer metadata, OpenID
+Connect, sender-constrained tokens and multiple resource audiences are outside this router. The existing Rust grant and legacy
+JSON APIs remain available for applications that mount them separately.
+For expiry cleanup, prune expired refresh tokens before expired access
+tokens. Access rows referenced by refresh tokens are kept for grant validation.
+
+Protocol references: [PKCE](https://www.rfc-editor.org/rfc/rfc7636),
+[OAuth security best current practice](https://www.rfc-editor.org/rfc/rfc9700),
+and [token revocation](https://www.rfc-editor.org/rfc/rfc7009).
+
+## Machine-to-machine credentials
+
+Use `oauth_routes_with_machine_clients(state, clients)` and configure a
+`MachineClients` allowlist with each confidential client's permitted scopes.
+A client posts `grant_type=client_credentials` with HTTP Basic credentials
+and its requested scope. The token request uses the configured access-token
+lifetime and returns an access token with no user identity or refresh token.
+The same client can revoke it through `POST /oauth/revoke`.
+
+On machine routes use `PassportClientAuth` and check the required scopes.
+On user-only routes use `PassportUserAuth`. Both extractors distinguish
+machine identity from a consenting resource owner. The general
+`PassportAuth` extractor remains available for endpoints that intentionally
+serve both kinds of credentials.
+
+## Tests
+
+```sh
+cargo test --locked -p rf-passport
+bash scripts/run-required-test.sh -p rf-passport --test oauth_http \
+  -- --ignored --exact postgresql_oauth_http_workflow
 ```
 
-### oauth_refresh_tokens
+Set `RF_PASSPORT_TEST_PG_URL` to a disposable PostgreSQL database on
+`127.0.0.1` with an explicit port and permission to create schemas.
+The integration test creates a private schema and serves
+real requests on an ephemeral loopback port. It verifies approval, exact
+redirects, S256, confidential client authentication, one-use codes, bearer
+authentication, scope narrowing, rotation, and revocation. The fixture uses
+local credentials and has no external provider.
 
-```sql
-CREATE TABLE oauth_refresh_tokens (
-    id VARCHAR(255) PRIMARY KEY,
-    access_token_id VARCHAR(255) NOT NULL,
-    revoked BOOLEAN NOT NULL DEFAULT FALSE,
-    expires_at TIMESTAMP NOT NULL,
-    created_at TIMESTAMP NOT NULL,
-    updated_at TIMESTAMP NOT NULL
-);
-```
+## Device authorization
 
-### oauth_auth_codes
+Apply [the device authorization migration](migrations/device_authorization.sql)
+after the base schema. Configure the trusted verification URL and a separate
+`DeviceClients` allowlist of public or confidential client IDs and allowed scopes. Mount
+`oauth_routes_with_device_clients(state, config, machine_clients)`. Existing
+applications that omit this router continue to use their existing grants.
 
-```sql
-CREATE TABLE oauth_auth_codes (
-    id VARCHAR(255) PRIMARY KEY,
-    user_id BIGINT NOT NULL,
-    client_id BIGINT NOT NULL,
-    scopes JSON NOT NULL,
-    revoked BOOLEAN NOT NULL DEFAULT FALSE,
-    expires_at TIMESTAMP NOT NULL,
-    code_challenge VARCHAR(255),
-    code_challenge_method VARCHAR(10),
-    redirect_uri VARCHAR(255) NOT NULL,
-    created_at TIMESTAMP NOT NULL,
-    updated_at TIMESTAMP NOT NULL
-);
-```
+A device posts its client ID and optional `scope`. Confidential clients
+also send their client secret. Send this request to
+`POST /oauth/device/code`. Show the returned `user_code` and link to
+`verification_uri`. Poll `POST /oauth/token` with the same credentials and
+`grant_type=urn:ietf:params:oauth:grant-type:device_code` and `device_code`.
+Use the supplied polling interval and add five seconds on `slow_down`.
+`authorization_pending` means the user has yet to decide. A denial or
+expiry ends the request. One successful poll issues the user grant and
+consumes the device code.
 
-## Examples
-
-See `examples/full_example.rs` for a complete working example demonstrating all features.
-
-Run with:
-```bash
-cargo run --example full_example
-```
-
-## API Reference
-
-See the [API documentation](https://docs.rs/rf-passport) for detailed information.
-
-## License
-
-MIT
+The application owns the browser consent UI. Authenticate the user and rate
+limit code lookups. Use `inspect_device_authorization` to display the
+client's identity and exact scopes. On a CSRF-protected POST, call
+`decide_device_authorization` with the decision, the inspected grant and
+the authenticated user's ID. Schedule `prune_device_authorizations` to
+delete old records. The database retains digests of both codes and checks
+their expiry on use.

@@ -1,0 +1,28 @@
+use rf_cache::{Cache, FileDriver};
+use std::{process::Command, time::Duration};
+
+#[tokio::test]
+async fn console_invalidates_only_the_selected_cache_entries() -> anyhow::Result<()> {
+    // Run in a separate storage tree, even when the application already has data.
+    let project = tempfile::tempdir()?;
+    let cache = FileDriver::new(project.path().join("storage/framework/cache/data"))?;
+    let ttl = Duration::from_secs(120);
+    for key in ["event:Zürich", "other"] {
+        cache.set(key, &42, ttl).await?;
+    }
+    let console = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_@NAME@"))
+            .current_dir(project.path())
+            .args(["--forge-console", "cache"])
+            .args(args)
+            .output()
+    };
+    assert!(!console(&["clear", "--store", "missing"])?.status.success());
+    assert!(cache.exists("event:Zürich").await?);
+    assert!(console(&["forget", "event:Zürich"])?.status.success());
+    assert!(!cache.exists("event:Zürich").await?);
+    assert_eq!(cache.get::<u32>("other").await?, Some(42));
+    assert!(console(&["clear", "--store", "file"])?.status.success());
+    assert!(!cache.exists("other").await?);
+    Ok(())
+}

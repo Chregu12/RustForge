@@ -1,276 +1,89 @@
 # RustForge
 
-Build JSON APIs in Rust with Laravel-style controllers, validation, models and
-facades. The `rf` crate runs on axum 0.8 and Tokio. Start with a regular
-`fn main()` and use `#[controller]` to write handlers without `.await`.
+[![CI](https://github.com/Chregu12/RustForge/actions/workflows/ci.yml/badge.svg)](https://github.com/Chregu12/RustForge/actions/workflows/ci.yml)
+[![Windows](https://github.com/Chregu12/RustForge/actions/workflows/windows.yml/badge.svg)](https://github.com/Chregu12/RustForge/actions/workflows/windows.yml)
+[![Rust 1.96](https://img.shields.io/badge/Rust-1.96.0-934a25)](rust-toolchain.toml)
 
-**Release status** · This checkout targets `1.0.0-rc.3`. The changes below are
-under development. The older [release candidate](https://github.com/Chregu12/RustForge/releases/tag/v1.0.0-rc.2)
-does not include the new server entry points. Use the local checkout for this guide.
-The [production review](docs/PRODUCTION_READINESS.md) records the tested builds
-and checks still required before rollout. The four reference profiles passed
-the vulnerability checks. The workspace passed `cargo deny`. See the
-[time migration guide](docs/wiki/Laravel-Syntax.md#migrating-timestamp-types)
-for the public timestamp changes.
+RustForge is a Rust web framework with Laravel-style facades, built on Axum
+and Tokio. Use `rf` for routing, validation and database models. Add
+authentication, queues, mail and storage as needed.
 
-[Get started](docs/GETTING_STARTED.md) · [Laravel syntax](docs/wiki/Laravel-Syntax.md) · [API reference](docs/STABLE_CORE.md) · [Deployment](examples/reference-app/README.md)
+**1.0.0-rc.3** · [Release checks](docs/RELEASE_VERIFICATION.md) · [Laravel 13 coverage](docs/LARAVEL_13_PARITY.md) · [Changelog](CHANGELOG.md)
 
-## Run the blog
+## Try it
 
-Use Rust 1.96.0, the toolchain pinned in [rust-toolchain.toml](rust-toolchain.toml).
-The [minimum supported Rust version](docs/RELEASING.md#declared-msrv) is 1.94.1.
-Run the following command from the repository root.
-
-```sh
-cargo run --locked -p blog-slice
-```
-
-In a second terminal, create a post and fetch it by ID.
-
-```sh
-curl -i http://127.0.0.1:3000/posts -H 'Content-Type: application/json' \
-  -d '{"title":"Hello","body":"World"}'
-curl -i http://127.0.0.1:3000/posts/1
-```
-
-The first request returns **201** and the new post. The second returns **200**
-and the stored row. This example uses in-memory SQLite, so restarting clears all posts.
-
-## Create your own project
-
-Run these commands from this checkout. The [Forge CLI](crates/forge-cli/src/commands/new.rs)
-creates a sibling directory with the same blog, a pinned Rust toolchain and a
-relative path to `rf`. Keep the checkout available. The command leaves an
-existing directory untouched.
-
-```sh
-cargo run --locked -p forge-cli -- new ../my-blog --minimal
-cd ../my-blog
-cargo run
-```
-
-For a [PostgreSQL project](docs/wiki/Installation.md#start-with-postgresql),
-use `cargo run --locked -p forge-cli -- new ../my-api --minimal --postgres`
-from the framework checkout. Set `DATABASE_URL` to a dedicated PostgreSQL
-database and run `cargo run` inside `../my-api`. The same controllers now
-persist posts between runs. This starter has public write routes. Use the
-[reference app](examples/reference-app/README.md) for authenticated writes.
-
-## The complete application
-
-The [blog test](examples/blog-slice/src/main.rs) checks that this code matches
-the runnable example. Its only application dependency is `rf`. To create a
-separate project, follow [Installation](docs/wiki/Installation.md).
+The [SQLite blog API](examples/blog-slice/src/main.rs) connects three handlers
+to a `Post` model.
 
 ```rust
 use rf::prelude::*;
 
 Model!(Post: title, body);
 
-struct Posts;
-
-#[controller]
-impl Posts {
-    pub fn index() -> AppResult<impl IntoResponse> {
-        Ok(json(Post::all()?))
-    }
-
-    pub fn show() -> AppResult<impl IntoResponse> {
-        let id = input::<i64>("id").or_404()?;
-        Ok(json(Post::findOrFail(id)?))
-    }
-
-    pub fn store() -> AppResult<impl IntoResponse> {
-        let data = validate! { title: string.max(100), body: string }?;
-        Ok(json(Post::create(data)?).status(StatusCode::CREATED))
-    }
-}
-
-fn routes() {
-    Route::get("/posts", Posts::index);
-    Route::get("/posts/{id}", Posts::show).name("posts.show");
-    Route::post("/posts", Posts::store);
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    DB::statement("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)")?;
-    routes();
-    rf::run("127.0.0.1:3000")?;
-    Ok(())
+fn build_app() -> Application {
+    post("/posts", create_post);
+    get("/posts", list_posts);
+    get("/posts/{id}", show_post);
+    Application::from_routes(rf::global_router())
 }
 ```
 
-- `Route::get` and `Route::post` accept Rust handlers. Append `.name("posts.show")`
-  for URL generation. Legacy string labels only describe routes.
-- `#[controller]` resolves known model and query calls. You can still write
-  `Post::findOrFail(id).await?`. Use `#[auto_await]` on standalone functions or
-  `#[await_calls(fetch_report)]` to include your own async functions.
-  Mix both styles in nested [JSON responses and formatted output](docs/wiki/Laravel-Syntax.md#async-calls-outside-controllers).
-- For [batch reads](docs/wiki/Laravel-Syntax.md#read-rows-in-batches),
-  `posts.try_next()?` distinguishes the end of a result from a failed query.
-- `validate!` returns only fields checked by the declared rules. A request
-  cannot set `id` by adding it to the JSON in this example.
-- `AppResult` propagates failures with `?`. Malformed JSON returns **400**,
-  a missing post **404**, and failed validation **422** with field errors.
-- `rf::run` starts Tokio and installs request capture. Use `rf::app()` for tests
-  or additional middleware. With your own runtime, call
-  `rf::serve(listener, rf::app()).await?`.
+Install [Rust](https://rustup.rs/). On Linux x86-64, install `clang` and `lld`.
+On Windows, use the MSVC toolchain with the C++ Build Tools.
 
-## Coming from Laravel
-
-Compare [PHP and Rust syntax side by side](docs/LARAVEL_SYNTAX_AUDIT.md) or
-look up a feature in the [Laravel 13 chapter comparison](docs/LARAVEL_PARITY.md).
-The table distinguishes tested paths, other core code, optional packages,
-Rust alternatives and gaps.
-
-### Protect a route
-
-With the prelude imported, register this route before `rf::run`. Supply a
-deployment-specific `JWT_SECRET` accepted by `JwtManager`.
-
-```rust
-async fn me() -> impl IntoResponse {
-    json(Auth::id())
-}
-
-fn account_routes() -> Result<(), Box<dyn std::error::Error>> {
-    let secret = std::env::var("JWT_SECRET")?;
-    let jwt = std::sync::Arc::new(JwtManager::new(&secret)?);
-    Route::get("/me", me).middleware(require_auth_with(jwt)).name("me");
-    Ok(())
-}
-```
-
-A valid bearer token gives the handler a request-local user. Missing and
-invalid tokens return **401**. Use [route groups](docs/wiki/Laravel-Syntax.md#protecting-routes)
-to apply one guard to several handlers.
-
-### Validate a form while the user types
-
-Attach [Precognition](docs/PRECOGNITION.md) with
-`Route::post("/api/users", register).middleware(Precognition::json(registration_rules));`.
-The preview and final submission use the same rules. A valid preview returns
-**204** without running `register`. On submit, the handler receives
-`data: ValidatedData`. For [manual validation](docs/wiki/Laravel-Syntax.md#manual-validation)
-in a controller, use `Validator::make(all(), signup_rules()).validate()?`.
-For typed JSON bodies, use
-[`#[derive(Validate)]` and `ValidatedJson<T>`](docs/GETTING_STARTED.md#validate-a-typed-request).
-
-### Set page metadata
-
-Call `Head::title("News").description("Latest articles");` before returning
-`view(...)`. The layout's `@head` directive renders the tags for this request.
-The built-in renderer works without extra features. For Tera, keep the
-default `views` feature on `rf` enabled. See
-[page defaults, social cards and JSON-LD](docs/HEAD.md).
-
-For [browser sessions](docs/SESSIONS.md), add `.middleware(rf::session_scope)`
-to both routes. Return `redirect("/settings").with_success("Saved")` and
-read `Session::get("success")` on the next request. The built-in session store is process-local.
-
-### Work with dates
-
-Use `now()` for the current instant and `today()` for the UTC date. Use
-`Date::in_timezone("Europe/Zurich")?.date()` for a local calendar date.
-[Date and time helpers](docs/wiki/Laravel-Syntax.md#dates-and-time-zones)
-include a clock you can fix within one test or async task.
-
-### Save a file
-
-Register a [local or S3 disk](docs/PRODUCTION_BACKENDS.md#storage) named
-`uploads` once at startup. Both calls below run asynchronously. Write
-`.await` where you prefer to show the suspension point.
-
-```rust
-use rf::prelude::*;
-
-#[auto_await]
-fn save(key: &str, bytes: Vec<u8>) -> Result<u64, String> {
-    let disk = Storage::disk("uploads");
-    disk.put(key, bytes)?;
-    disk.size(key).await
-}
-```
-
-## From a demo to a deployment
-
-See the [production readiness report](docs/PRODUCTION_READINESS.md) for the
-tested features and remaining deployment checks.
-
-The [reference app](examples/reference-app/README.md) adds JWT authentication,
-persistent SQLite or PostgreSQL, migrations, health probes and metrics.
-Set `APP_ENV=production` there to require a persistent `DATABASE_URL` and a
-deployment-specific `JWT_SECRET`. Check `/health/ready` before routing traffic.
-The [readiness probe](examples/reference-app/README.md#database-and-probes)
-returns 503 when host memory use reaches 80%. Allow room for other workloads
-on the same host. The [local measurements](docs/PRODUCTION_READINESS.md#local-concurrency-sample)
-include failed runs at that threshold.
-
-For PostgreSQL with local files, build just the drivers you need. Supply a
-PostgreSQL URL and a signing secret of at least 32 bytes through your environment.
-Use a persistent directory for uploads and for the default mail transport.
+Clone the repository or unpack a [release](https://github.com/Chregu12/RustForge/releases)
+as `RustForge` and skip the clone step.
 
 ```sh
-cargo build --locked --release -p reference-app --no-default-features
-APP_ENV=production HOST=127.0.0.1 RF_STORAGE_DISK=local \
-  RF_STORAGE_ROOT=./data/uploads MAIL_MAILBOX=./data/mailbox \
-  ./target/release/reference-app
+git clone --depth 1 https://github.com/Chregu12/RustForge.git
+cd RustForge
+cargo run --locked -p blog-slice
 ```
 
-The [build profiles](examples/reference-app/README.md#build-profiles)
-show how to include SQLite or S3. The default build includes both.
-Use `bash scripts/production_check.sh --postgres-local` to repeat the
-PostgreSQL checks on disposable services.
-Registration saves the user and the welcome job together with
-[`TransactionalQueue::enqueue`](docs/PRODUCTION_BACKENDS.md#transactional-queue).
-Workers can resume pending jobs after a restart. Set `RF_POSTS_REDIS_URL` for
-a shared list cache. SQL triggers invalidate old results for all instances,
-including instances using the default local cache. Welcome mail stays in a
-file mailbox by default. For [SMTP](docs/PRODUCTION_BACKENDS.md#mail-delivery),
-set an approved `MAIL_FROM` and plan for duplicate delivery after a crash.
-The [upload API](examples/reference-app/README.md#private-uploads) keeps files
-under `RF_STORAGE_ROOT` by default. Set `RF_STORAGE_DISK=s3` and configure
-a private bucket to share files across replicas. Only the owner can download
-an upload. See [running several instances](examples/reference-app/README.md#running-several-instances)
-for storage, retry and delivery requirements.
+If port 3000 is busy, run `cargo run --locked -p blog-slice -- --port 3100`
+and use 3100 in the URLs below.
 
-The [core API](docs/STABLE_CORE.md) includes routing, validation, authentication,
-the ORM and facades such as `Cache`, `Mail` and `Storage`. For Blade, Inertia,
-GraphQL and other extensions see [tiers](docs/TIERS.md) and the
-[extension migration guide](docs/EXTENSIONS_EXTRACTION_PLAN.md).
-The [typed service example](examples/typed-service/src/main.rs) shows how to
-inject dependencies explicitly.
-
-## Verify a checkout
+In a second terminal, create a post and read it back with curl.
 
 ```sh
-python3 scripts/check-doc-links.py
-cargo check --locked --workspace
-cargo test --locked -p blog-slice -p rf -p rf-routing -p rf-macros -p rf-request -p rf-validation -p rf-orm -p reference-app
-cargo test --locked -p rf -p rf-queue --features rf/database-queue,rf/redis-cache --tests
-python3 scripts/check-guide-examples.py --http
-bash scripts/reference-app-smoke.sh
-python3 scripts/reference-app-smtp.py target/release/reference-app
-python3 scripts/reference-app-load.py target/release/reference-app
+curl -H "Content-Type: application/json" -d '{"title":"Hello","body":"From RustForge"}' http://127.0.0.1:3000/posts
+curl http://127.0.0.1:3000/posts
 ```
 
-The [guide check](scripts/check-guide-examples.py) runs `forge new --minimal`,
-checks the generated source against this README and compiles the app and
-backend examples with `rf` as the only application dependency. With `--http`,
-it uses Node.js 20+ and loopback servers to test the documented browser code,
-metadata, validation and flash messages. Omit the flag for compile checks only.
-The smoke test starts a temporary release server. The SMTP check uses
-OpenSSL and a disposable local relay. The
-[concurrency and recovery test](examples/reference-app/README.md#concurrency-and-recovery)
-then checks parallel edits and restores a live backup. The
-[replica tests](examples/reference-app/README.md#reproduce-the-replica-checks)
-also exercise worker crashes, mailbox replay and Redis recovery.
-The [S3 test](examples/reference-app/README.md#private-uploads) uses a
-disposable private bucket and checks reads and writes after an outage.
-For real database tests see [the testing guide](docs/GETTING_STARTED.md#testing).
-Read the [changelog](CHANGELOG.md), [security policy](SECURITY.md) and
-[release guide](docs/RELEASING.md) before deploying.
+In PowerShell, use `Invoke-RestMethod` to send JSON.
+
+```powershell
+$posts = 'http://127.0.0.1:3000/posts'
+Invoke-RestMethod $posts -Method Post -ContentType 'application/json' -Body '{"title":"Hello","body":"From RustForge"}'
+Invoke-RestMethod $posts
+```
+
+The example keeps data in memory. Stop it with Ctrl+C to free port 3000.
+
+## Create an app
+
+From the directory **containing** the RustForge checkout, run
+`bash RustForge/install.sh my-app api` on Linux or macOS, or
+`.\RustForge\install.ps1 my-app api` in PowerShell. Use `web` for an HTML starter.
+
+```sh
+cd my-app
+cargo test
+cargo run -- --forge-migrate run
+cargo run
+```
+
+Open [the readiness endpoint](http://127.0.0.1:3000/health/ready). The starter
+uses local path dependencies. Keep the checkout and its `vendor/` directory.
+
+## Documentation
+
+- [First API and facades](docs/BUILD_AN_API.md) · [Forge CLI](crates/forge-cli/README.md) · [Core API](docs/STABLE_CORE.md)
+- [Deployment](extensions/rf-deploy/README.md) · [Linux staging](docs/LINUX_VM_STAGING.md) · [Docker Compose](docs/LINUX_STAGING.md)
+- [Contributing](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+
+RustForge TLS defaults to TLS 1.3 with pure ML-KEM-768. Check [peer compatibility](crates/rf-tls/README.md) before exposing an HTTPS service.
 
 ## License
 
-MIT OR Apache-2.0.
+[MIT](https://spdx.org/licenses/MIT.html) OR [Apache-2.0](LICENSE).

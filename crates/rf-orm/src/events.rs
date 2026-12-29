@@ -1,5 +1,8 @@
 use async_trait::async_trait;
-use sea_orm::{ActiveModelTrait, DbErr};
+use sea_orm::{
+    ActiveModelBehavior, ActiveModelTrait, DbErr, DeleteResult, EntityTrait, IntoActiveModel,
+    TransactionSession, TransactionTrait,
+};
 
 /// Model events that can be fired during model lifecycle
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +112,7 @@ pub struct EventObserver {
         std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<ObserverCallback>>>>,
 }
 
-type ObserverCallback = Box<dyn Fn(ModelEvent) -> EventResult + Send + Sync>;
+type ObserverCallback = std::sync::Arc<dyn Fn(ModelEvent) -> EventResult + Send + Sync>;
 
 impl EventObserver {
     pub fn new() -> Self {
@@ -127,20 +130,125 @@ impl EventObserver {
         observers
             .entry(model_name.to_string())
             .or_default()
-            .push(Box::new(callback));
+            .push(std::sync::Arc::new(callback));
     }
 
     /// Fire an event for a model
     pub fn fire(&self, model_name: &str, event: ModelEvent) -> EventResult {
-        let observers = self.observers.lock().unwrap();
-
-        if let Some(callbacks) = observers.get(model_name) {
-            for callback in callbacks {
-                callback(event)?;
-            }
+        let callbacks = self
+            .observers
+            .lock()
+            .unwrap()
+            .get(model_name)
+            .cloned()
+            .unwrap_or_default();
+        for callback in callbacks {
+            callback(event)?;
         }
 
         Ok(())
+    }
+}
+
+type Record<A> = <<A as ActiveModelTrait>::Entity as EntityTrait>::Model;
+
+/// A typed SeaORM mutation with RustForge lifecycle hooks. Hooks run in order
+/// and can reject the write before the transaction commits. Infallible
+/// external notifications belong in the caller after the outer commit.
+pub struct ModelMutation<A> {
+    model: A,
+    quiet: bool,
+}
+
+impl<A> ModelMutation<A>
+where
+    A: ActiveModelBehavior + ModelEvents + Send + Sync,
+    Record<A>: IntoActiveModel<A>,
+{
+    pub fn new(model: A) -> Self {
+        Self {
+            model,
+            quiet: false,
+        }
+    }
+
+    /// Skip RustForge lifecycle callbacks while retaining SeaORM's model
+    /// behaviors such as timestamps and validation.
+    pub fn quietly(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    pub async fn insert(self, db: &impl TransactionTrait) -> Result<Record<A>, DbErr> {
+        self.save(db, true).await
+    }
+
+    pub async fn update(self, db: &impl TransactionTrait) -> Result<Record<A>, DbErr> {
+        self.save(db, false).await
+    }
+
+    async fn save(mut self, db: &impl TransactionTrait, insert: bool) -> Result<Record<A>, DbErr> {
+        let transaction = db.begin().await?;
+        let changed = async {
+            if !self.quiet {
+                ModelEvents::before_save(&mut self.model).await?;
+            }
+            let updating = !insert && self.model.is_changed();
+            if !self.quiet && insert {
+                ModelEvents::before_create(&mut self.model).await?;
+            } else if !self.quiet && updating {
+                ModelEvents::before_update(&mut self.model).await?;
+            }
+            let record = if insert {
+                self.model.insert(&transaction).await?
+            } else {
+                self.model.update(&transaction).await?
+            };
+            if !self.quiet {
+                let stored = record.clone().into_active_model();
+                if insert {
+                    ModelEvents::after_create(&stored).await?;
+                } else if updating {
+                    ModelEvents::after_update(&stored).await?;
+                }
+                ModelEvents::after_save(&stored).await?;
+            }
+            Ok(record)
+        }
+        .await;
+        finish(transaction, changed).await
+    }
+
+    pub async fn delete(mut self, db: &impl TransactionTrait) -> Result<DeleteResult, DbErr> {
+        let transaction = db.begin().await?;
+        let changed = async {
+            if !self.quiet {
+                ModelEvents::before_delete(&mut self.model).await?;
+            }
+            let deleted = self.model.clone().delete(&transaction).await?;
+            if !self.quiet && deleted.rows_affected != 0 {
+                ModelEvents::after_delete(&self.model).await?;
+            }
+            Ok(deleted)
+        }
+        .await;
+        finish(transaction, changed).await
+    }
+}
+
+async fn finish<T>(
+    transaction: impl TransactionSession,
+    result: Result<T, DbErr>,
+) -> Result<T, DbErr> {
+    match result {
+        Ok(value) => {
+            transaction.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            transaction.rollback().await?;
+            Err(error)
+        }
     }
 }
 

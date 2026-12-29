@@ -31,16 +31,8 @@
 //!     .layer(Extension(Arc::new(state)));
 //! ```
 
-use crate::{
-    error::AuthError,
-    password_reset::PasswordReset,
-};
-use axum::{
-    extract::Extension,
-    http::StatusCode,
-    response::IntoResponse,
-    Json,
-};
+use crate::{error::AuthError, password_reset::PasswordReset};
+use axum::{extract::Extension, http::StatusCode, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 

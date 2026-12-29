@@ -1,4 +1,5 @@
 use rf::prelude::*;
+use rf_queue::{JobHandler, JobMetadata, QueueError};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -19,7 +20,10 @@ impl JobHandler for Notify {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[cfg_attr(not(feature = "sqlite"), ignore = "requires RF_PG_QUEUE_TEST_URL for a disposable PostgreSQL database")]
+#[cfg_attr(
+    not(feature = "sqlite"),
+    ignore = "requires RF_PG_QUEUE_TEST_URL for a disposable PostgreSQL database"
+)]
 async fn transactional_queue_survives_restart_and_fences_expired_workers() {
     let work = tempfile::tempdir().unwrap();
     let database = std::env::var("RF_PG_QUEUE_TEST_URL").unwrap_or_else(|_| {
@@ -30,8 +34,8 @@ async fn transactional_queue_survives_restart_and_fences_expired_workers() {
     });
     DB::connection(&database).unwrap();
     // A dedicated DB is mandatory. Never consume jobs from an existing table.
-    DB::transaction(|| {
-        let catalog = if database.starts_with("postgres") {
+    DB::transaction(|| async {
+        let catalog = if DB::driver_name() == "pgsql" {
             "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name='rf_queue_jobs'"
         } else {
             "SELECT name FROM sqlite_master WHERE name='rf_queue_jobs'"
@@ -39,22 +43,28 @@ async fn transactional_queue_survives_restart_and_fences_expired_workers() {
         assert!(DB::select(catalog,&[])?.is_empty(), "use a disposable database");
         DB::statement("CREATE TABLE test_registrations (id BIGINT PRIMARY KEY)")?;
         TransactionalQueue::migrate()
-    }).unwrap();
+    }).await.unwrap();
     let queue = TransactionalQueue;
-    let rollback = DB::transaction::<()>(|| {
+    let rollback = DB::transaction(|| async {
         DB::statement("INSERT INTO test_registrations VALUES (1)")?;
         TransactionalQueue::enqueue(Notify(2))?;
-        Err("cancel".to_owned())
-    });
+        assert!(queue
+            .push(JobMetadata::new(&Notify(999)).unwrap())
+            .await
+            .is_err());
+        Err::<(), _>("cancel".to_owned())
+    })
+    .await;
     assert_eq!(rollback.unwrap_err(), "cancel");
     assert_eq!(queue.size("default").await.unwrap(), 0);
     assert!(DB::select("SELECT * FROM test_registrations", &[])
         .unwrap()
         .is_empty());
-    DB::transaction(|| {
+    DB::transaction(|| async {
         DB::statement("INSERT INTO test_registrations VALUES (1)")?;
         TransactionalQueue::enqueue(Notify(3))
     })
+    .await
     .unwrap();
 
     // Reopening the same target installs a fresh pool and drops the old one.

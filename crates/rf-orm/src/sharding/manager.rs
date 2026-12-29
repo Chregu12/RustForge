@@ -233,7 +233,7 @@ impl ShardManager {
     ///             db.get_database_backend(),
     ///             "SELECT 1".to_string(),
     ///         );
-    ///         db.query_one_raw(stmt).await?;
+    ///         db.execute_raw(stmt).await?;
     ///         Ok(1u64)
     ///     })
     /// }).await?;
@@ -324,7 +324,7 @@ impl ShardManager {
     ///             db.get_database_backend(),
     ///             "SELECT 1".to_string(),
     ///         );
-    ///         db.query_one_raw(stmt).await?;
+    ///         db.execute_raw(stmt).await?;
     ///         Ok::<_, sea_orm::DbErr>(1u64)
     ///     })
     /// }).await?;

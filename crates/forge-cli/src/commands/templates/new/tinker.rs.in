@@ -1,0 +1,17 @@
+#![allow(non_snake_case)]
+
+#[allow(unused_imports)]
+use app::models;
+#[allow(unused_imports)]
+use rf::prelude::*;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    #[allow(unused_variables)]
+    let db = app::configured_database().await?;
+    let result = {
+        /* expression */
+    };
+    println!("{result:#?}");
+    Ok(())
+}

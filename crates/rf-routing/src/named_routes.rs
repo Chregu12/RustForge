@@ -69,16 +69,90 @@ impl NamedRoute {
         &self.pattern
     }
 
-    /// Generate URL with parameters.
+    /// Generate a URL with raw path parameters. Values are encoded once as
+    /// path segments, so reserved characters do not become query or fragment data.
     pub fn url(&self, params: &HashMap<String, ParamValue>) -> String {
         let mut url = self.pattern.clone();
 
         for (key, value) in params {
             let placeholder = format!("{{{}}}", key);
-            url = url.replace(&placeholder, &value.as_str());
+            let encoded = crate::url_generation::url_encode(&value.as_str());
+            url = url.replace(&placeholder, &encoded);
         }
 
         url
+    }
+    pub(crate) fn resolve<'a>(
+        &self,
+        params: &'a HashMap<String, ParamValue>,
+        defaults: &'a HashMap<String, ParamValue>,
+    ) -> Option<String> {
+        let pattern = self.pattern.strip_prefix('/')?;
+        let mut rendered = Vec::new();
+        let mut used = std::collections::HashSet::new();
+        for segment in pattern.split('/') {
+            if let Some(parameter) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                let (parameter, wildcard) = parameter
+                    .strip_prefix('*')
+                    .map_or((parameter, false), |name| (name, true));
+                let (parameter, optional) = parameter
+                    .strip_suffix('?')
+                    .map_or((parameter, false), |name| (name, true));
+                if parameter.is_empty()
+                    || !parameter
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    || !used.insert(parameter)
+                {
+                    return None;
+                }
+                match params.get(parameter).or_else(|| defaults.get(parameter)) {
+                    None if optional => continue,
+                    None => return None,
+                    Some(value) => {
+                        let raw = value.as_str();
+                        if raw.is_empty() || matches!(raw.as_str(), "." | "..") {
+                            return None;
+                        }
+                        let encoded = if wildcard {
+                            raw.split('/')
+                                .map(|part| {
+                                    (!matches!(part, "" | "." | ".."))
+                                        .then(|| crate::url_generation::url_encode(part))
+                                })
+                                .collect::<Option<Vec<_>>>()?
+                                .join("/")
+                        } else {
+                            crate::url_generation::url_encode(&raw)
+                        };
+                        rendered.push(encoded);
+                    }
+                }
+            } else {
+                if segment.contains(['{', '}', '?', '#', '\\']) || matches!(segment, "." | "..") {
+                    return None;
+                }
+                rendered.push(segment.to_owned());
+            }
+        }
+        let mut url = format!("/{}", rendered.join("/"));
+        if url.starts_with("//") {
+            return None;
+        }
+
+        let mut extra: Vec<_> = params
+            .iter()
+            .filter(|(key, _)| !used.contains(key.as_str()))
+            .collect();
+        extra.sort_unstable_by_key(|(left, _)| *left);
+        for (index, (key, value)) in extra.into_iter().enumerate() {
+            url.push(if index == 0 { '?' } else { '&' });
+            url.push_str(&crate::url_generation::url_encode(key));
+            url.push('=');
+            url.push_str(&crate::url_generation::url_encode(&value.as_str()));
+        }
+        url.parse::<http::Uri>().ok()?;
+        Some(url)
     }
 }
 
@@ -86,19 +160,41 @@ impl NamedRoute {
 #[derive(Debug, Clone, Default)]
 pub struct RouteRegistry {
     routes: HashMap<String, NamedRoute>,
+    actions: HashMap<String, Vec<NamedRoute>>,
 }
 
 impl RouteRegistry {
     /// Create a new route registry.
     pub fn new() -> Self {
-        Self {
-            routes: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Register a named route.
     pub fn register(&mut self, route: NamedRoute) {
         self.routes.insert(route.name().to_string(), route);
+    }
+
+    /// Register an invokable handler or a Controller@method path. No route
+    /// name is required. Keep declaration order for route aliases.
+    pub fn register_action(&mut self, handler: &str, pattern: &str) {
+        if !handler.is_empty() {
+            self.actions
+                .entry(handler.to_owned())
+                .or_default()
+                .push(NamedRoute::new(handler, pattern));
+        }
+    }
+
+    /// Return the first matching path whose required parameters are present.
+    pub fn action(&self, handler: &str, params: &HashMap<String, String>) -> Option<String> {
+        let params = params
+            .iter()
+            .map(|(k, v)| (k.clone(), ParamValue::String(v.clone())))
+            .collect();
+        self.actions
+            .get(handler)?
+            .iter()
+            .find_map(|action| action.resolve(&params, &HashMap::new()))
     }
 
     /// Get a route by name.
@@ -109,6 +205,15 @@ impl RouteRegistry {
     /// Generate URL for a named route.
     pub fn url(&self, name: &str, params: &HashMap<String, ParamValue>) -> Option<String> {
         self.routes.get(name).map(|route| route.url(params))
+    }
+
+    /// Resolve required placeholders and encode supplemental query parameters.
+    pub fn resolve(&self, name: &str, params: &HashMap<String, String>) -> Option<String> {
+        let converted = params
+            .iter()
+            .map(|(k, v)| (k.clone(), ParamValue::String(v.clone())))
+            .collect();
+        self.routes.get(name)?.resolve(&converted, &HashMap::new())
     }
 
     /// Check if a route exists.
@@ -168,6 +273,19 @@ mod tests {
 
         let url = route.url(&params);
         assert_eq!(url, "/users/123");
+    }
+
+    #[test]
+    fn route_values_cannot_inject_other_placeholders_or_delimiters() {
+        let user = NamedRoute::new("users.item", "/users/{id}/items/{item}");
+        let params = HashMap::from([
+            ("id".to_owned(), ParamValue::from("{item}/other")),
+            ("item".to_owned(), ParamValue::from("a ?q=あ#%")),
+        ]);
+        assert_eq!(
+            user.url(&params),
+            "/users/%7Bitem%7D%2Fother/items/a%20%3Fq%3D%E3%81%82%23%25"
+        );
     }
 
     #[test]

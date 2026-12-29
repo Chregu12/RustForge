@@ -1,0 +1,277 @@
+//! SQLite account storage for the optional Foundry HTTP scaffold.
+//!
+//! Add these dependencies to the generated application, using the same
+//! RustForge release or local checkout as the existing rf-api dependency.
+//! rf-auth, rf-web (feature session-sqlite), sqlx (features runtime-tokio and
+//! sqlite), and tokio (features rt and sync).
+//!
+//! At startup open AuthBackend with a private, writable database file, a stable
+//! namespace, and secure_cookies=true for HTTPS. Install it on the router returned
+//! by the HTTP kernel with app::http::routes::auth::with_backend.
+//! For example:
+//! let auth = AuthBackend::open("private/accounts.sqlite", "my-app", true).await?;
+//! let router = crate::app::http::routes::auth::with_backend(
+//!     crate::app::http::kernel::build(server), auth,
+//! );
+//! Local HTTP development can explicitly set secure_cookies=false.
+
+use rf_api::error::HttpError;
+use rf_auth::PasswordHasher;
+use rf_plugins::AppError;
+use rf_web::{SameSite, SessionConfig, SessionFacade as Session, SessionMiddleware};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
+use sqlx::ConnectOptions;
+use std::{path::Path, sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
+
+pub(crate) const ACCOUNT: &str = "foundry_auth.account";
+const SESSION_SECONDS: i64 = 7_200;
+const MAX_PASSWORD_BYTES: usize = 1_024;
+
+#[derive(Clone)]
+pub struct AuthBackend {
+    pool: SqlitePool,
+    namespace: String,
+    sessions: SessionMiddleware,
+    password_slots: Arc<Semaphore>,
+}
+
+impl AuthBackend {
+    pub async fn open(
+        filename: impl AsRef<Path>,
+        namespace: impl Into<String>,
+        secure_cookies: bool,
+    ) -> Result<Self, HttpError> {
+        let namespace = namespace.into();
+        let filename = filename.as_ref();
+        if namespace.trim().is_empty()
+            || filename.as_os_str().is_empty()
+            || filename == Path::new(":memory:")
+        {
+            return Err(auth_error(
+                503,
+                "AUTH_CONFIGURATION",
+                "Authentication needs a database file and namespace.",
+            ));
+        }
+        let mut file = std::fs::OpenOptions::new();
+        file.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            file.mode(0o600);
+        }
+        drop(file.open(filename).map_err(|_| unavailable())?);
+
+        let options = SqliteConnectOptions::new()
+            .filename(filename)
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5))
+            .disable_statement_logging();
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(options)
+            .await
+            .map_err(|_| unavailable())?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS rf_foundry_auth_accounts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                namespace TEXT NOT NULL,
+                email TEXT NOT NULL,
+                name TEXT,
+                password_hash TEXT NOT NULL,
+                UNIQUE(namespace, email)
+            )",
+        )
+        .execute(&pool)
+        .await
+        .map_err(|_| unavailable())?;
+
+        let cookie_name = if secure_cookies {
+            "__Host-foundry-auth"
+        } else {
+            "foundry-auth"
+        };
+        let cookies = SessionConfig::new()
+            .cookie_name(cookie_name)
+            .secure(secure_cookies)
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .lifetime(SESSION_SECONDS);
+        let sessions = SessionMiddleware::sqlite(
+            pool.clone(),
+            format!("foundry-auth:{namespace}"),
+            cookies,
+            Duration::from_secs(SESSION_SECONDS as u64),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+
+        Ok(Self {
+            pool,
+            namespace,
+            sessions,
+            password_slots: Arc::new(Semaphore::new(2)),
+        })
+    }
+
+    /// Remove expired entries from the persistent session table.
+    pub async fn prune_expired_sessions(&self) -> Result<u64, HttpError> {
+        self.sessions
+            .prune_expired()
+            .await
+            .map_err(|_| unavailable())
+    }
+
+    pub(crate) fn sessions(&self) -> SessionMiddleware {
+        self.sessions.clone()
+    }
+
+    pub(super) async fn register(
+        &self,
+        email: String,
+        name: Option<String>,
+        password: String,
+    ) -> Result<i64, HttpError> {
+        let hash = self
+            .password_work(password, |hasher, input| hasher.hash(input))
+            .await?;
+        sqlx::query_scalar(
+            "INSERT INTO rf_foundry_auth_accounts (namespace, email, name, password_hash)
+             VALUES (?, ?, ?, ?) ON CONFLICT(namespace, email) DO NOTHING RETURNING id",
+        )
+        .bind(&self.namespace)
+        .bind(normalize_email(email))
+        .bind(name)
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(|| {
+            auth_error(
+                409,
+                "ACCOUNT_EXISTS",
+                "An account already uses this address.",
+            )
+        })
+    }
+
+    pub(super) async fn authenticate(
+        &self,
+        email: String,
+        password: String,
+    ) -> Result<i64, HttpError> {
+        let account = sqlx::query_as::<_, (i64, String)>(
+            "SELECT id, password_hash FROM rf_foundry_auth_accounts WHERE namespace = ? AND email = ?",
+        )
+        .bind(&self.namespace)
+        .bind(normalize_email(email))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| unavailable())?;
+
+        self.password_work(password, move |hasher, input| match account {
+            Some((id, hash)) => Ok(hasher.verify(input, &hash)?.then_some(id)),
+            None => {
+                // Unknown accounts also do one Argon2 operation.
+                let _ = hasher.hash(input)?;
+                Ok(None)
+            }
+        })
+        .await?
+        .ok_or_else(|| {
+            auth_error(
+                401,
+                "INVALID_CREDENTIALS",
+                "Email or password is incorrect.",
+            )
+        })
+    }
+
+    /// Resolve the account for a request guarded by the installed session layer.
+    pub async fn authenticated_user_id(&self) -> Result<i64, HttpError> {
+        let user_id = session_account()?;
+        let exists = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM rf_foundry_auth_accounts WHERE namespace = ? AND id = ?)",
+        )
+        .bind(&self.namespace)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| unavailable())?;
+        if !exists {
+            Session::invalidate();
+            return Err(unauthenticated());
+        }
+        Ok(user_id)
+    }
+
+    async fn password_work<T: Send + 'static>(
+        &self,
+        password: String,
+        operation: impl FnOnce(&PasswordHasher, &str) -> rf_auth::AuthResult<T> + Send + 'static,
+    ) -> Result<T, HttpError> {
+        if password.len() > MAX_PASSWORD_BYTES {
+            return Err(auth_error(422, "INVALID_PASSWORD", "Password is too long."));
+        }
+        let permit = Arc::clone(&self.password_slots)
+            .try_acquire_owned()
+            .map_err(|_| {
+                auth_error(
+                    429,
+                    "AUTH_BUSY",
+                    "Authentication is busy; try again shortly.",
+                )
+            })?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let hasher = PasswordHasher::argon2()?;
+            operation(&hasher, &password)
+        })
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|_| unavailable())
+    }
+}
+
+fn normalize_email(email: String) -> String {
+    email.trim().to_ascii_lowercase()
+}
+
+pub(super) fn require_session_scope() -> Result<(), HttpError> {
+    Session::id().map(|_| ()).ok_or_else(|| {
+        auth_error(
+            503,
+            "AUTH_SESSION_UNAVAILABLE",
+            "The authentication session is unavailable.",
+        )
+    })
+}
+
+pub(super) fn session_account() -> Result<i64, HttpError> {
+    require_session_scope()?;
+    Session::get(ACCOUNT)
+        .and_then(|value| value.as_i64())
+        .ok_or_else(unauthenticated)
+}
+
+fn unauthenticated() -> HttpError {
+    auth_error(401, "NOT_AUTHENTICATED", "Sign in to continue.")
+}
+
+pub(crate) fn auth_error(status: u16, code: &str, message: &str) -> HttpError {
+    AppError::new(code, message).with_status(status).into()
+}
+
+fn unavailable() -> HttpError {
+    auth_error(
+        503,
+        "AUTH_UNAVAILABLE",
+        "Authentication storage is unavailable.",
+    )
+}

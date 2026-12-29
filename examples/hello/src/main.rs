@@ -1,25 +1,25 @@
 #![allow(dead_code)] // demonstration code showcasing the framework API, not every item is exercised
-// Hello World - Minimal RustForge Phase 2 Application
-//
-// Demonstrates integration of:
-// - rf-core: Error handling and request context
-// - rf-web: Axum integration with middleware
-// - rf-config: Type-safe configuration
-// - rf-container: Dependency injection
-//
-// ## Running
-//
-// ```bash
-// cargo run -p hello
-// ```
-//
-// ## Endpoints
-//
-// - `GET /` - Hello world
-// - `GET /health` - Health check
-// - `GET /ready` - Readiness probe
-// - `GET /metrics` - Metrics (placeholder)
-// - `POST /echo` - Echo request body
+                     // Hello World - Minimal RustForge Phase 2 Application
+                     //
+                     // Demonstrates integration of:
+                     // - rf-core: Error handling and request context
+                     // - rf-web: Axum integration with middleware
+                     // - rf-config: Type-safe configuration
+                     // - rf-container: Dependency injection
+                     //
+                     // ## Running
+                     //
+                     // ```bash
+                     // cargo run -p hello
+                     // ```
+                     //
+                     // ## Endpoints
+                     //
+                     // - `GET /` - Hello world
+                     // - `GET /health` - Health check
+                     // - `GET /ready` - Readiness probe
+                     // - `GET /metrics` - Metrics (placeholder)
+                     // - `POST /echo` - Echo request body
 
 use axum::{
     extract::{Extension, Json},
@@ -82,7 +82,10 @@ async fn main() -> anyhow::Result<()> {
             cfg
         }
         Err(e) => {
-            info!("Failed to load config file ({}), falling back to env/defaults", e);
+            info!(
+                "Failed to load config file ({}), falling back to env/defaults",
+                e
+            );
             AppConfig::from_env().unwrap_or_else(|_| AppConfig {
                 server: rf_config::ServerConfig::default(),
                 database: rf_config::DatabaseConfig::default(),

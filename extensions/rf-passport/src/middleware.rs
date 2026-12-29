@@ -3,7 +3,7 @@
 use crate::{errors::PassportError, token::TokenRepository};
 use axum::{
     extract::FromRequestParts,
-    http::{request::Parts, StatusCode},
+    http::{header, request::Parts, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     RequestPartsExt,
 };
@@ -42,6 +42,9 @@ where
             .await
             .map_err(|_| PassportAuthError::MissingToken)?;
 
+        if parts.headers.get_all(header::AUTHORIZATION).iter().count() != 1 {
+            return Err(PassportAuthError::InvalidToken);
+        }
         let token_id = bearer.token();
 
         // Get database connection from extensions
@@ -52,12 +55,43 @@ where
 
         // Validate token
         let token_repo = TokenRepository::new(&db.0);
-        let token = token_repo
-            .find_valid_access_token(token_id)
-            .await
-            .map_err(|_| PassportAuthError::InvalidToken)?;
+        let token =
+            token_repo
+                .find_valid_access_token(token_id)
+                .await
+                .map_err(|error| match error {
+                    PassportError::DatabaseError(_) => PassportAuthError::MissingDatabase,
+                    _ => PassportAuthError::InvalidToken,
+                })?;
 
         Ok(PassportAuth(token.user_id, token))
+    }
+}
+
+/// A bearer credential issued for a machine client, with no user identity.
+pub struct PassportClientAuth(pub crate::token::OAuthAccessToken);
+
+impl<S: Send + Sync> FromRequestParts<S> for PassportClientAuth {
+    type Rejection = PassportAuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let PassportAuth(user, token) = PassportAuth::from_request_parts(parts, state).await?;
+        if user.is_some() {
+            return Err(PassportAuthError::InvalidToken);
+        }
+        Ok(Self(token))
+    }
+}
+
+/// A bearer credential issued for a user. Machine credentials cannot extract this type.
+pub struct PassportUserAuth(pub i64, pub crate::token::OAuthAccessToken);
+
+impl<S: Send + Sync> FromRequestParts<S> for PassportUserAuth {
+    type Rejection = PassportAuthError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let PassportAuth(user, token) = PassportAuth::from_request_parts(parts, state).await?;
+        Ok(Self(user.ok_or(PassportAuthError::InvalidToken)?, token))
     }
 }
 
@@ -97,13 +131,23 @@ impl IntoResponse for PassportAuthError {
         let (status, message) = match self {
             Self::MissingToken => (StatusCode::UNAUTHORIZED, "Missing authorization token"),
             Self::InvalidToken => (StatusCode::UNAUTHORIZED, "Invalid or expired token"),
-            Self::MissingDatabase => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "Database not configured")
-            }
+            Self::MissingDatabase => (StatusCode::INTERNAL_SERVER_ERROR, "Database not configured"),
             Self::InsufficientScopes => (StatusCode::FORBIDDEN, "Insufficient token scopes"),
         };
 
-        (status, message).into_response()
+        let mut response = (status, crate::oauth::no_store(), message).into_response();
+        let challenge = match self {
+            Self::MissingToken => Some("Bearer"),
+            Self::InvalidToken => Some(r#"Bearer error="invalid_token""#),
+            _ => None,
+        };
+        if let Some(challenge) = challenge {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(challenge),
+            );
+        }
+        response
     }
 }
 

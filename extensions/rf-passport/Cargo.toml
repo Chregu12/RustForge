@@ -20,7 +20,7 @@ rand = "0.8"
 hex = "0.4"
 
 # Database
-sea-orm = { workspace = true, features = ["with-json", "with-uuid", "sqlite-use-returning-for-3_35", "stream"] }
+sea-orm = { workspace = true, features = ["with-json", "with-uuid"] }
 
 # HTTP
 axum = "0.8"

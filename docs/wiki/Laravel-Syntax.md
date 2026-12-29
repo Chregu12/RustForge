@@ -11,6 +11,10 @@ struct Posts;
 
 #[controller]
 impl Posts {
+    pub fn index() -> AppResult<impl IntoResponse> {
+        Ok(json(Post::all()?))
+    }
+
     pub fn show() -> AppResult<impl IntoResponse> {
         let id = input::<i64>("id").or_404()?;
         Ok(json(Post::findOrFail(id)?))
@@ -105,26 +109,16 @@ closure or future runs. The [clock tests](../../crates/rf/tests/date.rs)
 cover interleaved futures and cancellation. Separate tasks, SQL clocks,
 token checks and queue leases keep using their own time sources.
 
-### Migrating timestamp types
+### Timestamps in application and database models
 
-The switch from Chrono changes public Rust types. The prelude re-exports
-`jiff`, so an RF-only application can use `jiff::Timestamp` for model fields.
-A SeaORM entity instead uses its prelude’s `TimeDateTimeWithTimeZone` alias
-for `time::OffsetDateTime`. Use `time::PrimitiveDateTime` for a timestamp
-without an offset. Keep the distinction when mapping existing SQL columns.
+The `Date` helpers use the prelude's `jiff` types for instants and calendar
+dates. Use `jiff::Timestamp` for application instants and serialize them
+as RFC 3339 strings when exchanging data with another service.
 
-| Earlier Rust code | Current equivalent |
-| --- | --- |
-| `Utc::now()` | `now()` for application time, `time::OffsetDateTime::now_utc()` for SeaORM |
-| `value.timestamp()` | `value.as_second()` on a Jiff timestamp, `value.unix_timestamp()` on an offset date-time |
-| `value.format("%Y-%m-%d")` | `value.strftime("%Y-%m-%d")` on a Jiff timestamp |
-| `chrono::Duration::minutes(5)` | `jiff::SignedDuration::from_mins(5)` or `time::Duration::minutes(5)` for SQL models |
-
-Jiff timestamps serialize to strings. To keep RFC 3339 JSON in a custom
-SQL model, enable the `serde-well-known` feature of `time` and annotate
-the field with `#[serde(with = "time::serde::rfc3339")]`. Optional fields
-use `#[serde(default, with = "time::serde::rfc3339::option")]`.
-See the [database demo](../../examples/database-demo/src/entities/user.rs).
+With SeaORM, match the type and offset to the SQL column. Use
+`time::OffsetDateTime` for a timestamp with an offset and
+`time::PrimitiveDateTime` for a naive timestamp. See the
+[database demo](../../examples/database-demo/src/entities/user.rs).
 For the [notification entity](../../crates/rf-notifications/src/entities/notification.rs),
 use `MIGRATION_SQL` on SQLite and `MIGRATION_SQL_POSTGRES` on PostgreSQL.
 PostgreSQL uses `jsonb` and `timestamptz` for the payload and both instants.
@@ -310,7 +304,7 @@ the table and its contents. Run rollbacks only when that is intended.
 
 ```rust
 use rf::prelude::*;
-use rf::data::{sea_orm::DatabaseConnection, MigrationResult};
+use rf::data::{sea_orm::DatabaseConnection, MigrationResult, Migrator};
 
 #[auto_await]
 async fn migrate(db: DatabaseConnection) -> MigrationResult<()> {
@@ -521,7 +515,7 @@ See [validated-signup](../../examples/validated-signup/src/main.rs) and [rest-cr
 ### Protecting routes
 
 Use `require_auth_with` to bind a shared JWT manager to a handler. The
-[README](../../README.md#protect-a-route) shows a single protected route.
+[facade examples](../FACADE_EXAMPLES.md#protect-a-route) show a single protected route.
 With `routes!`, apply the guard once to a group of callable handlers.
 
 ```rust
@@ -626,12 +620,13 @@ See [reference-app](../../examples/reference-app/src/main.rs).
 ## Cache facade
 
 Static `Cache::get`, `Cache::put` and `cache!` use process-local memory.
-Enable the `redis-cache` feature on `rf` for a separate, shared client. Create
+Enable the `cache-redis` feature on `rf` for a separate, shared client. Create
 it once at startup, then pass a reference to callers. Processes need the
 same Redis endpoint, database and namespace. Use whole seconds for the TTL.
 
 ```rust
 use rf::prelude::*;
+use rf::data::cache::{CacheError, RedisCache};
 
 #[auto_await]
 async fn shared_count(cache: &RedisCache) -> Result<Option<u32>, CacheError> {
@@ -794,15 +789,16 @@ that submission and execution are separate steps.
 
 ```rust
 use rf::prelude::*;
+use rf::background::queue::{async_trait::async_trait, Job, JobHandler, QueueError};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
-#[derive(serde::Serialize, serde::Deserialize, QueueJob)]
+#[derive(serde::Serialize, serde::Deserialize, Job)]
 #[serde(crate = "serde")]
 struct Count(usize);
 
-#[rf_queue::async_trait::async_trait]
+#[async_trait]
 impl JobHandler for Count {
     async fn handle(&self) -> Result<(), QueueError> {
         COUNT.fetch_add(self.0, Ordering::SeqCst);
@@ -835,7 +831,7 @@ closure. The [transactional queue guide](../PRODUCTION_BACKENDS.md#transactional
 shows the schema and worker setup. The [reference application](../../examples/reference-app/src/main.rs)
 uses this driver for welcome messages.
 
-Enable `database-queue` on `rf` to expose `DatabaseQueue`. Apply the queue
+Enable `queue-database` on `rf` to expose `DatabaseQueue`. Apply the queue
 schema, then pass a SeaORM connection to
 `Jobs::set_queue(std::sync::Arc::new(DatabaseQueue::new(db, "default".into())))`
 before starting workers or accepting requests. The [SQLite tests](../../crates/rf-queue/tests/database_retry.rs)

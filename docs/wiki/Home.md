@@ -21,7 +21,7 @@ cargo run --locked -p blog-slice
 ```
 
 Follow the [Quick Start](Quick-Start.md) to create and read a post. The
-[complete application](../../README.md#the-complete-application) uses
+[complete application](../../examples/blog-slice/src/main.rs) uses
 `rf::run` from a regular `fn main()`. Use `rf::app()` for an in-process test
 or to add middleware to the axum router. Both enable request capture.
 `validate!` gives the handler the submitted fields that were checked by rules,

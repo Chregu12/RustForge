@@ -24,6 +24,12 @@ async fn callable_routes_dispatch_and_strings_remain_metadata() {
         .url("posts.show", &[("id".into(), "7".into())].into())
         .unwrap();
     assert_eq!(path, "/posts/7");
+    assert!(registry.try_build_router().is_err());
+    registry.bind("Controller@index", || async { "protected" });
+    assert!(registry.try_build_router().is_err());
+    registry.bind_middleware("auth", |_request, _next| async {
+        axum::http::StatusCode::NOT_FOUND
+    });
     let app = registry.build_router();
     for (verb, expected) in [
         ("GET", "get 7"),

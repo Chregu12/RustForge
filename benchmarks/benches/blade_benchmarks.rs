@@ -1,13 +1,8 @@
+//! String-manipulation simulation. The benchmark package has no Blade engine dependency.
+//! Criterion reports these cases under `blade_simulation`.
+
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use std::collections::HashMap;
-
-// # Blade Template Performance Benchmarks
-//
-// Benchmarks for template operations:
-// - Template compilation
-// - Template rendering
-// - Complex templates with loops and conditions
-// - Template caching effectiveness
 
 fn compile_simple_template(template: &str) -> String {
     // Simulate template compilation
@@ -33,11 +28,11 @@ fn render_complex_template(count: usize) -> String {
 }
 
 fn benchmark_compilation(c: &mut Criterion) {
-    c.bench_function("blade/compile/simple", |b| {
+    c.bench_function("blade_simulation/compile/simple", |b| {
         b.iter(|| black_box(compile_simple_template("Hello {{ name }}!")));
     });
 
-    c.bench_function("blade/compile/complex", |b| {
+    c.bench_function("blade_simulation/compile/complex", |b| {
         b.iter(|| {
             black_box(compile_simple_template(
                 "<div>{{ title }}</div><p>{{ content }}</p><footer>{{ footer }}</footer>",
@@ -47,13 +42,13 @@ fn benchmark_compilation(c: &mut Criterion) {
 }
 
 fn benchmark_rendering(c: &mut Criterion) {
-    let mut group = c.benchmark_group("blade/render");
+    let mut group = c.benchmark_group("blade_simulation/render");
 
     group.bench_function("simple", |b| {
         let mut data = HashMap::new();
         data.insert("name".to_string(), "World".to_string());
 
-        b.iter(|| black_box(render_simple_template("Hello {{ name }}!", &data)));
+        b.iter(|| black_box(render_simple_template("Hello {{name}}!", &data)));
     });
 
     for count in [10, 100, 1000].iter() {

@@ -11,6 +11,19 @@ thread_local! {
     static TEST_CLOCK: RwLock<Option<Box<dyn Clock>>> = RwLock::new(None);
 }
 
+tokio::task_local! {
+    static SCOPED_CLOCK: Box<dyn Clock>;
+}
+
+/// Use a clock for the lifetime of this future, independently of other
+/// tasks on the same executor. Nested scopes restore the prior clock.
+pub async fn with_test_clock<F: std::future::Future>(
+    clock: impl Clock + 'static,
+    future: F,
+) -> F::Output {
+    SCOPED_CLOCK.scope(Box::new(clock), future).await
+}
+
 /// Trait for clock implementations
 pub trait Clock: Send + Sync {
     /// Get the current time according to this clock
@@ -53,8 +66,8 @@ enum ClockState {
     Real,
 }
 
-/// Fake clock for testing. Time adjustments saturate at the bounds of
-/// [`Timestamp`] and require a frozen clock.
+/// Fake clock for testing. Time adjustments require a frozen clock and
+/// saturate at the timestamp bounds.
 #[derive(Clone)]
 pub struct FakeClock {
     state: Arc<Mutex<ClockState>>,
@@ -85,11 +98,12 @@ impl FakeClock {
 
     /// Freeze time at the current moment
     pub fn freeze(&self) {
-        let now = match *self.state.lock().unwrap() {
+        let mut state = self.state.lock().unwrap();
+        let now = match *state {
             ClockState::Frozen(time) => time,
             ClockState::Real => Timestamp::now(),
         };
-        *self.state.lock().unwrap() = ClockState::Frozen(now);
+        *state = ClockState::Frozen(now);
     }
 
     /// Freeze time at a specific moment
@@ -327,6 +341,9 @@ pub fn reset_test_clock() {
 
 /// Get the current time from the global test clock, or system time if none is set
 pub fn current_time() -> Timestamp {
+    if let Ok(now) = SCOPED_CLOCK.try_with(|clock| clock.now()) {
+        return now;
+    }
     TEST_CLOCK.with(|c| {
         let guard = c.read().unwrap();
         match guard.as_ref() {
@@ -367,7 +384,6 @@ macro_rules! travel_to {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use std::thread::sleep;
     use std::time::Duration as StdDuration;
 
@@ -504,12 +520,14 @@ mod tests {
     }
 
     #[test]
-    fn large_adjustments_saturate_without_panicking() {
+    fn time_travel_saturates_at_valid_timestamp_bounds() {
         let clock = FakeClock::frozen_at(Timestamp::UNIX_EPOCH);
+        clock.add_days(i64::MAX);
+        assert_eq!(clock.now(), Timestamp::MAX);
+        clock.sub_days(i64::MAX);
+        assert_eq!(clock.now(), Timestamp::MIN);
         clock.sub_seconds(i64::MIN);
         assert_eq!(clock.now(), Timestamp::MAX);
-        clock.add_days(i64::MIN);
-        assert_eq!(clock.now(), Timestamp::MIN);
     }
 
     #[test]

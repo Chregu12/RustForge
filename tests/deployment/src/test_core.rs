@@ -65,19 +65,51 @@ mod tests {
 
     #[test]
     fn app_error_status_codes() {
-        assert_eq!(AppError::NotFound { resource: "User".into() }.status_code(), 404);
+        assert_eq!(
+            AppError::NotFound {
+                resource: "User".into()
+            }
+            .status_code(),
+            404
+        );
         assert_eq!(AppError::Unauthorized.status_code(), 401);
-        assert_eq!(AppError::Forbidden { reason: "no access".into() }.status_code(), 403);
-        assert_eq!(AppError::BadRequest { message: "bad".into() }.status_code(), 400);
-        assert_eq!(AppError::Conflict { message: "conflict".into() }.status_code(), 409);
+        assert_eq!(
+            AppError::Forbidden {
+                reason: "no access".into()
+            }
+            .status_code(),
+            403
+        );
+        assert_eq!(
+            AppError::BadRequest {
+                message: "bad".into()
+            }
+            .status_code(),
+            400
+        );
+        assert_eq!(
+            AppError::Conflict {
+                message: "conflict".into()
+            }
+            .status_code(),
+            409
+        );
         assert_eq!(AppError::RateLimitExceeded.status_code(), 429);
-        assert_eq!(AppError::ServiceUnavailable { service: "db".into() }.status_code(), 503);
+        assert_eq!(
+            AppError::ServiceUnavailable {
+                service: "db".into()
+            }
+            .status_code(),
+            503
+        );
     }
 
     #[test]
     fn app_error_to_problem_details() {
         let ctx = RequestContext::with_environment("/api/test", "GET", Environment::Development);
-        let err = AppError::NotFound { resource: "User".into() };
+        let err = AppError::NotFound {
+            resource: "User".into(),
+        };
         let pd = err.to_problem_details(&ctx);
         assert_eq!(pd.status, 404);
         assert!(!pd.title.is_empty());
@@ -132,7 +164,7 @@ mod tests {
     #[test]
     fn app_result_type_alias_works() {
         let ok: AppResult<i32> = Ok(42);
-        assert_eq!(ok.unwrap(), 42);
+        assert!(matches!(ok, Ok(42)));
 
         let err: AppResult<i32> = Err(AppError::Unauthorized);
         assert!(err.is_err());

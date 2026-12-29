@@ -1,7 +1,7 @@
 # Docker Compose configuration for automated testing
 #
 # This file defines the services required for comprehensive integration testing:
-# - Redis: For queue and cache testing
+# - Redis and Memcached for queue and cache testing
 # - PostgreSQL: For database testing
 # - MailHog: For email testing
 # - Use the docker-compose.ci.yml overlay for a disposable S3 test bucket.
@@ -31,6 +31,14 @@ services:
     networks:
       - rustforge_test
 
+  memcached:
+    image: memcached:1.6-alpine
+    command: ["memcached", "-m", "32", "-U", "0"]
+    ports:
+      - "127.0.0.1:11211:11211"
+    networks:
+      - rustforge_test
+
   # PostgreSQL service for database testing
   postgres:
     image: postgres:15-alpine
@@ -57,7 +65,7 @@ services:
     image: mailhog/mailhog:latest
     container_name: rustforge_mailhog_test
     ports:
-      - "127.0.0.1:${RF_TEST_SMTP_PORT:-1025}:1025"  # SMTP server
+      - "127.0.0.1:1025:1025"  # SMTP server
       - "127.0.0.1:8025:8025"  # Web UI
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "1025"]

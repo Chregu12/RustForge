@@ -1,6 +1,8 @@
 //! Router builder for ergonomic application setup
 
-use crate::middleware::{compression_layer, cors_layer, timeout_layer, tracing_layer, CorsConfig};
+use crate::middleware::{
+    cors_layer, streaming_compression_layer, timeout_layer, tracing_layer, CorsConfig,
+};
 use axum::{routing::MethodRouter, Router};
 use std::time::Duration;
 
@@ -42,6 +44,12 @@ impl RouterBuilder {
             timeout_duration: Duration::from_secs(30),
             cors_config: CorsConfig::default(),
         }
+    }
+
+    /// Merge an existing router before applying the shared middleware.
+    pub fn merge(mut self, router: Router) -> Self {
+        self.router = self.router.merge(router);
+        self
     }
 
     /// Add a route to the router
@@ -162,7 +170,7 @@ impl RouterBuilder {
         // Apply layers individually (innermost to outermost)
         // Compression (innermost - compresses after handler)
         if self.enable_compression {
-            router = router.layer(compression_layer());
+            router = router.layer(streaming_compression_layer());
         }
 
         // CORS

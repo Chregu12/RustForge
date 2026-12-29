@@ -85,37 +85,67 @@ impl InertiaResponse {
 
     /// Convert to HTML response with embedded JSON
     pub fn into_html_response(self, root_view: &str) -> Result<Response> {
-        let json_data = serde_json::to_string(&self)?;
+        self.into_html_with_head(root_view, "")
+    }
 
-        // Escape for safe embedding in HTML attribute
-        let escaped_json = json_data
-            .replace('&', "&amp;")
-            .replace('\'', "&#x27;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+    /// Render with trusted application-owned HTML tags in the document head.
+    /// Use this for validated Vite tags. Keep request data in props.
+    pub fn into_html_with_head(self, root_view: &str, head_html: &str) -> Result<Response> {
+        self.into_html_document(root_view, head_html, false)
+    }
 
-        let escaped_root_view = root_view
+    /// Bootstrap Inertia 3 with a JSON script element and trusted head HTML.
+    pub fn into_html_with_json_bootstrap(
+        self,
+        root_view: &str,
+        head_html: &str,
+    ) -> Result<Response> {
+        self.into_html_document(root_view, head_html, true)
+    }
+
+    fn into_html_document(
+        self,
+        root_view: &str,
+        head_html: &str,
+        json_script: bool,
+    ) -> Result<Response> {
+        let json = serde_json::to_string(&self)?;
+        let root = root_view
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;")
             .replace('"', "&quot;");
 
-        let html = format!(
-            r#"<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-    <title>{}</title>
-</head>
-<body>
-    <div id="{}" data-page='{}'></div>
-</body>
-</html>"#,
-            escaped_root_view, escaped_root_view, escaped_json
-        );
+        let app = if json_script {
+            // The HTML parser does not decode entities within script elements.
+            // JSON escaping prevents a data value from terminating the script.
+            let json = json.replace('<', r"\u003c");
+            format!(
+                r#"<script type="application/json" data-page="{root}">{json}</script><div id="{root}"></div>"#
+            )
+        } else {
+            let json = json
+                .replace('&', "&amp;")
+                .replace('\'', "&#x27;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            format!(r#"<div id="{root}" data-page='{json}'></div>"#)
+        };
+        Ok(html_document(&root, head_html, &app))
+    }
 
-        Ok((StatusCode::OK, Html(html)).into_response())
+    pub(crate) fn into_server_html(
+        self,
+        title: &str,
+        tags: &str,
+        rendered: crate::ssr::SsrRendered,
+    ) -> Response {
+        let title = title
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let head = format!("{tags}{}", rendered.head.join("\n"));
+        html_document(&title, &head, &rendered.body)
     }
 
     /// Check if this is an Inertia request
@@ -140,19 +170,52 @@ impl InertiaResponse {
             .map(|s| s.split(',').map(|s| s.trim().to_string()).collect())
     }
 
-    /// Filter props for partial reload
+    /// Check whether a partial reload names this exact page component.
+    pub(crate) fn matches_partial_component(headers: &HeaderMap, component: &str) -> bool {
+        Self::is_inertia_request(headers)
+            && headers
+                .get("X-Inertia-Partial-Component")
+                .is_some_and(|name| name == component)
+    }
+
+    /// Apply the property selection headers. When processing an HTTP request,
+    /// only call this for an Inertia partial reload of the current component.
     pub fn filter_partial_props(mut self, headers: &HeaderMap) -> Self {
-        if let Some(only_props) = Self::get_partial_props(headers) {
-            let mut filtered_data = std::collections::HashMap::new();
-            for key in only_props {
+        if let Some(included) = Self::get_partial_props(headers) {
+            let mut filtered = std::collections::HashMap::new();
+            for key in included {
                 if let Some(value) = self.props.get(&key) {
-                    filtered_data.insert(key, value.clone());
+                    filtered.insert(key, value.clone());
                 }
             }
-            self.props = Props::from(filtered_data);
+            self.props = Props::from(filtered);
+        }
+        if let Some(excluded) = headers
+            .get("X-Inertia-Partial-Except")
+            .and_then(|header| header.to_str().ok())
+        {
+            for key in excluded.split(',').map(str::trim) {
+                self.props.remove(key);
+            }
         }
         self
     }
+}
+
+fn html_document(title: &str, head: &str, body: &str) -> Response {
+    Html(format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>{title}</title>
+{head}
+</head>
+<body>{body}</body>
+</html>"#
+    ))
+    .into_response()
 }
 
 impl InertiaResponse {
@@ -207,6 +270,29 @@ pub(crate) struct PendingInertia {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn json_bootstrap_round_trips_script_end_tags() {
+        let text = "</ScRiPt>&";
+        let page = InertiaResponse::new("Home", Props::new().with("text", text), "/", "1");
+        let response = page.into_html_with_json_bootstrap("app", "").unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        let html = std::str::from_utf8(&bytes).unwrap();
+        assert!(!html.contains("</ScRiPt>"));
+        let json = html
+            .split_once(r#"<script type="application/json" data-page="app">"#)
+            .unwrap()
+            .1
+            .split_once("</script>")
+            .unwrap()
+            .0;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["props"]["text"],
+            text
+        );
+    }
 
     #[test]
     fn test_inertia_response_creation() {

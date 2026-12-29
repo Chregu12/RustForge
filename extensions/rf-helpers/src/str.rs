@@ -1,7 +1,10 @@
 //! String manipulation helpers (Laravel Str::* equivalents)
 
 use deunicode::deunicode;
+#[path = "string_ops.rs"]
+mod operations;
 use heck::{ToKebabCase, ToSnakeCase, ToTitleCase, ToUpperCamelCase};
+pub use operations::*;
 
 /// Convert a string to slug format (hello-world)
 pub fn slug(value: &str) -> String {
@@ -49,98 +52,30 @@ pub fn title(value: &str) -> String {
     value.to_title_case()
 }
 
-/// Pluralize a word (basic English rules)
+/// English inflection. Preserve strings in other alphabets.
 pub fn plural(word: &str) -> String {
-    if word.is_empty() {
+    if word.is_empty() || !word.is_ascii() {
         return word.to_string();
     }
-
-    let lower = word.to_lowercase();
-
-    // Common irregular plurals
-    match lower.as_str() {
-        "person" => return "people".to_string(),
-        "child" => return "children".to_string(),
-        "man" => return "men".to_string(),
-        "woman" => return "women".to_string(),
-        "foot" => return "feet".to_string(),
-        "tooth" => return "teeth".to_string(),
-        "mouse" => return "mice".to_string(),
-        _ => {}
-    }
-
-    // Basic pluralization rules
-    if lower.ends_with("s")
-        || lower.ends_with("x")
-        || lower.ends_with("z")
-        || lower.ends_with("ch")
-        || lower.ends_with("sh")
-    {
-        format!("{}es", word)
-    } else if lower.ends_with("y") && !is_vowel(lower.chars().rev().nth(1).unwrap_or('a')) {
-        let stem: String = word.chars().take(word.chars().count().saturating_sub(1)).collect();
-        format!("{}ies", stem)
-    } else if lower.ends_with("f") {
-        let stem: String = word.chars().take(word.chars().count().saturating_sub(1)).collect();
-        format!("{}ves", stem)
-    } else if lower.ends_with("fe") {
-        let stem: String = word.chars().take(word.chars().count().saturating_sub(2)).collect();
-        format!("{}ves", stem)
-    } else {
-        format!("{}s", word)
-    }
+    pluralizer::pluralize(word, 2, false)
 }
 
-/// Singularize a word (basic English rules)
+/// Convert an English plural to the singular, leaving uncountable nouns unchanged.
 pub fn singular(word: &str) -> String {
-    if word.is_empty() {
+    if word.is_empty() || !word.is_ascii() {
         return word.to_string();
     }
-
-    let lower = word.to_lowercase();
-
-    // Common irregular singulars
-    match lower.as_str() {
-        "people" => return "person".to_string(),
-        "children" => return "child".to_string(),
-        "men" => return "man".to_string(),
-        "women" => return "woman".to_string(),
-        "feet" => return "foot".to_string(),
-        "teeth" => return "tooth".to_string(),
-        "mice" => return "mouse".to_string(),
-        _ => {}
-    }
-
-    // Basic singularization rules
-    if lower.ends_with("ies") && word.chars().count() > 3 {
-        let stem: String = word.chars().take(word.chars().count() - 3).collect();
-        format!("{}y", stem)
-    } else if lower.ends_with("ves") {
-        if word.chars().count() > 3 {
-            let stem: String = word.chars().take(word.chars().count() - 3).collect();
-            format!("{}f", stem)
-        } else {
-            word.to_string()
-        }
-    } else if lower.ends_with("ses") || lower.ends_with("xes") || lower.ends_with("zes") {
-        word.chars().take(word.chars().count().saturating_sub(2)).collect()
-    } else if lower.ends_with("s") && word.chars().count() > 1 {
-        word.chars().take(word.chars().count() - 1).collect()
-    } else {
-        word.to_string()
-    }
-}
-
-fn is_vowel(c: char) -> bool {
-    matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'A' | 'E' | 'I' | 'O' | 'U')
+    pluralizer::pluralize(word, 1, false)
 }
 
 /// Limit a string to a specified length
 pub fn limit(value: &str, limit: usize, end: &str) -> String {
-    if value.chars().count() <= limit {
+    if length(value) <= limit {
         return value.to_string();
     }
-    let truncated: String = value.chars().take(limit).collect();
+    let truncated: String = unicode_segmentation::UnicodeSegmentation::graphemes(value, true)
+        .take(limit)
+        .collect();
     format!("{}{}", truncated, end)
 }
 
@@ -195,7 +130,7 @@ pub fn after(subject: &str, search: &str) -> String {
 /// Get the portion of a string between two delimiters
 pub fn between(subject: &str, from: &str, to: &str) -> Option<String> {
     let start = subject.find(from)? + from.len();
-    let end = subject[start..].find(to)?;
+    let end = subject[start..].rfind(to)?;
     Some(subject[start..start + end].to_string())
 }
 

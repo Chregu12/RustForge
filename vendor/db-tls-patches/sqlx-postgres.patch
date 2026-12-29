@@ -1,0 +1,162 @@
+--- a/src/connection/stream.rs
++++ b/src/connection/stream.rs
+@@ -41,7 +41,20 @@
+ 
+ impl PgStream {
+     pub(super) async fn connect(options: &PgConnectOptions) -> Result<Self, Error> {
+-        let socket_result = match options.make_socket_path() {
++        let socket_path = options.make_socket_path();
++        if matches!(options.ssl_options.ssl_mode, crate::PgSslMode::Disable)
++            && socket_path.is_none()
++            && !options.hostaddr.map_or_else(
++                || crate::net::tls::is_loopback_host(options.host.stripped()),
++                |address| address.is_loopback(),
++            )
++        {
++            return Err(Error::Tls(
++                "plaintext PostgreSQL requires a loopback address or Unix socket".into(),
++            ));
++        }
++
++        let socket_result = match socket_path {
+             Some(ref path) => net::connect_uds(path, MaybeUpgradeTls(options)).await?,
+             None => {
+                 net::connect_tcp(
+--- a/src/connection/tls.rs
++++ b/src/connection/tls.rs
+@@ -21,45 +21,21 @@
+     mut socket: S,
+     options: &PgConnectOptions,
+ ) -> Result<Box<dyn Socket>, Error> {
+-    // https://www.postgresql.org/docs/12/libpq-ssl.html#LIBPQ-SSL-SSLMODE-STATEMENTS
+-    match options.ssl_options.ssl_mode {
+-        // FIXME: Implement ALLOW
+-        PgSslMode::Allow | PgSslMode::Disable => return Ok(Box::new(socket)),
+-
+-        PgSslMode::Prefer => {
+-            if !tls::available() {
+-                return Ok(Box::new(socket));
+-            }
+-
+-            // try upgrade, but its okay if we fail
+-            if !request_upgrade(&mut socket, options).await? {
+-                return Ok(Box::new(socket));
+-            }
+-        }
+-
+-        PgSslMode::Require | PgSslMode::VerifyFull | PgSslMode::VerifyCa => {
+-            tls::error_if_unavailable()?;
+-
+-            if !request_upgrade(&mut socket, options).await? {
+-                // upgrade failed, die
+-                return Err(Error::Tls("server does not support TLS".into()));
+-            }
+-        }
++    if matches!(options.ssl_options.ssl_mode, PgSslMode::Disable) {
++        return Ok(Box::new(socket));
++    }
++
++    tls::error_if_unavailable()?;
++    if !request_upgrade(&mut socket, options).await? {
++        return Err(Error::Tls("server does not support TLS".into()));
+     }
+ 
+     let connector = if let Some(c) = options.ssl_options.cached_connector.get() {
+         c
+     } else {
+-        let accept_invalid_certs = !matches!(
+-            options.ssl_options.ssl_mode,
+-            PgSslMode::VerifyCa | PgSslMode::VerifyFull
+-        );
+-        let accept_invalid_hostnames =
+-            !matches!(options.ssl_options.ssl_mode, PgSslMode::VerifyFull);
+-
+         let config = TlsConfig {
+-            accept_invalid_certs,
+-            accept_invalid_hostnames,
++            accept_invalid_certs: false,
++            accept_invalid_hostnames: false,
+             root_cert_path: options.ssl_options.ssl_root_cert.as_ref(),
+             client_cert_path: options.ssl_options.ssl_client_cert.as_ref(),
+             client_key_path: options.ssl_options.ssl_client_key.as_ref(),
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -83,3 +83,6 @@
+ impl_column_index_for_row!(PgRow);
+ impl_column_index_for_statement!(PgStatement);
+ impl_encode_for_option!(Postgres);
++
++/// Identifies the RustForge database TLS policy at compile time.
++pub const RUSTFORGE_MLKEM_POLICY: () = sqlx_core::net::tls::RUSTFORGE_MLKEM_POLICY;
+--- a/src/options/mod.rs
++++ b/src/options/mod.rs
+@@ -244,10 +244,9 @@
+     /// Sets whether or with what priority a secure SSL TCP/IP connection will be negotiated
+     /// with the server.
+     ///
+-    /// By default, the SSL mode is [`Prefer`](PgSslMode::Prefer), and the client will
+-    /// first attempt an SSL connection but fallback to a non-SSL connection on failure.
+-    ///
+-    /// Ignored for Unix domain socket communication.
++    /// Every mode other than `Disable` requires TLS 1.3 with ML-KEM-768
++    /// and verifies the certificate chain and server name.
++    /// Use `Disable` explicitly for loopback TCP or a Unix socket.
+     ///
+     /// # Example
+     ///
+--- a/src/options/ssl_mode.rs
++++ b/src/options/ssl_mode.rs
+@@ -6,28 +6,23 @@
+ /// It is used by the [`ssl_mode`](super::PgConnectOptions::ssl_mode) method.
+ #[derive(Debug, Clone, Copy, Default)]
+ pub enum PgSslMode {
+-    /// Only try a non-SSL connection.
++    /// Explicitly allow local plaintext.
+     Disable,
+ 
+-    /// First try a non-SSL connection; if that fails, try an SSL connection.
++    /// Require verified TLS.
+     Allow,
+ 
+-    /// First try an SSL connection; if that fails, try a non-SSL connection.
+-    ///
+-    /// This is the default if no other mode is specified.
++    /// Require verified TLS. This is the default.
+     #[default]
+     Prefer,
+ 
+-    /// Only try an SSL connection. If a root CA file is present, verify the connection
+-    /// in the same way as if `VerifyCa` was specified.
++    /// Require verified TLS.
+     Require,
+ 
+-    /// Only try an SSL connection, and verify that the server certificate is issued by a
+-    /// trusted certificate authority (CA).
++    /// Require verified TLS.
+     VerifyCa,
+ 
+-    /// Only try an SSL connection; verify that the server certificate is issued by a trusted
+-    /// CA and that the requested server host name matches that in the certificate.
++    /// Require verified TLS.
+     VerifyFull,
+ }
+ 
+--- a/src/types/numeric.rs
++++ b/src/types/numeric.rs
+@@ -1,5 +1,4 @@
+ use sqlx_core::bytes::Buf;
+-use std::num::Saturating;
+ 
+ use crate::error::BoxDynError;
+ use crate::PgArgumentBuffer;
+@@ -88,8 +87,9 @@
+         (0..10_000).contains(&digit)
+     }
+ 
++    #[cfg(feature = "bigdecimal")]
+     pub(crate) fn size_hint(decimal_digits: u64) -> usize {
+-        let mut size_hint = Saturating(decimal_digits);
++        let mut size_hint = std::num::Saturating(decimal_digits);
+ 
+         // BigDecimal::digits() gives us base-10 digits, so we divide by 4 to get base-10000 digits
+         // and since this is just a hint we just always round up

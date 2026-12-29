@@ -35,6 +35,15 @@ use std::sync::Arc;
 /// Mounts:
 /// - `POST /password/reset/request` → [`request_reset`]
 /// - `POST /password/reset`         → [`reset_password`]
+///
+/// For public recovery with one-time links, use the
+/// [persistent route factory](super::persistent_password_reset_routes).
+///
+/// Serve the reset form at the emailed `/reset-password` link and submit that
+/// token with the new password to the API. For public recovery, resolve both
+/// the account ID and mail destination from the account store before issuance.
+/// Apply per-account throttling and atomically consume the token with the
+/// password update in your application.
 pub fn password_reset_routes(
     password_reset: Arc<PasswordReset>,
     mailer: Arc<dyn rf_mail::Mailer>,

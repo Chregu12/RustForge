@@ -53,6 +53,9 @@ use async_trait::async_trait;
 use std::marker::PhantomData;
 use thiserror::Error;
 
+#[cfg(feature = "orm")]
+pub mod sql;
+
 /// Factory errors
 #[derive(Debug, Error)]
 pub enum FactoryError {
@@ -172,14 +175,14 @@ impl<F: Factory + Default> FactoryBuilder<F> {
         if self.states.is_empty() {
             return F::create_many(self.count).await;
         }
-
         let mut results = Vec::with_capacity(self.count);
         for _ in 0..self.count {
-            let mut factory = F::default();
-            for modifier in &self.states {
-                factory = factory.state(modifier);
-            }
-            results.push(factory.create().await?);
+            let using_state = F::default().state(|record| {
+                for state in &self.states {
+                    state(record);
+                }
+            });
+            results.push(using_state.create().await?);
         }
         Ok(results)
     }

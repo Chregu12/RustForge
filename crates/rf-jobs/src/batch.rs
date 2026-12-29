@@ -177,6 +177,8 @@ impl JobBatch {
             return Err(QueueError::InvalidConfig("Batch has no jobs".into()));
         }
 
+        queue.validate_group_connections(self.jobs.iter().map(|job| job.job_type.as_str()))?;
+
         let batch_id = self.batch_id;
         let total = self.jobs.len() as u64;
 
@@ -222,13 +224,7 @@ impl Default for JobBatch {
 impl QueueManager {
     /// Save batch state to Redis
     pub async fn save_batch_state(&self, state: &BatchState) -> Result<(), QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("batch:{}:state", state.batch_id);
         let json = serde_json::to_string(state)?;
         conn.set::<_, _, ()>(&key, json).await?;
@@ -237,13 +233,7 @@ impl QueueManager {
 
     /// Load batch state from Redis
     pub async fn load_batch_state(&self, batch_id: Uuid) -> Result<BatchState, QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("batch:{}:state", batch_id);
         let json: String = conn
             .get(&key)
@@ -303,13 +293,7 @@ impl QueueManager {
 
     /// Handle batch job completion
     pub async fn handle_batch_job_completion(&self, batch_id: Uuid) -> Result<(), QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("batch:{}:state", batch_id);
 
         // Load current state
@@ -343,13 +327,7 @@ impl QueueManager {
         batch_id: Uuid,
         error: String,
     ) -> Result<(), QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("batch:{}:state", batch_id);
 
         // Load current state
@@ -401,13 +379,7 @@ impl QueueManager {
 
     /// Delete batch data
     pub async fn delete_batch(&self, batch_id: Uuid) -> Result<(), QueueError> {
-        let mut conn = self.pool.get().await.map_err(|e| {
-            QueueError::ConnectionError(redis::RedisError::from((
-                redis::ErrorKind::IoError,
-                "Failed to get connection",
-                e.to_string(),
-            )))
-        })?;
+        let mut conn = self.connection().await?;
         let key = format!("batch:{}:state", batch_id);
         conn.del::<_, ()>(&key).await?;
         Ok(())

@@ -6,23 +6,29 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+jiff.workspace = true
+rf-tls = { path = "../rf-tls", optional = true }
+openssh-sftp-client = { version = "0.15.12", optional = true, default-features = false }
+tokio-rustls = { version = "0.26.4", optional = true, default-features = false }
 rf-async-bridge = { path = "../rf-async-bridge" }
 async-trait.workspace = true
 once_cell.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 uuid.workspace = true
-jiff.workspace = true
 bytes = "1.5"
 futures = "0.3"
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+tempfile = "3.23"
 
 # AWS S3 support
-# Use the SDK's current HTTPS client. The legacy rustls feature also
-# enables a second HTTP/TLS stack, which this client never selects.
-aws-sdk-s3 = { version = "1.165.0", optional = true, default-features = false, features = ["default-https-client", "rt-tokio"] }
-aws-smithy-types = { version = "1.10", optional = true }
+aws-config = { version = "1.14", optional = true }
+aws-sdk-s3 = { version = "1.165", optional = true }
+aws-smithy-types = { version = "1.2", optional = true }
 
 # HTTP support for streaming
 axum = "0.8"
@@ -33,17 +39,29 @@ rf-plugins = { path = "../../extensions/rf-plugins", optional = true }
 
 [features]
 default = ["s3"]
-s3 = ["dep:aws-sdk-s3", "dep:aws-smithy-types"]
-s3-sigv4a = ["s3", "aws-sdk-s3/sigv4a"]
+s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-types", "rf-tls/aws-smithy"]
+sftp = ["dep:openssh-sftp-client", "dep:tokio-rustls", "dep:rf-tls", "tokio/net", "tokio/sync"]
+sftp-gateway = ["sftp"]
+
 # Expose rf_storage::service::FileService, which wraps the StoragePort /
 # CommandError contracts from rf-plugins (a beta crate).  Off by default so
 # the stable rf-storage core does not pull in any beta dependencies.
 plugins = ["dep:rf-plugins"]
 
+[[bin]]
+name = "rf-sftp-gateway"
+path = "src/bin/sftp_gateway.rs"
+required-features = ["sftp-gateway"]
+
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util", "macros"] }
-tempfile = "3.8"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio = { workspace = true, features = ["test-util", "macros", "process"] }
 tracing-subscriber.workspace = true
+
+# Certificate fixtures use rcgen even in tests of the local-only driver.
+# Keep those Windows tests independent of a separately installed NASM.
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dev-dependencies]
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 
 [package.metadata.rustforge]
 tier = "stable"

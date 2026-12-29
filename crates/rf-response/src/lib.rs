@@ -43,11 +43,17 @@
 //! # }
 //! ```
 
+mod download;
+mod event_stream;
 mod macros;
 mod response;
 pub mod view;
 
-pub use response::{back, download, json, redirect, Response, ResponseBuilder, StreamBody};
+pub use event_stream::StreamedEvent;
+pub use response::{
+    back, download, download_async, json, redirect, take_flash, Response, ResponseBuilder,
+    StreamBody,
+};
 pub use view::{view, ViewResponse};
 
 // Re-export commonly used types

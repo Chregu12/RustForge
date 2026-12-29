@@ -30,9 +30,9 @@ pub async fn health_check() -> impl IntoResponse {
 ///
 /// Returns detailed health information including:
 /// - Overall status
-/// - Individual component checks (database, cache, etc.)
+/// - Application and database status
 /// - Application version
-/// - Uptime
+/// - Time of the check
 ///
 /// Returns:
 /// - 200: All components healthy
@@ -43,28 +43,41 @@ pub async fn health_check() -> impl IntoResponse {
 /// ```rust,no_run
 /// use axum::{Router, routing::get};
 /// use rf_api::health_endpoint::health_check_detailed;
-/// use std::sync::Arc;
 ///
 /// let app: Router = Router::new()
 ///     .route("/health/detailed", get(health_check_detailed));
 /// ```
 pub async fn health_check_detailed() -> Response {
-    // Create basic health checks
-    // In production, these would check actual components
-    let checks = vec![serde_json::json!({
+    build_detailed_response(&gather_probes().await)
+}
+
+fn build_detailed_response(probes: &[ProbeOutcome]) -> Response {
+    let mut checks = vec![json!({
         "name": "application",
         "status": "healthy",
         "message": "Application is running",
     })];
-
-    let status = json!({
-        "status": "healthy",
+    // Driver errors can contain private connection and schema information.
+    checks.extend(probes.iter().map(|probe| {
+        json!({
+            "name": probe.name,
+            "status": if probe.result.is_ok() { "healthy" } else { "unhealthy" },
+        })
+    }));
+    let healthy = probes.iter().all(|probe| probe.result.is_ok());
+    let code = if healthy {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let body = json!({
+        "status": if healthy { "healthy" } else { "unhealthy" },
         "checks": checks,
         "version": env!("CARGO_PKG_VERSION"),
         "timestamp": jiff::Timestamp::now().to_string(),
     });
 
-    (StatusCode::OK, Json(status)).into_response()
+    (code, Json(body)).into_response()
 }
 
 /// Outcome of probing a single readiness dependency.
@@ -85,17 +98,31 @@ fn probe_database() -> Result<(), String> {
     rf_orm::DB::select("SELECT 1", &[]).map(|_| ())
 }
 
-/// Gather every readiness probe that is actually wired into the app.
-///
-/// The database is always present, so it is always probed. Additional backends
-/// (cache/redis, etc.) are intentionally *config-gated* follow-ups: they must
-/// only be probed once the app wires them, otherwise readiness would fail for
-/// an optional backend the app never configured. That is left out here on
-/// purpose rather than faked.
-fn gather_probes() -> Vec<ProbeOutcome> {
-    vec![ProbeOutcome {
+/// A timed-out blocking query can keep running. Move its permit into the
+/// worker so an unavailable database cannot fill the blocking thread pool.
+async fn run_probe(
+    permits: &'static tokio::sync::Semaphore,
+    deadline: std::time::Duration,
+    query: impl FnOnce() -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let permit = permits
+        .try_acquire()
+        .map_err(|_| "probe capacity reached")?;
+    let task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        query()
+    });
+    tokio::time::timeout(deadline, task)
+        .await
+        .map_err(|_| "probe timed out")?
+        .map_err(|_| "probe worker stopped")?
+}
+
+async fn gather_probes() -> [ProbeOutcome; 1] {
+    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    [ProbeOutcome {
         name: "database",
-        result: probe_database(),
+        result: run_probe(&PROBES, std::time::Duration::from_secs(2), probe_database).await,
     }]
 }
 
@@ -142,16 +169,15 @@ fn build_readiness_response(probes: &[ProbeOutcome]) -> Response {
 /// Used by orchestrators like Kubernetes to determine when to route traffic.
 ///
 /// Probes the backends that are actually wired into the framework (currently
-/// the [`rf_orm::DB`] database via a trivial `SELECT 1`). Optional backends
-/// such as cache/redis are config-gated follow-ups and are only probed once an
-/// app configures them, so an app without them is never marked not-ready.
+/// the [`rf_orm::DB`] database via a trivial `SELECT 1`). Applications with
+/// other required backends should check those in their own readiness route.
 ///
 /// Returns:
 /// - 200 `{status: ready}`: every probed dependency is reachable
 /// - 503 `{status: not_ready, failing: [...]}`: one or more dependencies failed,
 ///   each named in `failing`
 pub async fn readiness_check() -> Response {
-    build_readiness_response(&gather_probes())
+    build_readiness_response(&gather_probes().await)
 }
 
 /// Liveness probe endpoint
@@ -161,7 +187,8 @@ pub async fn readiness_check() -> Response {
 ///
 /// Returns:
 /// - 200: Application is alive
-/// - 503: Application is stuck or deadlocked (should be restarted)
+///
+/// A stuck process is detected by the caller's response timeout.
 pub async fn liveness_check() -> Response {
     // If this endpoint responds, the application is alive
     (
@@ -184,19 +211,64 @@ mod tests {
     #[tokio::test]
     async fn test_health_check() {
         let app = axum::Router::new().route("/health", axum::routing::get(health_check));
-        let request = Request::builder()
-            .uri("/health")
-            .body(Body::empty())
+        let response = app
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
             .unwrap();
-        let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(json_body(response).await["status"], "healthy");
+        assert_eq!(json_body(response).await, json!({"status": "healthy"}));
     }
 
     #[tokio::test]
     async fn test_health_check_detailed() {
         let response = health_check_detailed().await;
         assert_eq!(response.status(), StatusCode::OK);
+        let body = json_body(response).await;
+        assert_eq!(
+            body["checks"][1],
+            json!({"name": "database", "status": "healthy"})
+        );
+    }
+
+    #[tokio::test]
+    async fn failing_probes_are_redacted_in_both_http_responses() {
+        let probes = [ProbeOutcome {
+            name: "database",
+            result: Err("private connection details".into()),
+        }];
+        let response = build_detailed_response(&probes);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = json_body(response).await;
+        assert_eq!(body["status"], "unhealthy");
+        assert_eq!(
+            body["checks"][1],
+            json!({"name": "database", "status": "unhealthy"})
+        );
+        assert!(!body.to_string().contains("private connection details"));
+        let ready = json_body(build_readiness_response(&probes)).await;
+        assert_eq!(ready["failing"], json!(["database"]));
+        assert!(!ready.to_string().contains("private connection details"));
+    }
+
+    #[tokio::test]
+    async fn timed_out_probe_retains_capacity_until_worker_finishes() {
+        use std::time::Duration;
+        static PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let (release, pending) = std::sync::mpsc::channel::<()>();
+        let result = run_probe(&PERMITS, Duration::from_millis(10), move || {
+            let _ = pending.recv();
+            Ok(())
+        })
+        .await;
+        assert_eq!(result.unwrap_err(), "probe timed out");
+        let busy = run_probe(&PERMITS, Duration::from_secs(1), || Ok(())).await;
+        assert_eq!(busy.unwrap_err(), "probe capacity reached");
+        drop(release);
+        let permit = tokio::time::timeout(Duration::from_secs(5), PERMITS.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        drop(permit);
     }
 
     /// Decode a JSON body from a response for assertions.

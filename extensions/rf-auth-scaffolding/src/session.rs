@@ -19,6 +19,9 @@ impl SessionManager {
 
     /// Store a session
     pub fn store(&self, session: Session) {
+        if session.token.trim().is_empty() {
+            return;
+        }
         let mut sessions = self
             .sessions
             .write()
@@ -32,7 +35,10 @@ impl SessionManager {
             .sessions
             .read()
             .expect("Session lock poisoned - unrecoverable state");
-        sessions.get(token).cloned()
+        sessions
+            .get(token)
+            .filter(|entry| !entry.is_expired())
+            .cloned()
     }
 
     /// Delete session

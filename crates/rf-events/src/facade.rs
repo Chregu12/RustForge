@@ -1,6 +1,6 @@
 //! Event facade providing Laravel-style static event API
 
-use crate::event_manager::GLOBAL_EVENT;
+use crate::fake;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -53,8 +53,21 @@ impl EventFacade {
         let value = serde_json::to_value(data)
             .map_err(|e| format!("Failed to serialize event data: {}", e))?;
 
+        if let Some(fake) = fake::intercept(event_name) {
+            let active = fake::current();
+            fake::manager(&active)
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(event_name, &value);
+            fake.record(event_name, value);
+            return Ok(());
+        }
+
         let listeners = {
-            let mut manager = GLOBAL_EVENT.write().unwrap_or_else(|e| e.into_inner());
+            let active = fake::current();
+            let mut manager = fake::manager(&active)
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             manager.snapshot_listeners(event_name, &value)
         };
         for listener in &listeners {
@@ -68,43 +81,101 @@ impl EventFacade {
     where
         F: Fn(&Value) + Send + Sync + 'static,
     {
-        let mut manager = GLOBAL_EVENT.write().unwrap_or_else(|e| e.into_inner());
+        let active = fake::current();
+        let mut manager = fake::manager(&active)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         manager.listen(event_name, callback);
     }
 
     /// Check if an event has listeners
     pub fn has_listeners(event_name: &str) -> bool {
-        let manager = GLOBAL_EVENT.read().unwrap_or_else(|e| e.into_inner());
+        let active = fake::current();
+        let manager = fake::manager(&active)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         manager.has_listeners(event_name)
     }
 
     /// Get the number of listeners for an event
     pub fn listener_count(event_name: &str) -> usize {
-        let manager = GLOBAL_EVENT.read().unwrap_or_else(|e| e.into_inner());
+        let active = fake::current();
+        let manager = fake::manager(&active)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         manager.listener_count(event_name)
     }
 
     /// Forget all listeners for an event
     pub fn forget(event_name: &str) {
-        let mut manager = GLOBAL_EVENT.write().unwrap_or_else(|e| e.into_inner());
+        let active = fake::current();
+        let mut manager = fake::manager(&active)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         manager.forget(event_name);
     }
 
     /// Forget all event listeners
     pub fn forget_all() {
-        let mut manager = GLOBAL_EVENT.write().unwrap_or_else(|e| e.into_inner());
+        let active = fake::current();
+        let mut manager = fake::manager(&active)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         manager.forget_all();
     }
 
-    /// Get event dispatch history (for testing/debugging)
+    /// Dispatch a typed event to the synchronous type registry.
+    pub fn fire<E: Send + Sync + 'static>(payload: E) -> usize {
+        crate::typed::event(payload)
+    }
+
+    /// Register a listener for a Rust type, without requiring serialization.
+    pub fn listen_typed<E, F>(callback: F)
+    where
+        E: Send + Sync + 'static,
+        F: Fn(&E) + Send + Sync + 'static,
+    {
+        crate::typed::listen(callback);
+    }
+
+    /// Dispatch on a background thread after the delay. Use a durable queue
+    /// when the event must survive process shutdown.
+    pub fn dispatch_later<E: Send + Sync + 'static>(payload: E, delay_secs: u64) {
+        crate::typed::event_later(payload, std::time::Duration::from_secs(delay_secs));
+    }
+
+    pub fn typed_listener_count<E: 'static>() -> usize {
+        crate::typed::typed_listener_count::<E>()
+    }
+
+    pub fn forget_typed<E: 'static>() {
+        crate::typed::forget::<E>();
+    }
+
+    /// Set the recent named-event history limit, or zero to retain no payloads.
+    pub fn set_history_limit(limit: usize) {
+        let active = fake::current();
+        let mut manager = fake::manager(&active)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        manager.set_history_limit(limit);
+    }
+
+    /// Get recent named events. The default capacity is 256.
     pub fn history() -> Vec<(String, Value)> {
-        let manager = GLOBAL_EVENT.read().unwrap_or_else(|e| e.into_inner());
+        let active = fake::current();
+        let manager = fake::manager(&active)
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         manager.history().to_vec()
     }
 
     /// Clear event history
     pub fn clear_history() {
-        let mut manager = GLOBAL_EVENT.write().unwrap_or_else(|e| e.into_inner());
+        let active = fake::current();
+        let mut manager = fake::manager(&active)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         manager.clear_history();
     }
 }
@@ -146,7 +217,13 @@ mod tests {
     #[test]
     fn test_event_listen() {
         let _guard = EVENT_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        let event_name = format!("test.listen.{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        let event_name = format!(
+            "test.listen.{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
 
         let counter = Arc::new(AtomicUsize::new(0));
         let counter_clone = counter.clone();

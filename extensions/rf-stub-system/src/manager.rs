@@ -1,16 +1,18 @@
-use std::path::{Path, PathBuf};
+#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use tera::{Context, Tera};
 use tokio::fs;
 use tracing::debug;
-use tera::Context;
 
-use crate::error::{Result, StubError};
-use crate::stub::{Stub, StubType, DefaultStubs};
 use crate::context::StubContext;
+use crate::error::{Result, StubError};
+use crate::stub::{DefaultStubs, Stub, StubType};
 use crate::variables::StubVariables;
 
 /// Manager for loading and rendering stubs
 pub struct StubManager {
+    tera: Tera,
     custom_stubs_dir: PathBuf,
     custom_stubs: HashMap<String, Stub>,
 }
@@ -20,6 +22,7 @@ impl StubManager {
     pub fn new(custom_stubs_dir: impl AsRef<Path>) -> Self {
         Self {
             custom_stubs_dir: custom_stubs_dir.as_ref().to_path_buf(),
+            tera: rf_view::template_engine(),
             custom_stubs: HashMap::new(),
         }
     }
@@ -67,8 +70,8 @@ impl StubManager {
         }
 
         // Fall back to default stubs
-        let stub_type = StubType::from_str(name)
-            .ok_or_else(|| StubError::StubNotFound(name.to_string()))?;
+        let stub_type =
+            StubType::from_str(name).ok_or_else(|| StubError::StubNotFound(name.to_string()))?;
 
         let content = match stub_type {
             StubType::Model => DefaultStubs::model(),
@@ -88,8 +91,7 @@ impl StubManager {
         let stub = self.get_stub(stub_name)?;
 
         // Create variables from context
-        let mut variables = StubVariables::new(&context.name)
-            .with_namespace(&context.namespace);
+        let mut variables = StubVariables::new(&context.name).with_namespace(&context.namespace);
 
         // Add custom variables from context
         for (key, value) in &context.custom {
@@ -109,16 +111,14 @@ impl StubManager {
         }
 
         // Add special pluralized variables
-        let snake_plural = format!("{}",
-            crate::variables::CaseConverter::plural(&variables.snake));
+        let snake_plural = crate::variables::CaseConverter::plural(&variables.snake).to_string();
         tera_context.insert("snake_plural", &snake_plural);
 
-        let studly_plural = format!("{}",
-            crate::variables::CaseConverter::plural(&variables.studly));
+        let studly_plural = crate::variables::CaseConverter::plural(&variables.studly).to_string();
         tera_context.insert("studly_plural", &studly_plural);
 
         // Render the template
-        let rendered = rf_view::template_builtins::render_once(&stub.content, &tera_context, false)?;
+        let rendered = self.tera.clone().render_str(&stub.content, &tera_context)?;
 
         Ok(rendered)
     }
@@ -218,6 +218,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_stub_helpers_keep_code_unescaped() {
+        let dir = TempDir::new().unwrap();
+        fs::write(
+            dir.path().join("model.stub"),
+            "// {{ 'Café' | slugify }} {{ 0 | date }}\nOption<Vec<&str>>",
+        )
+        .await
+        .unwrap();
+        let mut manager = StubManager::new(dir.path());
+        manager.load_custom_stubs().await.unwrap();
+        let rendered = manager
+            .render("model", StubContext::new("Record"))
+            .await
+            .unwrap();
+        assert_eq!(rendered, "// cafe 1970-01-01\nOption<Vec<&str>>");
+    }
+
+    #[tokio::test]
     async fn test_custom_stub_priority() {
         let temp_dir = TempDir::new().unwrap();
         let stubs_dir = temp_dir.path();
@@ -266,8 +284,7 @@ mod tests {
     async fn test_render_with_variables() {
         let manager = StubManager::new("./stubs");
 
-        let context = StubContext::new("BlogPost")
-            .with_namespace("app::models");
+        let context = StubContext::new("BlogPost").with_namespace("app::models");
 
         let result = manager.render("controller", context).await;
         assert!(result.is_ok());

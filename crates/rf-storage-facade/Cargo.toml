@@ -8,9 +8,5 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 rf-storage = { path = "../rf-storage", default-features = false }
 
-[features]
-default = ["s3"]
-s3 = ["rf-storage/s3"]
-
 [package.metadata.rustforge]
 tier = "stub"

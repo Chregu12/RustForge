@@ -1,8 +1,16 @@
 //! Password reset system
 //!
-//! Provides secure password reset with JWT tokens and configurable expiration.
+//! Provides [persistent, single-use password reset routes](persistent_password_reset_routes)
+//! and low-level JWT helpers for application-managed recovery.
 //!
-//! # Security Features
+//! Enable `password-reset-sqlite` or `password-reset-postgres` for the bundled
+//! database stores. Implement the corresponding account callbacks for your
+//! user table and open the store with the same pool as your accounts.
+//! Advance the credential revision on every email or password change so existing
+//! links cannot restore stale credentials. When choosing durable recovery for an
+//! existing app, reissue older pending JWT links through the new router.
+//!
+//! # Low-level JWT helpers
 //!
 //! - JWT-based tokens with signature verification
 //! - Configurable expiration (default: 1 hour)
@@ -36,9 +44,23 @@
 //! # }
 //! ```
 
-mod token;
 pub mod handlers;
+mod persistent;
+#[cfg(feature = "password-reset-postgres")]
+mod postgres;
 pub mod routes;
+#[cfg(feature = "password-reset-sqlite")]
+mod sqlite;
+mod token;
 
-pub use token::{PasswordReset, ResetClaims, Resettable};
+pub use persistent::{
+    persistent_password_reset_routes, persistent_password_reset_routes_with_policy,
+    InvalidResetPolicy, InvalidResetUrl, PasswordResetStore, ResetAccount, ResetPolicy,
+    ResetTokenDigest,
+};
+#[cfg(feature = "password-reset-postgres")]
+pub use postgres::{PostgresPasswordResetAccounts, PostgresPasswordResetStore};
 pub use routes::password_reset_routes;
+#[cfg(feature = "password-reset-sqlite")]
+pub use sqlite::{SqlitePasswordResetAccounts, SqlitePasswordResetStore};
+pub use token::{PasswordReset, ResetClaims, Resettable};

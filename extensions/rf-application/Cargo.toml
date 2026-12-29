@@ -16,6 +16,8 @@ tracing.workspace = true
 rf-domain = { path = "../rf-domain" }
 rf-plugins = { path = "../rf-plugins" }
 rf-storage = { path = "../../crates/rf-storage" }
+rf-queue = { path = "../../crates/rf-queue", features = ["database"] }
+rf-scheduler = { path = "../rf-scheduler" }
 # rf-infra = { path = "../rf-infra" }
 rf-service-container = { path = "../rf-service-container" }
 rf-interactive = { path = "../rf-interactive" }
@@ -28,9 +30,11 @@ rf-env = { path = "../rf-env" }
 rf-assets = { path = "../rf-assets" }
 jiff.workspace = true
 time.workspace = true
-sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+sea-orm = { workspace = true, features = ["sqlx-mysql", "sqlx-sqlite"] }
 sea-query = "0.31"
 rand = "0.8"
+base64.workspace = true
+tempfile = "3.10"
 sha2 = "0.10"
 hex = "0.4"
 tokio.workspace = true
@@ -50,7 +54,6 @@ dotenvy.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros"] }
-tempfile = "3.10"
 
 [package.metadata.rustforge]
 tier = "beta"

@@ -73,6 +73,9 @@ pub use services::Service;
 pub use watcher::FileWatcher;
 
 /// Sail error types
+pub mod router;
+pub mod vm;
+
 #[derive(Debug, Error)]
 pub enum SailError {
     #[error("Docker error: {0}")]
@@ -98,6 +101,7 @@ pub type SailResult<T> = Result<T, SailError>;
 
 /// Sail configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SailConfig {
     /// Application name
     pub app_name: String,
@@ -145,7 +149,14 @@ impl SailConfig {
         let path = path.into();
         let content = std::fs::read_to_string(&path)?;
 
-        toml::from_str(&content).map_err(|e| SailError::ConfigError(e.to_string()))
+        let mut config: Self =
+            toml::from_str(&content).map_err(|e| SailError::ConfigError(e.to_string()))?;
+        let parent = path.canonicalize()?;
+        config.project_dir = parent
+            .parent()
+            .expect("configuration parent")
+            .join(config.project_dir);
+        Ok(config)
     }
 
     pub fn app_port(mut self, port: u16) -> Self {
@@ -196,8 +207,9 @@ impl Sail {
 
     /// Connect to Docker
     pub async fn connect(&mut self) -> SailResult<()> {
-        let docker = Docker::connect_with_local_defaults()
-            .map_err(|e| SailError::DockerError(e.to_string()))?;
+        let docker =
+            Docker::connect_with_local(&docker_socket()?, 120, bollard::API_DEFAULT_VERSION)
+                .map_err(|e| SailError::DockerError(e.to_string()))?;
 
         // Verify connection
         docker
@@ -222,8 +234,47 @@ impl Sail {
     /// Write docker-compose.yml to file
     pub fn write_compose(&self) -> SailResult<()> {
         let content = self.generate_compose()?;
-        std::fs::write(&self.config.compose_file, content)?;
+        std::fs::write(
+            self.config.project_dir.join(&self.config.compose_file),
+            content,
+        )?;
         Ok(())
+    }
+
+    /// Generate Compose configuration without replacing an existing file.
+    pub fn create_compose(&self) -> SailResult<()> {
+        let content = self.generate_compose()?;
+        let path = self.config.project_dir.join(&self.config.compose_file);
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(path)?;
+        std::io::Write::write_all(&mut file, content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Pass arguments directly to Docker Compose.
+    pub async fn exec_args(&self, service: &str, args: &[std::ffi::OsString]) -> SailResult<()> {
+        if service.is_empty() || service.starts_with('-') || args.is_empty() {
+            return Err(SailError::ConfigError(
+                "expected a service and a command".into(),
+            ));
+        }
+        let status = tokio::process::Command::from(docker_command()?)
+            .args(["compose", "-f"])
+            .arg(&self.config.compose_file)
+            .args(["exec", "-T", "--", service])
+            .args(args)
+            .current_dir(&self.config.project_dir)
+            .status()
+            .await?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(SailError::CommandError(format!(
+                "compose exec exited with {status}"
+            )))
+        }
     }
 
     /// Start all services
@@ -302,11 +353,7 @@ impl Sail {
 
     /// Run cargo build
     pub async fn cargo_build(&self, release: bool) -> SailResult<String> {
-        let cmd = if release {
-            "build --release"
-        } else {
-            "build"
-        };
+        let cmd = if release { "build --release" } else { "build" };
         self.cargo(cmd).await
     }
 
@@ -330,7 +377,9 @@ impl Sail {
             self.docker_compose_interactive(&["exec", "mysql", "mysql", "-u", "root", "-p"])
                 .await
         } else {
-            Err(SailError::ServiceError("No database service configured".to_string()))
+            Err(SailError::ServiceError(
+                "No database service configured".to_string(),
+            ))
         }
     }
 
@@ -403,7 +452,7 @@ impl Sail {
 
     /// Run docker-compose command
     async fn docker_compose(&self, args: &[&str]) -> SailResult<()> {
-        let mut cmd = tokio::process::Command::new("docker");
+        let mut cmd = tokio::process::Command::from(docker_command()?);
         cmd.arg("compose");
         cmd.arg("-f").arg(&self.config.compose_file);
         cmd.args(args);
@@ -426,7 +475,7 @@ impl Sail {
 
     /// Run docker-compose and capture output
     async fn docker_compose_output(&self, args: &[&str]) -> SailResult<String> {
-        let mut cmd = tokio::process::Command::new("docker");
+        let mut cmd = tokio::process::Command::from(docker_command()?);
         cmd.arg("compose");
         cmd.arg("-f").arg(&self.config.compose_file);
         cmd.args(args);
@@ -448,7 +497,7 @@ impl Sail {
 
     /// Run interactive docker-compose command
     async fn docker_compose_interactive(&self, args: &[&str]) -> SailResult<()> {
-        let mut cmd = std::process::Command::new("docker");
+        let mut cmd = docker_command()?;
         cmd.arg("compose");
         cmd.arg("-f").arg(&self.config.compose_file);
         cmd.args(args);
@@ -459,11 +508,64 @@ impl Sail {
             .map_err(|e| SailError::CommandError(e.to_string()))?;
 
         if !status.success() {
-            return Err(SailError::CommandError("Interactive command failed".to_string()));
+            return Err(SailError::CommandError(
+                "Interactive command failed".to_string(),
+            ));
         }
 
         Ok(())
     }
+}
+
+fn docker_socket() -> SailResult<String> {
+    #[cfg(windows)]
+    const DEFAULT: &str = "npipe:////./pipe/docker_engine";
+    #[cfg(not(windows))]
+    const DEFAULT: &str = "unix:///var/run/docker.sock";
+    let value = match std::env::var("DOCKER_HOST") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => DEFAULT.to_owned(),
+        Err(_) => {
+            return Err(SailError::ConfigError(
+                "invalid Docker socket setting".into(),
+            ))
+        }
+    };
+    validate_docker_socket(value)
+}
+
+fn validate_docker_socket(value: String) -> SailResult<String> {
+    #[cfg(windows)]
+    let local = value.strip_prefix("npipe:////./pipe/").is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+    });
+    #[cfg(not(windows))]
+    let local = value.strip_prefix("unix://").is_some_and(|path| {
+        path.starts_with('/') && !path.starts_with("//") && !path.as_bytes().contains(&0)
+    });
+    if local {
+        Ok(value)
+    } else {
+        Err(SailError::ConfigError(
+            "Docker operations require a local socket or named pipe".into(),
+        ))
+    }
+}
+
+fn docker_command() -> SailResult<std::process::Command> {
+    let mut command = std::process::Command::new("docker");
+    command
+        .env_remove("DOCKER_CONTEXT")
+        .env_remove("DOCKER_TLS_VERIFY")
+        .env_remove("DOCKER_CERT_PATH")
+        .env_remove("BUILDKIT_HOST")
+        .env_remove("BUILDX_BUILDER")
+        .arg("--host")
+        .arg(docker_socket()?);
+    Ok(command)
 }
 
 #[cfg(test)]

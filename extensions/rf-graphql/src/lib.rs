@@ -72,6 +72,7 @@ pub use async_graphql::{
     Result, Schema, SimpleObject, Subscription, ID,
 };
 pub use async_graphql_axum::{GraphQLRequest, GraphQLResponse, GraphQLSubscription};
+pub use dataloader::DataLoader;
 
 use axum::{
     extract::{FromRequest, Request as AxumRequest, State},
@@ -199,10 +200,7 @@ where
     let state = (Arc::new(schema), Arc::new(context_fn));
 
     Router::new()
-        .route(
-            "/graphql",
-            post(graphql_handler_with_context::<Q, M, S, F>),
-        )
+        .route("/graphql", post(graphql_handler_with_context::<Q, M, S, F>))
         .with_state(state)
 }
 
@@ -313,7 +311,7 @@ pub mod schema;
 
 // Re-export commonly used items
 pub use auth::{get_auth_user, AuthGuard, AuthUser, RoleGuard};
-pub use dataloader::{BatchLoader, DataLoader, HashMapCache, LoadError, Loader, NoCache};
+pub use dataloader::{BatchLoader, HashMapCache, Loader, NoCache};
 pub use errors::{
     error_with_code, forbidden_error, not_found_error, unauthorized_error, validation_error,
     ErrorCode, GraphQLResult, ResultExt,

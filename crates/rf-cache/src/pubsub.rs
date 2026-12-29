@@ -42,23 +42,20 @@ pub struct PubSubMessage {
 /// Clone-cheap: the internal [`ConnectionManager`] is already `Arc`-wrapped.
 #[derive(Clone)]
 pub struct RedisPubSub {
-    redis_url: String,
+    client: redis::Client,
     publisher: ConnectionManager,
 }
 
 impl RedisPubSub {
     /// Connect to Redis and return a new `RedisPubSub`.
     pub async fn new(redis_url: &str) -> Result<Self, CacheError> {
-        let client = redis::Client::open(redis_url)
+        let client = redis::Client::open(crate::redis::connection_info(redis_url)?)
             .map_err(|e| CacheError::Backend(format!("Redis connect: {e}")))?;
         let publisher = client
             .get_connection_manager()
             .await
             .map_err(|e| CacheError::Backend(format!("Redis manager: {e}")))?;
-        Ok(Self {
-            redis_url: redis_url.to_string(),
-            publisher,
-        })
+        Ok(Self { client, publisher })
     }
 
     /// Publish `message` to `channel`.
@@ -81,8 +78,8 @@ impl RedisPubSub {
         &self,
         channel: &str,
     ) -> Result<mpsc::UnboundedReceiver<PubSubMessage>, CacheError> {
-        let mut pubsub = redis::Client::open(self.redis_url.as_str())
-            .map_err(|e| CacheError::Backend(format!("Redis connect: {e}")))?
+        let mut pubsub = self
+            .client
             .get_async_pubsub()
             .await
             .map_err(|e| CacheError::Backend(format!("Redis subscribe conn: {e}")))?;
@@ -92,19 +89,7 @@ impl RedisPubSub {
             .await
             .map_err(|e| CacheError::Backend(format!("Redis subscribe: {e}")))?;
 
-        let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(async move {
-            let mut stream = pubsub.into_on_message();
-            while let Some(msg) = stream.next().await {
-                let channel = msg.get_channel_name().to_string();
-                if let Ok(payload) = msg.get_payload::<String>() {
-                    if tx.send(PubSubMessage { channel, payload }).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-        Ok(rx)
+        Ok(Self::forward(pubsub))
     }
 
     /// Subscribe to a Redis glob pattern (e.g. `"myapp:orders:*"`).
@@ -128,8 +113,8 @@ impl RedisPubSub {
         &self,
         pattern: &str,
     ) -> Result<mpsc::UnboundedReceiver<PubSubMessage>, CacheError> {
-        let mut pubsub = redis::Client::open(self.redis_url.as_str())
-            .map_err(|e| CacheError::Backend(format!("Redis connect: {e}")))?
+        let mut pubsub = self
+            .client
             .get_async_pubsub()
             .await
             .map_err(|e| CacheError::Backend(format!("Redis psubscribe conn: {e}")))?;
@@ -139,10 +124,21 @@ impl RedisPubSub {
             .await
             .map_err(|e| CacheError::Backend(format!("Redis psubscribe: {e}")))?;
 
+        Ok(Self::forward(pubsub))
+    }
+
+    fn forward(pubsub: redis::aio::PubSub) -> mpsc::UnboundedReceiver<PubSubMessage> {
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             let mut stream = pubsub.into_on_message();
-            while let Some(msg) = stream.next().await {
+            loop {
+                let msg = tokio::select! {
+                    _ = tx.closed() => break,
+                    msg = stream.next() => match msg {
+                        Some(msg) => msg,
+                        None => break,
+                    },
+                };
                 let channel = msg.get_channel_name().to_string();
                 if let Ok(payload) = msg.get_payload::<String>() {
                     if tx.send(PubSubMessage { channel, payload }).is_err() {
@@ -151,7 +147,7 @@ impl RedisPubSub {
                 }
             }
         });
-        Ok(rx)
+        rx
     }
 }
 
@@ -161,37 +157,21 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
+    #[ignore = "requires RF_CACHE_TEST_REDIS_URL or REDIS_URL"]
     async fn test_pubsub_publish_subscribe_roundtrip() {
-        // Probe only the optional local default. The Redis client handles
-        // configured URLs, including authentication and Unix sockets.
-        let configured = std::env::var("REDIS_URL").ok().filter(|s| !s.is_empty());
-        if configured.is_none()
-            && tokio::net::TcpStream::connect("127.0.0.1:6379")
-                .await
-                .is_err()
-        {
-            eprintln!("Skipping test_pubsub_publish_subscribe_roundtrip: Redis not available");
-            eprintln!("  Local:  Start services with: ./scripts/test-env-up.sh");
-            eprintln!(
-                "  Cloud:  Set REDIS_URL=redis://<host>:6379 to test against a real instance"
-            );
-            return;
-        }
-
-        let url = configured.as_deref().unwrap_or("redis://127.0.0.1:6379");
-        let pubsub = tokio::time::timeout(Duration::from_secs(15), RedisPubSub::new(url))
-            .await
-            .expect("Redis connection timed out")
-            .unwrap_or_else(|_| panic!("connection to configured Redis failed"));
+        let url = std::env::var("RF_CACHE_TEST_REDIS_URL")
+            .or_else(|_| std::env::var("REDIS_URL"))
+            .expect("point this test at a dedicated Redis instance");
+        let pubsub = RedisPubSub::new(&url).await.expect("connect to live redis");
 
         // Unique channel so parallel test runs never cross-talk.
-        let channel = format!("rf_cache:test:pubsub:{}", std::process::id());
+        let channel = format!("rf_cache:test:pubsub:{}", rand::random::<u128>());
         let mut rx = pubsub.subscribe(&channel).await.expect("subscribe");
 
-        // Give the background listener a moment to attach before publishing so
-        // the message isn't emitted before the subscription is fully live.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
+        let mut pattern_rx = pubsub
+            .psubscribe(&format!("{channel}*"))
+            .await
+            .expect("pattern subscribe");
         let payload = r#"{"id":"abc","total":42}"#;
         pubsub.publish(&channel, payload).await.expect("publish");
 
@@ -202,5 +182,33 @@ mod tests {
 
         assert_eq!(msg.channel, channel);
         assert_eq!(msg.payload, payload);
+        let pattern_msg = tokio::time::timeout(Duration::from_secs(5), pattern_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pattern_msg.channel, channel);
+        assert_eq!(pattern_msg.payload, payload);
+
+        // Dropping an idle subscriber must tear down its Redis connection even
+        // if no publisher ever sends another message on this channel.
+        drop(rx);
+        drop(pattern_rx);
+        let mut conn = pubsub.publisher.clone();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let counts: Vec<(String, u64)> = redis::cmd("PUBSUB")
+                    .arg("NUMSUB")
+                    .arg(&channel)
+                    .query_async(&mut conn)
+                    .await
+                    .unwrap();
+                if counts[0].1 == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("subscriber stayed connected after receiver was dropped");
     }
 }

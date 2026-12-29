@@ -1,10 +1,7 @@
-//! Session drivers for different storage backends
+//! Legacy in-process session drivers for the lower-level session API.
 //!
-//! Provides multiple session storage backends:
-//! - **Cookie**: Client-side storage (no server state)
-//! - **Database**: Server-side storage with SQL backing
-//! - **Redis**: Server-side storage with Redis backing
-//! - **Memory**: In-process storage for development/testing
+//! The HTTP session facade uses [`super::SessionMiddleware`], which supports a
+//! shared SQLite and PostgreSQL stores with their corresponding features.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -67,12 +64,9 @@ pub trait SessionDriver: Send + Sync {
 // Database Session Driver
 // ---------------------------------------------------------------------------
 
-/// Database session driver that stores sessions in a server-side store.
+/// Process-local compatibility driver with a configurable table label.
 ///
-/// Uses an in-process `HashMap` as the backing store. In production you would
-/// replace the inner store with actual SQL queries (`INSERT … ON CONFLICT`,
-/// `SELECT`, `DELETE`) against your sessions table.  The public API is
-/// identical so the swap is transparent.
+/// For persistent HTTP sessions, use [`super::SessionMiddleware`].
 #[derive(Clone)]
 pub struct DatabaseSessionDriver {
     table_name: String,
@@ -143,11 +137,9 @@ impl SessionDriver for DatabaseSessionDriver {
 // Redis Session Driver
 // ---------------------------------------------------------------------------
 
-/// Redis session driver with TTL-based expiration.
+/// Process-local compatibility driver with prefixed keys.
 ///
-/// Uses an in-process `HashMap` as the backing store.  In production you would
-/// replace the inner store with actual Redis commands (`GET`, `SETEX`, `DEL`).
-/// Redis handles TTL expiration natively so `gc()` is a no-op.
+/// For persistent HTTP sessions, use [`super::SessionMiddleware`].
 #[derive(Clone)]
 pub struct RedisSessionDriver {
     prefix: String,
@@ -206,7 +198,6 @@ impl SessionDriver for RedisSessionDriver {
     }
 
     async fn gc(&self, _lifetime: Duration) -> SessionResult<usize> {
-        // Redis handles expiration automatically with TTL
         Ok(0)
     }
 }

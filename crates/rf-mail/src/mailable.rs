@@ -45,30 +45,7 @@ pub trait Mailable: Send + Sync {
         async move {
             let mail = self.build().build()?;
 
-            // Convert Mail to Message
-            let message = match mail.body {
-                crate::MailBody::Html(html) => crate::MessageBuilder::new()
-                    .from(mail.from.clone())
-                    .to_many(mail.to.clone())
-                    .subject(mail.subject.clone())
-                    .html(html)
-                    .build()?,
-                crate::MailBody::Text(text) => crate::MessageBuilder::new()
-                    .from(mail.from.clone())
-                    .to_many(mail.to.clone())
-                    .subject(mail.subject.clone())
-                    .text(text)
-                    .build()?,
-                crate::MailBody::Both { html, text } => crate::MessageBuilder::new()
-                    .from(mail.from.clone())
-                    .to_many(mail.to.clone())
-                    .subject(mail.subject.clone())
-                    .html(html)
-                    .text(text)
-                    .build()?,
-            };
-
-            mailer.send(message.into()).await
+            mailer.send(mail).await
         }
     }
 
@@ -89,8 +66,12 @@ pub trait Mailable: Send + Sync {
     fn queue(&self) -> impl std::future::Future<Output = Result<(), MailError>> + Send {
         async move {
             let mail = self.build().build()?;
-            crate::queue::MailQueue::push_global(mail).await?;
-            Ok(())
+            crate::queue::MailQueue::enqueue_global(
+                mail,
+                self.queue_name(),
+                std::time::Duration::ZERO,
+            )
+            .await
         }
     }
 
@@ -112,30 +93,8 @@ pub trait MailableAsync: Send + Sync {
     async fn send(&self, mailer: &dyn Mailer) -> Result<(), MailError> {
         let mail = self.build().await?;
 
-        // Convert Mail to Message
-        let message = match mail.body {
-            crate::MailBody::Html(html) => crate::MessageBuilder::new()
-                .from(mail.from.clone())
-                .to_many(mail.to.clone())
-                .subject(mail.subject.clone())
-                .html(html)
-                .build()?,
-            crate::MailBody::Text(text) => crate::MessageBuilder::new()
-                .from(mail.from.clone())
-                .to_many(mail.to.clone())
-                .subject(mail.subject.clone())
-                .text(text)
-                .build()?,
-            crate::MailBody::Both { html, text } => crate::MessageBuilder::new()
-                .from(mail.from.clone())
-                .to_many(mail.to.clone())
-                .subject(mail.subject.clone())
-                .html(html)
-                .text(text)
-                .build()?,
-        };
-
-        mailer.send(message.into()).await
+        mail.validate().map_err(MailError::InvalidMessage)?;
+        mailer.send(mail).await
     }
 
     /// Queue the email for background sending onto the **process-global** queue.

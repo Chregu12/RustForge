@@ -1,0 +1,149 @@
+use crate::project_commands::{
+    CacheCommands, ConfigCommands, ConsoleCommand, MailCommands, RouteCommands,
+};
+use anyhow::{ensure, Result};
+use app::settings::{self, ROUTE_CACHE, SETTINGS_CACHE};
+use clap::Parser;
+use rf_cache::Cache;
+use serde::{Deserialize, Serialize};
+use std::{fs, io::ErrorKind};
+
+#[derive(Parser)]
+struct Console {
+    #[command(subcommand)]
+    command: ConsoleCommand,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Route {
+    method: String,
+    path: String,
+}
+
+fn routes() -> Vec<Route> {
+    app::routes()
+        .into_iter()
+        .map(|(method, path, _)| Route {
+            method: method.to_owned(),
+            path: path.to_owned(),
+        })
+        .collect()
+}
+
+fn save(path: &str, value: &impl Serialize) -> Result<()> {
+    settings::ensure_directory("bootstrap/cache")?;
+    let mut file = tempfile::NamedTempFile::new_in("bootstrap/cache")?;
+    serde_json::to_writer_pretty(&mut file, value)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    println!("Saved {path}");
+    Ok(())
+}
+
+fn remove(path: &str) -> Result<()> {
+    settings::ensure_directory("bootstrap/cache")?;
+    match fs::remove_file(path) {
+        Ok(()) => println!("Removed {path}"),
+        Err(e) if e.kind() == ErrorKind::NotFound => println!("Absent {path}"),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn route(command: RouteCommands) -> Result<()> {
+    match command {
+        RouteCommands::Cache => save(ROUTE_CACHE, &routes()),
+        RouteCommands::Clear => remove(ROUTE_CACHE),
+        RouteCommands::List { method, path, json } => {
+            let mut records = settings::read::<Vec<Route>>(ROUTE_CACHE)?.unwrap_or_else(routes);
+            records.retain(|item| {
+                method
+                    .as_ref()
+                    .is_none_or(|m| m.eq_ignore_ascii_case(&item.method))
+                    && path.as_ref().is_none_or(|p| item.path.contains(p))
+            });
+            if json {
+                println!("{}", serde_json::to_string(&records)?);
+            } else {
+                for record in &records {
+                    println!("{:<7} {}", record.method, record.path);
+                }
+                println!("{} routes", records.len());
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn cache(command: CacheCommands) -> Result<()> {
+    let (store, key) = match command {
+        CacheCommands::Clear { store } => (store, None),
+        CacheCommands::Forget { store, key } => (store, Some(key)),
+    };
+    ensure!(
+        store.as_deref().is_none_or(|s| s == "file"),
+        "the starter only configures the file store"
+    );
+    let cache = app::file_cache()?;
+    if let Some(key) = key {
+        ensure!(!key.is_empty(), "cache key cannot be empty");
+        cache.delete(&key).await?;
+        println!("File cache key invalidated");
+    } else {
+        cache.flush().await?;
+        println!("File cache cleared");
+    }
+    Ok(())
+}
+
+pub async fn run(args: &[String]) -> Result<()> {
+    let args = std::iter::once("forge").chain(args.iter().map(String::as_str));
+    match Console::try_parse_from(args)?.command {
+        ConsoleCommand::Config(ConfigCommands::Cache) => save(SETTINGS_CACHE, &settings::source()?),
+        ConsoleCommand::Config(ConfigCommands::Clear) => remove(SETTINGS_CACHE),
+        ConsoleCommand::Route(command) => route(command),
+        ConsoleCommand::Cache(command) => cache(command).await,
+        ConsoleCommand::Queue { command, connection } => crate::worker::run(command, connection).await,
+        ConsoleCommand::Schedule(command) => crate::schedule_runner::run(command).await,
+        ConsoleCommand::Mail(MailCommands::Test {
+            to,
+            subject,
+            markdown,
+        }) => {
+            use rf::services::mail::{FileMailer, MailBuilder};
+            let subject = subject.unwrap_or_else(|| "RustForge test message".into());
+            ensure!(
+                !subject.chars().any(char::is_control)
+                    && !to.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+                    && to.split_once('@').is_some_and(|(user, host)| {
+                        !user.is_empty() && !host.is_empty() && !host.contains('@')
+                    }),
+                "invalid message headers"
+            );
+            let mail = MailBuilder::new()
+                .from("forge@example.test")
+                .to(to)
+                .subject(subject);
+            let mail = if markdown {
+                mail.markdown("**RustForge** local delivery test")
+            } else {
+                mail.text("RustForge local delivery test")
+            }
+            .build()?;
+            settings::ensure_directory("storage/mail")?;
+            let path = FileMailer::new("storage/mail").deliver(&mail)?;
+            println!("Saved local test message to {}", path.display());
+            Ok(())
+        }
+        ConsoleCommand::Optimize { clear: true } => {
+            remove(ROUTE_CACHE)?;
+            remove(SETTINGS_CACHE)
+        }
+        ConsoleCommand::Optimize { clear: false } => {
+            let config = settings::source()?;
+            let inventory = routes();
+            save(SETTINGS_CACHE, &config)?;
+            save(ROUTE_CACHE, &inventory)
+        }
+    }
+}

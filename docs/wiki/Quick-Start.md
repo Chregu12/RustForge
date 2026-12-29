@@ -1,6 +1,13 @@
 # Quick Start
 
-Run the blog example from the root of a [RustForge checkout](Installation.md).
+Run the [blog API](../../examples/blog-slice/src/main.rs) from a RustForge
+checkout. The example validates requests and stores posts in memory.
+
+## Prerequisites
+
+Install [Rust 1.96](Installation.md) and open a terminal in the RustForge directory.
+
+## Run the API
 
 ```sh
 cargo run --locked -p blog-slice
@@ -27,4 +34,4 @@ The first request returns HTTP 201 with `{"id":1,"title":"Hello","body":"World"}
 | `POST /posts` with malformed JSON | 400 |
 | `POST /posts` with valid JSON missing `body` | 422 |
 
-Run the same flow in-process with `cargo test --locked -p blog-slice`. The [example source](../../examples/blog-slice/src/main.rs) uses `rf::app()` to exercise the router and request middleware directly. See the [Laravel-style syntax guide](Laravel-Syntax.md) for the controller and async API, or [Installation](Installation.md) to build your own app against the checkout.
+Run the same flow in-process with `cargo test --locked -p blog-slice`. The [example source](../../examples/blog-slice/src/main.rs) uses `Application::from_routes` to exercise the router and request middleware directly. See the [Laravel-style syntax guide](Laravel-Syntax.md) for the controller and async API, or [Installation](Installation.md) to build your own app against the checkout.

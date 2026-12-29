@@ -79,7 +79,13 @@ pub struct PostmarkMailer {
 impl PostmarkMailer {
     /// Create a new Postmark mailer
     pub fn new(config: PostmarkConfig) -> Self {
-        let client = reqwest::Client::new();
+        let client = rf_tls::http_client_builder()
+            .expect("initialize mail HTTPS policy")
+            .https_only(true)
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("initialize mail HTTPS transport");
         Self { config, client }
     }
 
@@ -221,20 +227,9 @@ impl PostmarkMailer {
             .json(&body)
             .send()
             .await
-            .map_err(|e| MailError::SendFailed(e.to_string()))?;
+            .map_err(|_| MailError::SendFailed("Postmark request failed".into()))?;
 
-        let status = response.status();
-        let response_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Failed to read response".to_string());
-
-        if !status.is_success() {
-            return Err(MailError::SendFailed(format!(
-                "Postmark API error ({}): {}",
-                status, response_text
-            )));
-        }
+        let response_text = super::read_api_response("Postmark", response).await?;
 
         let postmark_response: PostmarkResponse = serde_json::from_str(&response_text)
             .map_err(|e| MailError::SendFailed(format!("Failed to parse response: {}", e)))?;

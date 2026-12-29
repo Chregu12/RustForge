@@ -1,0 +1,8 @@
+# Preserve byte-exact Cargo archives and the reviewed overlays on Windows.
+vendor/** -text linguist-vendored
+*.sh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+Dockerfile text eol=lf
+*.ps1 text eol=lf

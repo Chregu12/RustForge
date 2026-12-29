@@ -129,13 +129,13 @@ mod tests {
     fn test_grant_control() {
         GrantControl::enable_password_grant();
         let manager = GLOBAL_PASSPORT.read().unwrap();
-        assert_eq!(manager.config().enable_password_grant, true);
+        assert!(manager.config().enable_password_grant);
     }
 
     #[test]
     fn test_pkce_control() {
         PkceControl::require_pkce(false);
         let manager = GLOBAL_PASSPORT.read().unwrap();
-        assert_eq!(manager.config().enforce_pkce, false);
+        assert!(!manager.config().enforce_pkce);
     }
 }

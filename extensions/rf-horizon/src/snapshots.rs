@@ -2,7 +2,7 @@
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -54,6 +54,24 @@ impl Default for MetricSnapshot {
     }
 }
 
+/// One supervisor sample, grouped by job type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobMetricsSnapshot {
+    pub timestamp: Timestamp,
+    pub jobs: BTreeMap<String, JobTypeMetrics>,
+}
+
+/// Outcomes measured over retained acknowledgements for a job type.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct JobTypeMetrics {
+    pub processing: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub retrying: u64,
+    pub completions_per_minute: u64,
+    pub average_attempt_duration_ms: f64,
+}
+
 /// Snapshot of a single queue's metrics
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueSnapshot {
@@ -61,10 +79,10 @@ pub struct QueueSnapshot {
     pub processing: u64,
     pub completed: u64,
     pub failed: u64,
-    pub throughput: f64,       // Jobs per minute
-    pub avg_wait_time: f64,    // Seconds
-    pub avg_runtime: f64,      // Seconds
-    pub success_rate: f64,     // 0.0 to 1.0
+    pub throughput: f64,    // Jobs per minute
+    pub avg_wait_time: f64, // Seconds
+    pub avg_runtime: f64,   // Seconds
+    pub success_rate: f64,  // 0.0 to 1.0
 }
 
 impl QueueSnapshot {
@@ -98,7 +116,7 @@ impl From<&QueueMetrics> for QueueSnapshot {
     fn from(metrics: &QueueMetrics) -> Self {
         Self {
             pending: metrics.jobs_pending,
-            processing: 0, // TODO: Track from workers
+            processing: metrics.jobs_processing,
             completed: metrics.jobs_processed,
             failed: metrics.jobs_failed,
             throughput: metrics.throughput_per_minute,
@@ -158,11 +176,7 @@ impl SnapshotStore {
     }
 
     /// Get snapshots within a time range
-    pub async fn range(
-        &self,
-        from: Timestamp,
-        to: Timestamp,
-    ) -> Vec<MetricSnapshot> {
+    pub async fn range(&self, from: Timestamp, to: Timestamp) -> Vec<MetricSnapshot> {
         self.snapshots
             .read()
             .await
@@ -250,16 +264,17 @@ impl SnapshotStore {
 
         let total_completed: u64 = data_points.iter().map(|p| p.completed).sum();
         let total_failed: u64 = data_points.iter().map(|p| p.failed).sum();
-        let avg_throughput: f64 = data_points.iter().map(|p| p.throughput).sum::<f64>() / count as f64;
-        let avg_wait_time: f64 = data_points.iter().map(|p| p.avg_wait_time).sum::<f64>() / count as f64;
-        let avg_runtime: f64 = data_points.iter().map(|p| p.avg_runtime).sum::<f64>() / count as f64;
-        let avg_success_rate: f64 = data_points.iter().map(|p| p.success_rate).sum::<f64>() / count as f64;
+        let avg_throughput: f64 =
+            data_points.iter().map(|p| p.throughput).sum::<f64>() / count as f64;
+        let avg_wait_time: f64 =
+            data_points.iter().map(|p| p.avg_wait_time).sum::<f64>() / count as f64;
+        let avg_runtime: f64 =
+            data_points.iter().map(|p| p.avg_runtime).sum::<f64>() / count as f64;
+        let avg_success_rate: f64 =
+            data_points.iter().map(|p| p.success_rate).sum::<f64>() / count as f64;
 
         let max_pending = data_points.iter().map(|p| p.pending).max().unwrap_or(0);
-        let max_throughput = data_points
-            .iter()
-            .map(|p| p.throughput)
-            .fold(0.0, f64::max);
+        let max_throughput = data_points.iter().map(|p| p.throughput).fold(0.0, f64::max);
 
         Some(QueueStats {
             queue_name: queue_name.to_string(),
@@ -342,12 +357,14 @@ mod tests {
         metrics.jobs_processed = 100;
         metrics.jobs_failed = 10;
         metrics.jobs_pending = 5;
+        metrics.jobs_processing = 2;
         metrics.throughput_per_minute = 10.5;
 
         let snapshot = QueueSnapshot::from(&metrics);
         assert_eq!(snapshot.completed, 100);
         assert_eq!(snapshot.failed, 10);
         assert_eq!(snapshot.pending, 5);
+        assert_eq!(snapshot.processing, 2);
         assert_eq!(snapshot.throughput, 10.5);
     }
 

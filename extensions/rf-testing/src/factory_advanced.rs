@@ -1,4 +1,3 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
 //! Advanced Factory Features
 //!
 //! Factory states, sequences, and relationships for complex test data generation
@@ -112,6 +111,16 @@ impl<F: Factory> FactoryState<F> {
             modifier(model);
         }
     }
+
+    /// Apply the selected state to the wrapped factory.
+    pub fn into_factory(self) -> F {
+        let modifiers = self.state_modifiers.lock().unwrap();
+        if let Some(modifier) = modifiers.get(&self.state_name) {
+            self.base_factory.state(|model| modifier(model))
+        } else {
+            self.base_factory
+        }
+    }
 }
 
 /// After-create callback type
@@ -121,10 +130,13 @@ pub type AfterCreateCallback<T> =
 /// Enhanced factory with states and relationships
 pub struct EnhancedFactory<F: Factory> {
     inner: F,
-    states: HashMap<String, Box<dyn Fn(&mut F::Model) + Send + Sync>>,
+    states: HashMap<String, StateModifier<F::Model>>,
+    active_states: Vec<String>,
     after_create: Vec<AfterCreateCallback<F::Model>>,
     count: usize,
 }
+
+type StateModifier<M> = Box<dyn Fn(&mut M) + Send + Sync>;
 
 impl<F: Factory + Default> Default for EnhancedFactory<F> {
     fn default() -> Self {
@@ -138,6 +150,7 @@ impl<F: Factory + Default> EnhancedFactory<F> {
         Self {
             inner: F::default(),
             states: HashMap::new(),
+            active_states: Vec::new(),
             after_create: Vec::new(),
             count: 1,
         }
@@ -171,9 +184,10 @@ impl<F: Factory + Default> EnhancedFactory<F> {
 
     /// Use a named state
     pub fn as_state(mut self, name: impl AsRef<str>) -> Self {
-        if let Some(_modifier) = self.states.get(name.as_ref()) {
-            let _model = &mut self.inner;
-            // Note: This is simplified - in real implementation we'd need to apply to the model
+        let name = name.as_ref();
+        if let Some(modifier) = self.states.get(name) {
+            self.inner = self.inner.state(|model| modifier(model));
+            self.active_states.push(name.to_owned());
         }
         self
     }
@@ -182,6 +196,25 @@ impl<F: Factory + Default> EnhancedFactory<F> {
     pub fn count(mut self, count: usize) -> Self {
         self.count = count;
         self
+    }
+
+    /// Create the configured number of records, applying the selected named
+    /// states and after-create callbacks to every record.
+    pub async fn create_all(self) -> Result<Vec<F::Model>, FactoryError> {
+        let mut results = Vec::with_capacity(self.count);
+        let mut first = Some(self.inner);
+        for _ in 0..self.count {
+            let factory = first.take().unwrap_or_else(|| {
+                F::default().state(|record| {
+                    for name in &self.active_states {
+                        self.states[name](record);
+                    }
+                })
+            });
+            let model = factory.create().await?;
+            results.push(run_callbacks(&self.after_create, model).await?);
+        }
+        Ok(results)
     }
 
     /// Add an after-create callback
@@ -227,6 +260,7 @@ impl<F: Factory + Default + Send> Factory for EnhancedFactory<F> {
         Self {
             inner,
             states: self.states,
+            active_states: self.active_states,
             after_create: self.after_create,
             count: self.count,
         }
@@ -236,16 +270,22 @@ impl<F: Factory + Default + Send> Factory for EnhancedFactory<F> {
         let model = self.inner.create().await?;
 
         // Run after-create callbacks
-        for callback in &self.after_create {
-            callback(model.clone()).await?;
-        }
-
-        Ok(model)
+        run_callbacks(&self.after_create, model).await
     }
 
     fn build(self) -> Self::Model {
         self.inner.build()
     }
+}
+
+async fn run_callbacks<M: Clone>(
+    callbacks: &[AfterCreateCallback<M>],
+    model: M,
+) -> Result<M, FactoryError> {
+    for callback in callbacks {
+        callback(model.clone()).await?;
+    }
+    Ok(model)
 }
 
 /// Relationship builder helper
@@ -261,6 +301,17 @@ impl<Parent, Child> RelationshipBuilder<Parent, Child> {
             _parent: PhantomData,
             _child: PhantomData,
         }
+    }
+
+    /// Associate a child with a parent using a typed assignment function.
+    pub fn associate(
+        &self,
+        parent: &Parent,
+        mut child: Child,
+        set: impl FnOnce(&Parent, &mut Child),
+    ) -> Child {
+        set(parent, &mut child);
+        child
     }
 }
 
@@ -280,10 +331,10 @@ macro_rules! impl_factory_relationships {
     }) => {
         impl $factory {
             $(
-                pub fn $method(mut self, related: &$related_type) -> Self {
-                    // This would set the foreign key
-                    // Implementation depends on your model structure
-                    self
+                pub fn $method(self, related: &$related_type) -> Self {
+                    $crate::Factory::state(self, |model: &mut $model| {
+                        model.$related_field = related.id.clone().into();
+                    })
                 }
             )*
         }

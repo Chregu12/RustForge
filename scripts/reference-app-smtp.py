@@ -1,80 +1,43 @@
 """Exercise the release worker with an isolated, authenticated TLS SMTP fixture."""
 
 import argparse
-import base64
 import secrets
 import socket
 import sqlite3
 import ssl
-import subprocess
 import tempfile
 import time
 from contextlib import closing, ExitStack
-from email import message_from_bytes, policy
+from runpy import run_path
 from pathlib import Path
 
 from reference_app import running_app
 
 
-def certificates(work):
-    def openssl(*args):
-        subprocess.run(["openssl", *args], cwd=work, check=True, capture_output=True, timeout=30)
-
-    openssl("req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-            "-keyout", "ca.key", "-out", "ca.pem", "-subj", "/CN=RF Test Root",
-            "-addext", "basicConstraints=critical,CA:TRUE",
-            "-addext", "keyUsage=critical,keyCertSign,cRLSign")
-    openssl("x509", "-in", "ca.pem", "-outform", "DER", "-out", "ca.der")
-    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key",
-            "-out", "server.csr", "-subj", "/CN=localhost")
-    (work / "extensions").write_text("subjectAltName=IP:127.0.0.1\n"
-                                     "basicConstraints=critical,CA:FALSE\n"
-                                     "extendedKeyUsage=serverAuth\n")
-    openssl("x509", "-req", "-in", "server.csr", "-out", "server.pem", "-days", "1",
-            "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-extfile", "extensions")
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(work / "server.pem", work / "server.key")
-    return context
+fixture = run_path(str(Path(__file__).with_name("test-smtp-tls.py")))
 
 
-def receive(stack, listener, context, config):
-    """Return the open conversation before the final DATA acknowledgement."""
+def receive(stack, listener, context, config, *, acknowledge):
+    """Optionally hold the DATA acknowledgement while the worker is killed."""
     client = stack.enter_context(listener.accept()[0])
     client.settimeout(10)
     tls = stack.enter_context(context.wrap_socket(client, server_side=True))
-    stream = stack.enter_context(tls.makefile("rwb", buffering=0))
-
-    def line():
-        data = stream.readline(8192)
-        assert data.endswith(b"\r\n"), "truncated SMTP command"
-        return data[:-2]
-
-    stream.write(b"220 localhost RF test relay\r\n")
-    assert line().startswith(b"EHLO ")
-    stream.write(b"250-localhost\r\n250 AUTH PLAIN\r\n")
     credentials = f"\0{config['SMTP_USER']}\0{config['SMTP_PASS']}".encode()
-    if line() != b"AUTH PLAIN " + base64.b64encode(credentials):
-        raise AssertionError("expected authentication using the test credentials")
-    stream.write(b"235 authenticated\r\n")
-    assert line() == f"MAIL FROM:<{config['MAIL_FROM']}>".encode()
-    stream.write(b"250 ok\r\n")
-    assert line() == b"RCPT TO:<user@example.org>"
-    stream.write(b"250 ok\r\n")
-    assert line() == b"DATA"
-    stream.write(b"354 send message\r\n")
-    body = b"\r\n".join(iter(line, b"."))
-    mail = message_from_bytes(body, policy=policy.default)
-    assert mail["From"] == config["MAIL_FROM"] and mail["To"] == "user@example.org"
-    assert mail["Subject"] == "Welcome to RustForge Reference App!"
-    assert "Hi user@example.org!" in mail.get_body().get_content()
-    return stream, mail.get_body().get_content()
+    mail = fixture["receive_message"](tls, False, credentials, config["MAIL_FROM"],
+                                      "user@example.org", acknowledge=acknowledge)
+    assert mail["From"].addresses[0].addr_spec == config["MAIL_FROM"]
+    assert mail["To"].addresses[0].addr_spec == "user@example.org"
+    assert mail["Subject"] == "Welcome to RustForge"
+    body = mail.get_body().get_content().strip()
+    assert body == "Thanks for joining the RustForge reference app."
+    return body
 
 
 def wait_for(db, expected):
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
-        rows = db.execute("SELECT attempts, receipt IS NOT NULL, failed_at IS NOT NULL "
-                          "FROM rf_queue_jobs").fetchall()
+        rows = db.execute("SELECT attempts, reservation_token IS NOT NULL, reserved_at IS NOT NULL "
+                          "FROM jobs").fetchall()
         if rows == expected:
             return
         time.sleep(0.05)
@@ -82,7 +45,7 @@ def wait_for(db, expected):
 
 
 def verify(binary, work, listener):
-    context = certificates(work)
+    context, _ = fixture["certificates"](work)
     listener.bind(("127.0.0.1", 0))
     listener.listen()
     listener.settimeout(15)
@@ -110,24 +73,24 @@ def verify(binary, work, listener):
             wait_for(db, [(1, 0, 0)])
         print("Untrusted relay rejected and job released", flush=True)
 
-        config["SMTP_CA_DER"] = str(work / "ca.der")
+        config["SMTP_CA_FILE"] = str(work / "ca.pem")
+        assert db.execute("UPDATE jobs SET available_at = '2000-01-01T00:00:00+00:00' "
+                          "WHERE attempts = 1 AND reservation_token IS NULL").rowcount == 1
         with ExitStack() as stack:
             with instance(crash=True):
                 # Record DATA, then kill the worker with the connection still open.
-                _, original = receive(stack, listener, context, config)
-            wait_for(db, [(2, 1, 0)])
+                original = receive(stack, listener, context, config, acknowledge=False)
+            wait_for(db, [(2, 1, 1)])
         print("Authenticated message received before worker termination", flush=True)
 
         # Advance only this disposable job's lease without waiting for the full timeout.
-        assert db.execute("UPDATE rf_queue_jobs SET available_at = 0 "
-                          "WHERE attempts = 2 AND receipt IS NOT NULL").rowcount == 1
+        assert db.execute("UPDATE jobs SET reservation_expires_at_ms = 1 "
+                          "WHERE attempts = 2 AND reservation_token IS NOT NULL").rowcount == 1
         with instance(crash=False), ExitStack() as stack:
-            stream, redelivery = receive(stack, listener, context, config)
+            redelivery = receive(stack, listener, context, config, acknowledge=True)
             assert redelivery == original
-            stream.write(b"250 accepted\r\n")
-            if stream.readline(1024) == b"QUIT\r\n":
-                stream.write(b"221 bye\r\n")
             wait_for(db, [])
+            assert not db.execute("SELECT 1 FROM failed_jobs").fetchone()
         assert not list((work / "mailbox").glob("*.eml"))
         print("Same message redelivered, acknowledged and removed from the queue")
 

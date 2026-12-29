@@ -1,6 +1,4 @@
-//! Real OTLP/gRPC export to a loopback collector. This test runs in a dedicated
-//! process because the OpenTelemetry provider and subscriber are process-global.
-
+//! The test owns the process-wide subscriber and a loopback OTLP/gRPC collector.
 use axum::{
     body::{to_bytes, Body},
     http::Request,
@@ -8,250 +6,175 @@ use axum::{
     routing::get,
     Router,
 };
-use opentelemetry_proto::tonic::{
-    collector::trace::v1::{
-        trace_service_server::{TraceService, TraceServiceServer},
-        ExportTraceServiceRequest, ExportTraceServiceResponse,
-    },
-    common::v1::any_value::Value,
-    trace::v1::Span,
+use opentelemetry::{
+    global,
+    trace::{TraceContextExt, Tracer},
+};
+use opentelemetry_proto::tonic::collector::trace::v1::{
+    trace_service_server::{TraceService, TraceServiceServer},
+    ExportTraceServiceRequest, ExportTraceServiceResponse,
 };
 use rf_observability::{
-    tracing_middleware::current_trace_id, SpanBuilder, TracingMiddleware, METRICS,
+    init_telemetry, shutdown_telemetry, tracing_middleware::current_trace_id, OtelConfig,
+    TracingMiddleware, METRICS,
 };
-use std::{sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+use std::time::Duration;
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{transport::Server, Response, Status};
 use tower::ServiceExt;
 
-struct Collector(mpsc::UnboundedSender<Span>);
+struct Collector(mpsc::UnboundedSender<ExportTraceServiceRequest>);
 
 #[tonic::async_trait]
 impl TraceService for Collector {
     async fn export(
         &self,
         request: tonic::Request<ExportTraceServiceRequest>,
-    ) -> Result<tonic::Response<ExportTraceServiceResponse>, tonic::Status> {
-        for resource in request.into_inner().resource_spans {
-            let labels = &resource.resource.as_ref().unwrap().attributes;
-            for (key, expected) in [
-                ("service.name", "order-test"),
-                ("deployment.environment.name", "ci"),
-            ] {
-                assert!(labels.iter().any(|label| label.key == key
-                    && label.value.as_ref().and_then(|v| v.value.as_ref())
-                        == Some(&Value::StringValue(expected.into()))));
-            }
-            for scope in resource.scope_spans {
-                for span in scope.spans {
-                    self.0.send(span).unwrap();
-                }
-            }
-        }
-        Ok(tonic::Response::new(ExportTraceServiceResponse::default()))
+    ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+        self.0
+            .send(request.into_inner())
+            .map_err(|_| Status::unavailable("collector closed"))?;
+        Ok(Response::new(ExportTraceServiceResponse::default()))
     }
 }
 
-use opentelemetry::global;
-use opentelemetry::trace::{TraceContextExt, Tracer};
-
-use rf_observability::OtelConfig;
-
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn init_telemetry_installs_real_global_tracer_and_records_spans() {
+    // This integration binary has a single test and owns its subscriber.
+    std::env::set_var("RUST_LOG", "info");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let server = tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(TraceServiceServer::new(Collector(tx)))
-            .serve_with_incoming(TcpListenerStream::new(listener)),
-    );
     let config = OtelConfig {
-        enabled: true,
-        endpoint: format!("http://{address}"),
-        use_tls: false,
-        sample_rate: 1.0,
+        endpoint: format!("http://{}", listener.local_addr().unwrap()),
         timeout_seconds: 3,
-        batch_config: Default::default(),
-    };
-
-    // Invalid settings must leave the process free to retry initialization.
-    let mut invalid = config.clone();
-    invalid.batch_config.max_export_batch_size = 0;
-    assert!(rf_observability::init_telemetry(&invalid).is_err());
-    invalid = config.clone();
-    invalid.use_tls = true;
-    assert!(rf_observability::init_telemetry(&invalid).is_err());
-    rf_observability::shutdown_telemetry().await.unwrap();
-    rf_observability::init_observability(rf_observability::ObservabilityConfig {
-        otel: config.clone(),
-        service_name: "order-test".into(),
-        environment: "ci".into(),
-        log_json: true,
         ..Default::default()
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (stop, stopped) = oneshot::channel();
+    let collector = tokio::spawn(
+        Server::builder()
+            .add_service(TraceServiceServer::new(Collector(tx)))
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                let _ = stopped.await;
+            }),
+    );
+
+    // A bad configuration must not install a partial global subscriber.
+    assert!(init_telemetry(&OtelConfig {
+        use_tls: true,
+        ..config.clone()
     })
-    .await
-    .unwrap();
-    rf_observability::init_telemetry(&config).expect("init_telemetry should build a real pipeline");
+    .is_err());
+    let mut invalid = config.clone();
+    invalid.batch_config.max_queue_size = 0;
+    assert!(init_telemetry(&invalid).is_err());
+    init_telemetry(&config).unwrap();
+    init_telemetry(&config).unwrap();
 
-    // The global provider must now be the real SDK provider: a tracer obtained
-    // from it produces spans with a valid (sampled, non-empty) span context.
-    let tracer = global::tracer("telemetry-pipeline-probe");
-
-    let recorded_valid = tracer.in_span("probe-span", |cx| {
-        let span_ctx = cx.span().span_context().clone();
-        // A no-op tracer returns an invalid/empty span context; a real SDK
-        // tracer with a ratio(1.0) sampler always yields a valid one.
-        assert!(
-            span_ctx.is_valid(),
-            "expected a valid span context from a real installed tracer provider"
-        );
-        assert!(
-            span_ctx.is_sampled(),
-            "span should be sampled with sample_rate = 1.0"
-        );
-        assert_ne!(
-            span_ctx.trace_id(),
-            opentelemetry::trace::TraceId::INVALID,
-            "trace id must be non-zero for a real tracer"
-        );
-        assert_ne!(
-            span_ctx.span_id(),
-            opentelemetry::trace::SpanId::INVALID,
-            "span id must be non-zero for a real tracer"
-        );
-        span_ctx.is_valid()
+    global::tracer("telemetry-probe").in_span("probe-span", |cx| {
+        let span = cx.span();
+        assert!(span.span_context().is_valid());
+        assert!(span.span_context().is_sampled());
     });
 
-    assert!(recorded_valid, "a real span should have been recorded");
-
-    let started = Arc::new(tokio::sync::Notify::new());
-    let signal = started.clone();
-    let app = Router::new()
-        .route(
-            "/orders/{id}",
-            get(|| async {
-                SpanBuilder::new("order.load")
-                    .with_int_attribute("order.lines", 3)
-                    .in_span(async {
-                        tokio::task::yield_now().await;
-                        SpanBuilder::new("order.decode")
-                            .with_bool_attribute("cache.hit", true)
-                            .in_span_sync(|| current_trace_id().expect("request span"))
-                    })
-                    .await
-            }),
-        )
-        .route(
-            "/error",
-            get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
-        )
-        .route(
-            "/pending",
-            get(move || async move {
-                signal.notify_one();
-                std::future::pending::<String>().await
-            }),
-        )
-        .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+    let waiting = Router::new()
+        .route("/pending", get(std::future::pending::<()>))
         .layer(middleware::from_fn(TracingMiddleware::middleware));
-    let request = Request::builder()
-        .uri("/orders/private-id?filter=private-query")
-        .header(
-            "traceparent",
-            "00-11111111111111111111111111111111-2222222222222222-01",
-        )
-        .body(Body::empty())
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(
-        to_bytes(response.into_body(), 64).await.unwrap(),
-        "11111111111111111111111111111111"
+    let pending_request = waiting.oneshot(
+        Request::builder()
+            .uri("/pending")
+            .body(Body::empty())
+            .unwrap(),
     );
-    assert_eq!(
-        METRICS
-            .http_requests_total
-            .with_label_values(&["GET", "/orders/{id}", "200"])
-            .get(),
-        1
-    );
-    let unhandled = Request::builder()
-        .uri("/unknown/private-id")
-        .method("CUSTOM")
-        .body(Body::empty())
-        .unwrap();
-    app.clone().oneshot(unhandled).await.unwrap();
-    assert_eq!(
-        METRICS
-            .http_requests_total
-            .with_label_values(&["OTHER", "unmatched", "404"])
-            .get(),
-        1
-    );
-
-    let failed = Request::builder()
-        .uri("/error")
-        .body(Body::empty())
-        .unwrap();
-    app.clone().oneshot(failed).await.unwrap();
-    let pending = Request::builder()
-        .uri("/pending")
-        .body(Body::empty())
-        .unwrap();
-    let task = tokio::spawn(app.oneshot(pending));
-    timeout(Duration::from_secs(3), started.notified())
-        .await
-        .unwrap();
+    let mut pending_request = Box::pin(pending_request);
+    assert!(matches!(
+        std::future::poll_fn(|cx| {
+            use std::{future::Future, task::Poll};
+            Poll::Ready(pending_request.as_mut().poll(cx))
+        })
+        .await,
+        std::task::Poll::Pending
+    ));
     assert_eq!(METRICS.http_requests_in_flight.get(), 1);
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
+    drop(pending_request);
     assert_eq!(METRICS.http_requests_in_flight.get(), 0);
 
-    // A blocking provider shutdown on this single-thread runtime would prevent export.
-    timeout(
-        Duration::from_secs(8),
-        rf_observability::shutdown_telemetry(),
-    )
+    let app = Router::new()
+        .route("/users/{id}", get(|| async { current_trace_id().unwrap() }))
+        .layer(middleware::from_fn(TracingMiddleware::middleware));
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/users/4321?private=abc")
+                .header(
+                    "traceparent",
+                    "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        to_bytes(response.into_body(), 128).await.unwrap(),
+        "0af7651916cd43dd8448eb211c80319c"
+    );
+    assert_eq!(METRICS.http_requests_in_flight.get(), 0);
+    assert_eq!(
+        METRICS
+            .http_requests_total
+            .with_label_values(&["GET", "/users/{id}", "200"])
+            .get(),
+        1
+    );
+
+    timeout(Duration::from_secs(10), shutdown_telemetry())
+        .await
+        .unwrap()
+        .unwrap();
+    shutdown_telemetry().await.unwrap();
+    let mut seen_probe = false;
+    let mut seen_http = false;
+    timeout(Duration::from_secs(5), async {
+        while !(seen_probe && seen_http) {
+            let batch = rx
+                .recv()
+                .await
+                .expect("collector closed before receiving both spans");
+            for span in batch
+                .resource_spans
+                .into_iter()
+                .flat_map(|r| r.scope_spans)
+                .flat_map(|s| s.spans)
+            {
+                if span.name == "probe-span" {
+                    seen_probe = true;
+                }
+                if span.name == "http.request" && !span.parent_span_id.is_empty() {
+                    assert_eq!(
+                        span.parent_span_id,
+                        [0xb7, 0xad, 0x6b, 0x71, 0x69, 0x20, 0x33, 0x31]
+                    );
+                    let attributes = format!("{:?}", span.attributes);
+                    assert!(attributes.contains("/users/{id}"));
+                    assert!(!attributes.contains("4321"));
+                    assert!(!attributes.contains("private=abc"));
+                    seen_http = true;
+                }
+            }
+        }
+    })
     .await
-    .unwrap()
-    .unwrap();
-    rf_observability::shutdown_telemetry().await.unwrap();
-    let spans = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-    assert!(spans.iter().any(|span| span.name == "probe-span"));
-    assert!(spans
-        .iter()
-        .any(|span| span.status.as_ref().is_some_and(|status| status.code
-            == opentelemetry_proto::tonic::trace::v1::status::StatusCode::Error as i32)));
-    let order = spans
-        .iter()
-        .find(|span| span.trace_id.as_slice() == [0x11; 16] && span.name == "http.server")
-        .expect("missing HTTP server span");
-    assert_eq!(order.parent_span_id.as_slice(), [0x22; 8]);
-    assert_eq!(
-        order.kind,
-        opentelemetry_proto::tonic::trace::v1::span::SpanKind::Server as i32
-    );
-    let field = |span: &Span, key: &str| {
-        span.attributes
-            .iter()
-            .find(|a| a.key == key)
-            .and_then(|a| a.value.as_ref()?.value.clone())
-    };
-    assert_eq!(
-        field(order, "http.route"),
-        Some(Value::StringValue("/orders/{id}".into()))
-    );
-    assert_eq!(
-        field(order, "http.response.status_code"),
-        Some(Value::IntValue(200))
-    );
-    let load = spans.iter().find(|s| s.name == "order.load").unwrap();
-    let decode = spans.iter().find(|s| s.name == "order.decode").unwrap();
-    assert_eq!(load.parent_span_id, order.span_id);
-    assert_eq!(decode.parent_span_id, load.span_id);
-    assert_eq!(field(load, "order.lines"), Some(Value::IntValue(3)));
-    assert_eq!(field(decode, "cache.hit"), Some(Value::BoolValue(true)));
-    assert!(!format!("{spans:?}").contains("private-"));
-    server.abort();
+    .expect("OTLP exporter did not flush both spans");
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(5), collector)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

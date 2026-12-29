@@ -10,7 +10,7 @@ use std::fmt;
 /// Production error response
 ///
 /// Generic error response safe for public consumption.
-/// Sensitive details are logged separately with error_id correlation.
+/// Public errors include an ID for correlation with local diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProdErrorResponse {
     /// Error message (generic, safe for users)
@@ -61,11 +61,7 @@ impl<'a> ProdErrorDisplay<'a> {
     pub fn to_json_response(&self) -> ProdErrorResponse {
         let (message, code) = self.get_safe_message_and_code();
 
-        let error_id = self
-            .error
-            .context()
-            .map(|ctx| ctx.error_id.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let error_id = public_error_id(self.error);
 
         ProdErrorResponse {
             error: ErrorMessage {
@@ -87,11 +83,7 @@ impl<'a> ProdErrorDisplay<'a> {
         let (message, _code) = self.get_safe_message_and_code();
         let status_code = self.error.status_code();
 
-        let error_id = self
-            .error
-            .context()
-            .map(|ctx| ctx.error_id.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let error_id = public_error_id(self.error);
 
         format!(
             r#"<!DOCTYPE html>
@@ -209,35 +201,14 @@ impl<'a> ProdErrorDisplay<'a> {
         }
     }
 
-    /// Log error with full details (for internal use)
+    /// Log the public classification and correlation ID.
     pub fn log_error(&self) {
-        let error_id = self
-            .error
-            .context()
-            .map(|ctx| ctx.error_id.clone())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-
-        // Log with structured data
         tracing::error!(
-            error_id = %error_id,
+            error_id = %public_error_id(self.error),
             error_code = %self.error.code().code(),
-            error_type = ?self.error,
             status_code = self.error.status_code(),
             "Production error occurred"
         );
-
-        // Log context if available
-        if let Some(ctx) = self.error.context() {
-            tracing::debug!(
-                error_id = %error_id,
-                location = ?ctx.location,
-                user_id = ?ctx.user_id,
-                request_id = ?ctx.request_id,
-                path = ?ctx.path,
-                method = ?ctx.method,
-                "Error context"
-            );
-        }
     }
 }
 
@@ -250,6 +221,15 @@ impl<'a> fmt::Display for ProdErrorDisplay<'a> {
             response.error.message, response.error.request_id
         )
     }
+}
+
+/// Accept only the framework's generated UUID format as a public identifier.
+pub(crate) fn public_error_id(error: &RustForgeError) -> String {
+    error
+        .context()
+        .and_then(|context| uuid::Uuid::parse_str(&context.error_id).ok())
+        .unwrap_or_else(uuid::Uuid::new_v4)
+        .to_string()
 }
 
 /// Format error for production JSON API response

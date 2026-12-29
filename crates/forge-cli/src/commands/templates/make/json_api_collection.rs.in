@@ -1,0 +1,19 @@
+use super::@RESOURCE_MODULE@::@RESOURCE@;
+use rf_api_resources::{JsonApiDocument, JsonApiError, JsonApiFields, JsonApiSelection};
+
+pub struct @COLLECTION@<Fields>(pub Vec<@RESOURCE@<Fields>>);
+
+impl<Fields> @COLLECTION@<Fields>
+where
+    Fields: Fn(&mut JsonApiFields<'_>) -> Result<(), JsonApiError>,
+{
+    /// Project the authorized resources with the same request selection.
+    pub fn document(&self, selection: &JsonApiSelection) -> Result<JsonApiDocument, JsonApiError> {
+        let resources = self
+            .0
+            .iter()
+            .map(|resource| selection.resource(resource))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(JsonApiDocument::collection(resources))
+    }
+}

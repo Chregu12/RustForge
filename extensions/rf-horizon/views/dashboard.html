@@ -305,211 +305,287 @@
 <body>
     <div class="container">
         <div class="header">
-            <div>
-                <h1>
-                    <span class="status-indicator running"></span>
-                    Horizon
-                </h1>
-                <p>Queue Dashboard & Real-time Monitoring</p>
-            </div>
+            <h1>Horizon</h1>
             <div class="nav-links">
-                <a href="/horizon" class="nav-link">Dashboard</a>
-                <a href="/horizon/jobs" class="nav-link">Jobs</a>
+                <a href="/horizon/jobs" class="nav-link">Ready Jobs</a>
                 <a href="/horizon/failed" class="nav-link">Failed Jobs</a>
             </div>
         </div>
-
         <div class="stats-grid">
             <div class="stat-card">
-                <h3>Total Jobs</h3>
-                <div class="value" id="total-jobs">0</div>
-                <div class="subtitle">All time</div>
-            </div>
-            <div class="stat-card">
-                <h3>Jobs Pending</h3>
-                <div class="value" id="jobs-pending">0</div>
-                <div class="subtitle">Waiting to process</div>
-            </div>
-            <div class="stat-card">
-                <h3>Jobs Completed</h3>
-                <div class="value" id="jobs-completed">0</div>
-                <div class="subtitle">Successfully processed</div>
-            </div>
-            <div class="stat-card">
-                <h3>Failed Jobs</h3>
-                <div class="value" id="failed-jobs">0</div>
-                <div class="subtitle">Requires attention</div>
-            </div>
-            <div class="stat-card">
-                <h3>Throughput</h3>
-                <div class="value" id="throughput">0</div>
-                <div class="subtitle">jobs per minute</div>
-            </div>
-            <div class="stat-card">
-                <h3>Active Queues</h3>
-                <div class="value" id="active-queues">0</div>
-                <div class="subtitle">Being monitored</div>
+                <h3>Ready Jobs</h3>
+                <div class="value" id="jobs-pending">—</div>
+                <div class="subtitle">Ready lists for monitored queues</div>
             </div>
         </div>
-
         <div class="panel">
             <div class="panel-header">
-                <h2>Queue Performance</h2>
-                <button class="btn" onclick="loadData()">Refresh Now</button>
+                <h2>Monitored Queues</h2>
+                <button class="btn" id="refresh">Refresh</button>
             </div>
-            <ul class="queue-list" id="queue-list">
-                <li class="empty-state">
-                    <div>Loading queues...</div>
-                </li>
-            </ul>
+            <ul class="queue-list" id="queue-list" aria-live="polite"></ul>
         </div>
-
         <div class="panel">
-            <div class="panel-header">
-                <h2>Jobs Per Minute (Last 60 Minutes)</h2>
-            </div>
-            <div class="chart-container" id="throughput-chart">
-                <!-- Chart bars will be inserted here -->
-            </div>
+            <div class="panel-header"><h2>Redis Supervisors</h2></div>
+            <p id="supervisor-status" role="status"></p>
+            <ul class="queue-list" id="supervisors"></ul>
+            <label>Attempt status <select id="attempt-filter">
+                <option value="">All</option><option>completed</option><option>retrying</option><option>failed</option>
+            </select></label>
+            <ol id="attempts"></ol>
+            <pre id="attempt-detail"></pre>
         </div>
-
-        <div class="panel">
-            <div class="panel-header">
-                <h2>Queue Metrics</h2>
-            </div>
-            <div id="metrics-container">
-                <div class="empty-state">Loading metrics...</div>
-            </div>
+        <div class="panel" id="supervisor-metrics-panel" hidden>
+            <div class="panel-header"><h2 id="metrics-heading">Supervisor Metrics</h2></div>
+            <p id="metrics-status" role="status"></p>
+            <label>Group by <select id="metrics-kind">
+                <option value="queues">Queue</option><option value="jobs">Job type</option>
+            </select></label>
+            <label>Series <select id="metrics-series"></select></label>
+            <ul class="queue-list" id="live-series"></ul>
+            <table>
+                <caption>Recent metric snapshots</caption>
+                <thead><tr id="metrics-columns"></tr></thead>
+                <tbody id="metric-snapshots"></tbody>
+            </table>
         </div>
     </div>
-
     <script>
-        let throughputHistory = [];
+        const list = document.getElementById('queue-list');
+        const pending = document.getElementById('jobs-pending');
 
-        async function loadData() {
+        function row(text) {
+            const item = document.createElement('li');
+            item.className = 'queue-item';
+            item.textContent = text;
+            return item;
+        }
+
+        async function refresh() {
             try {
-                // Load statistics
-                const statsRes = await fetch('/horizon/api/stats');
-                const stats = await statsRes.json();
+                const response = await fetch('/horizon/api/stats');
+                if (!response.ok) throw new Error('Queue snapshot unavailable');
+                const snapshot = await response.json();
+                pending.textContent = snapshot.jobs_pending;
+                const rows = snapshot.queues.map(queue => row(`${queue.name} · ${queue.size} ready`));
+                list.replaceChildren(...(rows.length ? rows : [row('No monitored queues')]));
+            } catch {
+                pending.textContent = '—';
+                list.replaceChildren(row('Queue snapshot unavailable'));
+            }
+        }
 
-                // Update stat cards
-                document.getElementById('total-jobs').textContent = stats.total_jobs.toLocaleString();
-                document.getElementById('jobs-pending').textContent = stats.jobs_pending.toLocaleString();
-                document.getElementById('jobs-completed').textContent = stats.jobs_completed.toLocaleString();
-                document.getElementById('failed-jobs').textContent = stats.jobs_failed.toLocaleString();
-                document.getElementById('throughput').textContent = stats.jobs_per_minute.toFixed(1);
-                document.getElementById('active-queues').textContent = stats.queues.length;
+        const supervisorList = document.getElementById("supervisors");
+        const supervisorStatus = document.getElementById("supervisor-status");
+        const runtime = "/horizon/api/runtime";
+        let selectedSupervisor;
+        let metricsSupervisor;
+        let metricsRequest = 0;
+        let snapshots = [];
+        let latestMetrics = {};
+        const kindSelect = document.getElementById("metrics-kind");
+        const seriesSelect = document.getElementById("metrics-series");
+        const metricsViews = {
+            queues: {
+                endpoint: "queue",
+                live: (body) => body,
+                summary: (sample) => sample.jobs_pending + " ready · " + sample.jobs_processing +
+                    " processing · " + sample.throughput_per_minute + " completed in the last minute",
+                columns: [
+                    ["Ready", "pending"], ["Processing", "processing"], ["Completed / min", "throughput"],
+                    ["Avg. wait (s)", "avg_wait_time"], ["Avg. runtime (s)", "avg_runtime"],
+                ],
+            },
+            jobs: {
+                endpoint: "job",
+                live: (body) => body.jobs,
+                summary: (sample) => sample.processing + " processing · " + sample.completions_per_minute +
+                    " completed in the last minute · " + sample.failed + " failed in retained history",
+                columns: [
+                    ["Processing", "processing"], ["Failed", "failed"], ["Retrying", "retrying"],
+                    ["Completed / min", "completions_per_minute"], ["Avg. attempt (ms)", "average_attempt_duration_ms"],
+                ],
+            },
+        };
 
-                // Render queue list
-                renderQueues(stats.queues);
+        function control(action, handle) {
+            const button = document.createElement("button");
+            button.className = "btn";
+            button.textContent = action;
+            button.addEventListener("click", handle);
+            return button;
+        }
 
-                // Update throughput chart
-                updateThroughputChart(stats.jobs_per_minute);
-
-                // Load metrics
-                const metricsRes = await fetch('/horizon/api/metrics');
-                const metricsData = await metricsRes.json();
-                renderMetrics(metricsData.metrics);
-
+        async function refreshSupervisors() {
+            try {
+                const response = await fetch("/horizon/api/supervisors");
+                if (!response.ok) throw new Error("Supervisor status is unavailable");
+                const { supervisors } = await response.json();
+                supervisorList.replaceChildren(...supervisors.map(supervisor => {
+                    const listItem = row(supervisor.name + " · " + supervisor.phase + " · " +
+                        supervisor.workers.length + " workers · " + supervisor.max_attempts + " allowed attempts" +
+                        (supervisor.maintenance ? " · maintenance" : "") +
+                        (supervisor.scaling_error ? " · queue stats unavailable" : "") +
+                        (supervisor.history_error ? " · history recording failed" : ""));
+                    const queueCounts = new Map(supervisor.queues.map(queue => [queue, 0]));
+                    for (const worker of supervisor.workers) {
+                        queueCounts.set(worker.queue, (queueCounts.get(worker.queue) || 0) + 1);
+                    }
+                    const queues = document.createElement("p");
+                    queues.textContent = [...queueCounts].map(([queue, count]) => queue + " (" + count + ")").join(", ");
+                    listItem.append(queues);
+                    const name = encodeURIComponent(supervisor.name);
+                    const maintenance = supervisor.maintenance ? "maintenance-off" : "maintenance-on";
+                    const actions = [
+                        ["pause", "Pause"], ["resume", "Resume"], ["rebalance", "Rebalance"],
+                        [maintenance, supervisor.maintenance ? "End maintenance" : "Enter maintenance"],
+                        ["terminate", "Terminate"],
+                    ];
+                    for (const [action, label] of actions) {
+                        const button = control(label, async () => {
+                            if (action === "terminate" && !window.confirm("Stop taking jobs and drain this supervisor?")) return;
+                            const response = await fetch(runtime + "/supervisors/" + name + "/" + action, {
+                                method: "POST", headers: { "X-RustForge-Horizon-Intent": "write" },
+                            });
+                            supervisorStatus.textContent = response.ok ? "Command accepted" : "Command failed (" + response.status + ")";
+                            await refreshSupervisors();
+                        });
+                        button.disabled = action === "pause" ? supervisor.phase !== "running"
+                            : action === "resume" ? supervisor.phase !== "paused"
+                            : !["paused", "running"].includes(supervisor.phase);
+                        listItem.append(button);
+                    }
+                    listItem.append(control("History", () => { selectedSupervisor = name; refreshAttempts(); }));
+                    listItem.append(control("Metrics", () => {
+                        metricsSupervisor = supervisor.name;
+                        document.getElementById("supervisor-metrics-panel").hidden = false;
+                        document.getElementById("metrics-heading").textContent =
+                            "Metrics for " + metricsSupervisor;
+                        loadMetricsSelection();
+                    }));
+                    return listItem;
+                }));
             } catch (error) {
-                console.error('Error loading data:', error);
+                supervisorStatus.textContent = error.message;
             }
         }
 
-        function renderQueues(queues) {
-            const list = document.getElementById('queue-list');
-
-            if (queues.length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No queues configured</div></li>';
+        async function refreshAttempts() {
+            if (!selectedSupervisor) return;
+            const response = await fetch(runtime + "/history/" + selectedSupervisor);
+            if (!response.ok) {
+                supervisorStatus.textContent = "Job history is unavailable";
                 return;
             }
-
-            const maxThroughput = Math.max(...queues.map(q => q.throughput), 1);
-
-            list.innerHTML = queues.map(queue => `
-                <li class="queue-item">
-                    <div class="queue-name">${queue.name}</div>
-                    <div class="queue-stats">
-                        <div class="queue-stat">
-                            <span class="queue-stat-label">Size</span>
-                            <span class="queue-stat-value">${queue.size}</span>
-                        </div>
-                        <div class="queue-stat">
-                            <span class="queue-stat-label">Throughput</span>
-                            <span class="queue-stat-value">${queue.throughput.toFixed(1)}/min</span>
-                        </div>
-                    </div>
-                    <div class="throughput-chart">
-                        <div class="chart-bar">
-                            <div class="chart-fill" style="width: ${(queue.throughput / maxThroughput * 100)}%"></div>
-                        </div>
-                        <div class="chart-label">${((queue.throughput / maxThroughput) * 100).toFixed(0)}% of max</div>
-                    </div>
-                </li>
-            `).join('');
+            const attempts = await response.json();
+            const kind = document.getElementById("attempt-filter").value;
+            document.getElementById("attempts").replaceChildren(...attempts
+                .filter(attempt => !kind || attempt.outcome === kind)
+                .map(attempt => {
+                    const item = document.createElement("li");
+                    item.append(control(attempt.job_type + " · " + attempt.outcome, () => {
+                        document.getElementById("attempt-detail").textContent = JSON.stringify(attempt, null, 2);
+                    }));
+                    return item;
+                }));
         }
 
-        function updateThroughputChart(currentThroughput) {
-            throughputHistory.push(currentThroughput);
-            if (throughputHistory.length > 60) {
-                throughputHistory.shift();
+        function showMetricSeries() {
+            const kind = kindSelect.value;
+            const view = metricsViews[kind];
+            const key = seriesSelect.value;
+            const sample = Object.hasOwn(latestMetrics, key) ? latestMetrics[key] : null;
+            document.getElementById("live-series").replaceChildren(
+                row(sample ? key + " · " + view.summary(sample) : "No live measurements for this series")
+            );
+            const headers = ["Captured", ...view.columns.map(([label]) => label)].map(label => {
+                const cell = document.createElement("th");
+                cell.scope = "col";
+                cell.textContent = label;
+                return cell;
+            });
+            document.getElementById("metrics-columns").replaceChildren(...headers);
+            const rows = snapshots.flatMap(snapshot => {
+                if (!Object.hasOwn(snapshot[kind], key)) return [];
+                const metrics = snapshot[kind][key];
+                const row = document.createElement("tr");
+                const values = [new Date(snapshot.timestamp).toLocaleString(),
+                    ...view.columns.map(([, field]) => metrics[field].toLocaleString(undefined, { maximumFractionDigits: 2 }))];
+                for (const value of values) {
+                    const cell = document.createElement("td");
+                    cell.textContent = value;
+                    row.append(cell);
+                }
+                return [row];
+            });
+            if (rows.length === 0) {
+                const empty = document.createElement("tr");
+                const cell = document.createElement("td");
+                cell.colSpan = headers.length;
+                cell.textContent = "No snapshots recorded for this series";
+                empty.append(cell);
+                rows.push(empty);
             }
-
-            const chart = document.getElementById('throughput-chart');
-            const maxValue = Math.max(...throughputHistory, 1);
-
-            chart.innerHTML = throughputHistory.map(value => {
-                const height = (value / maxValue) * 100;
-                return `<div class="chart-bar-vertical" style="height: ${height}%" data-value="${value.toFixed(1)} jobs/min"></div>`;
-            }).join('');
+            document.getElementById("metric-snapshots").replaceChildren(...rows);
         }
 
-        function renderMetrics(metrics) {
-            const container = document.getElementById('metrics-container');
+        function clearMetricSeries() {
+            document.getElementById("live-series").replaceChildren();
+            document.getElementById("metrics-columns").replaceChildren();
+            document.getElementById("metric-snapshots").replaceChildren();
+            seriesSelect.replaceChildren();
+            latestMetrics = {};
+            snapshots = [];
+        }
 
-            if (!metrics || Object.keys(metrics).length === 0) {
-                container.innerHTML = '<div class="empty-state">No metrics available</div>';
-                return;
+        function loadMetricsSelection() {
+            clearMetricSeries();
+            document.getElementById("metrics-status").textContent = "Loading metrics";
+            refreshMetricSeries();
+        }
+
+        async function refreshMetricSeries() {
+            if (!metricsSupervisor) return;
+            const request = ++metricsRequest;
+            const name = encodeURIComponent(metricsSupervisor);
+            const kind = kindSelect.value;
+            const view = metricsViews[kind];
+            const status = document.getElementById("metrics-status");
+            try {
+                const [live, history] = await Promise.all([
+                    fetch(runtime + "/" + view.endpoint + "-metrics/" + name),
+                    fetch(runtime + "/" + view.endpoint + "-snapshots/" + name),
+                ]);
+                if (!live.ok || !history.ok) throw new Error("Metrics are unavailable");
+                const [current, recent] = await Promise.all([live.json(), history.json()]);
+                if (request !== metricsRequest) return;
+                latestMetrics = view.live(current);
+                snapshots = recent;
+                const names = [...new Set([...Object.keys(latestMetrics),
+                    ...recent.flatMap(snapshot => Object.keys(snapshot[kind]))])].sort();
+                const previous = seriesSelect.value;
+                seriesSelect.replaceChildren(...names.map(name => new Option(name, name)));
+                if (names.includes(previous)) seriesSelect.value = previous;
+                showMetricSeries();
+                status.textContent = "";
+            } catch (error) {
+                if (request !== metricsRequest) return;
+                clearMetricSeries();
+                status.textContent = error.message;
             }
-
-            container.innerHTML = Object.entries(metrics).map(([queue, metric]) => `
-                <div style="margin-bottom: 2rem; padding: 1.5rem; background: #f7fafc; border-radius: 8px;">
-                    <h3 style="color: #667eea; margin-bottom: 1rem; font-size: 1.25rem;">Queue: ${queue}</h3>
-                    <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 1rem;">
-                        <div>
-                            <div style="font-size: 0.75rem; color: #718096; text-transform: uppercase;">Jobs Processed</div>
-                            <div style="font-size: 1.5rem; font-weight: 600; color: #2d3748; margin-top: 0.25rem;">${metric.jobs_processed}</div>
-                        </div>
-                        <div>
-                            <div style="font-size: 0.75rem; color: #718096; text-transform: uppercase;">Jobs Failed</div>
-                            <div style="font-size: 1.5rem; font-weight: 600; color: #f56565; margin-top: 0.25rem;">${metric.jobs_failed}</div>
-                        </div>
-                        <div>
-                            <div style="font-size: 0.75rem; color: #718096; text-transform: uppercase;">Jobs Pending</div>
-                            <div style="font-size: 1.5rem; font-weight: 600; color: #ed8936; margin-top: 0.25rem;">${metric.jobs_pending}</div>
-                        </div>
-                        <div>
-                            <div style="font-size: 0.75rem; color: #718096; text-transform: uppercase;">Avg Processing Time</div>
-                            <div style="font-size: 1.5rem; font-weight: 600; color: #2d3748; margin-top: 0.25rem;">${metric.average_processing_time_ms.toFixed(1)}ms</div>
-                        </div>
-                        <div>
-                            <div style="font-size: 0.75rem; color: #718096; text-transform: uppercase;">Throughput</div>
-                            <div style="font-size: 1.5rem; font-weight: 600; color: #48bb78; margin-top: 0.25rem;">${metric.throughput_per_minute.toFixed(2)}/min</div>
-                        </div>
-                        <div>
-                            <div style="font-size: 0.75rem; color: #718096; text-transform: uppercase;">Success Rate</div>
-                            <div style="font-size: 1.5rem; font-weight: 600; color: #2d3748; margin-top: 0.25rem;">${((metric.jobs_processed / (metric.jobs_processed + metric.jobs_failed || 1)) * 100).toFixed(1)}%</div>
-                        </div>
-                    </div>
-                </div>
-            `).join('');
         }
 
-        // Load data on page load
-        loadData();
-
-        // Auto-refresh every 5 seconds
-        setInterval(loadData, 5000);
+        kindSelect.addEventListener("change", loadMetricsSelection);
+        seriesSelect.addEventListener("change", showMetricSeries);
+        document.getElementById("refresh").addEventListener("click", refreshMetricSeries);
+        setInterval(refreshMetricSeries, 10000);
+        document.getElementById("attempt-filter").addEventListener("change", refreshAttempts);
+        document.getElementById("refresh").addEventListener("click", refreshSupervisors);
+        refreshSupervisors();
+        setInterval(refreshSupervisors, 10000);
+        document.getElementById('refresh').addEventListener('click', refresh);
+        refresh();
+        setInterval(refresh, 10000);
     </script>
 </body>
 </html>

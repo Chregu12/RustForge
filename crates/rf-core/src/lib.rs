@@ -30,15 +30,27 @@
 //! # }
 //! ```
 
+pub mod concurrency;
 pub mod context;
+mod context_data;
+pub use context_data::{redact_fields, Context, ContextError, ContextSnapshot};
 pub mod error;
 pub mod prelude;
 pub mod runtime;
+
+#[cfg(feature = "process")]
+pub mod process;
 
 // Axum support (optional)
 #[cfg(feature = "axum")]
 pub mod axum_support;
 
 // Re-exports for convenience
-pub use context::{Environment, RequestContext};
+pub use concurrency::Concurrency;
+pub use context::{current_trace_id, scope_trace_id, Environment, RequestContext};
 pub use error::{AppError, AppResult, OrNotFound, ProblemDetails};
+#[cfg(feature = "process")]
+pub use process::{
+    FakeProcessOutput, PipelineError, PipelineOutput, PipelineStageOutput, Process, ProcessFake,
+    ProcessFakeError, ProcessPipeline,
+};

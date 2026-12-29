@@ -8,7 +8,7 @@
 //! - **Named Scopes**: Define reusable query filters
 //! - **Chainable**: Combine multiple scopes together
 //! - **Parameterized**: Pass parameters to scopes
-//! - **Global Scopes**: Automatically applied to all queries
+//! - **Global scopes** on RustForge relationship reads and scope builders
 //! - **Common Scopes**: Pre-built scopes for common use cases
 //!
 //! ## Example Usage
@@ -53,17 +53,18 @@
 //! # }
 //! ```
 
-use time::{OffsetDateTime, Duration};
 use once_cell::sync::Lazy;
+use parking_lot::RwLock;
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter,
-    QueryOrder, Select,
+    ColumnTrait, Condition, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, Select,
 };
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use thiserror::Error;
+use time::{Duration, OffsetDateTime};
 
 /// Scope system errors
 #[derive(Error, Debug)]
@@ -88,15 +89,31 @@ pub type ScopeResult<T> = Result<T, ScopeError>;
 // ---------------------------------------------------------------------------
 
 // Type alias used internally for the stored scope closure
-type ScopeFnBox<E> = Box<dyn Fn(Select<E>) -> Select<E> + Send + Sync>;
+type ScopeFn<E> = dyn Fn(Select<E>) -> Select<E> + Send + Sync;
+type ScopeFnBox<E> = Box<ScopeFn<E>>;
+type ErasedScopes = HashMap<TypeId, BTreeMap<String, Arc<dyn Any + Send + Sync>>>;
+type Exclusions = HashMap<TypeId, HashSet<String>>;
+
+tokio::task_local! {
+    static EXCLUDED: Exclusions;
+}
+
+fn excluding<E: EntityTrait>(names: Vec<String>) -> Exclusions {
+    let mut filters = EXCLUDED.try_with(Clone::clone).unwrap_or_default();
+    filters.entry(TypeId::of::<E>()).or_default().extend(names);
+    filters
+}
+
+pub(crate) fn scoped_select<E: EntityTrait>() -> Select<E> {
+    apply_global_scopes(E::find())
+}
 
 /// Thread-safe global scope registry: entity TypeId → (name → erased closure)
-static GLOBAL_SCOPE_REGISTRY: Lazy<
-    RwLock<HashMap<TypeId, HashMap<String, Arc<dyn Any + Send + Sync>>>>,
-> = Lazy::new(|| RwLock::new(HashMap::new()));
+static GLOBAL_SCOPE_REGISTRY: Lazy<RwLock<ErasedScopes>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
-/// Register a global scope that is automatically applied to every query of
-/// entity type `E`.
+/// Register a named filter for RustForge relationship reads, eager loads and
+/// scope builders. For direct SeaORM queries call [`apply_global_scopes`].
 ///
 /// Call at application startup (e.g. in `main` or a boot function).
 ///
@@ -128,13 +145,12 @@ where
 {
     let boxed: ScopeFnBox<E> = Box::new(scope);
     let erased: Arc<dyn Any + Send + Sync> = Arc::new(boxed);
-    let entity_id = TypeId::of::<E>();
-    if let Ok(mut registry) = GLOBAL_SCOPE_REGISTRY.write() {
-        registry
-            .entry(entity_id)
-            .or_default()
-            .insert(name.into(), erased);
-    }
+    let name = name.into();
+    let _previous = GLOBAL_SCOPE_REGISTRY
+        .write()
+        .entry(TypeId::of::<E>())
+        .or_default()
+        .insert(name, erased);
 }
 
 /// Remove a named global scope for entity type `E`.
@@ -142,12 +158,10 @@ pub fn remove_global_scope<E>(name: &str)
 where
     E: EntityTrait + 'static,
 {
-    let entity_id = TypeId::of::<E>();
-    if let Ok(mut registry) = GLOBAL_SCOPE_REGISTRY.write() {
-        if let Some(scopes) = registry.get_mut(&entity_id) {
-            scopes.remove(name);
-        }
-    }
+    let _previous = GLOBAL_SCOPE_REGISTRY
+        .write()
+        .get_mut(&TypeId::of::<E>())
+        .and_then(|scopes| scopes.remove(name));
 }
 
 /// Apply all global scopes registered for entity type `E` to the given query.
@@ -178,32 +192,42 @@ where
     E: EntityTrait + 'static,
 {
     let entity_id = TypeId::of::<E>();
-    match GLOBAL_SCOPE_REGISTRY.read() {
-        Ok(registry) => match registry.get(&entity_id) {
-            Some(scopes) => {
-                let mut result = select;
-                for scope_any in scopes.values() {
-                    if let Some(f) = scope_any.downcast_ref::<ScopeFnBox<E>>() {
-                        result = f(result);
-                    }
-                }
-                result
-            }
-            None => select,
-        },
-        Err(_) => select,
-    }
+    let excluded = EXCLUDED
+        .try_with(|filters| filters.get(&entity_id).cloned())
+        .ok()
+        .flatten();
+    // Snapshot in name order. A user callback may query the registry or
+    // replace a scope. Never call it while holding the global lock.
+    let active = {
+        let registry = GLOBAL_SCOPE_REGISTRY.read();
+        let Some(scopes) = registry.get(&entity_id) else {
+            return select;
+        };
+        scopes
+            .iter()
+            .filter(|(name, _)| !excluded.as_ref().is_some_and(|set| set.contains(*name)))
+            .map(|(_, callback)| callback.clone())
+            .collect::<Vec<_>>()
+    };
+    active.into_iter().fold(select, |query, callback| {
+        let apply = callback
+            .downcast_ref::<ScopeFnBox<E>>()
+            .expect("scope is indexed by its entity type");
+        apply(query)
+    })
 }
 
 /// Execute a closure while temporarily bypassing the specified global scopes
 /// for entity type `E`.
 ///
-/// The scopes are restored after the closure returns.
+/// Only synchronous query construction inside the closure sees this exception.
+/// Nested exceptions compose. Panics restore the previous context. For a
+/// future that constructs queries after an await use [`without_global_scopes_async`].
 ///
 /// # Example
 ///
 /// ```rust,no_run
-/// use rf_eloquent::scopes::without_global_scopes;
+/// use rf_eloquent::scopes::{apply_global_scopes, without_global_scopes};
 /// use sea_orm::EntityTrait;
 /// # fn main() {}
 /// # mod user {
@@ -219,7 +243,7 @@ where
 ///     vec!["active".to_string()],
 ///     || {
 ///         // Query runs without the "active" scope
-///         user::Entity::find()
+///         apply_global_scopes(user::Entity::find())
 ///     },
 /// );
 /// # }
@@ -229,31 +253,18 @@ where
     E: EntityTrait + 'static,
     F: FnOnce() -> R,
 {
-    let entity_id = TypeId::of::<E>();
-    let mut saved: HashMap<String, Arc<dyn Any + Send + Sync>> = HashMap::new();
+    EXCLUDED.sync_scope(excluding::<E>(scope_names), f)
+}
 
-    // Remove specified scopes
-    if let Ok(mut registry) = GLOBAL_SCOPE_REGISTRY.write() {
-        if let Some(scopes) = registry.get_mut(&entity_id) {
-            for name in &scope_names {
-                if let Some(scope) = scopes.remove(name) {
-                    saved.insert(name.clone(), scope);
-                }
-            }
-        }
-    }
-
-    let result = f();
-
-    // Restore removed scopes
-    if let Ok(mut registry) = GLOBAL_SCOPE_REGISTRY.write() {
-        let scopes = registry.entry(entity_id).or_default();
-        for (name, scope) in saved {
-            scopes.insert(name, scope);
-        }
-    }
-
-    result
+/// Exclude named filters only while polling this future, including nested
+/// reads. Construct the query inside the future. Other tasks and spawned
+/// children keep the registered filters. Dropping the future ends the bypass.
+pub async fn without_global_scopes_async<E, F>(scope_names: Vec<String>, future: F) -> F::Output
+where
+    E: EntityTrait,
+    F: Future,
+{
+    EXCLUDED.scope(excluding::<E>(scope_names), future).await
 }
 
 // ---------------------------------------------------------------------------
@@ -495,7 +506,7 @@ impl<E: EntityTrait> ScopeBuilder<E> {
     /// Create a new scope builder
     pub fn new() -> Self {
         Self {
-            select: E::find(),
+            select: scoped_select(),
             applied_scopes: Vec::new(),
         }
     }
@@ -503,7 +514,7 @@ impl<E: EntityTrait> ScopeBuilder<E> {
     /// Create a scope builder from an existing query
     pub fn from_select(select: Select<E>) -> Self {
         Self {
-            select,
+            select: apply_global_scopes(select),
             applied_scopes: Vec::new(),
         }
     }
@@ -567,7 +578,7 @@ impl<E: EntityTrait> Default for ScopeBuilder<E> {
 
 /// Registry for global scopes that are automatically applied
 pub struct GlobalScopeRegistry<E: EntityTrait> {
-    scopes: HashMap<String, Arc<dyn Fn(Select<E>) -> Select<E> + Send + Sync>>,
+    scopes: BTreeMap<String, Arc<ScopeFn<E>>>,
     _phantom: PhantomData<E>,
 }
 
@@ -575,7 +586,7 @@ impl<E: EntityTrait> GlobalScopeRegistry<E> {
     /// Create a new global scope registry
     pub fn new() -> Self {
         Self {
-            scopes: HashMap::new(),
+            scopes: BTreeMap::new(),
             _phantom: PhantomData,
         }
     }
@@ -620,6 +631,55 @@ impl<E: EntityTrait> GlobalScopeRegistry<E> {
 impl<E: EntityTrait> Default for GlobalScopeRegistry<E> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A nested SQL condition with query-wide exclusions of named global scopes.
+pub struct ScopedCondition {
+    condition: sea_orm::Condition,
+    excluded: Vec<String>,
+}
+
+impl ScopedCondition {
+    /// Combine all child conditions using AND.
+    pub fn all() -> Self {
+        Self {
+            condition: sea_orm::Condition::all(),
+            excluded: Vec::new(),
+        }
+    }
+
+    /// Combine child conditions using OR.
+    pub fn any() -> Self {
+        Self {
+            condition: sea_orm::Condition::any(),
+            excluded: Vec::new(),
+        }
+    }
+
+    pub fn predicate(mut self, predicate: impl sea_orm::sea_query::IntoCondition) -> Self {
+        self.condition = self.condition.add(predicate);
+        self
+    }
+
+    /// Nest predicates while carrying scope exclusions to the full query.
+    pub fn nested(mut self, condition: Self) -> Self {
+        self.condition = self.condition.add(condition.condition);
+        self.excluded.extend(condition.excluded);
+        self
+    }
+
+    pub fn without_global_scope(mut self, name: impl Into<String>) -> Self {
+        self.excluded.push(name.into());
+        self
+    }
+
+    /// Apply to a select before global scopes have been materialized.
+    /// Explicit caller filters remain attached.
+    pub fn apply<E: EntityTrait>(self, query: Select<E>) -> Select<E> {
+        without_global_scopes::<E, _, _>(self.excluded, || {
+            apply_global_scopes(sea_orm::QueryFilter::filter(query, self.condition))
+        })
     }
 }
 
@@ -670,15 +730,17 @@ mod tests {
 
     #[test]
     fn test_scope_builder_when_true_applies_scope() {
-        let builder = ScopeBuilder::<TestEntity>::new()
-            .when(true, "active", |q| q.filter(test_entity::Column::Active.eq(true)));
+        let builder = ScopeBuilder::<TestEntity>::new().when(true, "active", |q| {
+            q.filter(test_entity::Column::Active.eq(true))
+        });
         assert_eq!(builder.get_applied_scopes(), &["active"]);
     }
 
     #[test]
     fn test_scope_builder_when_false_skips_scope() {
-        let builder = ScopeBuilder::<TestEntity>::new()
-            .when(false, "active", |q| q.filter(test_entity::Column::Active.eq(true)));
+        let builder = ScopeBuilder::<TestEntity>::new().when(false, "active", |q| {
+            q.filter(test_entity::Column::Active.eq(true))
+        });
         assert!(
             builder.get_applied_scopes().is_empty(),
             "when(false, ...) must not add the scope name"
@@ -687,8 +749,9 @@ mod tests {
 
     #[test]
     fn test_scope_builder_unless_false_applies_scope() {
-        let builder = ScopeBuilder::<TestEntity>::new()
-            .unless(false, "active", |q| q.filter(test_entity::Column::Active.eq(true)));
+        let builder = ScopeBuilder::<TestEntity>::new().unless(false, "active", |q| {
+            q.filter(test_entity::Column::Active.eq(true))
+        });
         assert_eq!(builder.get_applied_scopes(), &["active"]);
     }
 
@@ -705,7 +768,10 @@ mod tests {
     fn test_global_scope_registry_register_and_has() {
         let mut registry = GlobalScopeRegistry::<TestEntity>::new();
         registry.register("active", |q| q.filter(test_entity::Column::Active.eq(true)));
-        assert!(registry.has("active"), "registered scope must be found by has()");
+        assert!(
+            registry.has("active"),
+            "registered scope must be found by has()"
+        );
         assert_eq!(registry.count(), 1);
     }
 

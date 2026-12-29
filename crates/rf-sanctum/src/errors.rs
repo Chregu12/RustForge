@@ -1,9 +1,9 @@
 //! Sanctum error types
 
 use axum::{
-    Json,
     http::StatusCode,
     response::{IntoResponse, Response},
+    Json,
 };
 use serde_json::json;
 use thiserror::Error;
@@ -72,7 +72,11 @@ impl IntoResponse for SanctumError {
             ),
         };
 
-        (status, Json(json!({ "error": error_code, "message": message }))).into_response()
+        (
+            status,
+            Json(json!({ "error": error_code, "message": message })),
+        )
+            .into_response()
     }
 }
 

@@ -80,6 +80,9 @@ pub mod components;
 
 // Phase 19: Stacks system (@push/@stack)
 pub mod stacks;
+mod templates;
+
+pub use templates::BladeTemplates;
 
 use compiler::BladeCompiler;
 pub use compiler_new::{Compiler, RenderContext};

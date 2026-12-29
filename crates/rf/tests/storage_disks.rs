@@ -15,7 +15,7 @@ fn public_urls_preserve_directories_and_encode_filename_bytes() {
         storage!(url: "reports/Résumé + #1?%.pdf").unwrap(),
         expected
     );
-    for invalid in ["", "/file", "../file", "a/./b", "a//b", "a\\b", "a\nb"] {
+    for invalid in ["", "//file", "../file", "a/./b", "a//b", "a\\b", "a\nb"] {
         assert!(Storage::url(invalid).is_err());
     }
 }

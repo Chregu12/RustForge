@@ -76,8 +76,8 @@ pub mod web_ext {
     /// JSON:API resources, pagination, and form-request validation.
     pub mod api {
         pub use rf_api_resources::*;
-        pub use rf_requests::*;
         pub use rf_pagination::*;
+        pub use rf_requests::*;
         // resolve ambiguous PaginationLinks/Meta from the two crates
         pub use rf_pagination::{PaginationLinks, PaginationMeta};
     }
@@ -115,8 +115,8 @@ pub mod services_ext {
 
     /// Testing helpers and Pest-style test runner.
     pub mod testing {
-        pub use rf_testing::*;
         pub use rf_pest::*;
+        pub use rf_testing::*;
     }
 
     /// Stripe billing / subscription management (Cashier).
@@ -149,13 +149,11 @@ pub mod passport {
     pub use rf_passport_facade::*;
     // Underlying OAuth2 types not wrapped by the facade:
     pub use rf_passport::{
-        PassportAuth, PassportConfig, PassportError, PassportResult,
-        HasApiTokens, OAuthClient, OAuthAccessToken, OAuthRefreshToken,
-        Scope, ScopeRepository,
-        AuthorizationCodeGrant, PasswordGrant, ClientCredentialsGrant,
-        RefreshTokenGrant, ImplicitGrant,
-        AuthorizationRequest, AuthorizationResponse, TokenResponse,
-        generate_code_verifier, generate_code_challenge, verify_code_challenge,
+        generate_code_challenge, generate_code_verifier, verify_code_challenge,
+        AuthorizationCodeGrant, AuthorizationRequest, AuthorizationResponse,
+        ClientCredentialsGrant, HasApiTokens, ImplicitGrant, OAuthAccessToken, OAuthClient,
+        OAuthRefreshToken, PassportAuth, PassportConfig, PassportError, PassportResult,
+        PasswordGrant, RefreshTokenGrant, Scope, ScopeRepository, TokenResponse,
     };
 }
 
@@ -182,9 +180,9 @@ pub mod full_prelude {
     pub use rf::prelude::*;
 
     // Extension top-level items
-    pub use rf_pest::Pest;
     pub use rf_cashier::Cashier;
     pub use rf_mcp::Mcp;
     pub use rf_nightwatch::Nightwatch;
     pub use rf_passport_facade::Passport;
+    pub use rf_pest::Pest;
 }

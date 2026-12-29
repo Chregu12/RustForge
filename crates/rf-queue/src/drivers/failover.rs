@@ -2,7 +2,7 @@
 //!
 //! Provides automatic failover between primary and backup queue backends.
 
-use crate::{JobMetadata, Queue, QueueError, QueueResult};
+use crate::{JobMetadata, JobReservation, Queue, QueueError, QueueResult};
 use async_trait::async_trait;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,7 +10,13 @@ use tokio::time::timeout;
 
 /// Failover queue driver
 ///
-/// Automatically switches to backup queue if primary fails or times out.
+/// Automatically switches to the backup on primary failure. An empty primary
+/// also polls the backup so jobs dispatched during downtime remain consumable
+/// after recovery. Workers keep each backend's receipt and logical job ID.
+///
+/// For the legacy metadata API, pass the opaque ID returned by `reserve` to
+/// `complete`, `fail` or `retry`. An unscoped ID cannot identify the owner.
+/// A write timeout can leave a copy on each backend. Use idempotent handlers.
 pub struct FailoverQueue {
     primary: Arc<dyn Queue>,
     fallback: Arc<dyn Queue>,
@@ -59,8 +65,40 @@ impl FailoverQueue {
         Self::new(primary, fallback, Duration::from_secs(5))
     }
 
+    fn owner<'a>(&self, id: &'a str) -> QueueResult<(&dyn Queue, &'a str)> {
+        match id.split_once(':') {
+            Some(("primary", raw)) if !raw.is_empty() => Ok((self.primary.as_ref(), raw)),
+            Some(("fallback", raw)) if !raw.is_empty() => Ok((self.fallback.as_ref(), raw)),
+            _ => Err(QueueError::JobNotFound(
+                "Missing failover reservation ID".into(),
+            )),
+        }
+    }
+
+    async fn next<T>(
+        &self,
+        primary: impl std::future::Future<Output = QueueResult<Option<T>>>,
+        fallback: impl std::future::Future<Output = QueueResult<Option<T>>>,
+    ) -> QueueResult<Option<T>> {
+        match timeout(self.timeout_duration, primary).await {
+            Ok(Ok(Some(job))) => return Ok(Some(job)),
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => tracing::warn!(
+                error_kind = error.category(),
+                "Primary reservation failed, polling fallback"
+            ),
+            Err(_) => tracing::warn!("Primary reservation timed out, polling fallback"),
+        }
+        fallback.await
+    }
+
     /// Try primary operation with timeout, fallback on failure
-    async fn try_with_fallback<F, T>(&self, primary_op: F, fallback_op: F) -> QueueResult<T>
+    async fn try_with_fallback<F, T>(
+        &self,
+        primary_op: F,
+        fallback_op: F,
+        reject_config_error: bool,
+    ) -> QueueResult<T>
     where
         F: std::future::Future<Output = QueueResult<T>>,
     {
@@ -69,8 +107,12 @@ impl FailoverQueue {
                 tracing::debug!("Primary queue operation succeeded");
                 Ok(result)
             }
+            Ok(Err(error @ QueueError::ConfigError(_))) if reject_config_error => Err(error),
             Ok(Err(e)) => {
-                tracing::warn!("Primary queue failed: {}, using fallback", e);
+                tracing::warn!(
+                    error_kind = e.category(),
+                    "Primary queue failed, using fallback"
+                );
                 fallback_op.await
             }
             Err(_) => {
@@ -84,90 +126,137 @@ impl FailoverQueue {
 #[async_trait]
 impl Queue for FailoverQueue {
     async fn push(&self, metadata: JobMetadata) -> QueueResult<String> {
+        if self.primary.discarded_jobs().is_some() || self.fallback.discarded_jobs().is_some() {
+            return Err(QueueError::ConfigError(
+                "A discard-only queue cannot be used in a failover connection".into(),
+            ));
+        }
+        metadata.require_unrestricted_enqueue()?;
         let metadata_clone = metadata.clone();
+        let explicit_backoff = !metadata.backoff_secs.is_empty();
         self.try_with_fallback(
             self.primary.push(metadata),
             self.fallback.push(metadata_clone),
+            explicit_backoff,
         )
         .await
     }
 
     async fn reserve(&self, queue: &str) -> QueueResult<Option<JobMetadata>> {
-        let queue_name = queue.to_string();
-        let queue_name_clone = queue_name.clone();
+        async fn reserve_from(
+            backend: &dyn Queue,
+            prefix: &str,
+            queue: &str,
+        ) -> QueueResult<Option<JobMetadata>> {
+            let mut job = backend.reserve(queue).await?;
+            if let Some(job) = &mut job {
+                job.id = format!("{prefix}:{}", job.id);
+            }
+            Ok(job)
+        }
+        self.next(
+            reserve_from(self.primary.as_ref(), "primary", queue),
+            reserve_from(self.fallback.as_ref(), "fallback", queue),
+        )
+        .await
+    }
 
-        self.try_with_fallback(
-            self.primary.reserve(&queue_name),
-            self.fallback.reserve(&queue_name_clone),
+    async fn reserve_job(&self, queue: &str) -> QueueResult<Option<JobReservation>> {
+        async fn reserve_from(
+            backend: &Arc<dyn Queue>,
+            queue: &str,
+        ) -> QueueResult<Option<JobReservation>> {
+            let mut reservation = backend.reserve_job(queue).await?;
+            if let Some(reservation) = &mut reservation {
+                // A receipt-less backend also owns its own IDs. Completing
+                // both drivers could delete an unrelated row with the same ID.
+                if reservation.backend.is_none() {
+                    reservation.backend = Some(Arc::clone(backend));
+                }
+            }
+            Ok(reservation)
+        }
+
+        self.next(
+            reserve_from(&self.primary, queue),
+            reserve_from(&self.fallback, queue),
         )
         .await
     }
 
     async fn complete(&self, job_id: &str) -> QueueResult<()> {
-        let job_id_clone = job_id.to_string();
-
-        // Try to complete on both to ensure cleanup
-        let primary_result = timeout(self.timeout_duration, self.primary.complete(job_id)).await;
-
-        let fallback_result =
-            timeout(self.timeout_duration, self.fallback.complete(&job_id_clone)).await;
-
-        // If at least one succeeds, consider it successful
-        if let Ok(Ok(())) = primary_result {
-            return Ok(());
-        }
-
-        if let Ok(Ok(())) = fallback_result {
-            return Ok(());
-        }
-
-        // Both failed
-        Err(QueueError::Backend(
-            "Both primary and fallback failed to complete job".to_string(),
-        ))
+        let (owner, raw) = self.owner(job_id)?;
+        owner.complete(raw).await
     }
 
     async fn fail(&self, job_id: &str, error: &str) -> QueueResult<()> {
-        let job_id_clone = job_id.to_string();
-        let error_clone = error.to_string();
-
-        self.try_with_fallback(
-            self.primary.fail(job_id, error),
-            self.fallback.fail(&job_id_clone, &error_clone),
-        )
-        .await
+        let (owner, raw) = self.owner(job_id)?;
+        owner.fail(raw, error).await
     }
 
-    async fn retry(&self, metadata: JobMetadata) -> QueueResult<()> {
-        let metadata_clone = metadata.clone();
+    async fn retry(&self, mut metadata: JobMetadata) -> QueueResult<()> {
+        let (owner, raw) = self.owner(&metadata.id)?;
+        metadata.id = raw.to_owned();
+        owner.retry(metadata).await
+    }
 
-        self.try_with_fallback(
-            self.primary.retry(metadata),
-            self.fallback.retry(metadata_clone),
-        )
-        .await
+    async fn failed(&self) -> QueueResult<Vec<JobMetadata>> {
+        let (primary, fallback) = tokio::join!(self.primary.failed(), self.fallback.failed());
+        let mut jobs = Vec::new();
+        for (prefix, failures) in [("primary", primary?), ("fallback", fallback?)] {
+            for mut job in failures {
+                job.id = format!("{prefix}:{}", job.id);
+                jobs.push(job);
+            }
+        }
+        Ok(jobs)
     }
 
     async fn size(&self, queue: &str) -> QueueResult<usize> {
-        let queue_name = queue.to_string();
-        let queue_name_clone = queue_name.clone();
+        let (primary, fallback) = tokio::join!(self.primary.size(queue), self.fallback.size(queue));
+        Ok(primary?.saturating_add(fallback?))
+    }
 
-        self.try_with_fallback(
-            self.primary.size(&queue_name),
-            self.fallback.size(&queue_name_clone),
-        )
-        .await
+    async fn pending_size(&self, queue: &str) -> QueueResult<usize> {
+        let (primary, fallback) = tokio::join!(
+            self.primary.pending_size(queue),
+            self.fallback.pending_size(queue)
+        );
+        Ok(primary?.saturating_add(fallback?))
+    }
+
+    async fn delayed_size(&self, queue: &str) -> QueueResult<usize> {
+        let (primary, fallback) = tokio::join!(
+            self.primary.delayed_size(queue),
+            self.fallback.delayed_size(queue)
+        );
+        Ok(primary?.saturating_add(fallback?))
+    }
+
+    async fn reserved_size(&self, queue: &str) -> QueueResult<usize> {
+        let (primary, fallback) = tokio::join!(
+            self.primary.reserved_size(queue),
+            self.fallback.reserved_size(queue)
+        );
+        Ok(primary?.saturating_add(fallback?))
+    }
+
+    async fn creation_time_of_oldest_pending_job(
+        &self,
+        queue: &str,
+    ) -> QueueResult<Option<time::OffsetDateTime>> {
+        let (primary, fallback) = tokio::join!(
+            self.primary.creation_time_of_oldest_pending_job(queue),
+            self.fallback.creation_time_of_oldest_pending_job(queue)
+        );
+        Ok(primary?.into_iter().chain(fallback?).min())
     }
 
     async fn clear(&self, queue: &str) -> QueueResult<()> {
-        let queue_name = queue.to_string();
-        let queue_name_clone = queue_name.clone();
-
-        // Clear both queues
-        let _ = self.primary.clear(&queue_name).await;
-        let _ = self.fallback.clear(&queue_name_clone).await;
-
-        Ok(())
+        let (primary, fallback) =
+            tokio::join!(self.primary.clear(queue), self.fallback.clear(queue));
+        primary?;
+        fallback
     }
 }
 
@@ -232,27 +321,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_failover_queue_uses_fallback() {
-        // Create a failing primary queue (we'll use a queue that we immediately clear)
+    async fn recovered_primary_does_not_strand_or_acknowledge_fallback_work() {
+        use crate::JobOutcome;
         let primary = Arc::new(MemoryQueue::new());
         let fallback = Arc::new(MemoryQueue::new());
+        let queue = FailoverQueue::with_default_timeout(primary.clone(), fallback.clone());
 
-        let failover = FailoverQueue::new(
-            primary.clone() as Arc<dyn Queue>,
-            fallback.clone() as Arc<dyn Queue>,
-            Duration::from_millis(100), // Very short timeout
-        );
+        let metadata = JobMetadata::new(&TestJob {
+            data: "sample".into(),
+        })
+        .unwrap();
+        let original = metadata.id.clone();
+        // Independently allocated IDs can collide, for example two row IDs of 1.
+        primary.push(metadata.clone()).await.unwrap();
+        fallback.push(metadata).await.unwrap();
+        assert_eq!(queue.size("default").await.unwrap(), 2);
+        let first = queue.reserve("default").await.unwrap().unwrap();
+        let second = queue.reserve_job("default").await.unwrap().unwrap();
+        assert_eq!(second.metadata().id, original);
+        assert!(queue.complete(&original).await.is_err());
+        queue.complete(&first.id).await.unwrap();
+        queue
+            .finish_job(second, JobOutcome::Failed("disk".into()))
+            .await
+            .unwrap();
+        assert!(primary.failed().await.unwrap().is_empty());
+        let failed = fallback.failed().await.unwrap();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].deserialize::<TestJob>().unwrap().data, "sample");
+        assert_eq!(queue.failed().await.unwrap().len(), 1);
+    }
 
-        let job = TestJob {
-            data: "test".to_string(),
-        };
-        let metadata = JobMetadata::new(&job).unwrap();
-
-        // Push to failover
-        failover.push(metadata).await.unwrap();
-
-        // Even if primary has it, fallback should work
-        let reserved = failover.reserve("default").await.unwrap();
-        assert!(reserved.is_some());
+    #[tokio::test]
+    async fn legacy_retries_and_failure_stay_on_the_backend_that_reserved_the_job() {
+        let primary = Arc::new(MemoryQueue::new());
+        let fallback = Arc::new(MemoryQueue::new());
+        let queue = FailoverQueue::with_default_timeout(primary.clone(), fallback.clone());
+        fallback
+            .push(
+                JobMetadata::new(&TestJob {
+                    data: "retry".into(),
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reservation = queue.reserve("default").await.unwrap().unwrap();
+        queue.retry(reservation).await.unwrap();
+        assert_eq!(primary.size("default").await.unwrap(), 0);
+        assert_eq!(fallback.size("default").await.unwrap(), 1);
+        let retried = queue.reserve("default").await.unwrap().unwrap();
+        queue.fail(&retried.id, "stopped").await.unwrap();
+        assert!(primary.failed().await.unwrap().is_empty());
+        assert_eq!(fallback.failed().await.unwrap().len(), 1);
     }
 }

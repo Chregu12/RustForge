@@ -1,51 +1,36 @@
 # rf-encryption
 
-rf encryption for RustForge
-
-## Overview
-
-This crate is part of the RustForge framework, providing essential functionality for building modern web applications in Rust.
-
-## Features
-
-- Type-safe and performant
-- Async/await support with Tokio
-- Seamless integration with other RustForge components
-- Production-ready implementations
-
-## Installation
-
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-rf-encryption = { path = "../rf-encryption" }
-```
-
-## Usage
+Encrypt application strings and bytes with AES-256-GCM. Store the generated
+base64 key in the application's secret configuration and share it across the
+replicas that read the same data.
 
 ```rust
-use rf-encryption::*;
+use rf_encryption::{Cipher, Encryptor, KeyRing};
 
-// Example usage here
+let primary = Encryptor::generate_key();
+let keys = KeyRing::new(&primary, &[])?;
+let ciphertext = keys.encrypt("secret value")?;
+assert_eq!(keys.decrypt(&ciphertext)?, "secret value");
+# Ok::<(), rf_encryption::EncryptionError>(())
 ```
 
-## Documentation
+`KeyRing` writes with the primary key and reads with the primary or a previous
+key. Deploy both keys to every replica before switching the primary. Retain
+the previous key until its ciphertext has expired or been re-encrypted. Use
+`encrypt_bytes` and `decrypt_bytes` for binary data.
 
-For detailed documentation, run:
+To exchange strings with Laravel, select `Cipher::LaravelAes256Cbc`
+for Laravel's default AES-256-CBC configuration. Select
+`Cipher::LaravelAes128Cbc`, `Cipher::LaravelAes128Gcm` or `Cipher::LaravelAes256Gcm` for those Laravel
+configurations. These formats interoperate with Laravel's `encryptString`
+and `decryptString`. CBC verifies the envelope MAC before decrypting.
+Use `Encryptor::generate_key_for` to generate the right key size for a
+new installation. `KeyRing::with_cipher` accepts Laravel-style
+`base64:` keys of the same cipher, including previous keys. The default
+RustForge format is compact AES-GCM. For PHP-serialized values, export
+plaintext with Laravel before migrating. See the [Laravel encryption guide](https://laravel.com/docs/13.x/encryption).
 
-```bash
-cargo doc --package rf-encryption --open
-```
-
-## License
-
-This project is licensed under the MIT OR Apache-2.0 license.
-
-## Contributing
-
-Contributions are welcome! Please see the main RustForge repository for guidelines.
-
-## Part of RustForge
-
-This crate is part of [RustForge](https://github.com/RustForge/RustForge), a comprehensive full-stack application framework for Rust.
+`cargo test --locked -p rf-encryption` checks rotation and reads a PHP-generated
+fixture. To verify real PHP decryption of Rust ciphertext, install the PHP CLI
+with OpenSSL and run the ignored `php_openssl_decrypts_rust_laravel_envelope`
+and `php_verifies_and_decrypts_rust_cbc_envelopes` tests.

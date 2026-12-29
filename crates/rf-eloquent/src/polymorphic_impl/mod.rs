@@ -17,6 +17,7 @@ pub mod morph_one;
 pub mod morph_to;
 pub mod morph_to_many;
 pub mod morphed_by_many;
+mod pivot_mutation;
 pub mod polymorphic;
 pub mod type_registry;
 

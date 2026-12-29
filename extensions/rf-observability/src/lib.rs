@@ -15,7 +15,7 @@ pub use health::{
 pub use logging::{init_logging, LogEntry, StructuredLogger};
 pub use metrics::{Metrics, METRICS};
 pub use span_builder::SpanBuilder;
-pub use telemetry::{init_telemetry, shutdown_telemetry};
+pub use telemetry::{init_telemetry, init_telemetry_with_private_roots, shutdown_telemetry};
 pub use tracing_middleware::TracingMiddleware;
 
 use anyhow::Result;
@@ -31,7 +31,7 @@ pub async fn init_observability(config: ObservabilityConfig) -> Result<()> {
     // Only one global subscriber may be installed per process, so these paths
     // are mutually exclusive.
     if config.otel.enabled {
-        telemetry::install(&config)?;
+        init_telemetry(&config.otel)?;
         info!("OpenTelemetry initialized");
     } else {
         init_logging(&config.log_level, config.log_json)?;

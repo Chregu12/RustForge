@@ -1,16 +1,31 @@
 //! Worker for processing queued jobs
 
 use crate::error::{QueueError, QueueResult};
-use crate::job::{Job, JobMetadata};
-use crate::queue::Queue;
+use crate::job::Job;
+use crate::queue::{JobOutcome, JobReservation, Queue};
+use crate::worker_events::{JobAttempt, JobException, WorkerEvent, WorkerEventKind};
+use crate::{ExceptionStore, ExceptionTransition};
 use futures::future::FutureExt;
 use std::collections::HashMap;
-use std::panic::AssertUnwindSafe;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::sleep;
+use tracing::Instrument;
+
+/// The outcome a worker successfully recorded for one reservation.
+/// Excludes error details and payloads so it can also be used for metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkOutcome {
+    /// The handler completed and the queue accepted the acknowledgement.
+    Completed,
+    /// The queue accepted a retry. A later pass may handle it.
+    Retried,
+    /// The queue accepted a terminal failure.
+    Failed,
+}
 
 /// Best-effort extraction of a human-readable message from a caught panic
 /// payload (the `Box<dyn Any>` produced by `catch_unwind`).
@@ -28,11 +43,35 @@ type JobHandler = Arc<dyn Fn(Vec<u8>) -> JobHandlerFuture + Send + Sync>;
 type JobHandlerFuture =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), QueueError>> + Send>>;
 
+type EventListener = Box<dyn Fn(&WorkerEvent) + Send + Sync>;
+
+struct Execution {
+    outcome: JobOutcome,
+    exception: Option<JobException>,
+    duration: Option<Duration>,
+    release_after: Option<Duration>,
+}
+
+impl Execution {
+    fn rejected(exception: JobException, message: &'static str) -> Self {
+        Self {
+            outcome: JobOutcome::Failed(message.into()),
+            exception: Some(exception),
+            duration: None,
+            release_after: None,
+        }
+    }
+}
+
 /// Worker for processing jobs from queue
 pub struct Worker {
     queue: Arc<dyn Queue>,
     handlers: HashMap<String, JobHandler>,
+    event_listener: Option<EventListener>,
+    exception_store: Arc<dyn ExceptionStore>,
     concurrency: usize,
+    attempt_limit: u32,
+    timeout_limit: u64,
     queue_names: Vec<String>,
     poll_interval: Duration,
 }
@@ -43,15 +82,38 @@ impl Worker {
         Self {
             queue,
             handlers: HashMap::new(),
+            event_listener: None,
+            exception_store: crate::exception_store::default_store(),
             concurrency: 1,
+            attempt_limit: u32::MAX,
+            timeout_limit: u64::MAX,
             queue_names: vec!["default".to_string()],
             poll_interval: Duration::from_secs(1),
         }
     }
 
+    /// Share exception limits and crash markers with other worker processes.
+    pub fn with_exception_store(mut self, store: Arc<dyn ExceptionStore>) -> Self {
+        self.exception_store = store;
+        self
+    }
+
     /// Set concurrency level
     pub fn concurrency(mut self, concurrency: usize) -> Self {
         self.concurrency = concurrency;
+        self
+    }
+
+    /// Limit total executions, including the first attempt. A worker cannot
+    /// extend the job's own retry budget. Values below one allow one attempt.
+    pub fn attempt_limit(mut self, attempts: u32) -> Self {
+        self.attempt_limit = attempts.max(1);
+        self
+    }
+
+    /// Cap each handler's timeout in whole seconds without extending its lease.
+    pub fn timeout_limit(mut self, seconds: u64) -> Self {
+        self.timeout_limit = seconds.max(1);
         self
     }
 
@@ -64,6 +126,21 @@ impl Worker {
     /// Set poll interval
     pub fn poll_interval(mut self, interval: Duration) -> Self {
         self.poll_interval = interval;
+        self
+    }
+
+    /// Observe this worker's reservations with a synchronous callback.
+    ///
+    /// Later registrations replace the callback. Keep it short because it runs
+    /// inline. Concurrent reservations may invoke it concurrently. An unwinding
+    /// listener panic is caught at each call.
+    ///
+    /// For a given reservation, processing precedes the handler. Acknowledged
+    /// completion or terminal failure is reported after the backend call. The
+    /// exception event follows if applicable, and the attempted event is last.
+    /// Dropping the worker future may interrupt the sequence.
+    pub fn on_event(mut self, listener: impl Fn(&WorkerEvent) + Send + Sync + 'static) -> Self {
+        self.event_listener = Some(Box::new(listener));
         self
     }
 
@@ -112,103 +189,361 @@ impl Worker {
         self
     }
 
+    /// Process-local discard count when the configured queue discards dispatches.
+    pub fn discarded_jobs(&self) -> Option<u64> {
+        self.queue.discarded_jobs()
+    }
+
     /// Process at most one ready job across the configured queues.
     ///
     /// Reserves the next available job (respecting delayed `execute_at`),
     /// executes its handler, and reports the outcome to the queue backend
-    /// (`complete`/`retry`/`fail`). Returns `Ok(true)` if a job was processed,
-    /// `Ok(false)` if every configured queue was empty (a safe no-op).
-    /// Backend errors are propagated, including errors while saving the outcome.
+    /// through its processing receipt. Returns `Ok(true)` if a job was processed,
+    /// `Ok(false)` if every configured queue was empty (a safe no-op). An error
+    /// reserving a job or recording its outcome is returned to the caller.
     pub async fn work_once(&self) -> QueueResult<bool> {
+        self.work_once_outcome()
+            .await
+            .map(|outcome| outcome.is_some())
+    }
+
+    /// Process at most one ready job and return its acknowledged outcome.
+    /// Returns `None` when no reservation was available. A failed acknowledgement
+    /// is an error even when the handler ran successfully.
+    pub async fn work_once_outcome(&self) -> QueueResult<Option<WorkOutcome>> {
         for queue_name in &self.queue_names {
-            if let Some(metadata) = self.queue.reserve(queue_name).await? {
-                self.process_job(metadata).await?;
-                return Ok(true);
+            if let Some(reservation) = self.queue.reserve_job(queue_name).await? {
+                return self.process_job(reservation).await.map(Some);
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
-    /// Run until a backend fails, finishing work already reserved by peers.
+    /// Poll at most one ready reservation while honoring each queue's operator state.
+    pub async fn poll_controlled(
+        &self,
+        control: &dyn crate::WorkerControl,
+    ) -> QueueResult<crate::QueuePoll> {
+        let mut paused = false;
+        for queue in &self.queue_names {
+            match control.directive(queue).await? {
+                crate::WorkerDirective::Run => {
+                    if let Some(reservation) = self.queue.reserve_job(queue).await? {
+                        return self
+                            .process_job(reservation)
+                            .await
+                            .map(crate::QueuePoll::Attempt);
+                    }
+                }
+                crate::WorkerDirective::Pause => paused = true,
+                crate::WorkerDirective::Stop => return Ok(crate::QueuePoll::Stopped),
+            }
+        }
+        Ok(if paused {
+            crate::QueuePoll::Paused
+        } else {
+            crate::QueuePoll::Empty
+        })
+    }
+
+    /// Process jobs until the backend fails. See [`Self::start_until`] for
+    /// graceful shutdown.
     pub async fn start(self) -> QueueResult<()> {
-        self.run_until(std::future::pending()).await
+        self.start_until(std::future::pending()).await
     }
 
-    /// Finish current reservations when the shutdown future resolves.
+    /// Stop taking new reservations on shutdown or the first worker error.
     ///
-    /// Once shutdown is observed, no new reserve calls start. Never cancel a
-    /// reserve in progress: the backend may already have transferred ownership.
-    /// Unreserved jobs stay queued. The caller must await this method to drain.
+    /// A reservation already in flight, its handler and its acknowledgement
+    /// are allowed to finish. Configure backend timeouts accordingly. Dropping
+    /// this future aborts the pool instead of leaving detached consumers.
+    pub async fn start_until(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+    ) -> QueueResult<()> {
+        self.start_with_control(shutdown, None).await
+    }
+
+    /// Run the worker until shutdown, draining already reserved work.
     pub async fn run_until(
         self,
         shutdown: impl std::future::Future<Output = ()>,
     ) -> QueueResult<()> {
-        if self.concurrency == 0 || self.queue_names.is_empty() {
-            return Err(QueueError::ConfigError(
-                "A worker needs at least one task and one queue".into(),
-            ));
-        }
-        let worker = Arc::new(self);
-        let (stop, receiver) = watch::channel(false);
-        let mut handles = JoinSet::new();
-        for _ in 0..worker.concurrency {
-            let worker = Arc::clone(&worker);
-            let receiver = receiver.clone();
-            handles.spawn(async move { worker.run_loop(receiver).await });
-        }
-
-        tokio::pin!(shutdown);
-        let mut error = None;
-        let mut stopping = false;
-        while !handles.is_empty() {
-            tokio::select! {
-                _ = &mut shutdown, if !stopping => {
-                    stopping = true;
-                    stop.send_replace(true);
-                }
-                Some(result) = handles.join_next() => {
-                    let outcome = result.unwrap_or_else(|e| Err(QueueError::WorkerError(e.to_string())));
-                    if let Err(cause) = outcome {
-                        error.get_or_insert(cause);
-                        stopping = true;
-                        stop.send_replace(true);
-                    }
-                }
-            }
-        }
-        error.map_or(Ok(()), Err)
+        self.start_until(shutdown).await
     }
 
-    async fn run_loop(&self, mut stop: watch::Receiver<bool>) -> QueueResult<()> {
+    /// Check operator admission before every reservation. Active work drains
+    /// on shutdown, a stop directive, or an error reading the control store.
+    pub async fn start_controlled_until(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+        control: Arc<dyn crate::WorkerControl>,
+    ) -> QueueResult<()> {
+        self.start_with_control(shutdown, Some(control)).await
+    }
+
+    async fn start_with_control(
+        self,
+        shutdown: impl std::future::Future<Output = ()>,
+        control: Option<Arc<dyn crate::WorkerControl>>,
+    ) -> QueueResult<()> {
+        if self.concurrency == 0 || self.queue_names.is_empty() {
+            return Err(QueueError::ConfigError(
+                "At least one worker and one queue are required".into(),
+            ));
+        }
+
+        let worker = Arc::new(self);
+        let mut workers = JoinSet::new();
+        let (stop, stopping) = watch::channel(false);
+        let mut finished = tokio::select! {
+            biased;
+            () = shutdown => None,
+            first = async {
+                for _ in 0..worker.concurrency {
+                    let worker = Arc::clone(&worker);
+                    let stopping = stopping.clone();
+                    let control = control.clone();
+                    workers.spawn(async move { worker.run_loop(stopping, control).await });
+                }
+                workers.join_next().await
+            } => first,
+        };
+        stop.send_replace(true);
+
+        // Even if a task panicked, drain its siblings before returning the
+        // first failure. Joining in spawn order could wait on a healthy worker
+        // forever while a different worker had already failed.
+        let mut result = Ok(());
+        loop {
+            if let Some(joined) = finished {
+                let outcome =
+                    joined.unwrap_or_else(|e| Err(QueueError::WorkerError(e.to_string())));
+                result = result.and(outcome);
+            }
+            if workers.is_empty() {
+                return result;
+            }
+            finished = workers.join_next().await;
+        }
+    }
+
+    async fn run_loop(
+        &self,
+        mut stopping: watch::Receiver<bool>,
+        control: Option<Arc<dyn crate::WorkerControl>>,
+    ) -> QueueResult<()> {
         loop {
             let mut processed = false;
             for queue_name in &self.queue_names {
-                if *stop.borrow() {
+                if *stopping.borrow() {
                     return Ok(());
                 }
-                if let Some(metadata) = self.queue.reserve(queue_name).await? {
+                if let Some(control) = &control {
+                    let directive = tokio::select! {
+                        biased;
+                        _ = stopping.changed() => return Ok(()),
+                        directive = control.directive(queue_name) => directive?,
+                    };
+                    match directive {
+                        crate::WorkerDirective::Run => {}
+                        crate::WorkerDirective::Pause => continue,
+                        crate::WorkerDirective::Stop => return Ok(()),
+                    }
+                }
+                if let Some(reservation) = self.queue.reserve_job(queue_name).await? {
                     processed = true;
-                    self.process_job(metadata).await?;
+                    self.process_job(reservation).await?;
                 }
             }
 
-            if !processed {
+            if processed {
+                // A busy in-memory queue can complete every operation without
+                // yielding to the shutdown future on a current-thread runtime.
+                tokio::task::yield_now().await;
+            } else {
                 tokio::select! {
-                    _ = sleep(self.poll_interval) => {}
-                    _ = stop.changed() => return Ok(()),
+                    _ = stopping.changed() => return Ok(()),
+                    () = sleep(self.poll_interval) => {}
                 }
             }
         }
     }
 
-    async fn process_job(&self, mut metadata: JobMetadata) -> QueueResult<()> {
+    async fn process_job(&self, reservation: JobReservation) -> QueueResult<WorkOutcome> {
+        let trace_id = reservation.metadata().trace_id;
+        let context = reservation.metadata().context.clone();
+        let span = tracing::info_span!("queue.job", job_id = %reservation.metadata().id, trace_id = ?trace_id);
+        // A retry is a new attempt, even if the same worker handles it.
+        let attempt = rf_cache::with_memo_scope(self.run_reserved_job(reservation));
+        rf_core::scope_trace_id(trace_id, rf_core::Context::resume(context, attempt))
+            .instrument(span)
+            .await
+    }
+
+    async fn run_reserved_job(&self, reservation: JobReservation) -> QueueResult<WorkOutcome> {
+        let job = self
+            .event_listener
+            .as_ref()
+            .map(|_| JobAttempt::new(&reservation));
+        let Execution {
+            outcome,
+            exception,
+            duration,
+            release_after,
+        } = self
+            .execute_with_exception_budget(&reservation, job.as_ref())
+            .await?;
+        let disposition = match outcome {
+            JobOutcome::Completed => WorkOutcome::Completed,
+            JobOutcome::Failed(_) => WorkOutcome::Failed,
+            JobOutcome::Retry(_) => WorkOutcome::Retried,
+        };
+        let job_id = reservation.metadata().id.clone();
+        let result = match release_after {
+            Some(delay) => self.queue.release_job(reservation, delay).await,
+            None => self.queue.finish_job(reservation, outcome).await,
+        }
+        .inspect_err(|error| {
+            tracing::error!(
+                job_id,
+                error_kind = error.category(),
+                "Failed to record the queue outcome"
+            );
+        });
+        if let Some(job) = &job {
+            match (&result, disposition, exception, duration) {
+                (Ok(()), WorkOutcome::Completed, _, Some(duration)) => {
+                    self.emit(job, WorkerEventKind::JobProcessed { duration });
+                }
+                (Ok(()), WorkOutcome::Failed, Some(exception), _) => {
+                    self.emit(job, WorkerEventKind::JobFailed { exception });
+                }
+                _ => {}
+            }
+            if let Some(exception) = exception {
+                self.emit(job, WorkerEventKind::JobExceptionOccurred { exception });
+            }
+            self.emit(
+                job,
+                WorkerEventKind::JobAttempted {
+                    duration,
+                    exception,
+                    disposition,
+                    acknowledgement: result.as_ref().copied().map_err(QueueError::kind),
+                },
+            );
+        }
+        result.map(|()| disposition)
+    }
+
+    fn emit(&self, job: &JobAttempt, kind: WorkerEventKind) {
+        if let Some(listener) = &self.event_listener {
+            let event = WorkerEvent {
+                job: job.clone(),
+                kind,
+            };
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| listener(&event))) {
+                // A custom panic payload can also panic when dropped.
+                if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                    std::mem::forget(payload);
+                }
+                tracing::warn!("Queue worker event listener panicked");
+            }
+        }
+    }
+
+    async fn execute_with_exception_budget(
+        &self,
+        reservation: &JobReservation,
+        job: Option<&JobAttempt>,
+    ) -> QueueResult<Execution> {
+        let metadata = reservation.metadata();
+        let Some(limit) = metadata.max_exceptions.filter(|limit| *limit > 0) else {
+            return Ok(self.execute_job(reservation, job).await);
+        };
+        let attempt = reservation.attempt_number();
+        let job_id = metadata.dispatch_id.as_deref().unwrap_or(&metadata.id);
+        let prior = self
+            .exception_store
+            .record(
+                job_id,
+                attempt,
+                ExceptionTransition::Begin {
+                    count_crashes: metadata.count_crashes_as_exceptions,
+                },
+            )
+            .await?;
+        let execution = if prior >= limit {
+            Execution::rejected(
+                JobException::ExceptionLimitExceeded,
+                "job exception limit exceeded",
+            )
+        } else {
+            self.execute_job(reservation, job).await
+        };
+        let caught = execution.duration.is_some() && execution.exception.is_some();
+        let count = self
+            .exception_store
+            .record(
+                job_id,
+                attempt,
+                ExceptionTransition::Finish { exception: caught },
+            )
+            .await?;
+
+        let Execution {
+            outcome,
+            exception,
+            duration,
+            release_after,
+        } = execution;
+        let outcome = match outcome {
+            JobOutcome::Retry(error) if count >= limit && release_after.is_none() => {
+                JobOutcome::Failed(error)
+            }
+            outcome => outcome,
+        };
+        Ok(Execution {
+            outcome,
+            exception,
+            duration,
+            release_after,
+        })
+    }
+
+    async fn execute_job(
+        &self,
+        reservation: &JobReservation,
+        job: Option<&JobAttempt>,
+    ) -> Execution {
+        let attempt = reservation.attempt_number();
+        let metadata = reservation.metadata();
+        let attempt_limit = self
+            .attempt_limit
+            .min(metadata.max_attempts.unwrap_or(u32::MAX));
+        if metadata
+            .retry_until
+            .is_some_and(|at| time::OffsetDateTime::now_utc() > at)
+        {
+            return Execution::rejected(
+                JobException::RetryDeadlineExceeded,
+                "job retry deadline expired",
+            );
+        }
+        if attempt > attempt_limit {
+            return Execution::rejected(
+                JobException::AttemptLimitExceeded,
+                "worker attempt limit exceeded",
+            );
+        }
         let job_id = metadata.id.clone();
         let job_type = metadata.job_type.clone();
 
         tracing::info!(
             job_id = %job_id,
             job_type = %job_type,
-            attempt = metadata.attempts,
+            attempt,
             "Processing job"
         );
 
@@ -224,73 +559,124 @@ impl Worker {
             Some(h) => h,
             None => {
                 tracing::error!(job_type = %job_type, "No handler registered for job type");
-                return self.queue.fail(&job_id, "No handler registered").await;
+                return Execution::rejected(JobException::MissingHandler, "No handler registered");
             }
         };
 
-        // Execute job with timeout enforcement, catching panics so a single
-        // poison-pill job cannot unwind out of the drain loop and kill the
-        // worker. `catch_unwind` turns a panic into an `Err` payload; we route
-        // it through the same failure path a returned `Err` takes, so
-        // a job panic follows the normal retry/dead-letter policy.
+        if let Some(job) = job {
+            self.emit(job, WorkerEventKind::JobProcessing);
+        }
         let start = std::time::Instant::now();
-        let timeout_secs = metadata.timeout_secs.max(1);
-        let handler_future = AssertUnwindSafe(handler(metadata.data.clone())).catch_unwind();
-        let result =
+        let timeout_secs = metadata.timeout_secs.max(1).min(self.timeout_limit);
+        // A custom handler may panic while constructing its future.
+        let handler_future =
+            AssertUnwindSafe(async { handler(metadata.data.clone()).await }).catch_unwind();
+        let (result, exception, timed_out) =
             match tokio::time::timeout(Duration::from_secs(timeout_secs), handler_future).await {
-                Ok(Ok(r)) => r,
-                Ok(Err(panic)) => Err(QueueError::JobFailed(format!(
-                    "job panicked: {}",
-                    panic_message(panic)
-                ))),
-                Err(_) => Err(QueueError::Timeout(timeout_secs)),
+                Ok(Ok(result)) => {
+                    let exception = result
+                        .as_ref()
+                        .err()
+                        .map(|error| JobException::Error(error.kind()));
+                    (result, exception, false)
+                }
+                Ok(Err(panic)) => (
+                    Err(QueueError::JobFailed(format!(
+                        "job panicked: {}",
+                        panic_message(panic)
+                    ))),
+                    Some(JobException::Panic),
+                    false,
+                ),
+                Err(_) => (
+                    Err(QueueError::Timeout(timeout_secs)),
+                    Some(JobException::Error(crate::QueueErrorKind::Timeout)),
+                    true,
+                ),
             };
         let duration = start.elapsed();
+        let can_retry = attempt < attempt_limit
+            && metadata.can_retry()
+            && metadata
+                .retry_until
+                .is_none_or(|at| time::OffsetDateTime::now_utc() < at);
+        if let Err(QueueError::Released(delay)) = result {
+            return if can_retry {
+                Execution {
+                    outcome: JobOutcome::Retry(String::new()),
+                    exception: None,
+                    duration: Some(duration),
+                    release_after: Some(delay),
+                }
+            } else {
+                Execution::rejected(
+                    JobException::AttemptLimitExceeded,
+                    "job exhausted its retry budget",
+                )
+            };
+        }
 
-        match result {
+        if metadata.delete_when_missing_models && matches!(result, Err(QueueError::MissingModel)) {
+            return Execution {
+                outcome: JobOutcome::Completed,
+                exception: None,
+                duration: Some(duration),
+                release_after: None,
+            };
+        }
+        let outcome = match result {
             Ok(_) => {
-                self.queue.complete(&job_id).await?;
                 tracing::info!(
                     job_id = %job_id,
                     duration_ms = duration.as_millis(),
                     "Job completed successfully"
                 );
-                Ok(())
+                JobOutcome::Completed
             }
             Err(e) => {
                 let error_msg = e.to_string();
                 // A deserialization failure is deterministic: the exact same
                 // bytes will never decode, so retrying only burns `max_retries`
                 // on an unrecoverable error. Dead-letter it immediately instead.
-                let non_retryable = matches!(e, QueueError::DeserializationError(_));
+                let non_retryable = matches!(
+                    e,
+                    QueueError::DeserializationError(_)
+                        | QueueError::PermanentFailure(_)
+                        | QueueError::MissingModel
+                ) || (metadata.fail_on_timeout && timed_out);
                 tracing::error!(
                     job_id = %job_id,
-                    error = %error_msg,
-                    attempt = metadata.attempts,
+                    error_kind = e.category(),
+                    attempt,
                     "Job failed"
                 );
 
-                metadata.mark_error(error_msg.clone());
-
-                if !non_retryable && metadata.can_retry() {
+                if !non_retryable && can_retry {
                     tracing::info!(
                         job_id = %job_id,
-                        attempt = metadata.attempts + 1,
+                        attempt = attempt + 1,
                         max_retries = metadata.max_retries,
                         "Retrying job"
                     );
-                    self.queue.retry(metadata).await
+                    JobOutcome::Retry(error_msg)
                 } else {
-                    tracing::error!(job_id = %job_id, "Max retries exceeded, job failed permanently");
-                    self.queue.fail(&job_id, &error_msg).await
+                    tracing::error!(job_id = %job_id, "Job failed permanently");
+                    JobOutcome::Failed(error_msg)
                 }
             }
+        };
+        Execution {
+            outcome,
+            exception,
+            duration: Some(duration),
+            release_after: None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use crate::job::Job;
     use crate::memory::MemoryQueue;
@@ -330,9 +716,108 @@ mod tests {
         }
     }
 
-    // Single sequential test: the side-effect sinks (COUNTER/LAST_PAYLOAD) are
-    // process-global because `Job::handle(&self)` has no external state handle,
-    // so running the scenarios in one test avoids cross-test races.
+    #[tokio::test]
+    async fn controlled_poll_can_skip_one_queue_and_process_another() {
+        use crate::{JobMetadata, QueuePoll, WorkerControl, WorkerDirective};
+        use std::sync::atomic::AtomicBool;
+
+        struct Operator {
+            paused: AtomicBool,
+            stopped: AtomicBool,
+        }
+
+        #[async_trait]
+        impl WorkerControl for Operator {
+            async fn directive(&self, queue: &str) -> QueueResult<WorkerDirective> {
+                if self.stopped.load(Ordering::Relaxed) {
+                    return Ok(WorkerDirective::Stop);
+                }
+                if queue == "paused" && self.paused.load(Ordering::Relaxed) {
+                    return Ok(WorkerDirective::Pause);
+                }
+                Ok(WorkerDirective::Run)
+            }
+        }
+
+        let queue = Arc::new(MemoryQueue::new());
+        for name in ["paused", "available"] {
+            let mut metadata = JobMetadata::new(&TestJob {
+                message: name.into(),
+                should_fail: false,
+            })
+            .unwrap();
+            metadata.queue = name.into();
+            queue.push(metadata).await.unwrap();
+        }
+        let operator = Operator {
+            paused: AtomicBool::new(true),
+            stopped: AtomicBool::new(false),
+        };
+        let worker = Worker::new(queue.clone())
+            .queues(vec!["paused".into(), "available".into()])
+            .handle::<TestJob>(|_| Box::pin(async { Ok(()) }));
+
+        assert_eq!(
+            worker.poll_controlled(&operator).await.unwrap(),
+            QueuePoll::Attempt(WorkOutcome::Completed)
+        );
+        assert_eq!(queue.size("paused").await.unwrap(), 1);
+        assert_eq!(queue.size("available").await.unwrap(), 0);
+        assert_eq!(
+            worker.poll_controlled(&operator).await.unwrap(),
+            QueuePoll::Paused
+        );
+        operator.paused.store(false, Ordering::Relaxed);
+        assert_eq!(
+            worker.poll_controlled(&operator).await.unwrap(),
+            QueuePoll::Attempt(WorkOutcome::Completed)
+        );
+        assert_eq!(
+            worker.poll_controlled(&operator).await.unwrap(),
+            QueuePoll::Empty
+        );
+        operator.stopped.store(true, Ordering::Relaxed);
+        assert_eq!(
+            worker.poll_controlled(&operator).await.unwrap(),
+            QueuePoll::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn synchronous_handler_panic_retries_with_the_original_trace() {
+        let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
+        let trace_id = uuid::Uuid::new_v4();
+        let task = TestJob {
+            message: "recover".to_owned(),
+            should_fail: false,
+        };
+        rf_core::scope_trace_id(Some(trace_id), task.dispatch(&queue))
+            .await
+            .unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let worker = Worker::new(queue.clone()).handle::<TestJob>(move |job| {
+            assert_eq!(rf_core::current_trace_id(), Some(trace_id));
+            if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("failure before constructing the future");
+            }
+            Box::pin(async move {
+                assert_eq!(job.message, "recover");
+                assert_eq!(rf_core::current_trace_id(), Some(trace_id));
+                Ok(())
+            })
+        });
+        assert!(worker.work_once().await.unwrap());
+        assert!(rf_core::current_trace_id().is_none());
+        assert_eq!(queue.size("default").await.unwrap(), 1);
+        assert!(worker.work_once().await.unwrap());
+        assert!(!worker.work_once().await.unwrap());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(queue.failed().await.unwrap().is_empty());
+        assert!(rf_core::current_trace_id().is_none());
+    }
+
+    // Only this test executes TestJob::handle with the process-global sinks.
     #[tokio::test]
     async fn test_worker_executes_jobs_fifo_and_empty_is_noop() {
         COUNTER.store(0, Ordering::SeqCst);

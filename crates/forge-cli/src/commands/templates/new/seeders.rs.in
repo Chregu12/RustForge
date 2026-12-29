@@ -1,0 +1,12 @@
+use rf::data::sea_orm::DatabaseTransaction;
+
+pub mod database_seeder;
+pub use database_seeder::DatabaseSeeder;
+
+pub async fn run(db: &DatabaseTransaction, name: &str) -> anyhow::Result<()> {
+    match name {
+        "DatabaseSeeder" => DatabaseSeeder::run(db).await,
+        // Forge seeder registrations
+        _ => anyhow::bail!("Unknown database seeder {name}"),
+    }
+}

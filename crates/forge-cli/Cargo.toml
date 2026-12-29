@@ -1,6 +1,6 @@
 [package]
 name = "forge-cli"
-version = "1.0.0"
+version.workspace = true
 edition = "2021"
 authors = ["chregu12"]
 description = "Laravel-inspired CLI tool for RustForge framework - Code generation, migrations, and more"
@@ -21,8 +21,7 @@ clap = { version = "4.5", features = ["derive", "color", "suggestions"] }
 clap_complete = "4.5"
 anyhow = "1.0"
 colored = "2.1"
-dialoguer = { version = "0.11", features = ["completion", "history"] }
-indicatif = "0.17"
+indicatif.workspace = true
 console = "0.15"
 
 # Templates
@@ -30,11 +29,14 @@ handlebars = "5.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
+toml_edit = "0.22"
+pathdiff = "0.2"
 
 # File operations
+tempfile = "3.8"
 tokio = { version = "1.0", features = ["full"] }
 fs_extra = "1.3"
-pathdiff = "0.2"
+globset = "0.4"
 
 # String manipulation
 Inflector = "0.11"
@@ -44,6 +46,9 @@ time.workspace = true
 
 # RustForge
 rf-cli-gen = { path = "../../extensions/rf-cli-gen" }
+rf-console = { path = "../../extensions/rf-console" }
+rf-package-dev = { path = "../../extensions/rf-package-dev" }
+rf-octane = { path = "../../extensions/rf-octane", default-features = false }
 rf-deploy = { path = "../../extensions/rf-deploy" }
 
 [features]
@@ -51,7 +56,7 @@ rf-deploy = { path = "../../extensions/rf-deploy" }
 queue = []
 
 [dev-dependencies]
-tempfile = "3.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking"] }
 assert_cmd = "2.0"
 predicates = "3.0"
 

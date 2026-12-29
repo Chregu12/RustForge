@@ -4,10 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "SSH deployment task runner for RustForge - Laravel Envoy inspired"
+description = "Mutually authenticated deployment task runner for RustForge - Laravel Envoy inspired"
 keywords = ["deployment", "ssh", "automation", "devops", "tasks"]
 
 [dependencies]
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
+rf-core = { path = "../../crates/rf-core", features = ["process"] }
+tokio-rustls = { version = "0.26.4", default-features = false }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+clap.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,11 +31,6 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # Temporary files for SSH key generation
 tempfile = "3.15"
 
-# SSH client placeholder — actual russh integration is deferred; the current
-# implementation shells out to the system ssh/scp binaries (see ssh.rs).
-# Add russh = "0.62" (>=0.60.3 fixes RUSTSEC-2026-0154) when the native SSH
-# implementation lands.
-
 # Templating for Blade-like syntax in Envoy files
 handlebars = "5.1"
 
@@ -39,6 +41,7 @@ toml.workspace = true
 tokio-stream = "0.1"
 
 [dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 [package.metadata.rustforge]

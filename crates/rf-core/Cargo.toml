@@ -28,7 +28,8 @@ uuid.workspace = true
 tracing.workspace = true
 
 # Runtime for sync/async bridge
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+process-wrap = { version = "11.1", features = ["tokio1"], optional = true }
 
 # Optional validator support
 validator = { workspace = true, optional = true }
@@ -39,6 +40,7 @@ tokio = { workspace = true, features = ["macros", "rt"] }
 [features]
 default = []
 validation = ["validator"]
+process = ["tokio/process", "tokio/io-util", "dep:process-wrap"]
 axum = ["dep:axum"]
 
 [dependencies.axum]

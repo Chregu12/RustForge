@@ -110,11 +110,13 @@ where
                     let mut inner = inner.clone();
                     inner.call(req).await
                 } else {
-                    Ok(AuthorizationError::Forbidden(format!(
-                        "Gate '{}' denied access",
-                        gate_name
-                    ))
-                    .into_response())
+                    Ok(
+                        AuthorizationError::Forbidden(format!(
+                            "Gate '{}' denied access",
+                            gate_name
+                        ))
+                        .into_response(),
+                    )
                 }
             } else {
                 Ok(AuthorizationError::UserNotFound.into_response())

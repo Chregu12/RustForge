@@ -125,15 +125,26 @@ pub fn parse_presence_members(data: &serde_json::Value) -> Vec<PresenceMember> {
 
 /// Parse member_added event
 pub fn parse_member_added(data: &serde_json::Value) -> Option<PresenceMember> {
-    let user_id = data.get("user_id")?.as_str()?.to_string();
-    let user_info = data.get("user_info").cloned().unwrap_or(serde_json::Value::Null);
+    let user_id = member_id(data.get("user_id")?)?;
+    let user_info = data
+        .get("user_info")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
 
     Some(PresenceMember { user_id, user_info })
 }
 
 /// Parse member_removed event
 pub fn parse_member_removed(data: &serde_json::Value) -> Option<String> {
-    data.get("user_id")?.as_str().map(|s| s.to_string())
+    member_id(data.get("user_id")?)
+}
+
+fn member_id(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(id) => Some(id.clone()),
+        serde_json::Value::Number(id) if id.is_i64() || id.is_u64() => Some(id.to_string()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -158,7 +169,10 @@ mod tests {
     fn test_presence_state() {
         let mut state = PresenceState::new();
 
-        state.add_member(PresenceMember::new("1", serde_json::json!({"name": "Alice"})));
+        state.add_member(PresenceMember::new(
+            "1",
+            serde_json::json!({"name": "Alice"}),
+        ));
         state.add_member(PresenceMember::new("2", serde_json::json!({"name": "Bob"})));
 
         assert_eq!(state.count(), 2);

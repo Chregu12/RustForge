@@ -7,6 +7,7 @@ from http.client import HTTPConnection
 import os
 from pathlib import Path
 import secrets
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -33,6 +34,10 @@ def ports():
 def private_s3(weed, work):
     """Start only private loopback services, with a new bucket and test credentials."""
     work.mkdir()
+    total, _, available = shutil.disk_usage(work)
+    if available * 100 < total:
+        raise RuntimeError("SeaweedFS mini requires at least 1% free space. "
+                           "Use --scratch-dir on a different test filesystem.")
     args = list(ports())
     port = int(next(arg.split("=")[1] for arg in args if arg.startswith("-s3.port=")))
     bucket = "rf-uploads"
@@ -44,10 +49,29 @@ def private_s3(weed, work):
                AWS_SECRET_ACCESS_KEY=config["S3_SECRET_ACCESS_KEY"])
     command = [str(weed.resolve()), "mini", "-ip=127.0.0.1", "-ip.bind=127.0.0.1",
                "-dir=" + str(work), "-bucket=" + bucket, "-admin.ui=false",
-               "-webdav=false", "-mq.broker=false", "-vector=false", "-volume.max=8",
+               "-master.telemetry=false", "-webdav=false", "-mq.broker=false",
+               "-vector=false", "-volume.max=8", "-master.volumeSizeLimitMB=64",
                "-s3.port.iceberg=0", "-s3.port.lance=0",
-               "-filer.localSocket=" + str(work / "filer.sock"), *args]
+               "-grpc.localSocketDir=" + str(work),
+               "-filer.localSocket=" + str(work / "filer.sock"),
+               "-s3.localSocket=" + str(work / "s3.sock"), *args]
     return config, partial(run_bucket, work, command, env, config, port, bucket)
+
+
+def bucket_is_writable(url, env):
+    auth = f'user = "{env["AWS_ACCESS_KEY_ID"]}:{env["AWS_SECRET_ACCESS_KEY"]}"\n'
+    command = ["curl", "-q", "--config", "-", "--noproxy", "*",
+               "--aws-sigv4", "aws:amz:us-east-1:s3", "--silent",
+               "--max-time", "2", "--output", os.devnull, "--write-out", "%{http_code}"]
+
+    def run(method, status, *args):
+        result = subprocess.run(
+            [*command, "-X", method, *args, url], input=auth, text=True,
+            stdout=subprocess.PIPE, check=False,
+        )
+        return result.returncode == 0 and result.stdout == status
+
+    return run("PUT", "200", "--data-binary", "ready") and run("DELETE", "204")
 
 
 @contextmanager
@@ -64,16 +88,10 @@ def run_bucket(work, command, env, config, port, bucket):
                         http.request("HEAD", "/" + bucket)
                         status = http.getresponse().status
                         if status == 403:
-                            # The gateway can reject anonymous requests before the
-                            # filer has finished creating the bucket.
-                            url = config["S3_ENDPOINT"] + "/" + bucket
-                            auth = f'user = "{env["AWS_ACCESS_KEY_ID"]}:{env["AWS_SECRET_ACCESS_KEY"]}"\n'
-                            check = subprocess.run(
-                                ["curl", "-q", "--config", "-", "--noproxy", "*",
-                                 "--aws-sigv4", "aws:amz:us-east-1:s3", "--head", "--silent",
-                                 "--max-time", "2", "--output", os.devnull, "--write-out",
-                                 "%{http_code}", url], input=auth, text=True, stdout=subprocess.PIPE)
-                            if check.stdout == "200":
+                            # Anonymous access may be denied before the
+                            # bucket's volumes become writable.
+                            url = config["S3_ENDPOINT"] + "/" + bucket + "/fixture-ready"
+                            if bucket_is_writable(url, env):
                                 break
                         if status == 200:
                             raise AssertionError("anonymous bucket access must be disabled")
@@ -81,7 +99,7 @@ def run_bucket(work, command, env, config, port, bucket):
                     pass
                 time.sleep(0.2)
             else:
-                raise TimeoutError("SeaweedFS did not start on loopback")
+                raise TimeoutError("The private SeaweedFS endpoint did not become writable")
             yield server
         finally:
             if server.poll() is None:
@@ -149,12 +167,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--postgres-bin", type=Path)
+    parser.add_argument("--scratch-dir", type=Path, default=Path("/tmp"),
+                        help="parent of the private fixture directory")
     parser.add_argument("--weed", type=Path, required=True, help="SeaweedFS 4.57 binary")
     parser.add_argument("--test-facade", action="store_true", help="also run the Rust disk test")
     args = parser.parse_args()
     if not __debug__ or os.getenv("SMOKE_PORT"):
         parser.error("enable Python assertions and leave SMOKE_PORT unset")
-    with tempfile.TemporaryDirectory(prefix="rf-s3-", dir="/tmp") as tmp:
+    with tempfile.TemporaryDirectory(prefix="rf-s3-", dir=args.scratch_dir) as tmp:
         work = Path(tmp)
         with databases(work, args.postgres_bin) as (database, _, _):
             storage, start_bucket = private_s3(args.weed, work / "bucket")
@@ -165,6 +185,7 @@ def main():
                                    RF_FIXTURE_SECRET=storage["S3_SECRET_ACCESS_KEY"])
                     result = subprocess.run([
                         "cargo", "test", "--locked", "--color", "never", "-p", "rf",
+                        "--no-default-features", "--features", "s3",
                         "--test", "storage_s3", "--", "--ignored",
                     ], env=fixture, text=True, stdout=subprocess.PIPE)
                     print(result.stdout, flush=True)

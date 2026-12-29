@@ -12,11 +12,10 @@
 //! runtime. The async [`Mailer`] trait is also implemented for use alongside the
 //! other backends.
 
-use crate::{Address, Mail, MailBody, MailError, Mailer};
+use crate::{Mail, MailError, Mailer};
 use async_trait::async_trait;
-use std::fs;
-use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::{fs, io, io::ErrorKind, io::Write};
 
 pub(crate) struct DeliveryKey(String);
 
@@ -44,18 +43,6 @@ impl DeliveryKey {
         }
         filename.push_str(".eml");
         Ok(Self(filename))
-    }
-}
-
-struct PendingDelivery(PathBuf);
-
-impl Drop for PendingDelivery {
-    fn drop(&mut self) {
-        if let Err(error) = fs::remove_file(&self.0) {
-            if error.kind() != ErrorKind::NotFound {
-                tracing::warn!(%error, "Could not remove temporary mailbox file");
-            }
-        }
     }
 }
 
@@ -113,129 +100,62 @@ impl FileMailer {
     ///
     /// # Errors
     ///
-    /// Returns [`MailError::IoError`] if the mailbox directory cannot be created
-    /// or the file cannot be written.
+    /// Returns an error for an invalid message or if the file cannot be published.
     pub fn deliver(&self, mail: &Mail) -> Result<PathBuf, MailError> {
-        fs::create_dir_all(&self.mailbox)?;
+        let eml = crate::mime::render(mail, true)?.formatted();
+        self.ensure_mailbox()?;
 
-        let path = self.mailbox.join(Self::file_name(mail));
-        let eml = Self::to_eml(mail);
-        fs::write(&path, eml)?;
+        let timestamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%3f");
+        let path = self
+            .mailbox
+            .join(format!("{timestamp}-{}.eml", uuid::Uuid::new_v4()));
+        publish(&self.mailbox, &path, &eml)?;
 
         tracing::info!(
-            path = %path.display(),
-            subject = %mail.subject,
-            "Email delivered to mailbox",
+            recipients = mail.recipient_count(),
+            "Email delivered to mailbox"
         );
-
         Ok(path)
     }
 
+    fn ensure_mailbox(&self) -> io::Result<()> {
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(&self.mailbox)
+    }
+
+    pub(crate) async fn send_once(&self, mail: Mail, key: DeliveryKey) -> Result<(), MailError> {
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let mailer = self.clone();
+            runtime
+                .spawn_blocking(move || mailer.deliver_once(&mail, &key))
+                .await
+                .map_err(|_| MailError::SendFailed("File delivery task failed".into()))?
+        } else {
+            self.deliver_once(&mail, &key)
+        }
+    }
+
     pub(crate) fn deliver_once(&self, mail: &Mail, key: &DeliveryKey) -> Result<(), MailError> {
-        fs::create_dir_all(&self.mailbox)?;
+        self.ensure_mailbox()?;
         let path = self.mailbox.join(&key.0);
         if existing_delivery(&path)? {
             return Ok(());
         }
-
-        let temporary_path = self
-            .mailbox
-            .join(format!(".delivery-{}.tmp", uuid::Uuid::new_v4()));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary_path)?;
-        let pending = PendingDelivery(temporary_path);
-        let written = file
-            .write_all(Self::to_eml(mail).as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        written?;
-
-        // A hard link publishes the fully written file without replacing a
-        // winner from another worker, even across processes.
-        match fs::hard_link(&pending.0, &path) {
-            Ok(()) => {
-                tracing::info!(path = %path.display(), subject = %mail.subject, "Email delivered to mailbox")
+        let eml = crate::mime::render(mail, true)?.formatted();
+        match publish(&self.mailbox, &path, &eml) {
+            Err(MailError::IoError(error))
+                if error.kind() == ErrorKind::AlreadyExists && existing_delivery(&path)? =>
+            {
+                Ok(())
             }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists && existing_delivery(&path)? => {
-            }
-            Err(error) => return Err(error.into()),
+            result => result,
         }
-        Ok(())
-    }
-
-    /// Build a filesystem-safe, time-ordered filename for a message.
-    fn file_name(mail: &Mail) -> String {
-        // Prefix with a UTC timestamp so files sort chronologically, and suffix
-        // with the message id so concurrent sends never collide.
-        let ts = jiff::Timestamp::now()
-            .strftime("%Y%m%dT%H%M%S%3f")
-            .to_string();
-        let id = sanitize(&mail.id);
-        format!("{ts}-{id}.eml")
-    }
-
-    /// Render a [`Mail`] into an RFC 5322 message string.
-    fn to_eml(mail: &Mail) -> String {
-        let mut out = String::new();
-
-        push_header(&mut out, "From", &format_address(&mail.from));
-        push_header(&mut out, "To", &format_address_list(&mail.to));
-        if !mail.cc.is_empty() {
-            push_header(&mut out, "Cc", &format_address_list(&mail.cc));
-        }
-        if !mail.bcc.is_empty() {
-            push_header(&mut out, "Bcc", &format_address_list(&mail.bcc));
-        }
-        if let Some(reply_to) = &mail.reply_to {
-            push_header(&mut out, "Reply-To", &format_address(reply_to));
-        }
-        push_header(&mut out, "Subject", &mail.subject);
-        push_header(
-            &mut out,
-            "Date",
-            &jiff::Timestamp::now()
-                .strftime("%a, %d %b %Y %H:%M:%S +0000")
-                .to_string(),
-        );
-        push_header(&mut out, "Message-ID", &format!("<{}@rustforge>", mail.id));
-        push_header(&mut out, "MIME-Version", "1.0");
-
-        match &mail.body {
-            MailBody::Text(text) => {
-                push_header(&mut out, "Content-Type", "text/plain; charset=utf-8");
-                out.push_str("\r\n");
-                push_body(&mut out, text);
-            }
-            MailBody::Html(html) => {
-                push_header(&mut out, "Content-Type", "text/html; charset=utf-8");
-                out.push_str("\r\n");
-                push_body(&mut out, html);
-            }
-            MailBody::Both { html, text } => {
-                let boundary = format!("rustforge-{}", mail.id);
-                push_header(
-                    &mut out,
-                    "Content-Type",
-                    &format!("multipart/alternative; boundary=\"{boundary}\""),
-                );
-                out.push_str("\r\n");
-                out.push_str(&format!("--{boundary}\r\n"));
-                out.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n");
-                push_body(&mut out, text);
-                out.push_str(&format!("\r\n--{boundary}\r\n"));
-                out.push_str("Content-Type: text/html; charset=utf-8\r\n\r\n");
-                push_body(&mut out, html);
-                out.push_str(&format!("\r\n--{boundary}--\r\n"));
-            }
-        }
-
-        out
     }
 }
 
@@ -254,56 +174,30 @@ fn existing_delivery(path: &Path) -> io::Result<bool> {
 #[async_trait]
 impl Mailer for FileMailer {
     async fn send(&self, mail: Mail) -> Result<(), MailError> {
-        // std::fs is fine here: writes are quick and non-deadlocking. This keeps
-        // the exact same delivery path as the synchronous facade.
-        self.deliver(&mail).map(|_| ())
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let mailer = self.clone();
+            runtime
+                .spawn_blocking(move || mailer.deliver(&mail))
+                .await
+                .map_err(|_| MailError::SendFailed("File delivery task failed".into()))??;
+        } else {
+            self.deliver(&mail)?;
+        }
+        Ok(())
     }
 }
 
-fn push_header(out: &mut String, name: &str, value: &str) {
-    // Collapse CR/LF in header values to guard against header injection.
-    let value = value.replace(['\r', '\n'], " ");
-    out.push_str(name);
-    out.push_str(": ");
-    out.push_str(&value);
-    out.push_str("\r\n");
-}
-
-fn push_body(out: &mut String, body: &str) {
-    // Normalize line endings to CRLF as required by RFC 5322.
-    for line in body.split('\n') {
-        out.push_str(line.trim_end_matches('\r'));
-        out.push_str("\r\n");
-    }
-}
-
-fn format_address(addr: &Address) -> String {
-    match &addr.name {
-        Some(name) if !name.is_empty() => format!("{} <{}>", name, addr.email),
-        _ => addr.email.clone(),
-    }
-}
-
-fn format_address_list(addrs: &[Address]) -> String {
-    addrs
-        .iter()
-        .map(format_address)
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Replace characters that are unsafe in filenames.
-fn sanitize(input: &str) -> String {
-    input
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn publish(mailbox: &Path, path: &Path, contents: &[u8]) -> Result<(), MailError> {
+    let mut staged = tempfile::Builder::new()
+        .prefix(".rf-mail-")
+        .suffix(".tmp")
+        .tempfile_in(mailbox)?;
+    staged.write_all(contents)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -363,6 +257,75 @@ mod tests {
         assert!(eml.contains("<h1>Hi</h1>"), "eml:\n{eml}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_message_does_not_create_mailbox_and_publish_does_not_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let mailbox = root.path().join("test mailbox ü");
+        let mailer = FileMailer::new(&mailbox);
+        let mut mail = MailBuilder::new()
+            .from("sender@example.test")
+            .to("recipient@example.test")
+            .subject("private subject")
+            .text("body")
+            .build()
+            .unwrap();
+        mail.subject.push_str("\r\nBcc: injected@example.test");
+        assert!(matches!(
+            mailer.deliver(&mail),
+            Err(MailError::InvalidMessage(_))
+        ));
+        assert!(!mailbox.exists());
+
+        let destination = root.path().join("occupied.eml");
+        fs::write(&destination, b"existing").unwrap();
+        assert!(publish(root.path(), &destination, b"replacement").is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn same_mail_is_published_independently_from_concurrent_sends() {
+        let root = tempfile::tempdir().unwrap();
+        let mailbox = root.path().join("mailbox with spaces ü");
+        let mailer = FileMailer::new(&mailbox);
+        let mut mail = MailBuilder::new()
+            .from("sender@example.test")
+            .to("recipient@example.test")
+            .subject("ASCII fixture")
+            .html("<p>HTML only</p>")
+            .build()
+            .unwrap();
+        mail.id = "../name too long/".repeat(40);
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..12 {
+            let (mailer, mail) = (mailer.clone(), mail.clone());
+            tasks.spawn(async move { mailer.send(mail).await.unwrap() });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+        let files: Vec<_> = fs::read_dir(&mailbox)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(files.len(), 12);
+        for file in files {
+            let path = file.path();
+            assert_eq!(path.extension().unwrap(), "eml");
+            assert!(path.file_name().unwrap().len() < 100);
+            let contents = fs::read_to_string(&path).unwrap();
+            assert!(contents.contains("Subject: ASCII fixture"));
+            assert!(contents.contains("Content-Type: text/html; charset=utf-8"));
+            assert!(!contents.contains("../name too long/"));
+            assert!(contents.contains("<p>HTML only</p>"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o077, 0);
+            }
+        }
     }
 
     #[tokio::test]

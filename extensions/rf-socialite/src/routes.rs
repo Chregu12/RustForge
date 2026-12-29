@@ -1,36 +1,63 @@
-//! OAuth2 route handlers
-//!
-//! For browser sign-in use [`redirect_to_provider_for_session`] and
-//! [`handle_callback_for_session`] with the same server-side session ID.
-//! Reuse one manager or its clones across requests.
+//! Framework-neutral OAuth browser route helpers.
 
-use crate::manager::SocialiteManager;
-use crate::state::{LoginBinding, StateManager};
-use crate::{Driver, SocialiteError, User};
+use crate::{
+    account_linking::{AccountLinker, SocialAccount, SocialAccountStore},
+    manager::SocialiteManager,
+    state::{BrowserFlow, FlowPurpose, StateManager},
+    SocialiteError, TokenResponse, User,
+};
 use serde::Deserialize;
 
-/// Request to initiate OAuth flow
+/// Request to initiate OAuth flow.
 #[derive(Debug, Deserialize)]
 pub struct AuthRequest {
     /// OAuth provider name
     pub provider: String,
 }
 
-/// OAuth callback parameters
+/// OAuth callback parameters. An error callback may omit the code.
 #[derive(Deserialize)]
 pub struct CallbackParams {
-    /// A provider error response can omit the code.
+    /// Authorization code from provider
     #[serde(default)]
     pub code: String,
-
-    /// Optional on the wire. Both callback helpers reject missing state.
+    /// State parameter received from the provider
     pub state: Option<String>,
-
-    /// Error from provider (if any)
+    /// Error from provider, if any
     pub error: Option<String>,
-
-    /// Error description
+    /// Provider description. Browser helpers do not expose it in returned errors.
     pub error_description: Option<String>,
+}
+
+impl CallbackParams {
+    /// Decode the callback query, rejecting repeated OAuth parameters.
+    pub fn parse_query(query: &str) -> Result<Self, SocialiteError> {
+        if query.len() > 16 * 1024 {
+            return Err(invalid_callback());
+        }
+        let mut code = None;
+        let mut state = None;
+        let mut error = None;
+        let mut error_description = None;
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let target = match key.as_ref() {
+                "code" => &mut code,
+                "state" => &mut state,
+                "error" => &mut error,
+                "error_description" => &mut error_description,
+                _ => continue,
+            };
+            if target.replace(value.into_owned()).is_some() {
+                return Err(invalid_callback());
+            }
+        }
+        Ok(Self {
+            code: code.unwrap_or_default(),
+            state,
+            error,
+            error_description,
+        })
+    }
 }
 
 impl std::fmt::Debug for CallbackParams {
@@ -39,114 +66,260 @@ impl std::fmt::Debug for CallbackParams {
     }
 }
 
-/// Start a browser login with S256 PKCE. Supply the current session's
-/// server-validated, unpredictable ID. Never read the binding from the
-/// authorization response or send it as part of the redirect URL.
+/// Begin a PKCE login bound to an existing authenticated browser session identifier.
 pub fn redirect_to_provider_for_session(
     manager: &SocialiteManager,
     provider: &str,
     session_id: &str,
 ) -> Result<String, SocialiteError> {
-    start_login(manager, provider, Some(session_id), true)
+    redirect_to_provider(&manager.for_session(session_id)?, provider, true)
 }
 
-/// Finish the matching browser login. A matching callback consumes its state
-/// before code exchange, including on provider denial or a missing code.
+/// Consume the matching browser login once, including on a provider denial.
 pub async fn handle_callback_for_session(
     manager: &SocialiteManager,
     provider: &str,
     session_id: &str,
     params: CallbackParams,
 ) -> Result<User, SocialiteError> {
-    let driver = callback_driver(manager, provider, Some(session_id), &params)?;
-    driver.user_from_code(&params.code).await
+    handle_callback(&manager.for_session(session_id)?, provider, params).await
 }
 
-/// Start a login without browser-session binding. Existing integrations must
-/// independently bind the attempt to the browser. For new routes use
-/// [`redirect_to_provider_for_session`].
+/// Generate a redirect to sign in through a provider. Use a session-bound manager.
 pub fn redirect_to_provider(
     manager: &SocialiteManager,
     provider: &str,
     use_pkce: bool,
 ) -> Result<String, SocialiteError> {
-    start_login(manager, provider, None, use_pkce)
+    redirect(manager, provider, use_pkce, FlowPurpose::SignIn)
 }
 
-/// Finish a login started by [`redirect_to_provider`]. This checks state
-/// and provider only. Use [`handle_callback_for_session`] for a browser login.
+/// Verify and consume a sign-in flow before exchanging its authorization code.
 pub async fn handle_callback(
     manager: &SocialiteManager,
     provider: &str,
     params: CallbackParams,
 ) -> Result<User, SocialiteError> {
-    let driver = callback_driver(manager, provider, None, &params)?;
-    driver.user_from_code(&params.code).await
+    callback(manager, provider, params, |purpose| {
+        purpose == FlowPurpose::SignIn
+    })
+    .await
+    .map(|(user, _, _)| user)
 }
 
-fn start_login(
+/// Begin an explicit account link for the currently authenticated local user.
+///
+/// The application authenticates this user and protects the link initiation with
+/// its own CSRF defense. Never use a user ID from request parameters.
+pub fn redirect_to_link_account(
     manager: &SocialiteManager,
     provider: &str,
-    session_id: Option<&str>,
+    local_user: i64,
     use_pkce: bool,
 ) -> Result<String, SocialiteError> {
-    let builder = manager.driver(provider)?;
-    let binding = LoginBinding::new(provider, session_id)?;
-    let state = StateManager::generate_token();
-    let builder = builder.state(state.clone());
-    let builder = if use_pkce {
-        builder.with_pkce()
-    } else {
-        builder
-    };
-    let (redirect, pkce) = builder.build()?.begin_login()?;
-    manager.state_manager().store_login(state, binding, pkce)?;
-    Ok(redirect)
+    check_local_user(local_user)?;
+    redirect(manager, provider, use_pkce, FlowPurpose::Link(local_user))
 }
 
-fn callback_driver(
+/// Complete an explicit link under the same session and the same authenticated user.
+pub async fn handle_link_callback(
     manager: &SocialiteManager,
     provider: &str,
-    session_id: Option<&str>,
-    params: &CallbackParams,
-) -> Result<Driver, SocialiteError> {
-    // A 32-byte nonce without Base64 padding has 43 characters. Reject
-    // missing or oversized input before looking up state under the lock.
+    params: CallbackParams,
+    local_user: i64,
+    store: &(impl SocialAccountStore + ?Sized),
+) -> Result<SocialAccount, SocialiteError> {
+    check_local_user(local_user)?;
+    let (user, token, _) = callback(manager, provider, params, |purpose| {
+        purpose == FlowPurpose::Link(local_user)
+    })
+    .await?;
+    AccountLinker::default()
+        .link_with_token(store, local_user, &user, Some(token))
+        .await
+}
+
+/// Start a Slack workspace installation from a validated, session-bound manager.
+pub fn redirect_to_install_slack_bot(manager: &SocialiteManager) -> Result<String, SocialiteError> {
+    redirect(manager, "slack-bot", false, FlowPurpose::SignIn)
+}
+
+/// Complete a Slack bot installation once for the browser that started it.
+pub async fn handle_slack_bot_installation(
+    manager: &SocialiteManager,
+    params: CallbackParams,
+) -> Result<crate::SlackBotInstallation, SocialiteError> {
+    let session = manager.session_binding()?;
     let state = params
         .state
         .as_deref()
-        .filter(|value| value.len() == 43)
-        .ok_or_else(|| SocialiteError::OAuthError("Invalid or expired OAuth state".into()))?;
-    let binding = LoginBinding::new(provider, session_id)?;
-    let pkce = manager.state_manager().take_login(state, &binding)?;
-    if params.error.is_some() {
-        return Err(SocialiteError::OAuthError(
-            "Provider declined authorization".into(),
-        ));
-    }
-    if params.code.trim().is_empty() {
-        return Err(SocialiteError::OAuthError(
-            "Missing authorization code".into(),
-        ));
-    }
-    Ok(manager.driver(provider)?.build()?.resume_login(pkce))
+        .filter(|s| s.len() == 43)
+        .ok_or_else(invalid_callback)?;
+    let (driver, _) = manager
+        .state_manager()
+        .consume_browser_flow(state, "slack-bot", session, |purpose| {
+            purpose == FlowPurpose::SignIn
+        })
+        .ok_or_else(invalid_callback)?;
+    exchange_slack_installation(driver, params).await
 }
 
-/// Helper to generate OAuth routes for common web frameworks
+pub(crate) async fn exchange_slack_installation(
+    driver: crate::Driver,
+    params: CallbackParams,
+) -> Result<crate::SlackBotInstallation, SocialiteError> {
+    if params.error.is_some() {
+        return Err(invalid_callback());
+    }
+    driver.install_slack_bot(&params.code).await
+}
+
+/// The successful result of a provider callback. Local session creation remains
+/// the application's responsibility.
+#[derive(Debug)]
+pub enum CallbackOutcome {
+    ProviderIdentity(Box<User>),
+    AccountLinked(SocialAccount),
+}
+
+/// Complete either browser flow on the same registered callback URI.
+///
+/// The pending server-side flow determines the operation. Supply the currently
+/// authenticated local user for a link, or `None` for an anonymous session.
+/// A link cannot complete without the same authenticated owner.
+pub async fn handle_browser_callback(
+    manager: &SocialiteManager,
+    provider: &str,
+    params: CallbackParams,
+    local_user: Option<i64>,
+    store: &(impl SocialAccountStore + ?Sized),
+) -> Result<CallbackOutcome, SocialiteError> {
+    let (user, token, purpose) = callback(manager, provider, params, |purpose| match purpose {
+        FlowPurpose::SignIn => true,
+        FlowPurpose::Link(owner) => local_user == Some(owner),
+    })
+    .await?;
+    complete_browser_flow(user, token, purpose, store).await
+}
+
+pub(crate) async fn complete_browser_flow(
+    user: User,
+    token: TokenResponse,
+    purpose: FlowPurpose,
+    store: &(impl SocialAccountStore + ?Sized),
+) -> Result<CallbackOutcome, SocialiteError> {
+    match purpose {
+        FlowPurpose::SignIn => Ok(CallbackOutcome::ProviderIdentity(Box::new(user))),
+        FlowPurpose::Link(owner) => AccountLinker::default()
+            .link_with_token(store, owner, &user, Some(token))
+            .await
+            .map(CallbackOutcome::AccountLinked),
+    }
+}
+
+fn redirect(
+    manager: &SocialiteManager,
+    provider: &str,
+    use_pkce: bool,
+    purpose: FlowPurpose,
+) -> Result<String, SocialiteError> {
+    let (state, url, flow) = prepare_redirect(manager, provider, use_pkce, purpose)?;
+    manager.state_manager().store_browser_flow(state, flow)?;
+    Ok(url)
+}
+
+pub(crate) fn prepare_redirect(
+    manager: &SocialiteManager,
+    provider: &str,
+    use_pkce: bool,
+    purpose: FlowPurpose,
+) -> Result<(String, String, BrowserFlow), SocialiteError> {
+    let session = manager.session_binding()?;
+    let state = StateManager::generate_token();
+    let mut builder = manager.driver(provider)?.state(state.clone());
+    if use_pkce {
+        builder = builder.with_pkce();
+    }
+    let mut driver = builder.build()?;
+    let url = driver.redirect()?;
+    Ok((
+        state,
+        url,
+        BrowserFlow {
+            provider: provider.to_ascii_lowercase(),
+            session,
+            purpose,
+            driver,
+        },
+    ))
+}
+
+async fn callback(
+    manager: &SocialiteManager,
+    provider: &str,
+    params: CallbackParams,
+    accepts: impl FnOnce(FlowPurpose) -> bool,
+) -> Result<(User, TokenResponse, FlowPurpose), SocialiteError> {
+    let (driver, purpose) = consume_callback(manager, provider, &params, accepts)?;
+    let (user, token) = exchange_callback(driver, params).await?;
+    Ok((user, token, purpose))
+}
+
+fn consume_callback(
+    manager: &SocialiteManager,
+    provider: &str,
+    params: &CallbackParams,
+    accepts: impl FnOnce(FlowPurpose) -> bool,
+) -> Result<(crate::Driver, FlowPurpose), SocialiteError> {
+    let session = manager.session_binding()?;
+    let state = params
+        .state
+        .as_deref()
+        .filter(|s| s.len() == 43)
+        .ok_or_else(invalid_callback)?;
+    manager
+        .state_manager()
+        .consume_browser_flow(state, &provider.to_ascii_lowercase(), session, accepts)
+        .ok_or_else(invalid_callback)
+}
+
+pub(crate) async fn exchange_callback(
+    driver: crate::Driver,
+    params: CallbackParams,
+) -> Result<(User, TokenResponse), SocialiteError> {
+    if params.error.is_some() {
+        return Err(SocialiteError::OAuthError(
+            "Provider authorization did not complete".into(),
+        ));
+    }
+    driver.user_and_token_from_code(&params.code).await
+}
+
+pub(crate) fn check_local_user(user_id: i64) -> Result<(), SocialiteError> {
+    if user_id <= 0 {
+        return Err(SocialiteError::InvalidConfig(
+            "An authenticated local user is required".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn invalid_callback() -> SocialiteError {
+    SocialiteError::OAuthError("Invalid, expired, or already used OAuth callback".into())
+}
+
+/// Helper to generate OAuth routes for common web frameworks.
 pub struct RouteHelper;
 
 impl RouteHelper {
-    /// Get the authorization route path
     pub fn auth_path() -> &'static str {
         "/auth/{provider}"
     }
 
-    /// Get the callback route path
     pub fn callback_path() -> &'static str {
         "/auth/{provider}/callback"
     }
 
-    /// Generate callback URL for a provider
     pub fn callback_url(base_url: &str, provider: &str) -> String {
         format!(
             "{}/auth/{}/callback",
@@ -159,7 +332,7 @@ impl RouteHelper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ProviderConfig, SocialiteConfig};
+    use crate::{Driver, ProviderConfig, SocialiteConfig};
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use sha2::{Digest, Sha256};
     use url::Url;
@@ -198,10 +371,24 @@ mod tests {
 
     // Exercise the production code up to the exact form parameters used by
     // get_access_token. Never send the request to a provider.
+    fn callback_driver(
+        manager: &SocialiteManager,
+        provider: &str,
+        session_id: Option<&str>,
+        params: &CallbackParams,
+    ) -> Result<Driver, SocialiteError> {
+        let browser = match session_id {
+            Some(id) => manager.for_session(id)?,
+            None => manager.clone(),
+        };
+        consume_callback(&browser, provider, params, |p| p == FlowPurpose::SignIn)
+            .map(|(driver, _)| driver)
+    }
+
     fn assert_pkce(driver: Driver, url: &str) {
         assert_eq!(query(url, "code_challenge_method").as_deref(), Some("S256"));
         assert!(query(url, "code_verifier").is_none());
-        let params = driver.token_params("test-code").unwrap();
+        let params = driver.code_params("test-code").unwrap();
         let (_, verifier) = params
             .iter()
             .find(|(key, _)| *key == "code_verifier")
@@ -254,6 +441,8 @@ mod tests {
     #[test]
     fn legacy_helpers_require_provider_state_and_preserve_the_pkce_setting() {
         let manager = manager();
+        assert!(redirect_to_provider(&manager, "github", true).is_err());
+        let manager = manager.for_session("trusted-session").unwrap();
         for use_pkce in [true, false] {
             let url = redirect_to_provider(&manager, "github", use_pkce).unwrap();
             let mut params = callback(&url);
@@ -271,7 +460,7 @@ mod tests {
             } else {
                 assert!(query(&url, "code_challenge").is_none());
                 assert!(!driver
-                    .token_params("test-code")
+                    .code_params("test-code")
                     .unwrap()
                     .iter()
                     .any(|(key, _)| *key == "code_verifier"));
@@ -297,6 +486,7 @@ mod tests {
         assert!(!error.to_string().contains("untrusted message"));
         assert!(callback_driver(&manager, "github", Some("session"), &params).is_err());
 
+        let manager = manager.for_session("trusted-session").unwrap();
         let url = redirect_to_provider(&manager, "github", true).unwrap();
         let mut no_code = callback(&url);
         no_code.code.clear();
@@ -322,20 +512,20 @@ mod tests {
     }
 
     #[test]
-    fn test_route_paths() {
+    fn route_paths_and_url() {
         assert_eq!(RouteHelper::auth_path(), "/auth/{provider}");
         assert_eq!(RouteHelper::callback_path(), "/auth/{provider}/callback");
+        assert_eq!(
+            RouteHelper::callback_url("http://localhost:8000/", "google"),
+            "http://localhost:8000/auth/google/callback",
+        );
     }
 
     #[test]
-    fn test_callback_url() {
-        let url = RouteHelper::callback_url("http://localhost:8000", "github");
-        assert_eq!(url, "http://localhost:8000/auth/github/callback");
-    }
-
-    #[test]
-    fn test_callback_url_with_trailing_slash() {
-        let url = RouteHelper::callback_url("http://localhost:8000/", "google");
-        assert_eq!(url, "http://localhost:8000/auth/google/callback");
+    fn callback_query_rejects_ambiguity_and_accepts_denials() {
+        let denied = CallbackParams::parse_query("error=access_denied&state=same-session").unwrap();
+        assert_eq!(denied.state.as_deref(), Some("same-session"));
+        assert!(denied.code.is_empty());
+        assert!(CallbackParams::parse_query("code=a&code=b&state=same-session").is_err());
     }
 }

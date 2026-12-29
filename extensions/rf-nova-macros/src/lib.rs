@@ -11,7 +11,7 @@
 //! silently produced `type Entity = ()` and `type Model = ()` which break any
 //! code that passes `R::Entity` to the generic crud functions.
 //!
-//! Implement the [`rf_nova::resource::Resource`] trait manually instead:
+//! Implement the `rf_nova::resource::Resource` trait manually instead:
 //!
 //! ```ignore
 //! pub struct UserResource;

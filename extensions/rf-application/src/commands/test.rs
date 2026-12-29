@@ -2,13 +2,15 @@ use async_trait::async_trait;
 use rf_domain::{CommandDescriptor, CommandKind};
 use rf_plugins::{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand};
 use serde_json::json;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 use tracing::{info, warn};
 
 pub struct TestCommand {
     descriptor: CommandDescriptor,
-    project_dir: PathBuf,
+    project: Option<PathBuf>,
 }
 
 impl Default for TestCommand {
@@ -30,13 +32,13 @@ impl TestCommand {
 
         Self {
             descriptor,
-            project_dir: PathBuf::from("."),
+            project: None,
         }
     }
 
-    /// Run Cargo in this project without changing the process working directory.
-    pub fn in_directory(mut self, root: impl Into<PathBuf>) -> Self {
-        self.project_dir = root.into();
+    /// Run Cargo in a specific project without changing the server process directory.
+    pub fn in_directory(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.project = Some(directory.into());
         self
     }
 
@@ -69,12 +71,15 @@ impl TestCommand {
 
     /// Führt cargo test aus und sammelt Output
     fn run_cargo_test(
-        project_dir: &Path,
+        project: Option<&Path>,
         filter: Option<&str>,
         verbose: bool,
     ) -> Result<TestRunOutput, CommandError> {
-        let mut cmd = Command::new("cargo");
-        cmd.current_dir(project_dir).arg("test");
+        let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+        if let Some(project) = project {
+            cmd.current_dir(project);
+        }
+        cmd.arg("test");
 
         if verbose {
             cmd.arg("--verbose");
@@ -83,6 +88,11 @@ impl TestCommand {
         // Keep the filter in the test harness arguments.
         cmd.arg("--");
         if let Some(pattern) = filter {
+            if pattern.starts_with('-') {
+                return Err(CommandError::Message(
+                    "Expected a test name, got a Cargo flag".into(),
+                ));
+            }
             cmd.arg(pattern);
         }
         if verbose {
@@ -128,12 +138,20 @@ impl TestCommand {
         let mut filtered = 0;
 
         for line in combined.lines() {
-            // Cargo prints one summary per test binary, followed by doctests.
-            if line.trim_start().starts_with("test result:") {
-                passed += Self::extract_number(line, "passed").unwrap_or(0);
-                failed += Self::extract_number(line, "failed").unwrap_or(0);
-                ignored += Self::extract_number(line, "ignored").unwrap_or(0);
-                filtered += Self::extract_number(line, "filtered out").unwrap_or(0);
+            if line.starts_with("test result: ") {
+                // Try to extract numbers
+                if let Some(p) = Self::extract_number(line, "passed") {
+                    passed += p;
+                }
+                if let Some(f) = Self::extract_number(line, "failed") {
+                    failed += f;
+                }
+                if let Some(i) = Self::extract_number(line, "ignored") {
+                    ignored += i;
+                }
+                if let Some(filt) = Self::extract_number(line, "filtered out") {
+                    filtered += filt;
+                }
             }
         }
 
@@ -224,13 +242,13 @@ impl FoundryCommand for TestCommand {
             warn!("Code-Coverage ist noch nicht vollständig implementiert");
         }
 
-        let project_dir = self.project_dir.clone();
-        let pattern = filter.clone();
+        let project = self.project.clone();
+        let test_filter = filter.clone();
         let output = tokio::task::spawn_blocking(move || {
-            Self::run_cargo_test(&project_dir, pattern.as_deref(), verbose)
+            Self::run_cargo_test(project.as_deref(), test_filter.as_deref(), verbose)
         })
         .await
-        .map_err(|error| CommandError::Message(format!("Cargo task failed: {error}")))??;
+        .map_err(|error| CommandError::Message(error.to_string()))??;
 
         let status = if output.success {
             CommandStatus::Success
@@ -281,10 +299,10 @@ mod tests {
             metadata: Value::Null,
             config: Value::Null,
             options: Default::default(),
-            artifacts: std::sync::Arc::new(crate::stubs::LocalArtifactPort::default()),
-            migrations: std::sync::Arc::new(crate::stubs::SeaOrmMigrationService::default()),
-            seeds: std::sync::Arc::new(crate::stubs::SeaOrmSeedService::default()),
-            validation: std::sync::Arc::new(crate::stubs::SimpleValidationService::default()),
+            artifacts: std::sync::Arc::new(crate::stubs::LocalArtifactPort),
+            migrations: std::sync::Arc::new(crate::stubs::SeaOrmMigrationService),
+            seeds: std::sync::Arc::new(crate::stubs::SeaOrmSeedService),
+            validation: std::sync::Arc::new(crate::stubs::SimpleValidationService),
             storage: std::sync::Arc::new(crate::stubs::InMemoryStorage::default()),
             cache: std::sync::Arc::new(crate::stubs::InMemoryCacheStore::default()),
             queue: std::sync::Arc::new(crate::stubs::InMemoryQueue::default()),
@@ -406,51 +424,39 @@ mod tests {
 
     #[tokio::test]
     async fn test_execute_runs_tests() {
-        // A standalone crate keeps nested Cargo out of this workspace.
+        // An independent workspace avoids asking Cargo to run this test recursively.
         let project = tempfile::tempdir().unwrap();
-        let root = project.path();
         std::fs::write(
-            root.join("Cargo.toml"),
+            project.path().join("Cargo.toml"),
             r#"
-[workspace]
 [package]
-name = "rf-test-fixture"
+name = "rustforge-test-probe"
+version = "0.0.0"
 edition = "2021"
-version = "0.1.0"
-[lib]
-path = "lib.rs"
+[workspace]
 "#,
         )
         .unwrap();
+        std::fs::create_dir(project.path().join("src")).unwrap();
         std::fs::write(
-            root.join("lib.rs"),
+            project.path().join("src/lib.rs"),
             r#"
-#[test] fn included() {}
-#[test] fn another() {}
-#[test] #[ignore] fn later() {}
+#[test] fn green_probe() { assert_eq!(1 + 1, 2); }
+#[test] fn red_probe() { panic!("controlled test failure"); }
 "#,
         )
         .unwrap();
-        std::fs::create_dir(root.join("tests")).unwrap();
-        std::fs::write(
-            root.join("tests/integration.rs"),
-            "#[test] fn included_too() {}",
-        )
-        .unwrap();
-        let command = TestCommand::new().in_directory(root);
-        for (args, passed, ignored, filtered) in [
-            (vec![], 3, 1, 0),
-            (vec!["--filter=included".to_string()], 2, 0, 2),
-        ] {
-            let result = command.execute(create_test_context(args)).await.unwrap();
-            let data = result.data.unwrap();
-            assert_eq!(data["exit_code"], 0, "{}", data["stderr"]);
-            let totals = &data["statistics"];
-            assert_eq!(totals["passed"], passed, "{}", data["stdout"]);
-            assert_eq!(totals["failed"], 0);
-            assert_eq!(totals["ignored"], ignored);
-            assert_eq!(totals["filtered"], filtered);
-            assert_eq!(totals["total"], passed + ignored);
-        }
+        let command = TestCommand::new().in_directory(project.path());
+        let run = |filter: &str| create_test_context(vec!["--filter".into(), filter.into()]);
+        let success = command.execute(run("green_probe")).await.unwrap();
+        assert!(matches!(success.status, CommandStatus::Success));
+        let data = success.data.unwrap();
+        assert_eq!(data["exit_code"], 0);
+        assert_eq!(data["statistics"]["passed"], 1);
+        assert_eq!(data["statistics"]["filtered"], 1);
+        let failure = command.execute(run("red_probe")).await.unwrap();
+        assert!(matches!(failure.status, CommandStatus::Failure));
+        assert_eq!(failure.data.unwrap()["statistics"]["failed"], 1);
+        assert!(command.execute(run("--workspace")).await.is_err());
     }
 }

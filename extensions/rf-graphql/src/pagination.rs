@@ -62,7 +62,7 @@ impl OffsetPaginationInput {
 }
 
 /// Page information for cursor-based pagination
-#[derive(SimpleObject, Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(SimpleObject, Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PageInfo {
     /// Whether there is a next page
     pub has_next_page: bool,

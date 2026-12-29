@@ -1,81 +1,59 @@
-# =============================================================================
-# RustForge Reference Application — Docker image
-# =============================================================================
-#
-# Build context: REPO ROOT (the workspace Cargo.toml must be at context root)
-# Referenced by: examples/reference-app/docker-compose.yml
-#
-#   docker compose -f examples/reference-app/docker-compose.yml build
-#
-# Stage 1 (builder): compiles the release binary using the workspace toolchain.
-# Stage 2 (runtime): copies the binary into a minimal Debian image.
-#
-# HONEST CAPABILITY MAP — what is wired today vs future work:
-#
-#   Mail:           FileMailer by default or a TLS SMTP relay
-#   Database:       SQLite by default or Postgres via DATABASE_URL
-#   Cache:           Local by default, shared with RF_POSTS_REDIS_URL
-#   Storage:         local files under RF_STORAGE_ROOT or RF_STORAGE_DISK=s3
-
-# ── Stage 1: Build ─────────────────────────────────────────────────────────
-FROM rust:1.96.0-bookworm AS builder
-
-# Build tools for native dependencies such as bundled SQLite.
-RUN apt-get update && apt-get install -y \
-    pkg-config \
-    libssl-dev \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
+# syntax=docker/dockerfile:1
+FROM rust:1.96.0-bookworm AS build
 WORKDIR /build
 
+# Keep the Rust SQLite FFI dependencies compatible and link the patched
+# upstream engine in place of their bundled copy (RUSTSEC-2026-0459).
+# Archive and source ID: sqlite.org/download.html and releaselog/3_55_0.html.
+RUN curl --proto '=https' --fail --silent --show-error --location --max-time 90 \
+        https://www.sqlite.org/2026/sqlite-autoconf-3550000.tar.gz -o /tmp/sqlite.tar.gz \
+    && checksum="$(openssl dgst -sha3-256 -r /tmp/sqlite.tar.gz)" \
+    && test "${checksum%% *}" = '21ba795069fe2197759d1622c281c299e1953c6640c327bc5604e2b0a8367a27' \
+    && mkdir -p /opt/rustforge-sqlite \
+    && tar -xzf /tmp/sqlite.tar.gz -C /opt/rustforge-sqlite --strip-components=1 \
+        sqlite-autoconf-3550000/sqlite3.c sqlite-autoconf-3550000/sqlite3.h \
+    && cc -O2 -fPIC -DSQLITE_CORE -DSQLITE_THREADSAFE=1 -DSQLITE_DEFAULT_FOREIGN_KEYS=1 \
+        -DSQLITE_ENABLE_API_ARMOR -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB \
+        -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 \
+        -DSQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_STAT4 \
+        -DSQLITE_ENABLE_UNLOCK_NOTIFY -DSQLITE_SOUNDEX -DSQLITE_USE_URI \
+        -DHAVE_USLEEP=1 -DHAVE_ISNAN -DHAVE_LOCALTIME_R \
+        -c /opt/rustforge-sqlite/sqlite3.c -o /tmp/sqlite3.o \
+    && ar rcs /opt/rustforge-sqlite/libsqlite3.a /tmp/sqlite3.o \
+    && rm /tmp/sqlite.tar.gz /tmp/sqlite3.o
+
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY vendor vendor
+COPY crates crates
+COPY extensions extensions
+COPY examples examples
+COPY benchmarks benchmarks
+COPY tests tests
 
-# Copy all workspace members (cargo workspace resolution requires them all).
-COPY crates ./crates
-COPY extensions ./extensions
-COPY examples ./examples
-COPY tests ./tests
-COPY benchmarks ./benchmarks
+ARG CARGO_BUILD_JOBS=2
+RUN LIBSQLITE3_SYS_USE_PKG_CONFIG=1 SQLITE3_NO_PKG_CONFIG=1 SQLITE3_STATIC=1 \
+    SQLITE3_LIB_DIR=/opt/rustforge-sqlite SQLITE3_INCLUDE_DIR=/opt/rustforge-sqlite \
+    cargo build --locked --release -p reference-app -p rf-transport \
+    && grep -aFq 'c63252be05c68d554991a6c822b67595ea358916c16f2c27d1c611000e56a985' \
+        /build/target/release/reference-app
 
-# BuildKit reuses dependency artifacts across the two builds. Only the
-# selected executable enters the runtime image.
-ARG RF_BUILD=default
-RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    --mount=type=cache,target=/build/target,sharing=locked \
-    set -eu; \
-    case "$RF_BUILD" in \
-        default) set -- ;; \
-        postgres-local) set -- --no-default-features ;; \
-        *) echo "RF_BUILD must be default or postgres-local" >&2; exit 2 ;; \
-    esac; \
-    cargo build --locked --release -p reference-app "$@"; \
-    cp target/release/reference-app /build/reference-app
+FROM buildpack-deps:bookworm-curl
+RUN groupadd --gid 10001 rustforge \
+    && useradd --no-create-home --uid 10001 --gid 10001 rustforge \
+    && install -d -o 10001 -g 10001 -m 0700 /var/lib/rustforge
 
-# ── Stage 2: Runtime ───────────────────────────────────────────────────────
-FROM debian:bookworm-slim
+COPY --from=build /build/target/release/rf-transport /usr/local/bin/rf-transport
+COPY --from=build /build/target/release/reference-app /usr/local/bin/reference-app
 
-# curl: Docker HEALTHCHECK probe against /health/ready.
-# ca-certificates: TLS verification for outbound SMTP.
-RUN apt-get update && apt-get install -y \
-    ca-certificates \
-    curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -u 1000 appuser \
-    && mkdir -p /app/data /tmp/rustforge-mailbox \
-    && chown -R appuser:appuser /app /tmp/rustforge-mailbox
-
-WORKDIR /app
-
-COPY --from=builder /build/reference-app /usr/local/bin/reference-app
-
-USER appuser
-
-# PORT env var controls the listen address (default 3000 set inside the binary).
+ENV APP_ENV=production HOST=0.0.0.0 PORT=3000 RF_STORAGE_ROOT=/var/lib/rustforge
+USER 10001:10001
 EXPOSE 3000
-
-# Docker-level health probe includes the readiness check for the database.
+STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
-    CMD curl -sf "http://localhost:${PORT:-3000}/health/ready" >/dev/null || exit 1
+    CMD if [ -n "$RF_TLS_CERT_FILE" ] || [ -n "$RF_TLS_KEY_FILE" ]; then \
+          rf-transport get --peer "127.0.0.1:${PORT}" --ca "${RF_TLS_CA_FILE:-/run/secrets/ca}" >/dev/null; \
+        else \
+          curl --noproxy '*' --fail --silent --max-time 2 "http://127.0.0.1:${PORT}/health/ready" >/dev/null; \
+        fi
 
-CMD ["reference-app"]
+ENTRYPOINT ["/usr/local/bin/reference-app"]

@@ -8,7 +8,9 @@
 //! - Distributed tracing support
 //! - Laravel-style Log facade
 
+mod channels;
 pub mod facade;
+pub use channels::{LogChannels, LogRecord, Logger, Severity};
 
 /// Error returned when [`init_logging`] fails (e.g., no output configured).
 ///
@@ -369,7 +371,7 @@ mod tests {
         // `LogInitError: Error + Send + Sync + 'static`. If the return type were
         // still `Box<dyn Error>` (not Send+Sync), this line would not compile.
         if false {
-            let _ = init_logging(LogConfig::default())?;
+            init_logging(LogConfig::default())?;
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 # RustForge Documentation
 
-Start with the [application in the repository README](../README.md#the-complete-application)
+Start with the [application in the repository README](../README.md#try-it)
 and the [installation guide](wiki/Installation.md). The example uses the current
 checkout, `rf::run`, controller methods with optional await, and a lightweight
 SQLite database. The [getting-started guide](GETTING_STARTED.md) explains how

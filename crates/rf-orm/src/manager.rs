@@ -69,7 +69,12 @@ impl DatabaseManager {
         crate::config::require_database_url(&config.url)
             .map_err(|error| DbError::InvalidConfig(error.into()))?;
 
-        info!("Connecting to database: {}", mask_password(&config.url));
+        #[cfg(not(feature = "mysql"))]
+        if config.url.starts_with("mysql:") {
+            return Err(DbError::InvalidConfig("MySQL support is disabled".into()));
+        }
+
+        info!(driver = config.driver_label(), "Connecting to database");
 
         // Build connection options
         let mut opt = ConnectOptions::new(&config.url);
@@ -193,24 +198,6 @@ impl DatabaseManager {
     }
 }
 
-/// Mask password in database URL for logging
-fn mask_password(url: &str) -> String {
-    if let Some(at_pos) = url.rfind('@') {
-        if let Some(colon_pos) = url[..at_pos].rfind(':') {
-            if let Some(scheme_pos) = url.find("://") {
-                let scheme_end = scheme_pos + 3;
-                if colon_pos > scheme_end {
-                    let mut masked = String::from(&url[..colon_pos + 1]);
-                    masked.push_str("****");
-                    masked.push_str(&url[at_pos..]);
-                    return masked;
-                }
-            }
-        }
-    }
-    url.to_string()
-}
-
 /// Parse log level string to tracing level
 fn parse_log_level(level: &str) -> log::LevelFilter {
     match level.to_lowercase().as_str() {
@@ -229,20 +216,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_mask_password() {
-        let url = "postgres://user:secret@localhost/db";
-        let masked = mask_password(url);
-        assert!(masked.contains("****"));
-        assert!(!masked.contains("secret"));
-        assert!(masked.contains("user"));
-        assert!(masked.contains("@localhost/db"));
-    }
-
-    #[test]
-    fn test_mask_password_no_password() {
-        let url = "sqlite::memory:";
-        let masked = mask_password(url);
-        assert_eq!(masked, url);
+    fn database_diagnostics_never_render_the_connection_url() {
+        for (url, driver) in [
+            (
+                "postgres://private:private:pass@localhost/data",
+                "postgresql",
+            ),
+            (
+                "postgresql://private@localhost/data?password=private",
+                "postgresql",
+            ),
+            ("mysql://private%40host:p@host/data?token=private", "mysql"),
+            ("sqlite://private/file.sqlite?mode=rwc", "sqlite"),
+            ("malformed-private-connection", "unknown"),
+        ] {
+            let config = DatabaseConfig {
+                url: url.into(),
+                ..DatabaseConfig::default()
+            };
+            assert_eq!(config.driver_label(), driver);
+            assert!(!format!("{config:?}").contains("private"));
+            assert!(!format!("{config:#?}").contains("private"));
+        }
     }
 
     #[test]

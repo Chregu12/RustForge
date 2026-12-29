@@ -6,13 +6,13 @@
 
 use crate::config::{GrantControl, PkceControl, TokenLifetimes};
 use crate::manager::GLOBAL_PASSPORT;
-use time::Duration;
 use rf_passport::{
     ClientRepository, HasApiTokens, OAuthAccessToken, OAuthClient, PassportConfig, PassportError,
     PassportResult, Scope, TokenRepository,
 };
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
+use time::Duration;
 
 /// The Passport facade providing a static-like API for OAuth2 server.
 ///
@@ -246,11 +246,7 @@ impl Passport {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn createToken<T>(
-        user: &T,
-        name: &str,
-        scopes: Vec<String>,
-    ) -> PassportResult<String>
+    pub fn createToken<T>(user: &T, name: &str, scopes: Vec<String>) -> PassportResult<String>
     where
         T: HasApiTokens + Send + Sync,
     {
@@ -262,9 +258,8 @@ impl Passport {
         drop(manager);
 
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                user.create_token(name, scopes, &db, &config).await
-            })
+            tokio::runtime::Handle::current()
+                .block_on(async { user.create_token(name, scopes, &db, &config).await })
         })
     }
 
@@ -297,9 +292,7 @@ impl Passport {
         drop(manager);
 
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                user.tokens(&db).await
-            })
+            tokio::runtime::Handle::current().block_on(async { user.tokens(&db).await })
         })
     }
 
@@ -359,9 +352,7 @@ impl Passport {
         drop(manager);
 
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                user.revoke_all_tokens(&db).await
-            })
+            tokio::runtime::Handle::current().block_on(async { user.revoke_all_tokens(&db).await })
         })
     }
 
@@ -433,7 +424,10 @@ impl Passport {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn createClient(name: &str, redirect: &str) -> PassportResult<(OAuthClient, Option<String>)> {
+    pub fn createClient(
+        name: &str,
+        redirect: &str,
+    ) -> PassportResult<(OAuthClient, Option<String>)> {
         let manager = GLOBAL_PASSPORT.read().unwrap();
         let db = manager.database().ok_or(PassportError::ConfigurationError(
             "Database not configured".to_string(),
@@ -443,7 +437,8 @@ impl Passport {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let repo = ClientRepository::new(&db);
-                repo.create(None, name, vec![redirect.to_string()], false, false, true).await
+                repo.create(None, name, vec![redirect.to_string()], false, false, true)
+                    .await
             })
         })
     }
@@ -581,10 +576,7 @@ mod tests {
 
     #[test]
     fn test_passport_scope_management() {
-        Passport::tokensCan(&[
-            ("read:posts", "Read posts"),
-            ("write:posts", "Write posts"),
-        ]);
+        Passport::tokensCan(&[("read:posts", "Read posts"), ("write:posts", "Write posts")]);
 
         assert!(Passport::hasScope("read:posts"));
         assert!(Passport::hasScope("write:posts"));

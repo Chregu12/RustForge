@@ -28,6 +28,14 @@ pub trait Resource: Serialize {
         serde_json::to_value(self)
     }
 
+    /// Build a response with the conventional top-level data envelope.
+    fn response(self) -> crate::ResourceResponse<Self>
+    where
+        Self: Sized,
+    {
+        crate::ResourceResponse::new(self)
+    }
+
     /// Wrap the resource with a custom key.
     fn wrap(self, key: &str) -> WrappedResource<Self>
     where
@@ -86,11 +94,18 @@ impl<T: Serialize> WrappedResource<T> {
 }
 
 /// A resource with additional metadata.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct ResourceWithMeta<T> {
-    #[serde(flatten)]
     resource: T,
     meta: HashMap<String, Value>,
+}
+
+impl<T: Serialize> Serialize for ResourceWithMeta<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
 }
 
 impl<T: Serialize> ResourceWithMeta<T> {

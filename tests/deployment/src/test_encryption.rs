@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_encryption::{Encryptor, Encrypted};
+    use rf_encryption::{Encrypted, Encryptor};
 
     // ── Key Generation ───────────────────────────────────────────
 

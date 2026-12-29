@@ -1,51 +1,24 @@
-# foundry-command-executor
+# rf-command-executor
 
-Programmatic command execution for Foundry Core
-
-## Overview
-
-This crate is part of the RustForge framework, providing essential functionality for building modern web applications in Rust.
-
-## Features
-
-- Type-safe and performant
-- Async/await support with Tokio
-- Seamless integration with other RustForge components
-- Production-ready implementations
-
-## Installation
-
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-foundry-command-executor = { path = "../foundry-command-executor" }
-```
-
-## Usage
+Run a registered Foundry command with the application's existing ports and configuration.
 
 ```rust
-use foundry-command-executor::*;
+use rf_command_executor::{CommandExecutor, CommandRegistry};
+use rf_plugins::CommandContext;
+use std::sync::Arc;
 
-// Example usage here
+async fn retry_reports(registry: Arc<CommandRegistry>, context: CommandContext) -> anyhow::Result<()> {
+    let executor = CommandExecutor::new(registry).with_context(context);
+    let result = executor
+        .execute("queue:failed", vec!["--queue=reports".into(), "--retry".into()])
+        .await?;
+    anyhow::ensure!(result.exit_code == 0, "Retry failed: {}", result.stderr());
+    Ok(())
+}
 ```
 
-## Documentation
+Build the context with `FoundryApp::command_context` or supply your own `CommandContext`. Register each handler under the name passed to the executor.
 
-For detailed documentation, run:
+`queue` submits the command and its arguments through the provided `QueuePort`. A consumer calls `execute_queued` and uses the result's exit code to decide whether to acknowledge the job. Use a durable queue port and a running consumer for execution across processes. An invocation's arguments and options are persisted in the queue payload.
 
-```bash
-cargo doc --package foundry-command-executor --open
-```
-
-## License
-
-This project is licensed under the MIT OR Apache-2.0 license.
-
-## Contributing
-
-Contributions are welcome! Please see the main RustForge repository for guidelines.
-
-## Part of RustForge
-
-This crate is part of [RustForge](https://github.com/RustForge/RustForge), a comprehensive full-stack application framework for Rust.
+See the [console contract and tests](../../docs/LARAVEL_13_COMMANDS.md).

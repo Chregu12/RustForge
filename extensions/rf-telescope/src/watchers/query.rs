@@ -90,7 +90,7 @@ impl QueryWatcher {
             EntryType::Query,
             json!({
                 "sql": info.sql,
-                "bindings": info.bindings,
+                "bindings": vec!["[redacted]"; info.bindings.len()],
                 "duration_ms": info.duration_ms,
                 "connection": info.connection,
                 "executed_at": info.executed_at,
@@ -175,10 +175,7 @@ impl QueryWatcher {
         // Group queries by SQL
         for entry in queries {
             if let Some(sql) = entry.content.get("sql").and_then(|s| s.as_str()) {
-                query_counts
-                    .entry(sql.to_string())
-                    .or_insert_with(Vec::new)
-                    .push(entry);
+                query_counts.entry(sql.to_string()).or_default().push(entry);
             }
         }
 
@@ -214,10 +211,7 @@ impl QueryWatcher {
         for entry in queries {
             if let Some(sql) = entry.content.get("sql").and_then(|s| s.as_str()) {
                 let normalized = normalize_sql(sql);
-                patterns
-                    .entry(normalized)
-                    .or_insert_with(Vec::new)
-                    .push(entry);
+                patterns.entry(normalized).or_default().push(entry);
             }
         }
 
@@ -477,8 +471,8 @@ mod tests {
 
         let bindings = queries[0].content["bindings"].as_array().unwrap();
         assert_eq!(bindings.len(), 2);
-        assert_eq!(bindings[0], "123");
-        assert_eq!(bindings[1], "active");
+        assert_eq!(bindings[0], "[redacted]");
+        assert_eq!(bindings[1], "[redacted]");
     }
 
     #[tokio::test]

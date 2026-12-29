@@ -368,7 +368,11 @@ async fn agent_full_loop_appends_assistant_and_tool_result_turns() {
     let requests = seen.lock().unwrap();
     assert_eq!(requests.len(), 2, "expected two provider round-trips");
     let msgs = &requests[1].messages;
-    assert_eq!(msgs.len(), 3, "user, assistant(tool_use), user(tool_result)");
+    assert_eq!(
+        msgs.len(),
+        3,
+        "user, assistant(tool_use), user(tool_result)"
+    );
 
     assert_eq!(msgs[0].role, Role::User);
 
@@ -437,7 +441,10 @@ async fn agent_handler_error_becomes_is_error_tool_result() {
             content,
         } => {
             assert_eq!(tool_use_id, "toolu_err");
-            assert!(*is_error, "handler error must surface as is_error tool_result");
+            assert!(
+                *is_error,
+                "handler error must surface as is_error tool_result"
+            );
             assert!(!content.is_empty(), "error message should be carried");
         }
         other => panic!("expected error tool_result, got {other:?}"),
@@ -448,10 +455,11 @@ async fn agent_handler_error_becomes_is_error_tool_result() {
 async fn agent_exceeding_max_turns_yields_max_turns_error() {
     // Provider always asks for a tool — agent can never terminate.
     let provider = MockChatProvider::new(vec![tool_use_response("t", "noop", json!({}))]);
-    let agent = Agent::new(provider).max_turns(4).tool(
-        Tool::new("noop", "no-op", json!({"type":"object"})),
-        |_| Ok("ok".into()),
-    );
+    let agent = Agent::new(provider)
+        .max_turns(4)
+        .tool(Tool::new("noop", "no-op", json!({"type":"object"})), |_| {
+            Ok("ok".into())
+        });
     let err = agent.run("loop").await.unwrap_err();
     match err {
         AiError::MaxTurns(n) => assert_eq!(n, 4),
@@ -590,7 +598,10 @@ async fn provider_targets_v1_messages_with_required_headers() {
         raw.lines().next()
     );
     // Three required headers (case-insensitive header names).
-    assert!(lower.contains("x-api-key: test-key-123"), "missing api key header");
+    assert!(
+        lower.contains("x-api-key: test-key-123"),
+        "missing api key header"
+    );
     assert!(
         lower.contains("anthropic-version: 2023-06-01"),
         "missing/incorrect anthropic-version"
@@ -624,7 +635,11 @@ async fn provider_with_base_url_overrides_and_trims_trailing_slash() {
 
     let raw = handle.await.unwrap();
     // Must be exactly /v1/messages — no double slash.
-    assert!(raw.starts_with("POST /v1/messages "), "path: {:?}", raw.lines().next());
+    assert!(
+        raw.starts_with("POST /v1/messages "),
+        "path: {:?}",
+        raw.lines().next()
+    );
     assert!(
         !raw.contains("POST //v1/messages"),
         "trailing slash not trimmed: {:?}",
@@ -642,7 +657,8 @@ async fn provider_surfaces_api_error_on_non_2xx() {
         let (mut sock, _) = listener.accept().await.unwrap();
         let mut buf = vec![0u8; 4096];
         let _ = sock.read(&mut buf).await.unwrap();
-        let err_body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#;
+        let err_body =
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#;
         let resp = format!(
             "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             err_body.len(),
@@ -673,7 +689,10 @@ async fn provider_surfaces_api_error_on_non_2xx() {
 async fn embeddings_have_configured_dimension() {
     for dim in [1usize, 4, 16, 128] {
         let provider = MockEmbeddingProvider::new(dim);
-        let out = provider.embed(&["a".into(), "bb".into(), "ccc".into()]).await.unwrap();
+        let out = provider
+            .embed(&["a".into(), "bb".into(), "ccc".into()])
+            .await
+            .unwrap();
         assert_eq!(out.len(), 3);
         for v in &out {
             assert_eq!(v.len(), dim, "dim mismatch for {dim}");

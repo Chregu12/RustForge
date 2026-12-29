@@ -1,200 +1,221 @@
-//! Middleware for HTTP request tracking
+//! Axum request tracking. The default capture policy records route templates,
+//! transport peers, timings and status codes. Raw URLs, request bodies, query
+//! parameters and headers may contain credentials and are excluded.
 
 use crate::watchers::request::{RequestInfo, RequestWatcher};
-use crate::Telescope;
+use crate::{Telescope, TelescopeMiddleware};
 use axum::{
-    extract::{MatchedPath, Request, State},
-    http::Method,
-    middleware::{self, FromFnLayer, Next},
+    extract::{ConnectInfo, MatchedPath, Request},
+    middleware::Next,
     response::Response,
 };
-use std::{future::Future, pin::Pin, time::Instant};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Instant,
+};
+use tower::{Layer, Service};
+use uuid::Uuid;
 
-/// Extension for storing request tracking information
 #[derive(Clone)]
 pub struct RequestTracker {
     pub request_id: String,
     pub started_at: Instant,
 }
 
-type TrackingFuture = Pin<Box<dyn Future<Output = Response> + Send>>;
-type TrackingFn = fn(State<Telescope>, Request, Next) -> TrackingFuture;
+struct Pending {
+    watcher: RequestWatcher,
+    #[cfg(feature = "distributed-pulse")]
+    pulse: Option<(crate::pulse::Pulse, String)>,
+    info: RequestInfo,
+    started_at: Instant,
+}
 
-/// Middleware function to track HTTP requests with Telescope
+impl Pending {
+    fn start(telescope: &Telescope, request: &mut Request) -> Option<Self> {
+        if !telescope.is_enabled() || !telescope.config.watch_requests {
+            return None;
+        }
+        let started_at = Instant::now();
+        let route = request
+            .extensions()
+            .get::<MatchedPath>()
+            .map_or("<unmatched>", MatchedPath::as_str);
+        let address = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map_or_else(|| "unknown".to_owned(), |peer| peer.0.ip().to_string());
+        let info = RequestInfo::new(request.method().as_str(), route, address);
+        #[cfg(feature = "distributed-pulse")]
+        let pulse = telescope
+            .pulse
+            .clone()
+            .map(|pulse| (pulse, route.to_owned()));
+        request.extensions_mut().insert(RequestTracker {
+            request_id: Uuid::new_v4().to_string(),
+            started_at,
+        });
+        Some(Self {
+            watcher: RequestWatcher::new(telescope.storage().clone()),
+            #[cfg(feature = "distributed-pulse")]
+            pulse,
+            info,
+            started_at,
+        })
+    }
+
+    async fn finish(self, status: u16) {
+        let elapsed = self.started_at.elapsed();
+        #[cfg(feature = "distributed-pulse")]
+        if let Some((pulse, route)) = self.pulse {
+            pulse
+                .request(&route, elapsed.as_secs_f64() * 1000.0, status)
+                .await;
+        }
+        let info = self
+            .info
+            .with_status(status)
+            .with_duration(elapsed.as_millis() as u64);
+        self.watcher.record(info).await;
+    }
+}
+
+/// Adapter for applications using Axum's `middleware::from_fn`.
 pub async fn track_request(
     telescope: Telescope,
 ) -> impl Fn(Request, Next) -> Pin<Box<dyn Future<Output = Response> + Send>> + Clone {
-    move |req, next| Box::pin(track_request_impl(telescope.clone(), req, next))
+    move |mut request: Request, next: Next| {
+        let pending = Pending::start(&telescope, &mut request);
+        Box::pin(async move {
+            let response = next.run(request).await;
+            if let Some(pending) = pending {
+                pending.finish(response.status().as_u16()).await;
+            }
+            response
+        })
+    }
 }
 
-async fn track_request_impl(telescope: Telescope, req: Request, next: Next) -> Response {
-    if !telescope.is_enabled() || !telescope.config.watch_requests {
-        return next.run(req).await;
+/// Use with `router.layer(telescope_layer(telescope))` after defining routes.
+pub fn telescope_layer(telescope: Telescope) -> TelescopeMiddleware {
+    telescope.middleware()
+}
+
+impl<S> Layer<S> for TelescopeMiddleware {
+    type Service = TelescopeService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        TelescopeService {
+            inner,
+            telescope: self.telescope.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct TelescopeService<S> {
+    inner: S,
+    telescope: Telescope,
+}
+
+impl<S> Service<Request> for TelescopeService<S>
+where
+    S: Service<Request, Response = Response>,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    type Response = Response;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Response, S::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
     }
 
-    let started_at = Instant::now();
-    let method = match *req.method() {
-        Method::GET => "GET",
-        Method::HEAD => "HEAD",
-        Method::POST => "POST",
-        Method::PUT => "PUT",
-        Method::DELETE => "DELETE",
-        Method::CONNECT => "CONNECT",
-        Method::OPTIONS => "OPTIONS",
-        Method::TRACE => "TRACE",
-        Method::PATCH => "PATCH",
-        _ => "OTHER",
-    };
-    let path = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map_or("unmatched", MatchedPath::as_str);
-    let info = RequestInfo::new(method, path, "unknown");
-
-    let response = next.run(req).await;
-    let duration_ms = started_at.elapsed().as_millis() as u64;
-    let info = info
-        .with_status(response.status().as_u16())
-        .with_duration(duration_ms);
-    RequestWatcher::new(telescope.storage().clone())
-        .record(info)
-        .await;
-
-    response
-}
-
-fn track_request_with_state(
-    State(telescope): State<Telescope>,
-    req: Request,
-    next: Next,
-) -> TrackingFuture {
-    Box::pin(track_request_impl(telescope, req, next))
-}
-
-/// Add Telescope request tracking using `Router::layer` after registering routes.
-///
-/// Entries record the matched route template (or `unmatched`), standard HTTP
-/// method, response status, and timing. Custom HTTP methods are recorded as
-/// `OTHER`.
-pub fn telescope_layer(
-    telescope: Telescope,
-) -> FromFnLayer<TrackingFn, Telescope, (State<Telescope>, Request)> {
-    middleware::from_fn_with_state(telescope, track_request_with_state as TrackingFn)
+    fn call(&mut self, mut request: Request) -> Self::Future {
+        let pending = Pending::start(&self.telescope, &mut request);
+        let future = self.inner.call(request);
+        Box::pin(async move {
+            let result = future.await;
+            if let Some(pending) = pending {
+                let status = result
+                    .as_ref()
+                    .map_or(500, |response| response.status().as_u16());
+                pending.finish(status).await;
+            }
+            result
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::EntryType;
-    use axum::{
-        body::{to_bytes, Body},
-        http::{header, StatusCode},
-        routing::{any, get},
-        Router,
-    };
-    use serde_json::json;
-    use std::sync::Arc;
+    use axum::{body::Body, http::StatusCode, routing::get, Extension, Router};
     use tower::ServiceExt;
 
-    fn router(telescope: Telescope) -> Router {
-        Router::new()
-            .route("/users/{id}", any(|| async { "Hello, World!" }))
+    #[tokio::test]
+    async fn layer_tracks_success_and_error_without_capturing_credentials() {
+        let telescope = Telescope::new()
+            .enabled_in_production(true)
+            .watch_requests();
+        let app = Router::new()
+            .route(
+                "/token/{value}",
+                get(|Extension(tracker): Extension<RequestTracker>| async move {
+                    assert!(Uuid::try_parse(&tracker.request_id).is_ok());
+                    StatusCode::NO_CONTENT
+                }),
+            )
             .route(
                 "/error",
-                get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "Error") }),
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
             )
-            .layer(telescope_layer(telescope))
-    }
-
-    #[tokio::test]
-    async fn records_requests_with_safe_metadata_and_preserves_responses() {
-        let telescope = Telescope::new().watch_requests();
-        let app = router(telescope.clone());
-        let request = Request::builder()
-            .uri("/users/private-id?token=secret-query")
-            .header(header::AUTHORIZATION, "Bearer secret-auth")
-            .header(header::COOKIE, "session=secret-cookie")
-            .header("x-forwarded-for", "192.0.2.1")
-            .body(Body::from("secret-body"))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            to_bytes(response.into_body(), 64).await.unwrap(),
-            "Hello, World!"
-        );
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/error")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(to_bytes(response.into_body(), 64).await.unwrap(), "Error");
-
+            .layer(telescope_layer(telescope.clone()));
+        for (path, status) in [
+            ("/token/private-path?key=private-query", 204),
+            ("/error", 500),
+        ] {
+            let request = Request::get(path)
+                .header("authorization", "Bearer private-token")
+                .header("cookie", "session=private-cookie")
+                .header("x-forwarded-for", "203.0.113.25")
+                .extension(ConnectInfo("127.0.0.1:5001".parse::<SocketAddr>().unwrap()))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(app.clone().oneshot(request).await.unwrap().status(), status);
+        }
         let entries = telescope.storage().by_type(EntryType::Request).await;
         assert_eq!(entries.len(), 2);
-        let success = &entries
-            .iter()
-            .find(|entry| entry.content["status"] == 200)
+        assert!(entries.iter().any(|entry| entry.content["status"] == 500));
+        let success = entries.iter().find(|e| e.content["status"] == 204).unwrap();
+        assert_eq!(success.content["path"], "/token/{value}");
+        assert_eq!(success.content["ip_address"], "127.0.0.1");
+        assert!(!serde_json::to_string(&entries)
             .unwrap()
-            .content;
-        assert_eq!(success["method"], "GET");
-        assert_eq!(success["path"], "/users/{id}");
-        assert_eq!(success["headers"], json!({}));
-        assert_eq!(success["query_params"], json!({}));
-        assert_eq!(success["ip_address"], "unknown");
-        assert!(success["user_id"].is_null());
-        assert!(success["session_id"].is_null());
-        assert!(success["duration_ms"].is_u64());
-        assert!(!success.to_string().contains("secret"));
-        assert!(!success.to_string().contains("private-id"));
-        assert!(entries
-            .iter()
-            .any(|entry| { entry.content["status"] == 500 && entry.content["path"] == "/error" }));
+            .contains("private-"));
     }
 
     #[tokio::test]
-    async fn does_not_record_when_telescope_or_request_watching_is_disabled() {
-        let mut disabled = Telescope::new().watch_requests();
-        Arc::make_mut(&mut disabled.config).enabled = false;
-        for telescope in [Telescope::new(), disabled] {
-            let response = router(telescope.clone())
-                .oneshot(
-                    Request::builder()
-                        .uri("/users/42")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(telescope.storage().all().await.is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn records_unmatched_paths_and_custom_methods_without_raw_values() {
-        let telescope = Telescope::new().watch_requests();
-        let response = router(telescope.clone())
-            .oneshot(
-                Request::builder()
-                    .method("PRIVATE-METHOD")
-                    .uri("/missing/private-id")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+    async fn watching_is_opt_in_and_both_layer_adapters_work() {
+        let telescope = Telescope::new().enabled_in_production(true);
+        let empty = Request::get("/").body(Body::empty()).unwrap();
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(telescope.middleware());
+        assert_eq!(app.oneshot(empty).await.unwrap().status(), 200);
+        assert_eq!(telescope.storage().count(None).await, 0);
+        let enabled = telescope.watch_requests();
+        let adapter = track_request(enabled.clone()).await;
+        let app = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(adapter));
+        app.oneshot(Request::get("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
-        let entries = telescope.storage().by_type(EntryType::Request).await;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].content["method"], "OTHER");
-        assert_eq!(entries[0].content["path"], "unmatched");
-        assert_eq!(entries[0].content["status"], 404);
+        assert_eq!(enabled.storage().count(None).await, 1);
     }
 }

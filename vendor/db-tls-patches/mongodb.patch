@@ -1,0 +1,231 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -115,6 +115,7 @@
+ in-use-encryption-unstable = ["in-use-encryption"]
+ log = ["dep:log"]
+ openssl-tls = [
++    "rustls-tls",
+     "dep:openssl",
+     "dep:openssl-probe",
+     "dep:tokio-openssl",
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -193,7 +193,38 @@
+     }
+ 
+     /// Creates a new `Client` connected to the cluster specified by `options`.
+-    pub fn with_options(options: ClientOptions) -> Result<Self> {
++    pub fn with_options(mut options: ClientOptions) -> Result<Self> {
++        use crate::options::{ServerAddress, Tls};
++
++        if matches!(options.tls, Some(Tls::Disabled)) {
++            #[cfg(feature = "socks5-proxy")]
++            if options.socks5_proxy.is_some() {
++                return Err(Error::invalid_argument(
++                    "plaintext MongoDB cannot use a SOCKS5 proxy",
++                ));
++            }
++            let local_seed = match options.hosts.as_slice() {
++                [ServerAddress::Tcp { host, .. }] => {
++                    host.eq_ignore_ascii_case("localhost")
++                        || host
++                            .trim_matches(['[', ']'])
++                            .parse::<std::net::IpAddr>()
++                            .is_ok_and(|address| address.is_loopback())
++                }
++                #[cfg(unix)]
++                [ServerAddress::Unix { .. }] => true,
++                _ => false,
++            };
++            if !local_seed || options.original_srv_info.is_some() {
++                return Err(Error::invalid_argument(
++                    "plaintext MongoDB requires one loopback seed or Unix socket",
++                ));
++            }
++            // A plaintext development peer must not add remote topology members.
++            options.direct_connection = Some(true);
++        } else if options.tls.is_none() {
++            options.tls = Some(Tls::Enabled(Default::default()));
++        }
+         options.validate()?;
+ 
+         // Spawn a cleanup task, similar to register_async_drop
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -122,3 +122,6 @@
+ 
+ #[allow(unused)]
+ use log_warning;
++
++/// Identifies the RustForge database TLS policy at compile time.
++pub const RUSTFORGE_MLKEM_POLICY: () = ();
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -14,10 +14,7 @@
+ #[cfg(feature = "dns-resolver")]
+ mod resolver;
+ pub(crate) mod stream;
+-#[cfg(feature = "openssl-tls")]
+-mod tls_openssl;
+ #[cfg(feature = "rustls-tls")]
+-#[cfg_attr(feature = "openssl-tls", allow(unused))]
+ mod tls_rustls;
+ mod worker_handle;
+ 
+@@ -39,12 +36,10 @@
+     feature = "gcp-oidc"
+ ))]
+ pub(crate) use http::HttpClient;
+-#[cfg(feature = "openssl-tls")]
+-use tls_openssl as tls;
+-#[cfg(all(feature = "rustls-tls", not(feature = "openssl-tls")))]
++#[cfg(feature = "rustls-tls")]
+ use tls_rustls as tls;
+-#[cfg(not(any(feature = "rustls-tls", feature = "openssl-tls")))]
+-compile_error!("At least one of the features 'rustls-tls' or 'openssl-tls' must be enabled.");
++#[cfg(not(feature = "rustls-tls"))]
++compile_error!("MongoDB database TLS requires the Rustls transport.");
+ 
+ #[cfg(feature = "in-use-encryption")]
+ pub(crate) use tls::tls_connect;
+--- a/src/runtime/tls_rustls.rs
++++ b/src/runtime/tls_rustls.rs
+@@ -6,11 +6,10 @@
+ };
+ 
+ use rustls::{
++    RootCertStore,
+     client::ClientConfig,
+     crypto::aws_lc_rs as provider,
+-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName},
+-    Error as TlsError,
+-    RootCertStore,
++    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+ };
+ 
+ use tokio::io::{AsyncRead, AsyncWrite};
+@@ -65,6 +64,20 @@
+ 
+ /// Converts `TlsOptions` into a rustls::ClientConfig.
+ fn make_rustls_config(cfg: TlsOptions) -> Result<rustls::ClientConfig> {
++    if cfg.allow_invalid_certificates == Some(true) {
++        return Err(ErrorKind::InvalidTlsConfig {
++            message: "MongoDB TLS requires certificate verification".into(),
++        }
++        .into());
++    }
++    #[cfg(feature = "openssl-tls")]
++    if cfg.allow_invalid_hostnames == Some(true) {
++        return Err(ErrorKind::InvalidTlsConfig {
++            message: "MongoDB TLS requires hostname verification".into(),
++        }
++        .into());
++    }
++
+     let mut store = RootCertStore::empty();
+     if let Some(path) = cfg.ca_file_path {
+         let ders = CertificateDer::pem_file_iter(&path)
+@@ -80,14 +93,16 @@
+         store.extend(TLS_SERVER_ROOTS.iter().cloned());
+     }
+ 
+-    let config_builder = ClientConfig::builder_with_provider(provider::default_provider().into())
+-        .with_safe_default_protocol_versions()
++    let mut provider = provider::default_provider();
++    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::MLKEM768];
++    let config_builder = ClientConfig::builder_with_provider(Arc::new(provider))
++        .with_protocol_versions(&[&rustls::version::TLS13])
+         .map_err(|e| ErrorKind::InvalidTlsConfig {
+-            message: format!("built-in provider should support default protocol versions: {e}"),
++            message: format!("could not configure TLS 1.3 with ML-KEM-768: {e}"),
+         })?
+         .with_root_certificates(store);
+ 
+-    let mut config = if let Some(path) = cfg.cert_key_file_path {
++    let config = if let Some(path) = cfg.cert_key_file_path {
+         let mut file = BufReader::new(File::open(&path)?);
+         let mut certs = vec![];
+ 
+@@ -123,7 +138,7 @@
+                             path.display(),
+                         ),
+                     }
+-                    .into())
++                    .into());
+                 }
+             }
+         };
+@@ -137,73 +152,5 @@
+         config_builder.with_no_client_auth()
+     };
+ 
+-    if let Some(true) = cfg.allow_invalid_certificates {
+-        // nosemgrep: rustls-dangerous
+-        config // mongodb rating: No Fix Needed
+-            .dangerous()
+-            .set_certificate_verifier(Arc::new(danger::NoCertVerifier(
+-                provider::default_provider(),
+-            )));
+-    }
+-
+     Ok(config)
+ }
+-
+-mod danger {
+-    use super::*;
+-    use rustls::{
+-        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+-        crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
+-        pki_types::UnixTime,
+-        DigitallySignedStruct,
+-        SignatureScheme,
+-    };
+-
+-    #[derive(Debug)]
+-    pub(super) struct NoCertVerifier(pub(super) CryptoProvider);
+-
+-    impl ServerCertVerifier for NoCertVerifier {
+-        fn verify_server_cert(
+-            &self,
+-            _end_entity: &CertificateDer<'_>,
+-            _intermediates: &[CertificateDer<'_>],
+-            _server_name: &ServerName<'_>,
+-            _ocsp: &[u8],
+-            _now: UnixTime,
+-        ) -> std::result::Result<ServerCertVerified, TlsError> {
+-            Ok(ServerCertVerified::assertion())
+-        }
+-
+-        fn verify_tls12_signature(
+-            &self,
+-            message: &[u8],
+-            cert: &CertificateDer<'_>,
+-            dss: &DigitallySignedStruct,
+-        ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+-            verify_tls12_signature(
+-                message,
+-                cert,
+-                dss,
+-                &self.0.signature_verification_algorithms,
+-            )
+-        }
+-
+-        fn verify_tls13_signature(
+-            &self,
+-            message: &[u8],
+-            cert: &CertificateDer<'_>,
+-            dss: &DigitallySignedStruct,
+-        ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+-            verify_tls13_signature(
+-                message,
+-                cert,
+-                dss,
+-                &self.0.signature_verification_algorithms,
+-            )
+-        }
+-
+-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+-            self.0.signature_verification_algorithms.supported_schemes()
+-        }
+-    }
+-}

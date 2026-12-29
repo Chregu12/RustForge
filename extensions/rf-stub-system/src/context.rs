@@ -62,8 +62,7 @@ mod tests {
 
     #[test]
     fn test_context_merge() {
-        let ctx1 = StubContext::new("User")
-            .with_property("id", "i64");
+        let ctx1 = StubContext::new("User").with_property("id", "i64");
 
         let ctx2 = StubContext::new("User")
             .with_property("name", "String")

@@ -1,4 +1,3 @@
-# Audit the complete workspace lockfile without advisory exclusions.
-# The separate reference-profile check also reports normal and build dependencies.
+# Report every RustSec vulnerability in Cargo.lock.
 [advisories]
 ignore = []

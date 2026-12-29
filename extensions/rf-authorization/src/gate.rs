@@ -139,8 +139,10 @@ impl Gate {
 
         let callback = callback_box
             .downcast_ref::<GateCallback<U>>()
+            .cloned()
             .ok_or_else(|| AuthorizationError::GateNotFound("Type mismatch".to_string()))?;
 
+        drop(registry);
         Ok(callback(user))
     }
 

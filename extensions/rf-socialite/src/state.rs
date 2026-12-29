@@ -1,53 +1,48 @@
-//! One-time OAuth state, shared only by clones of the same manager.
+//! State management for CSRF protection in OAuth2 flows
+//!
+//! The state parameter is used to prevent CSRF attacks by ensuring that
+//! the authorization callback comes from the same browser session that
+//! initiated the OAuth flow.
 
-use crate::{Pkce, Result, SocialiteError};
+use crate::{Driver, SocialiteError};
 use base64::Engine;
-use rand::RngCore;
-use sha2::{Digest, Sha256};
+use rand::Rng;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const MAX_STATES: usize = 4096;
+const MAX_PENDING_BROWSER_FLOWS: usize = 4096;
 
-/// A route state always has a provider. Only the legacy helpers omit the
-/// session. Store a digest so the raw session identifier stays out of the map.
-#[derive(PartialEq, Eq)]
-pub(crate) struct LoginBinding {
-    provider: String,
-    session: Option<[u8; 32]>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlowPurpose {
+    SignIn,
+    Link(i64),
 }
 
-impl LoginBinding {
-    pub(crate) fn new(provider: &str, session: Option<&str>) -> Result<Self> {
-        if session.is_some_and(|id| id.trim().is_empty()) {
-            return Err(SocialiteError::InvalidConfig(
-                "A nonempty login session identifier is required".into(),
-            ));
-        }
-        Ok(Self {
-            provider: provider.to_ascii_lowercase(),
-            session: session.map(|id| Sha256::digest(id.as_bytes()).into()),
-        })
-    }
+pub(crate) type SessionBinding = [u8; 32];
+
+pub(crate) struct BrowserFlow {
+    pub(crate) provider: String,
+    pub(crate) session: SessionBinding,
+    pub(crate) purpose: FlowPurpose,
+    pub(crate) driver: Driver,
 }
 
 struct StateEntry {
-    issued: Instant,
-    ttl: Duration,
-    binding: Option<LoginBinding>,
-    pkce: Option<Pkce>,
+    flow: Option<Box<BrowserFlow>>,
+    created_at: Instant,
+    expires_in: Duration,
 }
 
 impl StateEntry {
-    fn is_live(&self) -> bool {
-        self.issued.elapsed() < self.ttl
+    fn is_expired(&self) -> bool {
+        self.created_at.elapsed() >= self.expires_in
     }
 }
 
-/// In-memory state with a default lifetime of ten minutes and 4096 slots.
-/// Route helpers refuse new attempts when all slots are in use. Standalone
-/// generation retains its infallible API and replaces the oldest entry at capacity.
+/// In-memory state manager for CSRF protection
+///
+/// In production, you should use a distributed cache (Redis) or session storage
 #[derive(Clone)]
 pub struct StateManager {
     states: Arc<Mutex<HashMap<String, StateEntry>>>,
@@ -55,12 +50,25 @@ pub struct StateManager {
 }
 
 impl StateManager {
-    /// Create a new empty state store.
+    /// Create a new state manager
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use rf_socialite::state::StateManager;
+    ///
+    /// let manager = StateManager::new();
+    /// let state = manager.generate();
+    /// assert!(manager.verify(&state));
+    /// ```
     pub fn new() -> Self {
-        Self::with_ttl(Duration::from_secs(600))
+        Self {
+            states: Arc::new(Mutex::new(HashMap::new())),
+            default_ttl: Duration::from_secs(600), // 10 minutes
+        }
     }
 
-    /// Create a standalone store with a custom TTL.
+    /// Create a new state manager with custom TTL
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             states: Arc::new(Mutex::new(HashMap::new())),
@@ -68,102 +76,103 @@ impl StateManager {
         }
     }
 
-    /// Generate standalone state for a caller-managed flow.
+    /// Generate a new random state token
     pub fn generate(&self) -> String {
-        self.generate_with_ttl(self.default_ttl)
-    }
-
-    /// Generate standalone state with a custom TTL.
-    pub fn generate_with_ttl(&self, ttl: Duration) -> String {
         let state = Self::generate_token();
-        let mut states = self.states.lock().unwrap();
-        if states.len() >= MAX_STATES {
-            states.retain(|_, entry| entry.is_live());
-            if states.len() >= MAX_STATES {
-                let oldest = states
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.issued)
-                    .map(|(key, _)| key.clone());
-                if let Some(oldest) = oldest {
-                    states.remove(&oldest);
-                }
-            }
-        }
-        states.insert(
-            state.clone(),
-            StateEntry {
-                issued: Instant::now(),
-                ttl,
-                binding: None,
-                pkce: None,
-            },
-        );
+        self.store(&state, self.default_ttl);
         state
     }
 
-    /// Consume standalone state. Login transactions require their original binding.
-    pub fn verify(&self, state: &str) -> bool {
-        self.consume(state, None).is_some()
+    /// Generate a state token with custom TTL
+    pub fn generate_with_ttl(&self, ttl: Duration) -> String {
+        let state = Self::generate_token();
+        self.store(&state, ttl);
+        state
     }
 
-    pub(crate) fn store_login(
+    /// Store a standalone state token. Browser routes use the separately bound entry type.
+    fn store(&self, state: &str, ttl: Duration) {
+        let mut states = self.states.lock().unwrap();
+        states.retain(|_, entry| !entry.is_expired());
+        states.insert(
+            state.to_string(),
+            StateEntry {
+                flow: None,
+                created_at: Instant::now(),
+                expires_in: ttl,
+            },
+        );
+    }
+
+    pub(crate) fn store_browser_flow(
         &self,
         state: String,
-        binding: LoginBinding,
-        pkce: Option<Pkce>,
-    ) -> Result<()> {
+        flow: BrowserFlow,
+    ) -> Result<(), SocialiteError> {
         let mut states = self.states.lock().unwrap();
-        states.retain(|_, entry| entry.is_live());
-        if states.len() >= MAX_STATES || states.contains_key(&state) {
+        states.retain(|_, entry| !entry.is_expired());
+        if states.values().filter(|entry| entry.flow.is_some()).count() >= MAX_PENDING_BROWSER_FLOWS
+        {
             return Err(SocialiteError::OAuthError(
-                "Cannot reserve OAuth login state".into(),
+                "Too many pending OAuth flows".into(),
             ));
         }
         states.insert(
             state,
             StateEntry {
-                issued: Instant::now(),
-                ttl: self.default_ttl,
-                binding: Some(binding),
-                pkce,
+                flow: Some(Box::new(flow)),
+                created_at: Instant::now(),
+                expires_in: self.default_ttl,
             },
         );
         Ok(())
     }
 
-    pub(crate) fn take_login(&self, state: &str, binding: &LoginBinding) -> Result<Option<Pkce>> {
-        self.consume(state, Some(binding))
-            .map(|entry| entry.pkce)
-            .ok_or_else(|| SocialiteError::OAuthError("Invalid or expired OAuth state".into()))
-    }
-
-    // Check and consume under one lock. A different browser or provider cannot
-    // consume the original transaction. No lock survives into the HTTP client.
-    fn consume(&self, state: &str, binding: Option<&LoginBinding>) -> Option<StateEntry> {
+    pub(crate) fn consume_browser_flow(
+        &self,
+        state: &str,
+        provider: &str,
+        session: SessionBinding,
+        accepts: impl FnOnce(FlowPurpose) -> bool,
+    ) -> Option<(Driver, FlowPurpose)> {
         let mut states = self.states.lock().unwrap();
-        let entry = states.get(state)?;
-        if !entry.is_live() {
-            states.remove(state);
+        states.retain(|_, entry| !entry.is_expired());
+        let flow = states.get(state)?.flow.as_ref()?;
+        if flow.provider != provider || flow.session != session || !accepts(flow.purpose) {
             return None;
         }
-        if entry.binding.as_ref() != binding {
-            return None;
-        }
-        states.remove(state)
+        let flow = states.remove(state)?.flow?;
+        Some((flow.driver, flow.purpose))
     }
 
+    /// Verify and consume a state token
+    ///
+    /// Returns `true` if the state is valid and not expired.
+    /// The state is removed after verification (one-time use).
+    pub fn verify(&self, state: &str) -> bool {
+        let mut states = self.states.lock().unwrap();
+
+        // Clean up expired states
+        states.retain(|_, entry| !entry.is_expired());
+
+        if states.get(state).is_some_and(|entry| entry.flow.is_none()) {
+            states.remove(state);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Generate a random token
     pub(crate) fn generate_token() -> String {
-        let mut bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut bytes);
+        let bytes: [u8; 32] = rand::thread_rng().gen();
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
     }
 
-    /// Drop expired entries, including their PKCE material, during idle periods.
+    /// Clean up expired states (should be called periodically)
     pub fn cleanup_expired(&self) {
-        self.states
-            .lock()
-            .unwrap()
-            .retain(|_, entry| entry.is_live());
+        let mut states = self.states.lock().unwrap();
+        states.retain(|_, entry| !entry.is_expired());
     }
 }
 
@@ -176,36 +185,6 @@ impl Default for StateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn expired_login_cannot_release_a_verifier() {
-        let store = StateManager::with_ttl(Duration::ZERO);
-        let binding = || LoginBinding::new("github", Some("session")).unwrap();
-        store
-            .store_login("expired".into(), binding(), Some(Pkce::generate()))
-            .unwrap();
-        assert!(store.take_login("expired", &binding()).is_err());
-        assert!(store.states.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn full_store_refuses_new_logins_and_reclaims_expired_slots() {
-        let store = StateManager::new();
-        let binding = || LoginBinding::new("github", Some("session")).unwrap();
-        store
-            .store_login("original".into(), binding(), Some(Pkce::generate()))
-            .unwrap();
-        for _ in 1..MAX_STATES {
-            store.generate();
-        }
-        assert!(store.store_login("extra".into(), binding(), None).is_err());
-        assert!(store.take_login("original", &binding()).unwrap().is_some());
-        store.generate_with_ttl(Duration::ZERO);
-        store
-            .store_login("replacement".into(), binding(), None)
-            .unwrap();
-        assert_eq!(store.states.lock().unwrap().len(), MAX_STATES);
-    }
 
     #[test]
     fn test_generate_state() {
@@ -238,8 +217,10 @@ mod tests {
 
     #[test]
     fn test_state_expiration() {
-        let manager = StateManager::with_ttl(Duration::ZERO);
+        let manager = StateManager::with_ttl(Duration::from_millis(100));
         let state = manager.generate();
+
+        std::thread::sleep(Duration::from_millis(150));
 
         assert!(!manager.verify(&state));
     }
@@ -254,9 +235,10 @@ mod tests {
 
     #[test]
     fn test_cleanup_expired() {
-        let manager = StateManager::with_ttl(Duration::ZERO);
+        let manager = StateManager::with_ttl(Duration::from_millis(100));
         let _state = manager.generate();
 
+        std::thread::sleep(Duration::from_millis(150));
         manager.cleanup_expired();
 
         let states = manager.states.lock().unwrap();

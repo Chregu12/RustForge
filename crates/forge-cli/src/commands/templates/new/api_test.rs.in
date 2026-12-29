@@ -1,0 +1,84 @@
+#[tokio::test]
+async fn posts_round_trip_through_the_api() -> anyhow::Result<()> {
+    let db = app::database("sqlite::memory:").await?;
+    app::migrations::run(&db, std::path::Path::new("src/migrations"), &["run".into()]).await?;
+    let router = app::router(db);
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/api/posts")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"title":"First post"}"#))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = to_bytes(response.into_body(), 4096).await?;
+    let created: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(created["data"]["title"], "First post");
+    assert!(created["data"]["id"].as_i64().is_some());
+
+    let response = router
+        .oneshot(Request::get("/api/posts").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await?;
+    let listed: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(listed["data"], serde_json::json!([created["data"]]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn protected_api_checks_readiness_identity_and_role_before_writing() -> anyhow::Result<()> {
+    use rf::services::auth::{Claims, JwtManager};
+    use std::sync::Arc;
+
+    let db = app::database("sqlite::memory:").await?;
+    let jwt = Arc::new(JwtManager::new("only-for-this-isolated-in-memory-test")?);
+    let router = app::protected_router(db.clone(), jwt.clone());
+    for (path, expected) in [
+        ("/health/live", StatusCode::OK),
+        ("/health/ready", StatusCode::SERVICE_UNAVAILABLE),
+        ("/api/posts", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty())?)
+            .await?;
+        assert_eq!(response.status(), expected);
+    }
+    app::migrations::run(&db, std::path::Path::new("src/migrations"), &["run".into()]).await?;
+    let response = router
+        .clone()
+        .oneshot(Request::get("/health/ready").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let reader = jwt.generate_token(&Claims::new(1, "reader@example.test".into(), vec![], 1))?;
+    let editor = jwt.generate_token(&Claims::new(
+        2,
+        "editor@example.test".into(),
+        vec!["editor".into()],
+        1,
+    ))?;
+    for (token, expected) in [
+        ("invalid", StatusCode::UNAUTHORIZED),
+        (reader.as_str(), StatusCode::FORBIDDEN),
+        (editor.as_str(), StatusCode::CREATED),
+    ] {
+        let request = Request::post("/api/posts")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(r#"{"title":"Shared"}"#))?;
+        let response = router.clone().oneshot(request).await?;
+        assert_eq!(response.status(), expected);
+    }
+    let request = Request::get("/api/posts")
+        .header("authorization", format!("Bearer {reader}"))
+        .body(Body::empty())?;
+    let response = router.oneshot(request).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await?;
+    let listed: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    Ok(())
+}

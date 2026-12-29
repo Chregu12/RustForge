@@ -1,12 +1,12 @@
 //! # rf-ai — a provider-agnostic AI SDK for RustForge
 //!
 //! A Laravel-13-style, provider-agnostic AI toolkit: text generation,
-//! embeddings, and tool-calling agents behind small async traits. Code against
+//! embeddings, reranking, and tool-calling agents behind small async traits. Code against
 //! [`ChatProvider`] / [`EmbeddingProvider`] and swap the live
 //! [`AnthropicProvider`] for a [`MockChatProvider`] in tests without touching
 //! your application logic.
 //!
-//! Rust has no official Anthropic SDK, so [`AnthropicProvider`] speaks the
+//! [`AnthropicProvider`] speaks the
 //! Anthropic Messages API directly over `reqwest`. The default model is
 //! [`DEFAULT_MODEL`] (`claude-opus-4-8`); sampling parameters are intentionally
 //! omitted by default because the default model rejects them.
@@ -18,7 +18,9 @@
 //! - [`tool`]: [`Tool`] definitions and [`ToolChoice`].
 //! - [`provider`]: the [`ChatProvider`] / [`EmbeddingProvider`] traits and the
 //!   `reqwest`-based [`AnthropicProvider`].
+//! - [`rerank`]: validated, provider-independent candidate reranking.
 //! - [`agent`]: a tool-calling [`Agent`] loop over any [`ChatProvider`].
+//! - [`conversation`]: durable, tenant- and user-scoped threads with optional tool approval.
 //! - [`mock`]: deterministic mock providers for tests.
 //!
 //! ## Quick Start
@@ -39,6 +41,109 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! ## Durable conversations
+//!
+//! `Conversations` follows the user-owned history model in the [Laravel AI SDK]
+//! and provides thread storage and tool review for application web chats.
+//! Open a file-backed `ConversationStore` in an application-owned directory.
+//! Workers on the same host share this file and an assistant namespace.
+//!
+//! ```no_run
+//! use rf_ai::prelude::*;
+//!
+//! async fn follow_up(
+//!     provider: impl ChatProvider,
+//!     authenticated_user_id: &str,
+//!     existing_thread: Option<ThreadId>,
+//!     text: &str,
+//! ) -> ConversationResult<ConversationTurn> {
+//!     let store = ConversationStore::open("private/chat.sqlite").await?;
+//!     let conversations = Conversations::new(provider, store, "customer-support")?
+//!         .system("You are a support assistant.");
+//!     let user = conversations.for_user(authenticated_user_id)?;
+//!     let thread = match existing_thread {
+//!         Some(id) => user.thread(id).await?,
+//!         None => user.start().await?,
+//!     };
+//!     user.send_if_revision(thread.id, thread.revision, text).await
+//! }
+//! ```
+//!
+//! Get the owner from server-side authentication. In a multi-tenant
+//! application use `for_tenant(tenant_id, owner_id)` with two authenticated
+//! identifiers. Keep the thread ID and last committed revision for the next
+//! request. After an uncertain response, retry with the original revision
+//! using `send_if_revision`. `history` returns
+//! committed turns in pages, while the provider receives the latest 32 turns.
+//!
+//! SQLite reserves a thread for up to 45 seconds. A competing request sees
+//! `Busy` while the lease is active. The provider has a 30-second deadline.
+//! If it fails, the store keeps the previous history. If a worker disappears,
+//! its lease expires and a later worker can continue. A provider request and
+//! the local SQLite commit are separate operations. If their outcome is
+//! uncertain, read the committed revision before retrying.
+//!
+//! The SQLite file stores plaintext conversation data and relies on deployment
+//! file permissions. The history and lease share a local file across processes.
+//! Multi-host coordination requires another storage backend.
+//!
+//! ## Tool review for web chat
+//!
+//! This subset of [Laravel Converse tool approvals] pauses one registered tool
+//! call per turn until the authenticated owner approves or rejects the exact
+//! request. Applications provide their own UI, authenticated HTTP handlers and
+//! tool authorization. Platform bots, webhooks and streaming are separate.
+//!
+//! Register an asynchronous tool with a stable version on each worker. Bump
+//! the version when a pending decision should no longer authorize the tool.
+//!
+//! ```no_run
+//! use rf_ai::prelude::*;
+//! use serde_json::json;
+//!
+//! async fn configure(
+//!     provider: impl ChatProvider,
+//! ) -> ConversationResult<Conversations<impl ChatProvider>> {
+//!     let store = ConversationStore::open("private/chat.sqlite").await?;
+//!     Conversations::new(provider, store, "support")?.approval_tool(
+//!         Tool::new("preview_note", "Preview a note", json!({
+//!             "type": "object",
+//!             "properties": {"text": {"type": "string"}},
+//!             "required": ["text"],
+//!         })),
+//!         "preview-note-v1",
+//!         |call| async move {
+//!             let text = call.arguments["text"].as_str()
+//!                 .ok_or_else(|| AiError::Serialization("expected note text".to_owned()))?;
+//!             Ok(text.to_owned())
+//!         },
+//!     )
+//! }
+//! ```
+//!
+//! In the authenticated chat endpoint call `request_turn(thread_id, revision, prompt)`.
+//! A text reply returns [`ReviewedTurn::Completed`]. An approval returns its ID,
+//! tool name and full arguments for display. Use `pending_approval(thread_id)`
+//! to restore the review after navigation or a worker restart. The decision
+//! endpoint accepts the thread ID, approval ID and an [`ApprovalDecision`] and
+//! calls `decide_tool`. The stored arguments are the only arguments executed.
+//! Call `resume_tool` after a decision to get the final reply, or retry that
+//! operation after a provider failure. The ordinary `send` methods keep their
+//! text-only behavior and respect a pending approval on the same thread.
+//!
+//! A rejection gives the model a tool error. Approved effects are attempted at
+//! most once by this store. If a worker disappears after the claim, check the
+//! handler's external effect using the approval ID. `abandon_approval` can
+//! discard the unfinished turn once the 30-second claim expires. The tool
+//! timeout is 20 seconds. Abandoning also works before a decision and after a
+//! result, and never reverses the handler's effect. Model replies have a
+//! separate deadline. The committed transcript and later model context contain
+//! the user prompt and final reply. The reviewed request and decision can be
+//! retrieved by approval ID.
+//!
+//! [Laravel AI SDK]: https://laravel.com/docs/13.x/ai-sdk#conversation-context
+//! [Laravel Converse tool approvals]: https://laravel.com/docs/13.x/converse#tool-approvals
 //!
 //! ## Tool-calling agent (offline, no network)
 //!
@@ -80,29 +185,65 @@
 //! ```
 
 pub mod agent;
+pub mod conversation;
 pub mod error;
+pub mod knowledge;
+pub mod media;
 pub mod message;
 pub mod mock;
 pub mod provider;
 pub mod request;
+pub mod rerank;
 pub mod response;
 pub mod tool;
 
-pub use agent::{Agent, PromptRun, ToolHandler};
+pub use agent::{Agent, AgentEvent, AgentResult, PromptRun, ToolHandler};
+pub use conversation::converse;
+pub use conversation::{
+    ApprovalDecision, ApprovalId, ApprovalPhase, ApprovedToolCall, Attachment, ConversationError,
+    ConversationResult, ConversationStore, ConversationTurn, Conversations, ReviewedTurn, Thread,
+    ThreadId, ThreadPage, ToolApproval, UserConversations,
+};
 pub use error::{AiError, AiResult};
+pub use media::{
+    AudioFormat, AzureImageProvider, ElevenLabsProvider, GroqTranscriptionProvider,
+    ImageEditProvider, ImageEditRequest, ImageFormat, ImageProvider, ImageRequest, Media,
+    MistralAudioProvider, OpenRouterMediaProvider, SpeechProvider, SpeechRequest, Transcript,
+    TranscriptionProvider, TranscriptionRequest, XaiImageProvider,
+};
+#[cfg(feature = "bedrock-media")]
+pub use media::{BedrockCredentials, BedrockImageProvider};
 pub use message::{ContentBlock, Message, Role, Source};
 pub use mock::{MockChatProvider, MockEmbeddingProvider};
-pub use provider::{AnthropicProvider, ChatProvider, EmbeddingProvider};
+pub use provider::{
+    AnthropicProvider, ChatProvider, EmbeddingProvider, Fallback, GeminiProvider, OpenAiProvider,
+    StreamingProvider, TextStream,
+};
 pub use request::{ChatRequest, DEFAULT_MODEL};
+pub use rerank::{
+    CohereRerankProvider, LoopbackRerankProvider, RankedDocument, RerankDocument, RerankError,
+    RerankProvider, RerankRequest, RerankScore, Reranker,
+};
 pub use response::{ChatResponse, Usage};
 pub use tool::{Tool, ToolChoice};
 
 /// Common imports for downstream crates.
 pub mod prelude {
     pub use crate::{
-        Agent, AiError, AiResult, AnthropicProvider, ChatProvider, ChatRequest, ChatResponse,
-        ContentBlock, EmbeddingProvider, Message, Role, Source, Tool, ToolChoice,
+        Agent, AgentResult, AiError, AiResult, AnthropicProvider, ApprovalDecision, ApprovalId,
+        ApprovalPhase, ApprovedToolCall, AudioFormat, AzureImageProvider, ChatProvider,
+        ChatRequest, ChatResponse, ContentBlock, ConversationError, ConversationResult,
+        ConversationStore, ConversationTurn, Conversations, ElevenLabsProvider, EmbeddingProvider,
+        Fallback, GeminiProvider, GroqTranscriptionProvider, ImageEditProvider, ImageEditRequest,
+        ImageFormat, ImageProvider, ImageRequest, LoopbackRerankProvider, Media, Message,
+        MistralAudioProvider, OpenAiProvider, OpenRouterMediaProvider, RankedDocument,
+        RerankDocument, RerankError, RerankProvider, RerankRequest, RerankScore, Reranker,
+        ReviewedTurn, Role, Source, SpeechProvider, SpeechRequest, StreamingProvider, TextStream,
+        Thread, ThreadId, Tool, ToolApproval, ToolChoice, Transcript, TranscriptionProvider,
+        TranscriptionRequest, UserConversations, XaiImageProvider,
     };
+    #[cfg(feature = "bedrock-media")]
+    pub use crate::{BedrockCredentials, BedrockImageProvider};
 }
 
 #[cfg(test)]

@@ -46,6 +46,7 @@
 
 pub mod csrf;
 pub mod extractors;
+pub mod method_override;
 pub mod middleware;
 pub mod response;
 pub mod router;
@@ -55,15 +56,18 @@ pub mod versioning;
 
 // Re-exports for convenience
 pub use csrf::{
-    csrf_field, csrf_meta, csrf_token, CsrfConfig, CsrfLayer, CsrfMiddleware, CsrfToken,
-    CsrfTokenStore,
+    csrf_field, csrf_meta, csrf_token, current_csrf_token, CsrfConfig, CsrfLayer, CsrfMiddleware,
+    CsrfOriginPolicy, CsrfToken, CsrfTokenStore, InvalidCsrfOrigin,
 };
+pub use method_override::{method_field, MethodOverride, OriginalMethod};
 pub use middleware::{
     compression_layer, cors_layer, default_security_headers_layer, security_headers_layer,
-    timeout_layer, tracing_layer, CorsConfig, HstsConfig, SecurityHeadersConfig,
-    SecurityHeadersLayer, SecurityHeadersService,
+    streaming_compression_layer, timeout_layer, tracing_layer, CorsConfig, HstsConfig,
+    SecurityHeadersConfig, SecurityHeadersLayer, SecurityHeadersService,
 };
 pub use router::RouterBuilder;
-pub use session::{Session, SessionConfig, SessionDriver};
-pub use session_facade::{in_session_scope, session_scope, SessionFacade};
+pub use session::{SameSite, Session, SessionConfig, SessionDriver, SessionMiddleware};
+#[cfg(feature = "session-postgres")]
+pub use session_facade::PostgresSessionBlocking;
+pub use session_facade::{in_session_scope, session_scope, session_scope_with, SessionFacade};
 pub use versioning::{ApiVersion, VersionedRouter};

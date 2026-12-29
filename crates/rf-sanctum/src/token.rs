@@ -26,10 +26,25 @@ pub struct PersonalAccessToken {
 }
 
 /// New token with plaintext value (only returned once)
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct NewToken {
     pub access_token: String, // Plaintext token (show once)
     pub token: PersonalAccessToken,
+}
+
+impl NewToken {
+    /// Return the Laravel-style bearer representation for a persisted token.
+    pub fn bearer_token(&self) -> String {
+        format!("{}|{}", self.token.id, self.access_token)
+    }
+}
+
+impl std::fmt::Debug for NewToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewToken")
+            .field("id", &self.token.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PersonalAccessToken {
@@ -56,7 +71,7 @@ impl PersonalAccessToken {
     /// Check if token is expired
     pub fn is_expired(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
-            expires_at < OffsetDateTime::now_utc()
+            expires_at <= OffsetDateTime::now_utc()
         } else {
             false
         }

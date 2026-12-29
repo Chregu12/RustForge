@@ -388,6 +388,50 @@ mod tests {
         connection_id: u32,
     }
 
+    #[derive(Clone)]
+    struct Counter {
+        count: Arc<Mutex<u32>>,
+    }
+
+    impl Counter {
+        fn new() -> Self {
+            Self {
+                count: Arc::new(Mutex::new(0)),
+            }
+        }
+
+        fn increment(&self) -> u32 {
+            let mut count = self.count.lock().unwrap();
+            *count += 1;
+            *count
+        }
+
+        fn get(&self) -> u32 {
+            *self.count.lock().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_to_a_scoped_service_are_shared_only_within_that_request() {
+        let mut registry = ServiceRegistry::new();
+        registry.register(Scope::Scoped, || Arc::new(Counter::new()));
+        let manager = ScopeManager::new(Arc::new(registry));
+        for request_id in ["first", "second"] {
+            manager
+                .with_scope(request_id.to_owned(), async {
+                    let scope = ScopedContainer::current().unwrap();
+                    let first: Arc<Counter> = scope.resolve().unwrap();
+                    assert_eq!(first.get(), 0);
+                    assert_eq!(first.increment(), 1);
+                    let second: Arc<Counter> = scope.resolve().unwrap();
+                    assert_eq!(second.get(), 1);
+                    assert_eq!(second.increment(), 2);
+                    assert_eq!(first.get(), 2);
+                })
+                .await;
+        }
+    }
+
     #[tokio::test]
     async fn test_scoped_instance_created_once_per_scope() {
         let mut registry = ServiceRegistry::new();
@@ -459,6 +503,7 @@ mod tests {
             .with_scope("request-1".to_string(), async {
                 let db: Arc<TenantDatabase> =
                     ScopedContainer::current().unwrap().resolve().unwrap();
+                assert_eq!(db.tenant_id, "tenant-1");
                 db.connection_id
             })
             .await;
@@ -467,6 +512,7 @@ mod tests {
             .with_scope("request-2".to_string(), async {
                 let db: Arc<TenantDatabase> =
                     ScopedContainer::current().unwrap().resolve().unwrap();
+                assert_eq!(db.tenant_id, "tenant-2");
                 db.connection_id
             })
             .await;

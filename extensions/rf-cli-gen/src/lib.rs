@@ -341,6 +341,8 @@ impl Default for TestGenerator {
     }
 }
 
+// Utility functions
+
 /// Produce a simple English plural of an already-snake_case word.
 /// Handles the most common cases (e.g. post → posts, category → categories).
 fn to_plural(s: &str) -> String {

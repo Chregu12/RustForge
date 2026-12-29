@@ -342,6 +342,12 @@ impl Rule for MinLengthRule {
         }
     }
 
+    fn message_parameters(&self, _: &Value) -> serde_json::Map<String, Value> {
+        [("min".into(), serde_json::Value::from(self.min))]
+            .into_iter()
+            .collect()
+    }
+
     fn message(&self) -> String {
         format!("This field must be at least {} characters", self.min)
     }
@@ -386,6 +392,12 @@ impl Rule for MaxLengthRule {
             )),
             None => Err("Value must be a string".to_string()),
         }
+    }
+
+    fn message_parameters(&self, _: &Value) -> serde_json::Map<String, Value> {
+        [("max".into(), serde_json::Value::from(self.max))]
+            .into_iter()
+            .collect()
     }
 
     fn message(&self) -> String {
@@ -442,6 +454,15 @@ impl Rule for BetweenLengthRule {
             }
             None => Err("Value must be a string".to_string()),
         }
+    }
+
+    fn message_parameters(&self, _: &Value) -> serde_json::Map<String, Value> {
+        [
+            ("min".into(), serde_json::Value::from(self.min)),
+            ("max".into(), serde_json::Value::from(self.max)),
+        ]
+        .into_iter()
+        .collect()
     }
 
     fn message(&self) -> String {

@@ -913,79 +913,47 @@ Source: `sandbox/probes/metrics_prometheus/src/main.rs` (Stable).
 
 ## 15. CLI: scaffold, migrate, run
 
-**Intent.** Use the `forge` CLI to generate a model, migration, and controller;
-run migrations; start the dev server.
+Start in the RustForge checkout. This creates a posts API and a second model.
 
 ```sh
-# Create a new project.
-forge new my-app
+cargo install --locked --path crates/forge-cli
+forge new my-app --template api --framework-path "$PWD"
 cd my-app
-
-# Generate a model (Model!() DSL, plural table name auto-derived).
-forge make model Post
-
-# Generate a model + its migration in one step.
 forge make model Comment --migration
-
-# Generate a migration manually.
-forge make migration create_posts_table
-
-# Generate a controller.
-forge make controller PostController
-
-# Run all pending migrations.
-forge migrate
-
-# Start the dev server (default port 8000).
-forge serve
-forge serve --port 3001
+forge make controller CommentController --api
+forge make test CommentRoutes
+cargo test
+forge migrate status
+forge migrate run
+forge db seed
+forge route:list --json
+forge serve --host 127.0.0.1 --port 3001
 ```
 
-The generated model produces a `Model!(Post { name: String })` with the table
-name `posts` (pluralised from the struct name). The generated migration SQL
-targets the same plural table name, so `create!` / `find!` / `update!` / `delete!`
-work with no hand-editing.
-
-Verify after generation:
-
-```rust
-// Compile-time proof that the plural table name matches.
-assert_eq!(<Post as rf_db_facade::Model>::TABLE, "posts");
-```
-
-Source: `sandbox/probes/scaffold_codegen_verify/src/main.rs` and
-`crates/forge-cli/src/main.rs` (Stable — generated code is warning-clean and
-compile-verified in CI).
+The registered models include `Post` and `Comment`. The controller generator
+creates a Rust module. Add its routes in `src/lib.rs` after choosing the
+access checks. SQLite stores data under `database/`. To use PostgreSQL, set
+`DATABASE_URL` before migrating and serving. The
+[CLI guide](../crates/forge-cli/README.md) covers rolling back a batch,
+seeding, the queue worker and the application console.
 
 ---
 
 ## 16. Deploy artifacts
 
-For the reference API use its [Dockerfile and manifests](deployment/docker.md).
-For a standalone Cargo binary called `my-app`, run one of these commands in
-the package directory. The command refuses to replace existing output files.
+Run from the project directory. Commit the application's `Cargo.lock`.
+Choose the service name and ports for your environment. Generation refuses to
+overwrite an existing manifest.
 
 ```sh
-forge deploy generate --name my-app --port 3001
-forge deploy generate --name my-app --port 3001 --postgres 16 --redis
-forge deploy generate --name my-app --port 3001 --kubernetes --image my-app:v1.0.0
+forge deploy generate my-app --port 3001 --postgres 16-bookworm --redis \
+    --kubernetes --image registry.example.test/my-app:v1
 ```
 
-The [generator](../crates/forge-cli/src/commands/deploy.rs) writes
-`Dockerfile`, `docker-compose.yml` and, when requested, Kubernetes
-`deployment.yaml` and `service.yaml` under `k8s/`. The Dockerfile builds the
-named binary with the pinned Rust version and runs it as an unprivileged
-user. It copies `Cargo.toml`, `Cargo.lock` and `src/`. Add any other required
-build inputs yourself. An external path dependency such as the checkout
-used by `forge new --minimal` needs a build context that includes it.
-
-Compose sets `PORT` for your application. Make sure it listens on the
-container interface and reads that variable. For PostgreSQL, supply
-`POSTGRES_PASSWORD` as a random URL-safe string through the environment.
-The application receives a database URL. Redis and PostgreSQL use the
-internal Compose network. Validate the result with `docker compose config --quiet`.
-
-The [Kubernetes generator](../extensions/rf-deploy/src/lib.rs) assumes
-`GET /health/live` and `GET /health/ready`. Pass `--liveness-path /live`
-and `--readiness-path /ready` for different endpoints. Adapt secrets,
-storage and access rules to your deployment before applying the manifests.
+The result includes `Dockerfile`, `Dockerfile.dockerignore`,
+`docker-compose.yml`, `k8s/deployment.yaml`, `k8s/service.yaml` and
+`k8s/migrate.yaml`. Omit `--postgres` for SQLite, which uses a migration
+init container on Kubernetes. Supply `RUSTFORGE_PATH` when building against
+a checkout. Set `JWT_SECRET` for the API. For the bundled database, also
+set `POSTGRES_PASSWORD` and `DATABASE_URL`. Follow the
+[deployment guide](../extensions/rf-deploy/README.md) before starting services.

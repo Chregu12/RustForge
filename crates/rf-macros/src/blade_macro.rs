@@ -28,7 +28,7 @@
 //! ```
 
 use proc_macro::TokenStream;
-use proc_macro2::{TokenStream as TokenStream2, TokenTree, Delimiter};
+use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::{
     parse::{Parse, ParseStream},
@@ -86,7 +86,8 @@ fn transform_blade_tokens(input: TokenStream2) -> TokenStream2 {
                                     iter.next(); // consume "if"
                                     let condition = collect_until_brace(&mut iter);
                                     if let Some(TokenTree::Group(body)) = iter.next() {
-                                        let body_transformed = transform_blade_tokens(body.stream());
+                                        let body_transformed =
+                                            transform_blade_tokens(body.stream());
                                         output.extend(quote! {
                                             else if #condition {
                                                 #body_transformed
@@ -118,7 +119,8 @@ fn transform_blade_tokens(input: TokenStream2) -> TokenStream2 {
                                 if in_kw == "in" {
                                     let collection = collect_until_brace(&mut iter);
                                     if let Some(TokenTree::Group(body)) = iter.next() {
-                                        let body_transformed = transform_blade_tokens(body.stream());
+                                        let body_transformed =
+                                            transform_blade_tokens(body.stream());
                                         output.extend(quote! {
                                             for #loop_var in #collection {
                                                 #body_transformed
@@ -361,7 +363,7 @@ fn transform_blade_tokens(input: TokenStream2) -> TokenStream2 {
                 let lit_str = lit.to_string();
                 if lit_str.starts_with('"') && lit_str.ends_with('"') {
                     // String literal - output as HTML
-                    let content = &lit_str[1..lit_str.len()-1];
+                    let content = &lit_str[1..lit_str.len() - 1];
                     output.extend(quote! {
                         __blade_output.push_str(#content);
                     });
@@ -399,7 +401,9 @@ fn transform_blade_tokens(input: TokenStream2) -> TokenStream2 {
 }
 
 /// Collect tokens until we hit a brace
-fn collect_until_brace(iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>) -> TokenStream2 {
+fn collect_until_brace(
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
+) -> TokenStream2 {
     let mut tokens = TokenStream2::new();
     while let Some(token) = iter.peek() {
         if matches!(token, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace) {
@@ -411,7 +415,9 @@ fn collect_until_brace(iter: &mut std::iter::Peekable<impl Iterator<Item = Token
 }
 
 /// Collect tokens until we hit "in" keyword
-fn collect_until_in(iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>) -> TokenStream2 {
+fn collect_until_in(
+    iter: &mut std::iter::Peekable<impl Iterator<Item = TokenTree>>,
+) -> TokenStream2 {
     let mut tokens = TokenStream2::new();
     while let Some(token) = iter.peek() {
         if matches!(token, TokenTree::Ident(i) if i == "in") {

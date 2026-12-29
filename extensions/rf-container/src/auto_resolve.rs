@@ -292,12 +292,10 @@ impl ServiceRegistry {
     /// ```
     pub fn bind_with_scope<T: Resolvable>(&mut self, scope: Scope) {
         let registry_clone = self.clone();
-        self.register(scope, move || {
-            match T::resolve(&registry_clone) {
-                Ok(instance) => Arc::new(instance),
-                Err(e) => {
-                    panic!("Failed to resolve type during factory call: {}", e);
-                }
+        self.register(scope, move || match T::resolve(&registry_clone) {
+            Ok(instance) => Arc::new(instance),
+            Err(e) => {
+                panic!("Failed to resolve type during factory call: {}", e);
             }
         });
     }

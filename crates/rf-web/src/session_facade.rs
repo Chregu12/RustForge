@@ -1,628 +1,539 @@
-//! Laravel-style Session facade for RustForge.
+//! Laravel-style session facade for the current HTTP request.
 //!
-//! The facade exposes a static, no-`.await` API (`Session::get/put/has/forget/
-//! flush/flash`) but is scoped to the **current request's session**, keyed by a
-//! session id carried in a cookie. Each visitor gets their OWN server-side session
-//! map, so a value or flash set by one client can never leak to another.
+//! Wire [`session_scope`] for process-local HTTP sessions, or
+//! [`session_scope_with`] for a configured [`SessionMiddleware`]. The optional
+//! `session-sqlite` and `session-postgres` features share sessions among
+//! workers using the same database and application namespace.
 //!
-//! Isolation works exactly like the per-request auth scope
-//! (`rf_auth::with_auth_scope`) and request context (`rf_request::capture_request`):
-//! the [`session_scope`] middleware mints/loads the caller's session id, sets a
-//! task-local for the duration of the request, and the facade reads/writes the
-//! backing store entry for that id.
+//! The facade operates on a request-local snapshot. Middleware commits the
+//! snapshot and issues a cookie before returning the handler's response.
+//! Requests that race with an update, invalidation, or expiry can receive
+//! HTTP 409. The handler may already have performed application operations.
 //!
-//! **The [`session_scope`] middleware MUST be wired into your router.** Calling
-//! any `SessionFacade` method without an active scope panics with a clear
-//! diagnostic message. There is no silent process-global fallback: in a concurrent
-//! web server, a single shared session across all callers is a security bug
-//! (session data from one client would bleed into every other client).
+//! Call [`SessionFacade::regenerate`] after successful authentication.
+//! [`SessionFacade::invalidate`] clears all values and issues a fresh anonymous
+//! session ID after logout. Both operations revoke the original ID on commit.
+//! [`SessionFacade::flash`] survives through the next request.
 //!
-//! ## Session lifetime and GC
+//! ```no_run
+//! use axum::{middleware::from_fn_with_state, routing::get, Router};
+//! use rf_web::{session_scope_with, SessionConfig, SessionFacade, SessionMiddleware};
+//! use std::time::Duration;
 //!
-//! Sessions have an **idle lifetime**: any session that has not been touched for
-//! longer than the configured lifetime is treated as absent and eligible for
-//! removal. The default is **24 hours** of idle time; override it at runtime with
-//! the `SESSION_LIFETIME_SECS` environment variable.
-//!
-//! Eviction happens in two ways:
-//!
-//! * **Opportunistic** — on every `with_session` access the entry for the current
-//!   request's session id is checked; if expired it is evicted right there before
-//!   a fresh entry is created.
-//! * **Background sweep** — [`session_scope`] lazily spawns a tokio task (once per
-//!   process, only when a tokio runtime is present) that calls [`sweep_sessions`]
-//!   every 15 minutes, evicting all expired entries in one pass.  When no runtime
-//!   is present (CLI, unit tests) the sweep does not run; opportunistic eviction
-//!   still protects correctness.
-//!
-//! ## Flash: true one-request lifetime
-//!
-//! A value written with [`SessionFacade::flash`] is readable on the **next**
-//! request for that same client (via `get`/`has`), then automatically cleared on
-//! the one after — the classic Laravel new/old flash aging, performed by
-//! [`session_scope`] at the start of every request.
-//!
-//! ## Session regeneration (fixation defense)
-//!
-//! Call [`SessionFacade::regenerate`] after a successful login.  It mints a new
-//! session id and migrates the current session data to it, invalidating the old
-//! id.  This prevents session-fixation attacks: an attacker who planted their own
-//! id before the victim's login can no longer use that id once regeneration has
-//! happened.
-//!
-//! [`session_scope`] also guards the other direction: if the client sends a session
-//! id that is not present in the in-memory store (i.e. an unknown, forged, or
-//! **expired** id), a fresh id is generated rather than echoing the attacker-supplied
-//! value.
-//!
-//! # Examples
-//!
-//! ```rust,ignore
-//! // SessionFacade methods MUST be called inside a session_scope — the snippet
-//! // below shows the API shape; see the integration tests for a runnable example
-//! // that wires the middleware.
-//! use rf_web::SessionFacade;
-//! use serde_json::json;
-//!
-//! // (inside a handler covered by session_scope middleware)
-//! SessionFacade::put("user_id", json!(123));
-//! if let Some(user_id) = SessionFacade::get("user_id") {
-//!     println!("User ID: {}", user_id);
-//! }
+//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let sessions = SessionMiddleware::memory(
+//!     SessionConfig::new().cookie_name("rf_session").session_cookie(),
+//!     Duration::from_secs(3600),
+//! )?;
+//! let _router: Router = Router::new()
+//!     .route("/", get(|| async { SessionFacade::id().unwrap() }))
+//!     .layer(from_fn_with_state(sessions, session_scope_with));
+//! # Ok(())
+//! # }
 //! ```
 
+use std::cell::RefCell;
+use std::sync::{Arc, Once};
+use std::time::Duration;
+
 use axum::{
-    extract::Request,
-    http::header,
+    extract::{Request, State},
+    http::{header, HeaderValue, StatusCode},
     middleware::Next,
-    response::Response,
+    response::{IntoResponse, Response},
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cookie::Cookie;
 use once_cell::sync::Lazy;
 use serde_json::Value;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Once, RwLock,
+
+use crate::csrf::CsrfToken;
+use crate::session::{
+    driver::SessionError,
+    http_store::{
+        unix_milliseconds, HttpSessionStore, MemorySessions, RequestSession, SessionData,
+    },
+    SessionConfig, SessionMiddleware, SessionStore,
 };
-use std::time::{Duration, Instant};
 
-/// Cookie name carrying the per-client session id.
-const SESSION_COOKIE: &str = "rf_session";
-
-/// Default session idle lifetime: 24 hours.
-const DEFAULT_SESSION_LIFETIME_SECS: u64 = 86_400;
-
-/// How often the background sweeper wakes up to evict expired sessions.
-const GC_INTERVAL: Duration = Duration::from_secs(15 * 60); // 15 minutes
-
-/// Overridable session lifetime in nanoseconds.  `0` means "use the env var /
-/// hard-coded default".  Tests override this via [`set_test_session_lifetime`]
-/// so they do not need to sleep for 24 hours.
-static SESSION_LIFETIME_NANOS: AtomicU64 = AtomicU64::new(0);
-
-/// Return the currently configured session idle lifetime.
-///
-/// Resolution order:
-/// 1. In-process override (tests only, via [`set_test_session_lifetime`]).
-/// 2. `SESSION_LIFETIME_SECS` environment variable.
-/// 3. Hard-coded 24-hour default.
-fn session_lifetime() -> Duration {
-    let nanos = SESSION_LIFETIME_NANOS.load(Ordering::Relaxed);
-    if nanos > 0 {
-        return Duration::from_nanos(nanos);
-    }
-    let secs = std::env::var("SESSION_LIFETIME_SECS")
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SESSION_LIFETIME_SECS);
-    Duration::from_secs(secs)
-}
-
-/// Data for a single client's session: the key/value map plus the flash bookkeeping
-/// that gives flashed keys a one-request lifetime, and an idle-expiry timestamp.
-struct SessionData {
-    /// Regular + flash values. Flash values live here too so `get`/`has` see them
-    /// transparently for the one request they are alive.
-    data: HashMap<String, Value>,
-    /// Keys flashed during the CURRENT request (become `old` on the next request).
-    flash_new: HashSet<String>,
-    /// Keys flashed during the PREVIOUS request (removed on the next aging).
-    flash_old: HashSet<String>,
-    /// Monotonic timestamp refreshed on every [`with_session`] access.  Used to
-    /// implement idle-expiry: a session is expired when
-    /// `last_activity.elapsed() > session_lifetime()`.
-    last_activity: Instant,
-}
-
-impl Default for SessionData {
-    fn default() -> Self {
-        Self {
-            data: HashMap::new(),
-            flash_new: HashSet::new(),
-            flash_old: HashSet::new(),
-            last_activity: Instant::now(),
-        }
-    }
-}
-
-impl SessionData {
-    /// Returns `true` when this session has been idle longer than the configured
-    /// lifetime and should be treated as absent.
-    fn is_expired(&self) -> bool {
-        self.last_activity.elapsed() > session_lifetime()
-    }
-
-    /// Advance the flash lifecycle by one request (called at request start):
-    /// drop values that were flashed two requests ago, and promote this-request
-    /// flashes to `old` so they survive exactly one further request.
-    fn age_flash(&mut self) {
-        let expiring = std::mem::take(&mut self.flash_old);
-        for key in &expiring {
-            // Only remove if it is still a flash value and was not overwritten by a
-            // durable `put` under the same key in the meantime.
-            if !self.flash_new.contains(key) {
-                self.data.remove(key);
-            }
-        }
-        self.flash_old = std::mem::take(&mut self.flash_new);
-    }
-}
-
-/// Process-wide backing store: one [`SessionData`] per session id. Sessions living
-/// server-side keyed by id is correct and intentional; the isolation comes from
-/// each request only ever touching its OWN id (via the task-local below).
-///
-/// Entries are bounded by `session_lifetime()` and periodically evicted by the
-/// background sweeper started in [`ensure_session_gc_started`].
-static SESSIONS: Lazy<RwLock<HashMap<String, SessionData>>> =
-    Lazy::new(|| RwLock::new(HashMap::new()));
+const DEFAULT_SESSION_LIFETIME: Duration = Duration::from_secs(86_400);
+const GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
+static DEFAULT_STORE: Lazy<Arc<MemorySessions>> = Lazy::new(|| Arc::new(MemorySessions::default()));
 
 tokio::task_local! {
-    /// The current request's session id, wrapped in a `RefCell` so that
-    /// [`SessionFacade::regenerate`] can swap in a new id during the same request.
-    static CURRENT_SESSION_ID: RefCell<String>;
+    static CURRENT_SESSION: RefCell<Option<RequestSession>>;
 }
 
-// ---------------------------------------------------------------------------
-// Background GC sweeper
-// ---------------------------------------------------------------------------
-
-/// Evict all sessions whose idle time exceeds the configured lifetime.
-///
-/// Called by the background tokio task every [`GC_INTERVAL`].  Also callable
-/// directly from tests (no tokio runtime required) to trigger a sweep synchronously.
+/// Evict expired sessions from the default process-local store.
 pub fn sweep_sessions() {
-    let lifetime = session_lifetime();
-    let mut store = SESSIONS.write().unwrap();
-    store.retain(|_, v| !v.is_expired() || v.last_activity.elapsed() <= lifetime);
+    DEFAULT_STORE.prune(unix_milliseconds());
 }
 
-/// Ensure the background GC task is spawned exactly once per process.
-///
-/// Uses `std::sync::Once` so repeated calls (one per HTTP request) are
-/// extremely cheap (a single atomic load after the first call).  If called
-/// outside a tokio runtime (CLI, unit tests) the `try_current()` check fails
-/// and no task is spawned — correctness is preserved by opportunistic
-/// eviction inside `with_session`.
-fn ensure_session_gc_started() {
+fn ensure_gc_started() {
     static GC_INIT: Once = Once::new();
     GC_INIT.call_once(|| {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async {
-                loop {
-                    tokio::time::sleep(GC_INTERVAL).await;
-                    sweep_sessions();
-                }
-            });
-        }
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(GC_INTERVAL).await;
+                sweep_sessions();
+            }
+        });
     });
 }
 
-// ---------------------------------------------------------------------------
-// Core access helper
-// ---------------------------------------------------------------------------
+fn current_session<R>(f: impl FnOnce(&mut RequestSession) -> R) -> Option<R> {
+    CURRENT_SESSION
+        .try_with(|cell| cell.borrow_mut().as_mut().map(f))
+        .ok()
+        .flatten()
+}
 
-/// Run `f` against the current request's per-client session.
-///
-/// On every call:
-/// * If the session exists but has expired (idle > lifetime), it is evicted
-///   **opportunistically** right here and a fresh entry is created — the caller
-///   sees an empty session, not stale data.
-/// * `last_activity` is refreshed to now (idle-expiry semantics).
-///
-/// # Panics
-///
-/// Panics if called outside a [`session_scope`] task-local scope.  This is an
-/// explicit fail-fast: in a concurrent web server a process-global session shared
-/// by all callers would be a security bug (data from one client bleeds into every
-/// other client).  Wire [`session_scope`] as a router layer to silence this panic.
-fn with_session<R>(f: impl FnOnce(&mut SessionData) -> R) -> R {
-    CURRENT_SESSION_ID.try_with(|cell| {
-        let sid = cell.borrow().clone();
-        let mut store = SESSIONS.write().unwrap();
+fn with_session<R>(f: impl FnOnce(&mut RequestSession) -> R) -> R {
+    current_session(f).expect(
+        "SessionFacade used without the session_scope middleware — add session_scope or session_scope_with to your router",
+    )
+}
 
-        // Opportunistic expiry: evict this entry now if it has idled out.
-        // The or_default() below then creates a fresh empty entry.
-        if store.get(&sid).map(|d| d.is_expired()).unwrap_or(false) {
-            store.remove(&sid);
-        }
-
-        let entry = store.entry(sid).or_default();
-        // Refresh last-activity timestamp on every access (idle-expiry semantics).
-        entry.last_activity = Instant::now();
-        f(entry)
-    })
-    .unwrap_or_else(|_| {
-        panic!(
-            "SessionFacade used without the session_scope middleware — \
-             add session_scope() to your router. \
-             A process-global shared session does not exist: it would silently \
-             bleed one client's data into every other concurrent client."
-        )
+fn take_session() -> RequestSession {
+    CURRENT_SESSION.with(|cell| {
+        cell.borrow_mut()
+            .take()
+            .expect("a request session is in scope")
     })
 }
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+fn incoming_session_id(req: &Request, name: &str) -> Option<String> {
+    let mut ids = req
+        .headers()
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(Cookie::split_parse)
+        .filter_map(Result::ok)
+        .filter(|cookie| cookie.name() == name);
 
-/// Generate a cryptographically secure session id (256 bits, URL-safe base64).
-fn generate_session_id() -> String {
-    use base64::Engine;
-    use rand::RngCore;
-    let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    let candidate = ids.next()?;
+    // Ambiguous names can come from cookies set on conflicting paths or domains.
+    // Only reuse a single canonical, server-generated identifier.
+    if ids.next().is_some() || candidate.value().len() != 43 {
+        return None;
+    }
+    let mut bytes = [0; 33];
+    match URL_SAFE_NO_PAD.decode_slice(candidate.value(), &mut bytes) {
+        Ok(32) => Some(candidate.value().to_owned()),
+        _ => None,
+    }
 }
 
-/// Extract the `rf_session` id from the request `Cookie` header, if present.
-fn cookie_session_id(req: &Request) -> Option<String> {
-    req.headers()
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|cookies| {
-            cookies.split(';').find_map(|c| {
-                let mut parts = c.trim().splitn(2, '=');
-                let name = parts.next()?.trim();
-                let value = parts.next()?.trim();
-                (name == SESSION_COOKIE).then(|| value.to_string())
-            })
-        })
-}
-
-/// Returns `true` when called from within a task that is running inside a
-/// [`session_scope`] — i.e., from a real HTTP request handler.  Returns `false`
-/// in unit tests, CLI code, or any context where no scope has been established.
-///
-/// Downstream crates (e.g. `rf-views`) use this to decide whether to delegate
-/// flash reads/writes to the per-client [`SessionFacade`] or to a local
-/// fallback, without hard-coding knowledge of the task-local internals.
+/// Check whether the current task is running inside an HTTP session scope.
 pub fn in_session_scope() -> bool {
-    CURRENT_SESSION_ID.try_with(|_| ()).is_ok()
+    CURRENT_SESSION
+        .try_with(|session| session.borrow().is_some())
+        .unwrap_or_default()
 }
 
-// ---------------------------------------------------------------------------
-// Middleware
-// ---------------------------------------------------------------------------
+pub(crate) fn session_csrf_token(lifetime: jiff::SignedDuration) -> Option<CsrfToken> {
+    current_session(|session| {
+        if let Some(token) = &session.data.csrf_token {
+            if !token.is_expired_with_duration(lifetime) {
+                return token.clone();
+            }
+        }
+        session.dirty = true;
+        session
+            .data
+            .csrf_token
+            .insert(CsrfToken::generate())
+            .clone()
+    })
+}
 
-/// Per-request middleware that establishes the current client's session scope.
+pub(crate) fn validate_session_csrf_token(input: &str, lifetime: jiff::SignedDuration) -> bool {
+    current_session(|session| {
+        session
+            .data
+            .csrf_token
+            .as_ref()
+            .is_some_and(|token| token.verify_with_lifetime(input, lifetime))
+    })
+    .unwrap_or_default()
+}
+
+/// Establish a session using the default in-process store and the `rf_session`
+/// cookie. `SESSION_LIFETIME_SECS` sets the idle lifetime (24 hours by default).
+/// `APP_ENV=production` or `SESSION_SECURE=true` marks the cookie Secure.
 ///
-/// On each request it:
-/// 1. reads the `rf_session` cookie, or mints a fresh session id if absent, if
-///    the supplied id is not present in the session store, or if the session has
-///    **expired** (session-fixation defense + idle-expiry enforcement);
-/// 2. ages that session's flash data (one-request lifetime);
-/// 3. runs the handler inside a task-local scope so the [`SessionFacade`] reads
-///    and writes ONLY this client's session; and
-/// 4. sets/refreshes the `rf_session` cookie on the response, using the **final**
-///    session id (which may have changed if the handler called
-///    [`SessionFacade::regenerate`]).
-///
-/// Also lazily starts the background GC sweeper (once per process) that evicts
-/// expired sessions every 15 minutes.
-///
-/// ```ignore
-/// use axum::{Router, routing::get, middleware};
-/// use rf_web::session_scope;
-/// let app = Router::new().route("/", get(handler))
-///     .layer(middleware::from_fn(session_scope));
-/// ```
+/// Use [`session_scope_with`] when workers must share persistent storage.
 pub async fn session_scope(req: Request, next: Next) -> Response {
-    // Lazily start the GC sweeper on the first real request (needs a tokio runtime).
-    ensure_session_gc_started();
+    ensure_gc_started();
+    let config = SessionConfig::new()
+        .cookie_name("rf_session")
+        .session_cookie()
+        .secure(
+            std::env::var("APP_ENV").as_deref() == Ok("production")
+                || std::env::var("SESSION_SECURE").as_deref() == Ok("true"),
+        );
+    let lifetime = std::env::var("SESSION_LIFETIME_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .filter(|value| value.as_millis() <= i64::MAX as u128)
+        .unwrap_or(DEFAULT_SESSION_LIFETIME);
 
-    let candidate_id = cookie_session_id(&req);
+    match SessionMiddleware::new(
+        HttpSessionStore::Memory(DEFAULT_STORE.clone()),
+        config,
+        lifetime,
+    ) {
+        Ok(middleware) => run_session(middleware, req, next).await,
+        Err(error) => storage_unavailable(error),
+    }
+}
 
-    // Session fixation + expiry defense: only reuse a supplied session id when it
-    // actually exists in the store AND has not expired.  An attacker can plant an
-    // id before the victim visits; if we echo that id back as authenticated, they
-    // know the victim's session.  An expired session is similarly rejected.
-    // Resolve, touch and age the session together, so a sweep or regeneration
-    // cannot remove the id between the lookup and the update.
-    let session_id = {
-        let mut store = SESSIONS.write().unwrap();
-        let id = candidate_id
-            .filter(|key| store.get(key).is_some_and(|data| !data.is_expired()))
-            .unwrap_or_else(generate_session_id);
-        let data = store.entry(id.clone()).or_default();
-        data.last_activity = Instant::now();
-        data.age_flash();
-        id
-    };
+/// Establish a session using application-supplied storage and cookie options.
+///
+/// Add to Axum with `middleware::from_fn_with_state(sessions, session_scope_with)`.
+/// Layer this middleware outside session-bound CSRF protection.
+pub async fn session_scope_with(
+    State(middleware): State<SessionMiddleware>,
+    req: Request,
+    next: Next,
+) -> Response {
+    run_session(middleware, req, next).await
+}
 
-    // Run the handler inside a task-local scope.  The RefCell lets the handler
-    // call SessionFacade::regenerate() to swap the session id mid-request; we
-    // capture the final id (which may differ from session_id) before the scope
-    // ends so we can set the correct cookie.
-    let (final_id, mut response) = CURRENT_SESSION_ID
-        .scope(
-            RefCell::new(session_id),
-            async move {
-                let response = next.run(req).await;
-                // Still inside the scope — read back the (possibly regenerated) id.
-                let final_id = CURRENT_SESSION_ID.with(|cell| cell.borrow().clone());
-                (final_id, response)
-            },
-        )
-        .await;
+/// A session scope that serializes requests sharing one cookie across replicas.
+/// Use a dedicated PostgreSQL lock pool so waiting requests cannot exhaust
+/// the connection pool used by handlers or session writes.
+#[cfg(feature = "session-postgres")]
+#[derive(Clone)]
+pub struct PostgresSessionBlocking {
+    session: SessionMiddleware,
+    lock_pool: sqlx::PgPool,
+    namespace: String,
+    wait: Duration,
+}
 
-    // Add the Secure flag when:
-    //   • APP_ENV=production (fail-safe: production traffic should always be HTTPS), or
-    //   • SESSION_SECURE=true is explicitly set.
-    // In development and test environments the flag is omitted so localhost HTTPS
-    // is not required.
-    let secure_attr = {
-        let env = std::env::var("APP_ENV").unwrap_or_default();
-        let forced = std::env::var("SESSION_SECURE").as_deref() == Ok("true");
-        if env == "production" || forced { "; Secure" } else { "" }
-    };
-    let cookie = format!(
-        "{}={}; Path=/; HttpOnly; SameSite=Lax{}",
-        SESSION_COOKIE, final_id, secure_attr
-    );
-    if let Ok(value) = cookie.parse() {
-        response.headers_mut().append(header::SET_COOKIE, value);
+#[cfg(feature = "session-postgres")]
+impl PostgresSessionBlocking {
+    /// All replicas must use the same lock database and namespace for a session store.
+    pub fn new(
+        session: SessionMiddleware,
+        lock_pool: sqlx::PgPool,
+        namespace: impl Into<String>,
+        wait: Duration,
+    ) -> Result<Self, SessionError> {
+        let namespace = namespace.into();
+        if namespace.trim().is_empty() || !(1..=60_000).contains(&wait.as_millis()) {
+            return Err(SessionError::StorageError(
+                "Invalid PostgreSQL session lock namespace or timeout".into(),
+            ));
+        }
+        Ok(Self {
+            session,
+            lock_pool,
+            namespace,
+            wait,
+        })
     }
 
-    response
+    /// Use with Axum's `from_fn_with_state` in place of `session_scope_with`.
+    /// Place it outside session-bound CSRF protection.
+    pub async fn layer(State(config): State<Self>, req: Request, next: Next) -> Response {
+        let Some(id) = incoming_session_id(&req, config.session.cookie.name()) else {
+            return run_session(config.session, req, next).await;
+        };
+        let lock = tokio::time::timeout(config.wait, async {
+            let mut transaction = config.lock_pool.begin().await?;
+            sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+                .bind(format!("{}ms", config.wait.as_millis()))
+                .execute(&mut *transaction)
+                .await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 1380336200))")
+                .bind(format!(
+                    "{}:{}:{id}",
+                    config.namespace.len(),
+                    config.namespace
+                ))
+                .execute(&mut *transaction)
+                .await?;
+            Ok::<_, sqlx::Error>(transaction)
+        })
+        .await;
+        let transaction = match lock {
+            Ok(Ok(transaction)) => transaction,
+            Ok(Err(error))
+                if error
+                    .as_database_error()
+                    .is_none_or(|error| error.code().as_deref() != Some("55P03")) =>
+            {
+                return storage_unavailable(SessionError::StorageError(error.to_string()));
+            }
+            _ => return (StatusCode::CONFLICT, "Session is busy").into_response(),
+        };
+        let response = run_session(config.session, req, next).await;
+        if let Err(error) = transaction.rollback().await {
+            tracing::warn!(%error, "PostgreSQL session lock release failed");
+        }
+        response
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Facade
-// ---------------------------------------------------------------------------
+#[derive(Clone)]
+struct HttpSessionScope;
 
-/// The SessionFacade providing a static API scoped to the current request's session.
+async fn run_session(middleware: SessionMiddleware, mut req: Request, next: Next) -> Response {
+    if req.extensions().get::<HttpSessionScope>().is_some() {
+        tracing::error!("Multiple HTTP session layers configured for one request");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    req.extensions_mut().insert(HttpSessionScope);
+    let session = if let Some(id) = incoming_session_id(&req, middleware.cookie.name()) {
+        match middleware.store.load(&id).await {
+            Ok(Some(row)) => Some(RequestSession::loaded(id, row)),
+            Ok(None) => None,
+            Err(error) => return storage_unavailable(error),
+        }
+    } else {
+        None
+    };
+    let mut session = session.unwrap_or_else(|| RequestSession::new(SessionStore::generate_id()));
+    session.age_flash();
+    let (mut response, session) = CURRENT_SESSION
+        .scope(RefCell::new(Some(session)), async move {
+            let mut response = next.run(req).await;
+            for (key, value) in rf_response::take_flash(&mut response) {
+                SessionFacade::flash(key, Value::String(value));
+            }
+            (response, take_session())
+        })
+        .await;
+
+    let mut cookie = middleware.cookie;
+    cookie.set_value(session.id.clone());
+    let Ok(mut cookie_header) = HeaderValue::from_str(&cookie.to_string()) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    cookie_header.set_sensitive(true);
+
+    match middleware.store.save(session, middleware.idle_millis).await {
+        Ok(true) => {
+            response
+                .headers_mut()
+                .append(header::SET_COOKIE, cookie_header);
+            response
+        }
+        Ok(false) => (
+            StatusCode::CONFLICT,
+            "Session changed or expired during the request",
+        )
+            .into_response(),
+        Err(error) => storage_unavailable(error),
+    }
+}
+
+fn storage_unavailable(error: SessionError) -> Response {
+    tracing::error!(%error, "HTTP session storage failed");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Session storage unavailable",
+    )
+        .into_response()
+}
+
+/// A static API for the current HTTP session snapshot.
 ///
-/// Wire [`session_scope`] into your router so each client gets its own isolated
-/// session.  **Calling any method without an active [`session_scope`] is a
-/// programming error and panics immediately** — there is no silent process-global
-/// fallback.  In a concurrent web server, a shared process-global session would
-/// silently bleed one client's data into every other concurrent client, which is
-/// a security bug.
-///
-/// Sessions expire after a configurable idle lifetime (default 24 hours).  An
-/// expired session is treated as absent: `get` returns `None` and the next write
-/// creates a fresh entry.
-///
-/// # DX-layer convenience — task-local requirement
-///
-/// `SessionFacade` is part of RustForge's **optional** Laravel-style DX layer. Every
-/// method reads/writes the per-client session identified by the task-local set by the
-/// [`session_scope`] middleware.
-///
-/// **`session_scope` is required.** Any call to `get`, `put`, `has`, `forget`,
-/// `flush`, or `flash` outside a [`session_scope`]-wrapped handler panics with a
-/// diagnostic message telling you exactly what to fix.
-///
-/// To check whether a scope is active before calling the facade (e.g. in shared
-/// helper code that may run both inside and outside a request), use
-/// [`in_session_scope()`].
-///
-/// # Examples
-///
-/// ```rust,ignore
-/// // These calls must be inside a handler covered by session_scope middleware.
-/// use rf_web::SessionFacade;
-/// use serde_json::json;
-///
-/// SessionFacade::put("user_id", json!(123));
-/// if let Some(user_id) = SessionFacade::get("user_id") {
-///     println!("User ID: {}", user_id);
-/// }
-/// ```
+/// Accessors and mutations require [`session_scope`] or [`session_scope_with`].
+/// [`Self::id`], [`Self::regenerate`], and [`Self::invalidate`] can also be
+/// called outside a session scope, where there is no session to act on.
 pub struct SessionFacade;
 
 impl SessionFacade {
-    /// Get a value from the current client's session (includes a flash value that
-    /// is still alive for this request).
+    /// Get a value, including flash data visible on this request.
     pub fn get(key: &str) -> Option<Value> {
-        with_session(|s| s.data.get(key).cloned())
+        with_session(|session| session.data.values.get(key).cloned())
     }
 
-    /// Put a durable value into the current client's session.
+    /// Store a durable value, replacing any pending flash value at this key.
     pub fn put(key: impl Into<String>, value: Value) {
         let key = key.into();
-        with_session(|s| {
-            // A durable put cancels any pending flash expiry for this key.
-            s.flash_new.remove(&key);
-            s.flash_old.remove(&key);
-            s.data.insert(key, value);
+        with_session(|session| {
+            session.data.flash_new.remove(&key);
+            session.data.flash_old.remove(&key);
+            session.data.values.insert(key, value);
+            session.dirty = true;
         });
     }
 
-    /// True if the current client's session has a value (durable or live flash).
+    /// Snapshot the durable and flash values visible to the current request.
+    pub fn all() -> std::collections::HashMap<String, Value> {
+        with_session(|session| session.data.values.clone())
+    }
+
+    /// Test for a durable or flash value in this session.
     pub fn has(key: &str) -> bool {
-        with_session(|s| s.data.contains_key(key))
+        with_session(|session| session.data.values.contains_key(key))
     }
 
-    /// Remove a value from the current client's session.
+    /// Remove a value from this session.
     pub fn forget(key: &str) {
-        with_session(|s| {
-            s.data.remove(key);
-            s.flash_new.remove(key);
-            s.flash_old.remove(key);
+        with_session(|session| {
+            session.data.values.remove(key);
+            session.data.flash_new.remove(key);
+            session.data.flash_old.remove(key);
+            session.dirty = true;
         });
     }
 
-    /// Clear the current client's session entirely.
+    /// Clear session values, flash values, and the CSRF token while keeping the ID.
     pub fn flush() {
-        with_session(|s| {
-            s.data.clear();
-            s.flash_new.clear();
-            s.flash_old.clear();
+        with_session(|session| {
+            session.data = SessionData::default();
+            session.dirty = true;
         });
     }
 
-    /// Flash a value for exactly one request: it is readable via [`get`](Self::get)
-    /// / [`has`](Self::has) on this client's NEXT request, then automatically
-    /// cleared on the one after (aged out by [`session_scope`]).
+    /// Store a value that remains available through the next request.
     pub fn flash(key: impl Into<String>, value: Value) {
-        Self::flash_many([(key.into(), value)]);
+        let key = key.into();
+        with_session(|session| {
+            session.data.values.insert(key.clone(), value);
+            session.data.flash_new.insert(key);
+            session.dirty = true;
+        });
     }
 
-    /// Store a redirect's messages, input and errors as one session update.
-    pub fn flash_many(values: impl IntoIterator<Item = (String, Value)>) {
-        // Evaluate caller-defined iterators outside the session lock.
-        let values: Vec<_> = values.into_iter().collect();
-        with_session(|s| {
-            for (key, value) in values {
-                s.data.insert(key.clone(), value);
-                s.flash_new.insert(key);
+    /// Flash redirect fields together without replacing durable session data.
+    pub fn flash_many(fields: std::collections::HashMap<String, Value>) {
+        with_session(|session| {
+            let data = &mut session.data;
+            for (key, value) in fields {
+                if data.values.contains_key(&key)
+                    && !data.flash_old.contains(&key)
+                    && !data.flash_new.contains(&key)
+                {
+                    continue;
+                }
+                data.values.insert(key.clone(), value);
+                data.flash_new.insert(key);
+                session.dirty = true;
             }
         });
     }
 
-    /// Input explicitly flashed by the previous redirect.
+    /// Get an input string from a redirect in the active session.
     pub fn old(key: &str) -> Option<String> {
-        with_session(|s| s.data.get("_old_input")?.get(key)?.as_str().map(str::to_owned))
+        Self::get("_old_input")?
+            .get(key)?
+            .as_str()
+            .map(str::to_owned)
     }
 
-    /// Keep one currently flashed key for one further request.
+    /// Keep one incoming flash value for one more request.
     pub fn keep(key: &str) {
-        with_session(|s| {
-            if s.flash_old.remove(key) {
-                s.flash_new.insert(key.to_owned());
+        with_session(|session| {
+            if session.data.flash_old.remove(key) {
+                session.data.flash_new.insert(key.to_owned());
+                session.dirty = true;
             }
         });
     }
 
-    /// Keep all currently flashed keys for one further request.
+    /// Keep every incoming flash value for one more request.
     pub fn reflash() {
-        with_session(|s| s.flash_new.extend(s.flash_old.drain()));
+        with_session(|session| {
+            let data = &mut session.data;
+            if !data.flash_old.is_empty() {
+                data.flash_new.extend(data.flash_old.drain());
+                session.dirty = true;
+            }
+        });
     }
 
-    /// Snapshot flash messages without including durable session data.
-    pub fn flashed() -> HashMap<String, Value> {
-        with_session(|s| {
-            s.flash_new.union(&s.flash_old)
-                .filter_map(|key| s.data.get(key).map(|v| (key.clone(), v.clone())))
+    /// Return only the flash data visible to this request.
+    pub fn flashed() -> std::collections::HashMap<String, Value> {
+        with_session(|session| {
+            let data = &session.data;
+            data.flash_new
+                .union(&data.flash_old)
+                .filter_map(|key| data.values.get(key).map(|v| (key.clone(), v.clone())))
                 .collect()
         })
     }
 
-    /// Remove flash values only, including any added in this request.
+    /// Clear incoming and outgoing flash values without touching durable data.
     pub fn clear_flash() {
-        with_session(|s| {
-            for key in s.flash_new.drain().chain(s.flash_old.drain()) {
-                s.data.remove(&key);
+        with_session(|session| {
+            let data = &mut session.data;
+            for key in data.flash_new.drain().chain(data.flash_old.drain()) {
+                data.values.remove(&key);
+                session.dirty = true;
             }
         });
     }
 
-    /// Regenerate the session id, migrating all session data to a fresh id.
-    ///
-    /// Call this immediately after a successful login to defend against session
-    /// fixation: any id the attacker may have planted (e.g. via a shared link or
-    /// XSS) becomes invalid the moment the user authenticates, because the
-    /// authenticated session now lives under a brand-new id that the attacker does
-    /// not know.
-    ///
-    /// - All current session data (durable values and flash bookkeeping) is
-    ///   preserved under the new id.
-    /// - The old id is removed from the store so subsequent requests bearing it
-    ///   are treated as unknown and get a fresh session (no fixation, no replay).
-    /// - [`session_scope`] automatically picks up the new id for the `Set-Cookie`
-    ///   header at the end of the request.
-    /// - Outside a session scope (CLI / unit tests) this is a no-op.
+    /// Rotate the session ID and renew the CSRF token on next use.
+    /// Values and flash data survive the rotation.
     pub fn regenerate() {
-        let _ = CURRENT_SESSION_ID.try_with(|cell| {
-            let old_id = cell.borrow().clone();
-            let new_id = generate_session_id();
-
-            // Migrate data from old to new id in the global store.
-            {
-                let mut store = SESSIONS.write().unwrap();
-                if let Some(data) = store.remove(&old_id) {
-                    store.insert(new_id.clone(), data);
-                } else {
-                    store.entry(new_id.clone()).or_default();
-                }
-            }
-
-            // Update the task-local so subsequent with_session() calls use the new
-            // id, and so session_scope picks up the new id for Set-Cookie.
-            *cell.borrow_mut() = new_id;
-        });
+        current_session(|session| session.rotate(false));
     }
 
-    /// Return the current session id, if running inside a [`session_scope`].
-    ///
-    /// Returns `None` outside a request scope (CLI, unit tests without an explicit
-    /// scope).  Primarily useful for testing and debugging.
+    /// Clear the session and issue a fresh ID. Use this after logout.
+    pub fn invalidate() {
+        current_session(|session| session.rotate(true));
+    }
+
+    /// Return the current session ID when a request session is active.
     pub fn id() -> Option<String> {
-        CURRENT_SESSION_ID.try_with(|cell| cell.borrow().clone()).ok()
+        current_session(|session| session.id.clone())
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    // -----------------------------------------------------------------------
-    // Test helpers
-    // -----------------------------------------------------------------------
-
-    /// Run a closure inside a fresh, uniquely-keyed session scope so tests do not
-    /// clobber each other (each test id is distinct to avoid cross-test interference).
     fn in_session<R>(id: &str, f: impl FnOnce() -> R) -> R {
-        CURRENT_SESSION_ID.sync_scope(RefCell::new(id.to_string()), f)
-    }
-
-    /// Override the session idle lifetime for a test, returning the previous value.
-    /// Callers must restore via [`restore_session_lifetime`] when done.
-    fn set_test_session_lifetime(d: Duration) -> u64 {
-        let nanos = d.as_nanos() as u64;
-        SESSION_LIFETIME_NANOS.swap(nanos, Ordering::SeqCst)
-    }
-
-    /// Restore the session lifetime previously returned by [`set_test_session_lifetime`].
-    fn restore_session_lifetime(prev: u64) {
-        SESSION_LIFETIME_NANOS.store(prev, Ordering::SeqCst);
-    }
-
-    /// Artificially age a session entry so that it appears to have been idle for
-    /// `age`.  Used in tests to simulate expiry without sleeping.
-    ///
-    /// Uses `Instant::checked_sub` — callers must pass an `age` that is shorter
-    /// than the system uptime (any value ≤ a few hours is always safe).
-    fn age_session_for_test(id: &str, age: Duration) {
-        let mut store = SESSIONS.write().unwrap();
-        if let Some(data) = store.get_mut(id) {
-            if let Some(past) = Instant::now().checked_sub(age) {
-                data.last_activity = past;
+        let now = unix_milliseconds();
+        let session = match DEFAULT_STORE.load(id, now) {
+            Some(row) => RequestSession::loaded(id.to_owned(), row),
+            None => {
+                let mut records = DEFAULT_STORE.records.write().unwrap();
+                if records.get(id).is_some_and(|row| row.expires_at <= now) {
+                    records.remove(id);
+                }
+                RequestSession::new(id.to_owned())
             }
-        }
+        };
+        let (output, session) =
+            CURRENT_SESSION.sync_scope(RefCell::new(Some(session)), || (f(), take_session()));
+        assert!(DEFAULT_STORE.save(
+            session,
+            now,
+            now + DEFAULT_SESSION_LIFETIME.as_millis() as i64
+        ));
+        output
     }
 
-    // -----------------------------------------------------------------------
-    // Existing session-isolation and flash tests (unchanged semantics)
-    // -----------------------------------------------------------------------
+    fn expire_session_for_test(id: &str) {
+        DEFAULT_STORE
+            .records
+            .write()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .expires_at = 0;
+    }
+
+    fn age_flash_for_test(id: &str) {
+        let now = unix_milliseconds();
+        let row = DEFAULT_STORE.load(id, now).unwrap();
+        let expires_at = row.expires_at;
+        let mut session = RequestSession::loaded(id.to_owned(), row);
+        session.age_flash();
+        assert!(DEFAULT_STORE.save(session, now, expires_at));
+    }
 
     #[test]
     fn test_session_put_and_get() {
@@ -673,7 +584,10 @@ mod tests {
         in_session("client_a", || SessionFacade::put("secret", json!("A")));
         // A different session id sees NOTHING from client A.
         in_session("client_b", || {
-            assert!(!SessionFacade::has("secret"), "client B must not see A's data");
+            assert!(
+                !SessionFacade::has("secret"),
+                "client B must not see A's data"
+            );
             SessionFacade::put("secret", json!("B"));
             assert_eq!(SessionFacade::get("secret"), Some(json!("B")));
         });
@@ -692,8 +606,7 @@ mod tests {
         // Request 2: age_flash runs at scope entry via `age_flash`; simulate the
         // middleware aging then read — value must be present.
         {
-            let mut store = SESSIONS.write().unwrap();
-            store.entry("flash_life".to_string()).or_default().age_flash();
+            age_flash_for_test("flash_life");
         }
         in_session("flash_life", || {
             assert_eq!(
@@ -704,8 +617,7 @@ mod tests {
         });
         // Request 3: age again -> gone.
         {
-            let mut store = SESSIONS.write().unwrap();
-            store.entry("flash_life".to_string()).or_default().age_flash();
+            age_flash_for_test("flash_life");
         }
         in_session("flash_life", || {
             assert!(
@@ -719,7 +631,10 @@ mod tests {
     fn test_in_session_scope_detects_scope() {
         assert!(!in_session_scope(), "no scope outside in_session helper");
         in_session("scope_detect", || {
-            assert!(in_session_scope(), "in_session_scope() must return true inside scope");
+            assert!(
+                in_session_scope(),
+                "in_session_scope() must return true inside scope"
+            );
         });
     }
 
@@ -758,28 +673,16 @@ mod tests {
 
     #[test]
     fn test_regenerate_old_id_removed_from_store() {
-        in_session("regen_old_gone", || {
+        let (old_id, new_id) = in_session("regen_old_gone", || {
             SessionFacade::put("secret", json!("data"));
-            let old_id = SessionFacade::id().expect("must be in scope");
-
+            let old_id = SessionFacade::id().unwrap();
             SessionFacade::regenerate();
-            let new_id = SessionFacade::id().expect("must be in scope");
-
-            // Old id must be absent from the store (prevents replay / fixation).
-            let store = SESSIONS.read().unwrap();
-            assert!(
-                !store.contains_key(&old_id),
-                "old session id must be removed from the store after regeneration"
-            );
-            // New id must carry the data.
-            assert!(
-                store
-                    .get(&new_id)
-                    .map(|s| s.data.contains_key("secret"))
-                    .unwrap_or(false),
-                "new session id must hold the migrated data"
-            );
+            (old_id, SessionFacade::id().unwrap())
         });
+
+        let store = DEFAULT_STORE.records.read().unwrap();
+        assert!(!store.contains_key(&old_id));
+        assert!(store[&new_id].data.values.contains_key("secret"));
     }
 
     #[test]
@@ -886,38 +789,28 @@ mod tests {
     // TTL / GC tests (Cycle-17 Item 2)
     // -----------------------------------------------------------------------
 
-    /// (a) A session whose last_activity is artificially aged past the configured
-    /// lifetime is treated as absent (get returns None; a fresh empty session is
-    /// silently created on access), proving opportunistic eviction in with_session.
+    /// An expired record loads as an empty session snapshot.
     #[test]
     fn test_expired_session_treated_as_absent() {
         let id = "ttl_expired_session";
-
-        // Set a short lifetime (100 ms) so we can age the session well past it.
-        let prev = set_test_session_lifetime(Duration::from_millis(100));
 
         // Insert a session entry with a known value.
         in_session(id, || {
             SessionFacade::put("key", json!("should_disappear"));
         });
         assert!(
-            SESSIONS.read().unwrap().contains_key(id),
+            DEFAULT_STORE.records.read().unwrap().contains_key(id),
             "session must be in the store after insert"
         );
 
-        // Age the entry by 200 ms (well past the 100 ms lifetime).
-        age_session_for_test(id, Duration::from_millis(200));
+        expire_session_for_test(id);
 
-        // Now access the session: with_session must detect the expired entry,
-        // evict it, and create a fresh one — so the old value is gone.
         in_session(id, || {
             assert!(
                 !SessionFacade::has("key"),
                 "expired session must be treated as absent — old value must not leak"
             );
         });
-
-        restore_session_lifetime(prev);
     }
 
     /// (b) sweep_sessions() removes expired entries and shrinks the map.
@@ -927,9 +820,6 @@ mod tests {
     #[test]
     fn test_gc_sweep_removes_expired_entries() {
         let prefix = "sweep_test_";
-
-        // Use a 100 ms lifetime for this test.
-        let prev = set_test_session_lifetime(Duration::from_millis(100));
 
         let total = 6usize;
         let to_expire = 4usize;
@@ -945,15 +835,20 @@ mod tests {
         // Record store size before eviction (may include other test sessions, so
         // count only the ones we just inserted).
         {
-            let store = SESSIONS.read().unwrap();
-            let our_count = (0..total).filter(|i| store.contains_key(&format!("{}{}", prefix, i))).count();
-            assert_eq!(our_count, total, "all {total} sessions must be present before sweep");
+            let store = DEFAULT_STORE.records.read().unwrap();
+            let our_count = (0..total)
+                .filter(|i| store.contains_key(&format!("{}{}", prefix, i)))
+                .count();
+            assert_eq!(
+                our_count, total,
+                "all {total} sessions must be present before sweep"
+            );
         }
 
         // Age the first `to_expire` sessions past the lifetime.
         for i in 0..to_expire {
             let id = format!("{}{}", prefix, i);
-            age_session_for_test(&id, Duration::from_millis(200));
+            expire_session_for_test(&id);
         }
 
         // Run the sweeper directly (no tokio runtime required in this sync test).
@@ -961,7 +856,7 @@ mod tests {
 
         // The expired sessions must be gone; the live ones must remain.
         {
-            let store = SESSIONS.read().unwrap();
+            let store = DEFAULT_STORE.records.read().unwrap();
             for i in 0..to_expire {
                 let id = format!("{}{}", prefix, i);
                 assert!(
@@ -977,19 +872,15 @@ mod tests {
                 );
             }
         }
-
-        restore_session_lifetime(prev);
     }
 
     /// (c) A live (non-expired) session is unaffected by sweep and remains fully
     /// accessible with all its data intact, and remains isolated from other clients.
     #[test]
     fn test_live_session_survives_sweep_and_stays_isolated() {
-        let live_id   = "live_session_survives";
-        let dead_id   = "dead_session_evicted";
-        let other_id  = "other_live_session";
-
-        let prev = set_test_session_lifetime(Duration::from_millis(100));
+        let live_id = "live_session_survives";
+        let dead_id = "dead_session_evicted";
+        let other_id = "other_live_session";
 
         // Insert three sessions.
         in_session(live_id, || {
@@ -1004,14 +895,14 @@ mod tests {
         });
 
         // Age only the dead session.
-        age_session_for_test(dead_id, Duration::from_millis(200));
+        expire_session_for_test(dead_id);
 
         // Sweep: dead_id should be evicted, others remain.
         sweep_sessions();
 
         // The dead session is gone.
         assert!(
-            !SESSIONS.read().unwrap().contains_key(dead_id),
+            !DEFAULT_STORE.records.read().unwrap().contains_key(dead_id),
             "expired session must be removed by sweep"
         );
 
@@ -1041,7 +932,5 @@ mod tests {
                 "other session must not see live_id's 'role'"
             );
         });
-
-        restore_session_lifetime(prev);
     }
 }

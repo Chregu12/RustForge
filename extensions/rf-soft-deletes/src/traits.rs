@@ -125,10 +125,10 @@ mod tests {
         assert!(model.deleted_at().is_none());
 
         model.set_deleted_at(Some(OffsetDateTime::now_utc()));
+        assert_eq!(model.id, 1);
         assert!(model.deleted_at().is_some());
 
         model.set_deleted_at(None);
-        assert_eq!(model.id, 1);
         assert!(model.deleted_at().is_none());
     }
 }

@@ -43,7 +43,7 @@ mod redis;
 
 pub use config::RateLimitConfig;
 pub use error::{RateLimitError, RateLimitResult};
-pub use limiter::{LimitInfo, LimitResult, RateLimiter};
+pub use limiter::{attempt, LimitInfo, LimitResult, RateLimiter};
 pub use memory::MemoryRateLimiter;
 pub use middleware::RateLimitLayer;
 

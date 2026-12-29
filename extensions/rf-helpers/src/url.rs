@@ -1,31 +1,34 @@
 //! URL generation helpers
 
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use rf_global_helpers::navigation;
 use std::collections::HashMap;
 
-/// https://url.spec.whatwg.org/#fragment-percent-encode-set
-const FRAGMENT: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'<').add(b'>').add(b'`');
+const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
 
-/// Generate a URL from a path
+/// Prefer an explicitly supplied base, then the application's configured public origin.
 pub fn url(path: &str, base_url: Option<&str>) -> String {
-    let base = base_url.unwrap_or("http://localhost:3000");
-    let path = if path.starts_with('/') {
-        path
-    } else {
-        &format!("/{}", path)
-    };
-    format!("{}{}", base, path)
+    let configured = navigation::origin();
+    let base = base_url
+        .or(configured.as_deref())
+        .unwrap_or("http://localhost:3000");
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    )
 }
 
-/// Generate a secure URL (HTTPS)
 pub fn secure_url(path: &str, base_url: Option<&str>) -> String {
-    let base = base_url.unwrap_or("https://localhost:3000");
-    let path = if path.starts_with('/') {
-        path
-    } else {
-        &format!("/{}", path)
-    };
-    format!("{}{}", base, path)
+    let base = url(path, base_url);
+    match base.strip_prefix("http://") {
+        Some(rest) => format!("https://{rest}"),
+        None => base,
+    }
 }
 
 /// Generate a URL to an asset
@@ -44,31 +47,35 @@ pub fn secure_asset(path: &str, base_url: Option<&str>) -> String {
     )
 }
 
-/// Generate a named route URL (placeholder - requires route registry)
-pub fn route(name: &str, params: HashMap<String, String>) -> String {
-    // This would typically look up the route from a registry
-    // For now, return a placeholder
-    let mut path = format!("/routes/{}", name);
-    if !params.is_empty() {
-        let query: Vec<String> = params
-            .iter()
-            .map(|(k, v)| format!("{}={}", k, utf8_percent_encode(v, FRAGMENT)))
-            .collect();
-        path = format!("{}?{}", path, query.join("&"));
-    }
-    path
+/// Resolve an application route, failing explicitly on absent required parameters.
+pub fn route(name: &str, params: HashMap<String, String>) -> Option<String> {
+    navigation::route(name, &params)
+}
+pub use navigation::{current, full, previous};
+
+/// The handler key is the same one supplied to the router, including an
+/// optional Controller@method qualifier.
+pub fn action(handler: &str, params: HashMap<String, String>) -> Option<String> {
+    navigation::action(handler, &params)
 }
 
-/// Generate a previous URL (back)
-pub fn previous(default: &str) -> String {
-    // This would typically read from request headers or session
-    // For now, return default
-    default.to_string()
+pub fn to_action(
+    handler: &str,
+    params: HashMap<String, String>,
+) -> Option<rf_global_helpers::RedirectResponse> {
+    action(handler, params).map(rf_global_helpers::redirect)
+}
+
+pub fn to_route(
+    name: &str,
+    params: HashMap<String, String>,
+) -> Option<rf_global_helpers::RedirectResponse> {
+    route(name, params).map(rf_global_helpers::redirect)
 }
 
 /// URL encode a string
 pub fn encode(value: &str) -> String {
-    utf8_percent_encode(value, FRAGMENT).to_string()
+    utf8_percent_encode(value, COMPONENT).to_string()
 }
 
 /// URL decode a string
@@ -81,45 +88,29 @@ pub fn decode(value: &str) -> Result<String, String> {
 
 /// Build a query string from parameters
 pub fn build_query(params: HashMap<String, String>) -> String {
-    params
-        .iter()
-        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+    let mut parts = params
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", encode(&k), encode(&v)))
+        .collect::<Vec<_>>();
+    parts.sort();
+    parts.join("&")
 }
 
-/// Parse a query string into parameters
+/// Parse a form query. Repeated names retain the last value.
 pub fn parse_query(query: &str) -> HashMap<String, String> {
-    query
-        .split('&')
-        .filter_map(|pair| {
-            let mut parts = pair.split('=');
-            let key = parts.next()?;
-            let value = parts.next().unwrap_or("");
-            Some((
-                decode(key).unwrap_or_default(),
-                decode(value).unwrap_or_default(),
-            ))
-        })
+    url::form_urlencoded::parse(query.trim_start_matches('?').as_bytes())
+        .into_owned()
         .collect()
 }
 
-/// Get the current URL (placeholder - requires request context)
-pub fn current() -> String {
-    // This would typically read from the current request
-    "/".to_string()
-}
-
-/// Get the full URL with query string (placeholder)
-pub fn full() -> String {
-    // This would typically read from the current request
-    "/".to_string()
-}
-
-/// Check if the current URL matches a pattern (placeholder)
+/// Match a glob against the current path or configured absolute URL.
 pub fn is_url(pattern: &str) -> bool {
-    // This would typically compare against the current request URL
-    current().contains(pattern)
+    let expression = regex::escape(pattern).replace(r"\*", ".*");
+    regex::Regex::new(&format!("^{expression}$")).is_ok_and(|re| {
+        re.is_match(&current())
+            || re.is_match(navigation::path().trim_start_matches('/'))
+            || re.is_match(&navigation::path())
+    })
 }
 
 #[cfg(test)]
@@ -190,8 +181,8 @@ mod tests {
     fn test_route() {
         let mut params = HashMap::new();
         params.insert("id".to_string(), "123".to_string());
-        let url = route("user.show", params);
-        assert!(url.contains("/routes/user.show"));
-        assert!(url.contains("id=123"));
+        assert!(route("not-registered.show", params).is_none());
+        assert_eq!(encode("a/?b&c=ü#"), "a%2F%3Fb%26c%3D%C3%BC%23");
+        assert_eq!(parse_query("a=b+c&x=%26")["a"], "b c");
     }
 }

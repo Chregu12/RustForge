@@ -4,7 +4,7 @@
 //!
 //! ## Features
 //!
-//! - **Real-time WebSocket Dashboard** - Live updates of queue metrics and job status
+//! - **Legacy queue dashboard** - Authorized ready counts and redacted failed-job metadata
 //! - **Job Tagging System** - Tag jobs by user, model, or custom attributes for easy filtering
 //! - **Queue Balancing** - Auto-balance workers across queues based on workload
 //! - **Historical Metrics** - Store snapshots for time-series analysis and graphing
@@ -13,15 +13,15 @@
 //! - **Recent Jobs Store** - Track recently completed and failed jobs
 //! - **Job Batching** - Batch jobs with progress tracking
 //! - **Job Chaining** - Chain multiple jobs together
-//! - **Advanced Failed Job Handling** - Retry all, retry by tag, flush failed jobs
+//! - **Failed-job operations** - Retry, forget, or flush jobs through the legacy queue backend
 //! - **Queue Metrics** - Comprehensive statistics and throughput tracking
-//! - **Web-based Dashboard** - Full-featured dashboard with filtering, search, and pagination
+//! - **Redis Supervisor** - Run and observe a managed Redis worker pool
 //! - **Horizon Facade** - Static access to Horizon functionality
 //!
 //! ## Example
 //!
 //! ```rust,no_run
-//! use rf_horizon::Horizon;
+//! use rf_horizon::{Horizon, LegacyGate};
 //! use rf_jobs::QueueManager;
 //!
 //! #[tokio::main]
@@ -31,14 +31,19 @@
 //!
 //!     // Create and configure Horizon
 //!     let horizon = Horizon::builder()
-//!         .queue_manager(queue_manager)
+//!         .queue_manager(queue_manager.clone())
 //!         .monitor_queue("default")
 //!         .monitor_queue("emails")
 //!         .failed_job_retention_days(7)
 //!         .build();
 //!
-//!     // Start dashboard server
-//!     horizon.serve("0.0.0.0:8080").await?;
+//!     // Use a verified identity supplied by an application authentication layer.
+//!     struct HorizonOperator;
+//!     let gate = LegacyGate::new(|req| req.extensions().get::<HorizonOperator>().is_some());
+//!     let _router = rf_horizon::routes_with_gate(
+//!         rf_horizon::AppState::new(horizon, queue_manager),
+//!         gate,
+//!     );
 //!     Ok(())
 //! }
 //! ```
@@ -50,12 +55,20 @@ pub mod collector;
 pub mod dashboard;
 pub mod facade;
 pub mod failed_jobs;
+mod gate;
 pub mod metrics;
+mod process_job;
+pub use process_job::ProcessJob;
+pub mod fleet;
 pub mod recent_jobs;
+pub mod redis_supervisor;
+mod runtime_history;
+pub use runtime_history::{AttemptOutcome, JobAttempt};
 pub mod routes;
 pub mod snapshots;
 pub mod supervisor;
 pub mod tags;
+mod telemetry;
 pub mod websocket;
 pub mod workers;
 
@@ -66,10 +79,19 @@ pub use collector::{AggregateStats, MetricsCollector};
 pub use dashboard::Dashboard;
 pub use facade::{HorizonFacade, HorizonStatus};
 pub use failed_jobs::{FailedJob, FailedJobDetails, FailedJobHandler, RetryStrategy};
+pub use fleet::{FleetCommand, FleetReplica, SupervisorFleet};
+pub use gate::LegacyGate;
 pub use metrics::{JobHistoryEntry, JobHistoryStatus, QueueMetrics, WorkerInfo, WorkerStatus};
 pub use recent_jobs::{JobStatus, RecentJob, RecentJobsStats, RecentJobsStore};
-pub use routes::{routes, AppState};
-pub use snapshots::{MetricSnapshot, QueueDataPoint, QueueSnapshot, QueueStats, SnapshotStore};
+pub use redis_supervisor::{
+    QueueWaitAlert, RedisSupervisor, RedisSupervisorOptions, RedisSupervisorPhase,
+    RedisSupervisorSnapshot, WorkerPoolPolicy,
+};
+pub use routes::{routes, routes_with_gate, AppState};
+pub use snapshots::{
+    JobMetricsSnapshot, JobTypeMetrics, MetricSnapshot, QueueDataPoint, QueueSnapshot, QueueStats,
+    SnapshotStore,
+};
 pub use supervisor::{Supervisor, SupervisorManager, SupervisorStatus};
 pub use tags::{JobTags, TagRegistry, TaggedJob};
 pub use websocket::ws_handler;
@@ -87,6 +109,7 @@ pub struct Horizon {
     pub config: Arc<HorizonConfig>,
     state: Arc<RwLock<HorizonState>>,
     collector: Option<MetricsCollector>,
+    redis_supervisors: Arc<Vec<RedisSupervisor>>,
 }
 
 /// Horizon configuration
@@ -121,6 +144,7 @@ pub struct HorizonState {
 pub struct HorizonBuilder {
     config: HorizonConfig,
     queue_manager: Option<QueueManager>,
+    redis_supervisors: Vec<RedisSupervisor>,
 }
 
 impl HorizonBuilder {
@@ -129,6 +153,7 @@ impl HorizonBuilder {
         Self {
             config: HorizonConfig::default(),
             queue_manager: None,
+            redis_supervisors: Vec::new(),
         }
     }
 
@@ -162,6 +187,19 @@ impl HorizonBuilder {
         self
     }
 
+    /// Include an actual Redis supervisor in the authorized runtime status API.
+    pub fn redis_supervisor(mut self, supervisor: RedisSupervisor) -> Result<Self> {
+        if self
+            .redis_supervisors
+            .iter()
+            .any(|existing| existing.name() == supervisor.name())
+        {
+            anyhow::bail!("A Redis supervisor with this name is already attached");
+        }
+        self.redis_supervisors.push(supervisor);
+        Ok(self)
+    }
+
     /// Build the Horizon instance
     pub fn build(self) -> Horizon {
         let collector = self
@@ -173,6 +211,7 @@ impl HorizonBuilder {
             config: Arc::new(self.config),
             state: Arc::new(RwLock::new(HorizonState::default())),
             collector,
+            redis_supervisors: Arc::new(self.redis_supervisors),
         }
     }
 }
@@ -195,40 +234,86 @@ impl Horizon {
             config: Arc::new(HorizonConfig::default()),
             state: Arc::new(RwLock::new(HorizonState::default())),
             collector: None,
+            redis_supervisors: Arc::new(Vec::new()),
         }
     }
 
-    /// Start the Horizon dashboard server
+    /// Starting the standalone legacy dashboard requires a request gate.
     pub async fn serve(self, addr: &str) -> Result<()> {
         dashboard::serve(self, addr).await
     }
 
-    /// Start the Horizon dashboard with a queue manager
+    /// Serve the legacy dashboard with an explicit request gate.
+    pub async fn serve_with_gate(self, addr: &str, gate: LegacyGate) -> Result<()> {
+        dashboard::serve_with_gate(self, addr, gate).await
+    }
+
+    /// Starting the legacy queue dashboard requires a request gate.
     pub async fn serve_with_queue_manager(
+        self,
+        _queue_manager: QueueManager,
+        _addr: &str,
+    ) -> Result<()> {
+        anyhow::bail!("The legacy Horizon dashboard requires an explicit request gate")
+    }
+
+    /// Serve the legacy queue dashboard with an explicit request gate.
+    pub async fn serve_with_queue_manager_and_gate(
         self,
         queue_manager: QueueManager,
         addr: &str,
+        gate: LegacyGate,
     ) -> Result<()> {
-        // Create metrics collector if not already created
-        let collector = self.collector.clone().unwrap_or_else(|| {
-            MetricsCollector::new(queue_manager.clone(), self.config.monitored_queues.clone())
-        });
+        anyhow::ensure!(
+            self.config.enable_dashboard,
+            "The legacy Horizon dashboard is disabled"
+        );
+        dashboard::serve_router(
+            routes_with_gate(AppState::new(self, queue_manager), gate),
+            addr,
+        )
+        .await
+    }
 
-        // Start metrics collection in background
-        collector.clone().start().await;
+    /// Status snapshots for the attached Redis supervisors.
+    pub async fn redis_supervisor_statuses(&self) -> Vec<RedisSupervisorSnapshot> {
+        futures::future::join_all(self.redis_supervisors.iter().map(RedisSupervisor::status)).await
+    }
 
-        // Create app state
-        let app_state = AppState::new(self, queue_manager);
+    /// Build the read-only runtime status route.
+    ///
+    /// The gate is invoked on every request. Use the identity established by
+    /// trusted application authentication middleware.
+    pub fn runtime_routes<F>(&self, authorize: F) -> axum::Router
+    where
+        F: Fn(&axum::extract::Request) -> bool + Send + Sync + 'static,
+    {
+        use axum::{
+            extract::{Request, State},
+            http::StatusCode,
+            routing::get,
+            Json, Router,
+        };
+        let authorize = Arc::new(authorize);
+        Router::new()
+            .route(
+                "/horizon/api/runtime/supervisors",
+                get(move |State(horizon): State<Horizon>, request: Request| {
+                    let allowed = authorize(&request);
+                    async move {
+                        if !allowed {
+                            return Err(StatusCode::FORBIDDEN);
+                        }
+                        Ok(Json(horizon.redis_supervisor_statuses().await))
+                    }
+                }),
+            )
+            .with_state(self.clone())
+    }
 
-        // Build router with routes
-        let app = routes(app_state);
-
-        // Start server
-        let listener = tokio::net::TcpListener::bind(addr).await?;
-        println!("Horizon dashboard running on http://{}", addr);
-
-        axum::serve(listener, app).await?;
-        Ok(())
+    /// Supervisor controls requiring a trusted operator gate and write intent.
+    pub fn runtime_operator_routes(&self, gate: LegacyGate) -> axum::Router {
+        runtime_history::routes(self.clone(), gate)
     }
 
     /// Get current state snapshot

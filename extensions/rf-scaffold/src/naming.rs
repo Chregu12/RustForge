@@ -6,6 +6,37 @@
 //! - kebab-case (user-controller)
 //! - Pluralization (user -> users)
 
+use crate::{ScaffoldError, ScaffoldResult};
+
+pub(crate) fn is_portable_name(name: &str) -> bool {
+    let lowercase = name.to_ascii_lowercase();
+    name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+        && !matches!(lowercase.as_str(), "con" | "prn" | "aux" | "nul")
+        && !matches!(
+            lowercase.as_bytes(),
+            [b'c', b'o', b'm', b'1'..=b'9'] | [b'l', b'p', b't', b'1'..=b'9']
+        )
+}
+
+pub(crate) fn is_rust_identifier(name: &str) -> bool {
+    const KEYWORDS: &str = "_ as break const continue crate else enum extern false fn for if \
+        impl in let loop match mod move mut pub ref return self Self static struct super trait \
+        true type unsafe use where while async await dyn abstract become box do final gen macro \
+        override priv try typeof unsized virtual yield";
+    name.as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || *byte == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && !KEYWORDS
+            .split_ascii_whitespace()
+            .any(|keyword| keyword == name)
+}
+
 /// Naming convention helper
 pub struct NamingConvention;
 
@@ -13,6 +44,19 @@ impl NamingConvention {
     /// Create new naming convention helper
     pub fn new() -> Self {
         Self
+    }
+
+    pub(crate) fn component_names(&self, name: &str) -> ScaffoldResult<(String, String)> {
+        let type_name = self.to_pascal_case(name);
+        let module_name = self.to_snake_case(&type_name);
+        if !is_portable_name(name)
+            || !is_portable_name(&module_name)
+            || !is_rust_identifier(&type_name)
+            || !is_rust_identifier(&module_name)
+        {
+            return Err(ScaffoldError::InvalidName(name.to_owned()));
+        }
+        Ok((type_name, module_name))
     }
 
     /// Convert to PascalCase
@@ -67,7 +111,7 @@ impl NamingConvention {
                 if i > 0
                     && (prev_lowercase
                         || (prev_uppercase
-                            && name.chars().nth(i + 1).map_or(false, |c| c.is_lowercase())))
+                            && name.chars().nth(i + 1).is_some_and(|c| c.is_lowercase())))
                 {
                     result.push('_');
                 }
@@ -163,7 +207,10 @@ impl NamingConvention {
             if let Some(before_y) = lower.chars().rev().nth(1) {
                 if !"aeiou".contains(before_y) {
                     // consonant + y -> ies
-                    let stem = word.strip_suffix('y').or_else(|| word.strip_suffix('Y')).unwrap_or(word);
+                    let stem = word
+                        .strip_suffix('y')
+                        .or_else(|| word.strip_suffix('Y'))
+                        .unwrap_or(word);
                     return format!("{}ies", stem);
                 }
             }

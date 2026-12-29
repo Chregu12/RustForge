@@ -282,7 +282,9 @@ macro_rules! impl_numeric_expectations {
     };
 }
 
-impl_numeric_expectations!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64);
+impl_numeric_expectations!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64
+);
 
 // JSON value expectations
 impl<'a> Expectation<'a, serde_json::Value> {
@@ -330,7 +332,11 @@ impl<'a> Expectation<'a, serde_json::Value> {
 
     /// Assert that JSON array has count
     pub fn to_have_count(&self, count: usize) {
-        let condition = self.value.as_array().map(|a| a.len() == count).unwrap_or(false);
+        let condition = self
+            .value
+            .as_array()
+            .map(|a| a.len() == count)
+            .unwrap_or(false);
         self.assert(condition, &format!("to have count {}", count));
     }
 }

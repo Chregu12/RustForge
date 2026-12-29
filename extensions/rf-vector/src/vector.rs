@@ -53,11 +53,7 @@ impl Vector {
     ///
     /// Zips to the shorter length if dimensions differ.
     pub fn dot(&self, other: &Vector) -> f32 {
-        self.0
-            .iter()
-            .zip(other.0.iter())
-            .map(|(a, b)| a * b)
-            .sum()
+        self.0.iter().zip(other.0.iter()).map(|(a, b)| a * b).sum()
     }
 
     /// L2 (Euclidean) norm — the magnitude / length of the vector.
@@ -326,10 +322,7 @@ mod adversarial {
         for (l, r) in pairs {
             let a = Vector::new(l);
             let b = Vector::new(r);
-            assert!(approx(
-                a.cosine_distance(&b),
-                1.0 - a.cosine_similarity(&b)
-            ));
+            assert!(approx(a.cosine_distance(&b), 1.0 - a.cosine_similarity(&b)));
         }
     }
 
@@ -353,10 +346,7 @@ mod adversarial {
     fn euclidean_symmetric() {
         let a = Vector::new(vec![1.0, 2.0]);
         let b = Vector::new(vec![5.0, 5.0]);
-        assert!(approx(
-            a.euclidean_distance(&b),
-            b.euclidean_distance(&a)
-        ));
+        assert!(approx(a.euclidean_distance(&b), b.euclidean_distance(&a)));
     }
 
     // ---- dot / magnitude / normalized ----
@@ -378,10 +368,7 @@ mod adversarial {
     #[test]
     fn magnitude_known() {
         assert!(approx(Vector::new(vec![3.0, 4.0]).magnitude(), 5.0));
-        assert!(approx(
-            Vector::new(vec![1.0, 2.0, 2.0]).magnitude(),
-            3.0
-        ));
+        assert!(approx(Vector::new(vec![1.0, 2.0, 2.0]).magnitude(), 3.0));
         assert_eq!(Vector::new(vec![0.0, 0.0]).magnitude(), 0.0);
     }
 
@@ -456,7 +443,10 @@ mod adversarial {
         let p = Vector::new(vec![3.0, 4.0]);
         let s = DistanceMetric::Euclidean.score(&q, &p);
         assert!(approx(s, -5.0));
-        assert!(s < 0.0, "euclidean score must be negative for non-zero distance");
+        assert!(
+            s < 0.0,
+            "euclidean score must be negative for non-zero distance"
+        );
         // identical -> score 0 (the maximum, since distance 0)
         assert_eq!(DistanceMetric::Euclidean.score(&q, &q), 0.0);
     }
@@ -475,10 +465,7 @@ mod adversarial {
     fn dot_score_equals_dot() {
         let a = Vector::new(vec![1.0, 2.0, 3.0]);
         let b = Vector::new(vec![4.0, 5.0, 6.0]);
-        assert!(approx(
-            DistanceMetric::DotProduct.score(&a, &b),
-            a.dot(&b)
-        ));
+        assert!(approx(DistanceMetric::DotProduct.score(&a, &b), a.dot(&b)));
     }
 
     #[test]

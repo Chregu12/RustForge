@@ -30,10 +30,12 @@ use std::fmt;
 /// Verbosity level enumeration
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[derive(Default)]
 pub enum VerbosityLevel {
     /// Quiet mode - suppress most output
     Quiet = 0,
     /// Normal mode - standard output (default)
+    #[default]
     Normal = 1,
     /// Verbose mode - additional information (-v)
     Verbose = 2,
@@ -97,12 +99,6 @@ impl VerbosityLevel {
     }
 }
 
-impl Default for VerbosityLevel {
-    fn default() -> Self {
-        VerbosityLevel::Normal
-    }
-}
-
 impl fmt::Display for VerbosityLevel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.name())
@@ -155,15 +151,12 @@ impl Verbosity {
     ///
     /// Looks for -q, -v, -vv, -vvv flags and returns the highest verbosity found
     pub fn from_args(args: &[String]) -> Self {
-        let mut level = VerbosityLevel::Normal;
-
-        for arg in args {
-            if let Some(parsed) = VerbosityLevel::parse(arg) {
-                if parsed > level {
-                    level = parsed;
-                }
-            }
-        }
+        let level = args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .filter_map(|arg| VerbosityLevel::parse(arg))
+            .max()
+            .unwrap_or(VerbosityLevel::Normal);
 
         Self { level }
     }
@@ -303,6 +296,7 @@ mod tests {
 
     #[test]
     fn test_verbosity_from_args() {
+        assert!(Verbosity::from_args(&["-q".into(), "--".into(), "-vvv".into()]).is_quiet());
         let args = vec!["-v".to_string(), "command".to_string()];
         let verbosity = Verbosity::from_args(&args);
         assert_eq!(verbosity.level(), VerbosityLevel::Verbose);

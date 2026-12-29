@@ -1,0 +1,94 @@
+# @NAME@
+
+Run these commands from the project directory.
+
+```text
+forge migrate run
+cargo test
+forge serve --host 127.0.0.1
+```
+
+You can also start the application with `cargo run`. The default address is
+`http://127.0.0.1:3000` when using Cargo. The `forge serve` command uses its
+own host and port options. `GET /health` and `GET /health/live` check HTTP
+liveness. `GET /health/ready` queries the database and returns 503 if the
+query fails or takes more than two seconds.
+
+@API_USAGE@
+
+@OCTANE_USAGE@@STORAGE_USAGE@
+
+## Local development
+
+SQLite defaults to `database/app.sqlite`. Export `DATABASE_URL`, `HOST` or
+`PORT` to override the application defaults. Set `DATABASE_URL` explicitly
+in production. It accepts a SQLite URL or a PostgreSQL connection string
+such as `postgres://app@127.0.0.1:5432/myapp`. Use a dedicated database
+and schema. Export the variables listed in `.env.example` in the process
+environment. The generated HTTP tests use isolated in-memory databases.
+
+Generate more files with `forge make model Task --migration`,
+`forge make controller TaskController --api` and `forge make test Tasks`.
+Models and controllers are registered as Rust modules. Add controller routes
+in `src/lib.rs` when they are ready to expose. Edit migration SQL in its
+timestamped `src/migrations` directory. Both `up.sql` and `down.sql` are
+required. PostgreSQL uses `up.postgres.sql` or `down.postgres.sql` in
+preference to the corresponding file when present. Use `forge migrate run`,
+`forge migrate status` or `forge migrate rollback`. To expose a generated
+API, extend the vector returned by `routes()` with the controller's
+`routes()` after adding the access checks your application needs.
+
+Use `forge db seed` once you have implemented `DatabaseSeeder`. A custom
+seeder is selected with `forge db seed --class NameSeeder`. Rollback uses
+the down SQL. `forge migrate refresh --seed` rolls back registered migrations
+and reruns them with the seeder in one transaction. `forge migrate fresh`
+drops **all** application tables and views in the current schema, including
+unrelated queue tables. PostgreSQL refuses this operation on a schema with
+partitioned tables or partitions. Reserve it for disposable databases.
+With `APP_ENV=production`, modifying
+migration and seeding commands require `--force`.
+
+## Inspect and run the application
+
+`forge route:list --json` lists the registered routes. `forge optimize`
+builds the release program and saves the settings and route inventory to
+`bootstrap/cache`. The HTTP server reads the cached settings. Route handlers
+remain compiled Rust. Refresh the cache after editing `config/app.json`,
+or remove both files with `forge optimize --clear`. Exported host and port
+values still take precedence. The separate `forge cache forget KEY` command
+removes one entry from the file cache returned by `app::file_cache()`.
+
+`forge mail:test developer@example.test` writes a local message under
+`storage/mail`. Keep this directory private. Use `forge tinker` only with
+trusted code. Each expression runs in a fresh Cargo process with the full
+permissions of the current user. Database writes persist and compiled
+artifacts can remain under the Cargo target directory. Avoid secrets in
+expressions, shell history and logs.
+
+@QUEUE_USAGE@
+
+@SCHEDULE_USAGE@
+
+## Application commands
+
+Generate a typed command and run it from this application's directory.
+
+```sh
+forge make:command ExportNotes --command notes:export
+forge app:list --json
+forge app:notes:export --help
+forge app:notes:export "Travel notes" --times 2 --isolated
+```
+
+The example writes the message twice. Change the Clap arguments and the
+`Handler::handle` method in `src/commands/export_notes.rs` for your workflow.
+Register extra modules in `src/commands/mod.rs`. Inventory collects typed
+handlers when the application is linked and detects duplicate command names
+during discovery. To call a command in process, pass individual arguments to
+`app::commands::call(&["notes:export".into(), "Test".into()]).await?`.
+
+The release binary can run `--forge-command notes:export "Travel notes"`
+directly without Cargo. The runner forwards the command's exit code. Invalid
+arguments return 2. With `--isolated`, a competing isolated instance returns
+75 while the operating system lock is held. All participants must use this flag
+and the same local storage directory. Use a distributed lock across hosts.

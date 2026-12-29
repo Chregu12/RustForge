@@ -140,24 +140,37 @@ fn run_serve(app: FoundryApp, args: Vec<String>) -> Result<()> {
             println!("Usage: foundry serve [--addr <ADDR>] [--mcp-stdio]");
             println!("  --addr <ADDR>     Bind-Adresse, z. B. 127.0.0.1:8080");
             println!("  --mcp-stdio       Aktiviert MCP STDIO Gateway");
+            println!("  FOUNDRY_HTTP_TOKEN aktiviert /commands, /invoke und /upload auf Loopback. Ohne Token bleibt nur /health aktiv.");
             Ok(())
         }
         ServeMode::Run { addr, mcp_stdio } => {
             info!(%addr, "Starte Foundry HTTP Server");
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(async move {
+                let token = match std::env::var("FOUNDRY_HTTP_TOKEN") {
+                    Ok(value) => Some(value),
+                    Err(std::env::VarError::NotPresent) => app
+                        .config()
+                        .get("FOUNDRY_HTTP_TOKEN")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    Err(_) => bail!("Invalid FOUNDRY_HTTP_TOKEN"),
+                };
                 let invoker = FoundryInvoker::new(app);
-                if mcp_stdio {
-                    tokio::try_join!(
-                        HttpServer::new(invoker.clone()).serve(addr),
-                        McpServer::new(invoker).run_stdio()
-                    )
-                    .map_err(|err| eyre!(err))?;
-                } else {
-                    HttpServer::new(invoker)
-                        .serve(addr)
-                        .await
+                let mut server = HttpServer::new(invoker.clone());
+                if let Some(token) = token {
+                    if !addr.ip().is_loopback() {
+                        bail!("Foundry management routes require a loopback address");
+                    }
+                    server = server
+                        .with_management_token(&token)
                         .map_err(|err| eyre!(err))?;
+                }
+                if mcp_stdio {
+                    tokio::try_join!(server.serve(addr), McpServer::new(invoker).run_stdio())
+                        .map_err(|err| eyre!(err))?;
+                } else {
+                    server.serve(addr).await.map_err(|err| eyre!(err))?;
                 }
                 Ok::<(), color_eyre::eyre::Report>(())
             })?;
@@ -269,9 +282,9 @@ fn run_new(args: Vec<String>) -> Result<()> {
     // Parse arguments
     let mut name: Option<String> = None;
     let mut skip_wizard = false;
-    let mut iter = args.into_iter();
+    let iter = args.into_iter();
 
-    while let Some(arg) = iter.next() {
+    for arg in iter {
         match arg.as_str() {
             "--skip-wizard" => {
                 skip_wizard = true;
@@ -369,7 +382,7 @@ fn main() -> Result<()> {
     let audit_logger = JsonlAuditLogger::new(audit_path);
 
     if command == "serve" {
-        let args_snapshot = command_args.clone();
+        let args_snapshot = rf_plugins::audit_arguments(&command_args);
         let outcome = run_serve(app, command_args);
         let record = match &outcome {
             Ok(_) => {
@@ -396,7 +409,7 @@ fn main() -> Result<()> {
         return outcome;
     }
 
-    let args_snapshot = command_args.clone();
+    let args_snapshot = rf_plugins::audit_arguments(&command_args);
     let runtime = tokio::runtime::Runtime::new()?;
     let outcome = runtime.block_on(app.dispatch(&command, command_args, response_format, options));
 
@@ -404,7 +417,7 @@ fn main() -> Result<()> {
         Ok(result) => {
             let record = AuditRecord::from_success(
                 command.clone(),
-                args_snapshot.clone(),
+                args_snapshot,
                 audit_format.clone(),
                 options,
                 &result,

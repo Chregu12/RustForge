@@ -54,6 +54,7 @@ macro_rules! collection {
 
 #[cfg(test)]
 mod tests {
+
     use crate::Resource;
     use serde::Serialize;
 

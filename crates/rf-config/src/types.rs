@@ -55,11 +55,13 @@ where
 {
     match std::env::var(name) {
         Err(_) => Ok(default()),
-        Ok(val) => val.parse::<T>().map_err(|e| ConfigValidationError::InvalidEnvVar {
-            var: name.to_string(),
-            value: val,
-            detail: e.to_string(),
-        }),
+        Ok(val) => val
+            .parse::<T>()
+            .map_err(|e| ConfigValidationError::InvalidEnvVar {
+                var: name.to_string(),
+                value: val,
+                detail: e.to_string(),
+            }),
     }
 }
 

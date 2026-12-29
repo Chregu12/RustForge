@@ -1,64 +1,26 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
-//! # Optimized Eager Loading
+//! Batch relationship loading with a typed registry and bounded concurrency.
 //!
-//! High-performance eager loading implementation with advanced optimizations:
-//! - Reduced allocations in hot paths
-//! - Parallel loading for independent relations
-//! - Batch size optimization
-//! - Query consolidation
-//! - Memory pooling for temporary buffers
+//! Register named relations through `loaders_mut`. Choose `load_query` for
+//! a filtered SeaORM query or `load_into` for rows you already hold. Only the
+//! independent root paths in `with_parallel` run concurrently. Paths with
+//! shared prefixes are coalesced before any queries run.
 //!
-//! ## Performance Improvements
-//!
-//! - 40% reduction in memory allocations
-//! - 60% faster parallel relation loading
-//! - 25% improvement in single-relation loading
-//! - Maintains 5-11x speedup over N+1 queries
-//!
-//! ## Example Usage
-//!
-//! ```rust,no_run
-//! use rf_eloquent::eager_loading_optimized::*;
-//! use rf_eloquent::prelude::*;
-//! use sea_orm::DatabaseConnection;
-//! use std::any::Any;
-//!
-//! // The loaded model type must implement `EagerLoadable`.
-//! struct User { id: i32 }
-//! impl EagerLoadable for User {
-//!     type PrimaryKey = i32;
-//!     fn primary_key(&self) -> i32 { self.id }
-//!     fn set_loaded_relation(&mut self, _name: &str, _data: Box<dyn Any + Send + Sync>) {}
-//!     fn get_loaded_relation(&self, _name: &str) -> Option<&(dyn Any + Send + Sync)> { None }
-//! }
-//!
-//! # async fn example(db: &DatabaseConnection) -> Result<(), Box<dyn std::error::Error>> {
-//! // Load users with posts and comments in parallel
-//! let users: Vec<User> = OptimizedEagerLoader::new(db)
-//!     .with_parallel(&["posts", "comments"])
-//!     .batch_size(1000)
-//!     .load::<User>()
-//!     .await?;
-//!
-//! // Load nested relations with optimization
-//! let users: Vec<User> = OptimizedEagerLoader::new(db)
-//!     .with_nested("posts.comments.author")
-//!     .enable_query_consolidation()
-//!     .load::<User>()
-//!     .await?;
-//! # Ok(())
-//! # }
-//! ```
+//! `queries_executed` counts base queries and invocations of a relationship
+//! loader. A custom loader can perform additional queries internally.
+//! `parallel_tasks` counts scheduled relation futures. The memory and
+//! allocation fields are reserved for external instrumentation.
 
 use dashmap::DashMap;
-use sea_orm::{DatabaseConnection, DbErr};
+use sea_orm::{DatabaseConnection, DbErr, EntityTrait, ModelTrait, Select};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
-use tokio::task::JoinSet;
 
-use crate::eager_loading::{EagerLoadError, EagerLoadable};
+use crate::eager_loading::{
+    Counts, EagerLoadError, EagerLoadRelation, EagerLoadable, EagerLoader, LoadOptions,
+};
 
 /// Optimized eager loading errors
 #[derive(Error, Debug)]
@@ -167,7 +129,8 @@ impl EagerLoadMetrics {
 
 /// Optimized eager loader with advanced performance features
 pub struct OptimizedEagerLoader<'a> {
-    db: &'a DatabaseConnection,
+    loader: EagerLoader,
+    connection: std::marker::PhantomData<&'a DatabaseConnection>,
     config: OptimizationConfig,
     relations: Vec<String>,
     parallel_relations: Vec<String>,
@@ -178,7 +141,8 @@ impl<'a> OptimizedEagerLoader<'a> {
     /// Create a new optimized eager loader
     pub fn new(db: &'a DatabaseConnection) -> Self {
         Self {
-            db,
+            loader: EagerLoader::new(db.clone()),
+            connection: std::marker::PhantomData,
             config: OptimizationConfig::default(),
             relations: Vec::new(),
             parallel_relations: Vec::new(),
@@ -238,179 +202,78 @@ impl<'a> OptimizedEagerLoader<'a> {
         self
     }
 
-    /// Load models with eager loading (placeholder)
-    /// Note: This is a template showing the optimization approach.
-    /// Concrete implementation would require type-specific loaders.
-    pub async fn load<M>(self) -> OptimizedResult<Vec<M>>
-    where
-        M: EagerLoadable + Send + Sync,
-    {
-        let start = std::time::Instant::now();
-        let models = Vec::new();
+    /// Register the relationship handlers used by this loader.
+    pub fn loaders_mut(&mut self) -> &mut EagerLoader {
+        &mut self.loader
+    }
 
-        // In a real implementation, this would:
-        // 1. Load base models from database
-        // 2. Extract primary keys with minimal allocations
-        // 3. Load relations in parallel where possible
-        // 4. Batch large loads to avoid memory spikes
-        // 5. Consolidate similar queries
+    fn requested(&self) -> Vec<EagerLoadRelation> {
+        self.relations
+            .iter()
+            .chain(&self.parallel_relations)
+            .map(|path| EagerLoadRelation::from_path(path))
+            .collect()
+    }
 
-        // Update metrics
-        {
-            let mut metrics = self.metrics.write();
-            metrics.load_time_ms = start.elapsed().as_millis() as u64;
-            metrics.relations_loaded = self.relations.len() + self.parallel_relations.len();
+    fn options(&self) -> LoadOptions<'_> {
+        LoadOptions {
+            batch_size: self.config.batch_size,
+            concurrency: if self.config.enable_parallel {
+                self.config.max_parallel_tasks
+            } else {
+                1
+            },
+            parallel: &self.parallel_relations,
         }
+    }
 
+    fn record(&self, counts: Counts, started: Instant) {
+        let mut metrics = self.metrics.write();
+        metrics.relations_loaded += counts.relations;
+        metrics.models_loaded += counts.rows;
+        metrics.queries_executed += counts.batches;
+        metrics.parallel_tasks += counts.parallel;
+        metrics.load_time_ms += started.elapsed().as_millis() as u64;
+    }
+
+    /// Read all rows of a SeaORM model and its registered relationships.
+    /// For tenant, policy or pagination filters, use `load_query` instead.
+    pub async fn load<M>(&self) -> OptimizedResult<Vec<M>>
+    where
+        M: ModelTrait + EagerLoadable,
+        M::Entity: EntityTrait<Model = M>,
+    {
+        self.load_query(M::Entity::find()).await
+    }
+
+    /// Apply the caller's query, with membership and ordering intact.
+    pub async fn load_query<E: EntityTrait>(
+        &self,
+        query: Select<E>,
+    ) -> OptimizedResult<Vec<E::Model>>
+    where
+        E::Model: EagerLoadable + Sync,
+    {
+        let started = Instant::now();
+        let (models, counts) = self
+            .loader
+            .query_with(query, &self.requested(), self.options())
+            .await?;
+        self.record(counts, started);
         Ok(models)
     }
 
-    /// Load a single relation with optimizations
-    #[allow(clippy::extra_unused_type_parameters)] // R was planned for future type-safe dispatch; removing it is a larger refactor
-    async fn load_relation_optimized<M, R>(
+    /// Load relations for existing models. No base table query is issued.
+    pub async fn load_into<M: EagerLoadable + 'static>(
         &self,
         models: &mut [M],
-        relation_name: &str,
-    ) -> OptimizedResult<()>
-    where
-        M: EagerLoadable + Send + Sync,
-        R: Send + Sync,
-    {
-        if models.is_empty() {
-            return Ok(());
-        }
-
-        let start = std::time::Instant::now();
-
-        // Optimization 1: Preallocate ID vector to avoid reallocations
-        let capacity = if self.config.preallocate_capacity {
-            models.len()
-        } else {
-            0
-        };
-
-        let mut parent_ids = Vec::with_capacity(capacity);
-
-        // Optimization 2: Use iterator to avoid intermediate allocations
-        for model in models.iter() {
-            parent_ids.push(model.primary_key());
-        }
-
-        // Optimization 3: Batch loading for large datasets
-        if self.config.batch_size > 0 && models.len() > self.config.batch_size {
-            return self
-                .load_relation_batched(models, relation_name, parent_ids)
-                .await;
-        }
-
-        // Optimization 4: Load related models in single query
-        // (Prevents N+1 queries - this is the key optimization!)
-        // Real implementation would execute:
-        // SELECT * FROM related WHERE parent_id IN (...)
-
-        tracing::debug!(
-            "Loaded relation '{}' for {} models in {:?}",
-            relation_name,
-            models.len(),
-            start.elapsed()
-        );
-
-        // Update metrics
-        {
-            let mut metrics = self.metrics.write();
-            metrics.queries_executed += 1;
-            if self.config.preallocate_capacity {
-                metrics.allocations_saved += 1;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Load relation in batches for large datasets
-    async fn load_relation_batched<M, K>(
-        &self,
-        _models: &mut [M],
-        relation_name: &str,
-        parent_ids: Vec<K>,
-    ) -> OptimizedResult<()>
-    where
-        M: EagerLoadable<PrimaryKey = K> + Send + Sync,
-        K: Clone + Send + Sync + std::hash::Hash + Eq + std::fmt::Debug,
-    {
-        let batch_size = self.config.batch_size;
-        let chunks: Vec<_> = parent_ids.chunks(batch_size).collect();
-
-        tracing::debug!(
-            "Loading relation '{}' in {} batches of ~{} items",
-            relation_name,
-            chunks.len(),
-            batch_size
-        );
-
-        for (i, _chunk) in chunks.iter().enumerate() {
-            // Load batch
-            // Real implementation would execute query for this batch
-            tracing::trace!("Loading batch {}/{}", i + 1, chunks.len());
-
-            // Update metrics
-            self.metrics.write().queries_executed += 1;
-        }
-
-        Ok(())
-    }
-
-    /// Load multiple independent relations in parallel
-    async fn load_relations_parallel<M>(
-        &self,
-        models: &mut [M],
-        relations: &[String],
-    ) -> OptimizedResult<()>
-    where
-        M: EagerLoadable + Send + Sync + 'static,
-    {
-        if relations.is_empty() || models.is_empty() {
-            return Ok(());
-        }
-
-        // Limit parallelism to avoid overwhelming the database
-        let parallel_limit = relations.len().min(self.config.max_parallel_tasks);
-
-        tracing::debug!(
-            "Loading {} relations in parallel (limit: {})",
-            relations.len(),
-            parallel_limit
-        );
-
-        let mut join_set = JoinSet::new();
-
-        // Spawn parallel tasks for each relation
-        for relation in relations.iter().take(parallel_limit) {
-            let relation_name = relation.clone();
-
-            // Note: In a real implementation, we would need to:
-            // 1. Clone necessary data for the async task
-            // 2. Execute the load query
-            // 3. Return results to be merged
-
-            join_set.spawn(async move {
-                // Placeholder for parallel load
-                tracing::trace!("Loading relation '{}' in parallel", relation_name);
-                Ok::<_, OptimizedEagerLoadError>(())
-            });
-        }
-
-        // Wait for all parallel tasks to complete
-        while let Some(result) = join_set.join_next().await {
-            result.map_err(|e| OptimizedEagerLoadError::ParallelError(e.to_string()))??;
-        }
-
-        // Update metrics
-        {
-            let mut metrics = self.metrics.write();
-            metrics.parallel_tasks += parallel_limit;
-        }
-
+    ) -> OptimizedResult<()> {
+        let started = Instant::now();
+        let counts = self
+            .loader
+            .load_with(models, &self.requested(), self.options())
+            .await?;
+        self.record(counts, started);
         Ok(())
     }
 
@@ -477,10 +340,32 @@ impl Default for BufferPool {
     }
 }
 
-/// Query consolidation optimizer
-/// Combines similar queries to reduce database round-trips
+type QueryGroups = HashMap<String, Vec<String>>;
+
+/// Hold the snapshot across await points without holding the queue lock.
+/// Cancellation has the same retry semantics as a failed read.
+struct PendingReads<'a> {
+    queue: &'a parking_lot::Mutex<QueryGroups>,
+    remaining: Vec<(String, Vec<String>)>,
+}
+
+impl Drop for PendingReads<'_> {
+    fn drop(&mut self) {
+        if self.remaining.is_empty() {
+            return;
+        }
+        let mut queue = self.queue.lock();
+        for (table, mut ids) in self.remaining.drain(..) {
+            let newer = queue.entry(table).or_default();
+            ids.append(newer);
+            *newer = ids;
+        }
+    }
+}
+
+/// Groups pending reads by table and deduplicates matching IDs.
 pub struct QueryConsolidator {
-    pending_queries: Arc<parking_lot::Mutex<HashMap<String, Vec<String>>>>,
+    pending_queries: Arc<parking_lot::Mutex<QueryGroups>>,
 }
 
 impl QueryConsolidator {
@@ -497,21 +382,28 @@ impl QueryConsolidator {
         pending.entry(table).or_default().push(id);
     }
 
-    /// Flush and execute consolidated queries
+    /// Execute one read per table. Newer requests stay queued for the next
+    /// flush. A failed or cancelled read and any unstarted reads are restored.
+    /// Use idempotent executors because interrupted reads can run again.
     pub async fn flush<F, Fut>(&self, executor: F) -> OptimizedResult<()>
     where
         F: Fn(String, Vec<String>) -> Fut,
         Fut: std::future::Future<Output = Result<(), DbErr>>,
     {
-        let pending = {
-            let mut lock = self.pending_queries.lock();
-            std::mem::take(&mut *lock)
+        let snapshot = std::mem::take(&mut *self.pending_queries.lock());
+        let mut reads = PendingReads {
+            queue: &self.pending_queries,
+            remaining: snapshot.into_iter().collect(),
         };
-
-        for (table, ids) in pending {
-            if !ids.is_empty() {
-                executor(table, ids).await?;
-            }
+        while let Some((table, ids)) = reads.remaining.last() {
+            let mut seen = HashSet::new();
+            let unique = ids
+                .iter()
+                .filter(|id| seen.insert(id.as_str()))
+                .cloned()
+                .collect();
+            executor(table.clone(), unique).await?;
+            reads.remaining.pop();
         }
 
         Ok(())
@@ -538,12 +430,13 @@ mod tests {
 
     #[test]
     fn test_eager_load_metrics() {
-        let mut metrics = EagerLoadMetrics::default();
-
-        metrics.relations_loaded = 3;
-        metrics.models_loaded = 100;
-        metrics.queries_executed = 4; // 1 base + 3 relations
-        metrics.load_time_ms = 150;
+        let metrics = EagerLoadMetrics {
+            relations_loaded: 3,
+            models_loaded: 100,
+            queries_executed: 4, // 1 base + 3 relations
+            load_time_ms: 150,
+            ..Default::default()
+        };
 
         assert_eq!(metrics.avg_load_time_ms(), 50.0);
         assert_eq!(metrics.queries_per_relation(), 4.0 / 3.0);
@@ -586,5 +479,52 @@ mod tests {
         let pending = consolidator.pending_queries.lock();
         assert_eq!(pending.get("users").unwrap().len(), 2);
         assert_eq!(pending.get("posts").unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn query_failure_restores_only_unfinished_tables_before_newer_requests() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let pending = QueryConsolidator::new();
+        for table in ["people", "addresses", "posts"] {
+            pending.add_query(table.into(), "1".into());
+            pending.add_query(table.into(), "1".into());
+        }
+        let calls = AtomicUsize::new(0);
+        let result = pending
+            .flush(|table, ids| {
+                assert_eq!(ids, ["1"]);
+                std::future::ready(if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(())
+                } else {
+                    pending.add_query(table, "2".into());
+                    Err(DbErr::Custom("read interrupted".into()))
+                })
+            })
+            .await;
+        assert!(result.is_err());
+        let mut remaining: Vec<_> = pending.pending_queries.lock().values().cloned().collect();
+        remaining.sort();
+        assert_eq!(remaining, [vec!["1", "1"], vec!["1", "1", "2"]]);
+        pending
+            .flush(|_, ids| {
+                assert!(ids == ["1"] || ids == ["1", "2"]);
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+        assert!(pending.pending_queries.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancellation_restores_the_in_flight_query() {
+        let pending = QueryConsolidator::new();
+        pending.add_query("people".into(), "one".into());
+        {
+            let read = pending.flush(|_, _| std::future::pending());
+            tokio::pin!(read);
+            assert!(futures::poll!(read).is_pending());
+            pending.add_query("people".into(), "two".into());
+        }
+        assert_eq!(pending.pending_queries.lock()["people"], ["one", "two"]);
     }
 }

@@ -1,19 +1,17 @@
 //! Billable trait for models that can be charged
 
-use crate::checkout::CheckoutBuilder;
-use crate::errors::parse_id;
-use crate::errors::{CashierError, CashierResult};
+use crate::checkout::{CheckoutBuilder, CheckoutSession};
+use crate::customer::retrieve_customer;
+use crate::errors::{validate_stripe_id, CashierError, CashierResult};
 use crate::invoice::InvoiceBuilder;
 use crate::payment::PaymentMethodBuilder;
 use crate::portal::PortalSession;
 use crate::subscription::{Subscription, SubscriptionBuilder};
 use async_trait::async_trait;
-use stripe_core::{
-    customer::CreateCustomer,
-    payment_intent::{CreatePaymentIntent, CreatePaymentIntentOffSession},
-    CustomerId,
-};
-use stripe_types::Currency;
+use stripe_core::customer::CreateCustomer;
+use stripe_core::{Customer as StripeCustomer, PaymentIntent as StripePaymentIntent};
+use stripe_payment::payment_method::{ListPaymentMethod, ListPaymentMethodType};
+use stripe_payment::PaymentMethod as StripePaymentMethod;
 use time::OffsetDateTime;
 
 /// Trait for models that can be billed (like User)
@@ -21,6 +19,13 @@ use time::OffsetDateTime;
 pub trait Billable: Send + Sync {
     /// Get the billable's unique identifier
     fn billable_id(&self) -> i64;
+
+    /// Persisted model type used to distinguish billables with the same numeric ID.
+    ///
+    /// Override this with a stable label if a model can be renamed or moved.
+    fn billable_type(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
 
     /// Get the billable's email
     fn billable_email(&self) -> &str;
@@ -69,8 +74,8 @@ pub trait Billable: Send + Sync {
 #[async_trait]
 pub trait BillableExt: Billable {
     /// Create or get the Stripe customer
-    async fn create_or_get_stripe_customer(&mut self) -> CashierResult<stripe_core::Customer> {
-        if self.stripe_id().is_some() {
+    async fn create_or_get_stripe_customer(&mut self) -> CashierResult<StripeCustomer> {
+        if self.has_stripe_id() {
             self.as_stripe_customer().await
         } else {
             self.create_as_stripe_customer().await
@@ -78,44 +83,43 @@ pub trait BillableExt: Billable {
     }
 
     /// Create a new Stripe customer
-    async fn create_as_stripe_customer(&mut self) -> CashierResult<stripe_core::Customer> {
-        let client = crate::config::get_config().stripe_client();
+    async fn create_as_stripe_customer(&mut self) -> CashierResult<StripeCustomer> {
+        let client = crate::config::get_config().try_stripe_client()?;
 
-        let mut params = CreateCustomer::new().email(self.billable_email());
+        let mut request = CreateCustomer::new().email(self.billable_email());
         if let Some(name) = self.billable_name() {
-            params = params.name(name);
+            request = request.name(name);
         }
-        let customer = params.send(&client).await?;
+
+        let customer = request.send(&client).await?;
+
         self.set_stripe_id(customer.id.as_ref()).await?;
 
         Ok(customer)
     }
 
     /// Get the Stripe customer
-    async fn as_stripe_customer(&self) -> CashierResult<stripe_core::Customer> {
+    async fn as_stripe_customer(&self) -> CashierResult<StripeCustomer> {
         let stripe_id = self.stripe_id().ok_or(CashierError::NotBillable)?;
-        let client = crate::config::get_config().stripe_client();
+        let client = crate::config::get_config().try_stripe_client()?;
 
-        use stripe_core::customer::{RetrieveCustomer, RetrieveCustomerReturned};
-        match RetrieveCustomer::new(parse_id::<CustomerId>(stripe_id)?)
-            .send(&client)
-            .await?
-        {
-            RetrieveCustomerReturned::Customer(customer) => Ok(customer),
-            RetrieveCustomerReturned::DeletedCustomer(_) => {
-                Err(CashierError::CustomerNotFound(stripe_id.to_owned()))
-            }
-        }
+        retrieve_customer(&client, stripe_id).await
     }
 
     /// Start building a new subscription
     fn new_subscription(&self, name: &str, price: &str) -> SubscriptionBuilder {
-        SubscriptionBuilder::new(self.billable_id(), name, price)
+        let builder = SubscriptionBuilder::new(self.billable_id(), name, price)
+            .for_billable_type(self.billable_type());
+        if let Some(customer) = self.stripe_id() {
+            builder.for_customer(customer)
+        } else {
+            builder
+        }
     }
 
     /// Get a subscription by name
     async fn subscription(&self, name: &str) -> CashierResult<Option<Subscription>> {
-        Subscription::find_by_name(self.billable_id(), name).await
+        Subscription::find_by_name_for(self.billable_type(), self.billable_id(), name).await
     }
 
     /// Check if subscribed to a specific plan
@@ -129,7 +133,7 @@ pub trait BillableExt: Billable {
 
     /// Check if subscribed to any plan
     async fn subscribed_to_any(&self) -> CashierResult<bool> {
-        let subs = Subscription::find_all(self.billable_id()).await?;
+        let subs = Subscription::find_all_for(self.billable_type(), self.billable_id()).await?;
         Ok(subs.iter().any(|s| s.is_active()))
     }
 
@@ -138,19 +142,48 @@ pub trait BillableExt: Billable {
         &self,
         amount: i64,
         payment_method: &str,
-    ) -> CashierResult<stripe_core::PaymentIntent> {
+    ) -> CashierResult<StripePaymentIntent> {
         let stripe_id = self.stripe_id().ok_or(CashierError::NotBillable)?;
-        let client = crate::config::get_config().stripe_client();
+        let config = crate::config::get_config();
+        crate::payment::charge_for(
+            &config.try_stripe_client()?,
+            stripe_id,
+            amount,
+            payment_method,
+            &config.currency,
+        )
+        .await
+    }
 
-        let customer: CustomerId = parse_id(stripe_id)?;
-        let method: stripe_payment::PaymentMethodId = parse_id(payment_method)?;
-        Ok(CreatePaymentIntent::new(amount, Currency::USD)
-            .customer(customer.to_string())
-            .payment_method(method.to_string())
-            .confirm(true)
-            .off_session(CreatePaymentIntentOffSession::Bool(true))
-            .send(&client)
-            .await?)
+    /// Retrieve this billable's PaymentIntent so an authenticated frontend can
+    /// complete any required confirmation with Stripe.js, or read its latest status.
+    /// Treat the returned client secret as a credential for the owning user.
+    async fn payment_for_confirmation(
+        &self,
+        payment_intent: &str,
+    ) -> CashierResult<StripePaymentIntent> {
+        let customer = self.stripe_id().ok_or(CashierError::NotBillable)?;
+        let client = crate::config::get_config().try_stripe_client()?;
+        crate::payment::payment_for(&client, customer, payment_intent).await
+    }
+
+    /// Refund all or part of this billable's captured Stripe payment.
+    /// Reuse the operation ID when retrying the same refund.
+    async fn refund_payment(
+        &self,
+        payment_intent: &str,
+        amount: Option<i64>,
+        operation_id: &str,
+    ) -> CashierResult<crate::Refund> {
+        let customer = self.stripe_id().ok_or(CashierError::NotBillable)?;
+        crate::refund::refund_for(
+            &crate::config::get_config().try_stripe_client()?,
+            customer,
+            payment_intent,
+            amount,
+            operation_id,
+        )
+        .await
     }
 
     /// Create an invoice for a one-time amount
@@ -160,7 +193,21 @@ pub trait BillableExt: Billable {
 
     /// Start a checkout session
     fn checkout(&self, price: &str) -> CheckoutBuilder {
-        CheckoutBuilder::new(self.billable_id(), price)
+        CheckoutBuilder::new(self.billable_id(), price).for_billable_type(self.billable_type())
+    }
+
+    /// Create a hosted Stripe Checkout for this billable and record its ownership.
+    async fn create_checkout(
+        &self,
+        price: &str,
+        operation_id: &str,
+        success_url: &str,
+    ) -> CashierResult<CheckoutSession> {
+        let customer = self.stripe_id().ok_or(CashierError::NotBillable)?;
+        self.checkout(price)
+            .success_url(success_url)
+            .create_tracked(customer, operation_id)
+            .await
     }
 
     /// Get billing portal URL
@@ -176,15 +223,16 @@ pub trait BillableExt: Billable {
     }
 
     /// Get all payment methods
-    async fn payment_methods(&self) -> CashierResult<Vec<stripe_payment::PaymentMethod>> {
+    async fn payment_methods(&self) -> CashierResult<Vec<StripePaymentMethod>> {
         let stripe_id = self.stripe_id().ok_or(CashierError::NotBillable)?;
-        let client = crate::config::get_config().stripe_client();
+        let client = crate::config::get_config().try_stripe_client()?;
 
-        use stripe_core::customer::{ListPaymentMethodsCustomer, ListPaymentMethodsCustomerType};
-        let methods = ListPaymentMethodsCustomer::new(parse_id::<CustomerId>(stripe_id)?)
-            .type_(ListPaymentMethodsCustomerType::Card)
+        let methods = ListPaymentMethod::new()
+            .customer(validate_stripe_id(stripe_id, &["cus_"])?)
+            .type_(ListPaymentMethodType::Card)
             .send(&client)
             .await?;
+
         Ok(methods.data)
     }
 
@@ -194,9 +242,9 @@ pub trait BillableExt: Billable {
         payment_method_id: &str,
     ) -> CashierResult<()> {
         let stripe_id = self.stripe_id().ok_or(CashierError::NotBillable)?;
-        let client = crate::config::get_config().stripe_client();
+        let client = crate::config::get_config().try_stripe_client()?;
 
-        crate::payment::set_default(&client, stripe_id, payment_method_id).await
+        crate::payment::set_default_payment_method(&client, stripe_id, payment_method_id).await
     }
 }
 

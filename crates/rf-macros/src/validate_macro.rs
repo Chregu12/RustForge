@@ -74,7 +74,10 @@ impl Parse for Field {
             } else {
                 Vec::new()
             };
-            ops.push(Op { name: op_name, args });
+            ops.push(Op {
+                name: op_name,
+                args,
+            });
         }
 
         Ok(Field { name, ty, ops })

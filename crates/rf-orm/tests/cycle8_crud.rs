@@ -44,7 +44,10 @@ async fn test_crud_second_insert_id_increments() {
     );
     let id1 = insert("c8_insert2", json!({"name": "Bob"})).await;
     let id2 = insert("c8_insert2", json!({"name": "Carol"})).await;
-    assert!(id2 > id1, "second id ({id2}) must be greater than first ({id1})");
+    assert!(
+        id2 > id1,
+        "second id ({id2}) must be greater than first ({id1})"
+    );
 }
 
 // ── FIND — present → Some(row), absent → None ───────────────────────────────
@@ -100,7 +103,11 @@ async fn test_crud_update_changes_target_row_only() {
     let eve = QB::new("c8_update").find(id1).await.unwrap().unwrap();
     let frank = QB::new("c8_update").find(id2).await.unwrap().unwrap();
     assert_eq!(eve["score"], json!(99i64), "Eve's score should be updated");
-    assert_eq!(frank["score"], json!(20i64), "Frank's score must not change");
+    assert_eq!(
+        frank["score"],
+        json!(20i64),
+        "Frank's score must not change"
+    );
 }
 
 #[tokio::test]
@@ -115,7 +122,10 @@ async fn test_crud_update_nonexistent_returns_zero() {
         .update(json!({"name": "Ghost"}))
         .await
         .unwrap();
-    assert_eq!(affected, 0, "updating a missing row should report 0 affected");
+    assert_eq!(
+        affected, 0,
+        "updating a missing row should report 0 affected"
+    );
 }
 
 // ── DELETE — removes row, returns affected count ──────────────────────────────
@@ -189,11 +199,13 @@ async fn test_crud_float_round_trip() {
         "CREATE TABLE IF NOT EXISTS c8_types_float \
          (id INTEGER PRIMARY KEY AUTOINCREMENT, score REAL)",
     );
-    let expected = 3.125;
-    let id = insert("c8_types_float", json!({"score": expected})).await;
+    let id = insert("c8_types_float", json!({"score": 3.25})).await;
     let row = QB::new("c8_types_float").find(id).await.unwrap().unwrap();
     let score = row["score"].as_f64().expect("score should be f64");
-    assert!((score - expected).abs() < 1e-9, "float should round-trip: {score}");
+    assert!(
+        (score - 3.25).abs() < 1e-9,
+        "float should round-trip: {score}"
+    );
 }
 
 #[tokio::test]
@@ -228,13 +240,16 @@ async fn test_where_in_real_sqlite_returns_correct_rows() {
         .unwrap();
 
     assert_eq!(rows.len(), 2, "IN clause should match exactly 2 rows");
-    let statuses: Vec<&str> = rows
-        .iter()
-        .filter_map(|r| r["status"].as_str())
-        .collect();
+    let statuses: Vec<&str> = rows.iter().filter_map(|r| r["status"].as_str()).collect();
     assert!(statuses.contains(&"draft"), "draft should be in results");
-    assert!(statuses.contains(&"published"), "published should be in results");
-    assert!(!statuses.contains(&"archived"), "archived must NOT be in results");
+    assert!(
+        statuses.contains(&"published"),
+        "published should be in results"
+    );
+    assert!(
+        !statuses.contains(&"archived"),
+        "archived must NOT be in results"
+    );
 }
 
 #[tokio::test]
@@ -254,7 +269,11 @@ async fn test_where_not_in_real_sqlite_excludes_correct_rows() {
         .await
         .unwrap();
 
-    assert_eq!(rows.len(), 2, "NOT IN clause should exclude 1 row → 2 remain");
+    assert_eq!(
+        rows.len(),
+        2,
+        "NOT IN clause should exclude 1 row → 2 remain"
+    );
 }
 
 // ── WHERE NOT BETWEEN executes correctly against SQLite ───────────────────────
@@ -277,11 +296,12 @@ async fn test_where_not_between_real_sqlite() {
         .await
         .unwrap();
 
-    assert_eq!(rows.len(), 3, "NOT BETWEEN 10 AND 80 should match 5, 90, 100");
-    let scores: Vec<i64> = rows
-        .iter()
-        .filter_map(|r| r["score"].as_i64())
-        .collect();
+    assert_eq!(
+        rows.len(),
+        3,
+        "NOT BETWEEN 10 AND 80 should match 5, 90, 100"
+    );
+    let scores: Vec<i64> = rows.iter().filter_map(|r| r["score"].as_i64()).collect();
     assert!(scores.contains(&5));
     assert!(scores.contains(&90));
     assert!(scores.contains(&100));
@@ -469,7 +489,10 @@ async fn test_paginate_out_of_bounds_page_returns_empty_data() {
     // Page 99 is beyond last_page (1); data must be empty, total stays correct.
     let page = QB::new("c8_paginate_oob").paginate(10, 99).await.unwrap();
     assert_eq!(page.total, 5);
-    assert!(page.data.is_empty(), "beyond-last-page should return no data");
+    assert!(
+        page.data.is_empty(),
+        "beyond-last-page should return no data"
+    );
 }
 
 // ── BOUNDARY / ERROR PATHS ───────────────────────────────────────────────────
@@ -477,7 +500,10 @@ async fn test_paginate_out_of_bounds_page_returns_empty_data() {
 #[test]
 fn test_select_from_missing_table_returns_err() {
     let result = DB::select("SELECT * FROM c8_no_such_table_xyz", &[]);
-    assert!(result.is_err(), "querying a non-existent table must return Err");
+    assert!(
+        result.is_err(),
+        "querying a non-existent table must return Err"
+    );
 }
 
 #[tokio::test]

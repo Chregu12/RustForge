@@ -7,20 +7,23 @@
 //!
 //! ## Example
 //!
-//! ```ignore
+//! ```rust
 //! use rf_validation_derive::Validate;
+//! use rf_validation::Validate as _;
 //!
 //! #[derive(Validate)]
 //! struct CreatePost {
 //!     #[validate(required, string, max = 255)]
 //!     title: String,
 //!
-//!     #[validate(required, email, unique = "users")]
+//!     #[validate(required, email)]
 //!     email: String,
 //!
 //!     #[validate(nullable, url)]
 //!     website: Option<String>,
 //! }
+//! let request = CreatePost {title: "Post".into(), email: "user@example.org".into(), website: None};
+//! assert!(request.validate().is_ok());
 //! ```
 
 use proc_macro::TokenStream;
@@ -46,9 +49,9 @@ use parser::StructInfo;
 /// - `url`: Valid URL
 /// - `ip`: Valid IP address (v4 or v6)
 /// - `uuid`: Valid UUID
-/// - `min = n`: Minimum length
-/// - `max = n`: Maximum length
-/// - `between = [min, max]`: Length must be between min and max
+/// - `min = n`: Minimum value or length
+/// - `max = n`: Maximum value or length
+/// - `between = [min, max]`: Inclusive numeric or length bounds
 /// - `starts_with = "prefix"`: Must start with prefix
 /// - `ends_with = "suffix"`: Must end with suffix
 /// - `regex = "pattern"`: Must match regex pattern
@@ -106,10 +109,8 @@ use parser::StructInfo;
 ///
 /// ### Optional Fields
 /// For `Option<T>` fields:
-/// - If `required` or a matching conditional presence rule applies, an absent
-///   value is invalid.
-/// - Otherwise, skip field and nested validation on `None`. `nullable` is an
-///   explicit marker for this behavior on `Option<T>` fields.
+/// - If `required`: Error if None
+/// - Conditional rules run before `None` skips the remaining rules
 #[proc_macro_derive(Validate, attributes(validate))]
 pub fn derive_validate(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

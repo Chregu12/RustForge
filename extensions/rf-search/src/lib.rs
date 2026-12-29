@@ -1,10 +1,11 @@
 //! # rf-search: Full-Text Search for RustForge
 //!
-//! Production-ready full-text search with multiple backend drivers.
+//! Full-text search with interchangeable backend drivers.
 //!
 //! ## Features
 //!
 //! - **Multiple Drivers**: In-memory, PostgreSQL FTS, Meilisearch
+//! - **Semantic Search**: Embed text and rank PostgreSQL rows with pgvector (feature `semantic`).
 //! - **Searchable Trait**: Simple trait for making models searchable
 //! - **Flexible Queries**: Filters, sorting, pagination, highlighting
 //! - **Type-Safe**: Full Rust type safety with generics
@@ -12,12 +13,12 @@
 //!
 //! ## Quick Start
 //!
-//! ```ignore
-//! use rf_search::{Searchable, SearchDriver, drivers::MeilisearchDriver};
+//! ```rust
+//! use rf_search::{Searchable, SearchDriver, drivers::InMemoryDriver};
 //! use serde::{Serialize, Deserialize};
 //! use async_trait::async_trait;
 //!
-//! #[derive(Serialize, Deserialize)]
+//! #[derive(Clone, Serialize, Deserialize)]
 //! struct Article {
 //!     id: String,
 //!     title: String,
@@ -45,9 +46,9 @@
 //!     }
 //! }
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-//! // Create driver
-//! let driver = MeilisearchDriver::new("http://localhost:7700", Some("key"));
+//! # #[tokio::main]
+//! # async fn main() -> rf_search::Result<()> {
+//! let driver = InMemoryDriver::new();
 //!
 //! // Index a document
 //! let article = Article {
@@ -59,17 +60,22 @@
 //!
 //! // Search
 //! let results = driver.search::<Article>("rust", None).await?;
+//! assert_eq!(results.hits[0].document.id, "1");
 //! # Ok(())
 //! # }
 //! ```
 //!
 //! ## Using PostgreSQL Full-Text Search
 //!
-//! ```ignore
-//! use rf_search::drivers::PostgresSearchDriver;
-//! use sqlx::PgPool;
+//! Enable the `postgres` feature. PostgreSQL indexes the table directly.
+//! The result model should accept `id` and the searchable, sortable and filterable columns.
+//! Updates and deletes belong in the ORM. Calling `drop_fts_index` removes only the GIN index.
 //!
-//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! ```no_run
+//! # #[cfg(feature = "postgres")]
+//! # async fn example<Article: rf_search::Searchable>() -> Result<(), Box<dyn std::error::Error>> {
+//! use rf_search::{drivers::PostgresSearchDriver, SearchDriver};
+//! use sqlx::PgPool;
 //! let pool = PgPool::connect("postgresql://localhost/mydb").await?;
 //! let driver = PostgresSearchDriver::new(pool);
 //!
@@ -89,13 +95,25 @@ pub use in_memory::*;
 pub mod driver;
 pub mod drivers;
 pub mod orm_integration;
+pub mod scout;
+#[cfg(feature = "scout-orm")]
+pub mod scout_observer;
+#[cfg(feature = "scout-orm")]
+pub mod scout_outbox;
 pub mod searchable;
+
+#[cfg(feature = "postgres")]
+mod postgres_identifier;
+
+#[cfg(feature = "semantic")]
+pub mod semantic;
 
 #[cfg(feature = "metrics")]
 pub mod metrics;
 
 pub use driver::{ConfigurableDriver, Result, SearchDriver, SearchError};
-pub use searchable::{SearchHit, SearchOptions, SearchResult, Searchable};
+pub use scout::Scout;
+pub use searchable::{MembershipFilter, SearchHit, SearchOptions, SearchResult, Searchable};
 
 #[cfg(feature = "metrics")]
 pub use metrics::MetricsWrapper;
@@ -292,7 +310,7 @@ mod in_memory {
         fn add_term(&mut self, term: &str, doc_id: &str) {
             self.index
                 .entry(term.to_string())
-                .or_insert_with(HashSet::new)
+                .or_default()
                 .insert(doc_id.to_string());
         }
 
@@ -306,9 +324,10 @@ mod in_memory {
         }
 
         fn remove_document(&mut self, doc_id: &str) {
-            for docs in self.index.values_mut() {
+            self.index.retain(|_, docs| {
                 docs.remove(doc_id);
-            }
+                !docs.is_empty()
+            });
         }
     }
 
@@ -332,9 +351,12 @@ mod in_memory {
         /// Index a document
         pub fn index(&mut self, document: Document) -> SearchResult<()> {
             let doc_id = document.id.clone();
+            if self.documents.contains_key(&doc_id) {
+                self.index.remove_document(&doc_id);
+            }
 
             // Tokenize and index all fields
-            for (_field_name, field_value) in &document.fields {
+            for field_value in document.fields.values() {
                 let tokens = self.tokenizer.tokenize(field_value);
                 for token in tokens {
                     self.index.add_term(&token, &doc_id);
@@ -405,11 +427,12 @@ mod in_memory {
                 b.score
                     .partial_cmp(&a.score)
                     .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.id.cmp(&b.id))
             });
 
             // Apply pagination
             let start = query.offset.min(hits.len());
-            let end = (query.offset + query.limit).min(hits.len());
+            let end = start.saturating_add(query.limit).min(hits.len());
             Ok(hits[start..end].to_vec())
         }
 

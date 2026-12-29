@@ -70,7 +70,10 @@ use std::sync::Arc;
 pub struct BootstrapCommands;
 
 impl BootstrapCommands {
-    pub fn register_all(registry: &CommandRegistry) -> Result<(), ApplicationError> {
+    pub(crate) fn register_with_runtime(
+        registry: &CommandRegistry,
+        runtime: crate::ConsoleRuntime,
+    ) -> Result<(), ApplicationError> {
         let list = Arc::new(ListCommand::new(registry.clone()));
         registry.register(list)?;
 
@@ -153,7 +156,11 @@ impl BootstrapCommands {
         let cache_clear = Arc::new(CacheClearCommand::new());
         registry.register(cache_clear)?;
 
-        let queue_work = Arc::new(QueueWorkCommand::new());
+        let mut queue_work = QueueWorkCommand::new();
+        if let Some(worker) = runtime.worker {
+            queue_work = queue_work.with_worker(worker);
+        }
+        let queue_work = Arc::new(queue_work);
         registry.register(queue_work)?;
 
         let test = Arc::new(TestCommand::new());
@@ -166,17 +173,39 @@ impl BootstrapCommands {
         let event_list = Arc::new(EventListCommand::new());
         registry.register(event_list)?;
 
-        let queue_failed = Arc::new(QueueFailedCommand::new());
+        registry.register(Arc::new(queue_failed::QueueRetryCommand::new(
+            runtime.failed_jobs.clone(),
+        )))?;
+        let mut queue_failed = QueueFailedCommand::new();
+        if let Some(queue) = runtime.failed_jobs {
+            queue_failed = queue_failed.with_database_queue(queue);
+        }
+        let queue_failed = Arc::new(queue_failed);
         registry.register(queue_failed)?;
 
         // Sprint 8: Medium Effort Commands
-        let schedule_list = Arc::new(ScheduleListCommand::new());
+        let mut schedule_list = ScheduleListCommand::new();
+        if let Some(scheduler) = &runtime.scheduler {
+            schedule_list = schedule_list.with_scheduler(scheduler.clone());
+        }
+        let schedule_list = Arc::new(schedule_list);
         registry.register(schedule_list)?;
 
-        let schedule_run = Arc::new(ScheduleRunCommand::new());
+        registry.register(Arc::new(schedule::ScheduleWorkCommand::new(
+            runtime.scheduler.clone(),
+        )))?;
+        let mut schedule_run = ScheduleRunCommand::new();
+        if let Some(scheduler) = runtime.scheduler {
+            schedule_run = schedule_run.with_scheduler(scheduler);
+        }
+        let schedule_run = Arc::new(schedule_run);
         registry.register(schedule_run)?;
 
-        let optimize = Arc::new(OptimizeCommand::new());
+        let optimize = Arc::new(
+            OptimizeCommand::new()
+                .with_steps(runtime.optimization_steps)
+                .with_registry(registry.downgrade()),
+        );
         registry.register(optimize)?;
 
         // Sprint 9: Low Priority / Optional Commands

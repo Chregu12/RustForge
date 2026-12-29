@@ -4,9 +4,10 @@ use std::collections::HashMap;
 use std::hash::Hash;
 
 /// A collection wrapper with fluent methods.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct Collection<T> {
-    items: Vec<T>,
+    pub(crate) items: Vec<T>,
 }
 
 impl<T> Collection<T> {
@@ -163,39 +164,34 @@ impl<T: PartialEq> PartialEq<Vec<T>> for Collection<T> {
     }
 }
 
-impl<T: PartialEq + Clone> Collection<T> {
-    /// Remove duplicates.
-    pub fn unique(mut self) -> Self {
-        let mut seen = Vec::new();
-        self.items.retain(|item| {
-            if seen.contains(item) {
-                false
-            } else {
-                seen.push(item.clone());
-                true
+impl<T: PartialEq> Collection<T> {
+    /// Keep the first copy of each item without cloning it. For a hashable
+    /// projection, use `unique_by` to avoid the pairwise comparisons.
+    pub fn unique(self) -> Self {
+        let mut distinct = Vec::new();
+        for item in self.items {
+            if !distinct.contains(&item) {
+                distinct.push(item);
             }
-        });
-        self
+        }
+        Self::new(distinct)
     }
 }
 
-impl<T: Clone> Collection<T>
-where
-    T: PartialEq,
-{
+impl<T> Collection<T> {
     /// Filter where field equals value.
-    pub fn where_eq<F, U>(self, f: F, value: U) -> Self
+    pub fn where_eq<F, U>(self, mut f: F, value: U) -> Self
     where
-        F: Fn(&T) -> U,
+        F: FnMut(&T) -> U,
         U: PartialEq,
     {
         self.filter(|item| f(item) == value)
     }
 
     /// Filter where field is in values.
-    pub fn where_in<F, U>(self, f: F, values: &[U]) -> Self
+    pub fn where_in<F, U>(self, mut f: F, values: &[U]) -> Self
     where
-        F: Fn(&T) -> U,
+        F: FnMut(&T) -> U,
         U: PartialEq,
     {
         self.filter(|item| values.contains(&f(item)))
@@ -321,7 +317,7 @@ impl<T> Collection<T> {
     {
         let offset = offset.min(self.items.len());
         let end = length
-            .map(|l| (offset + l).min(self.items.len()))
+            .map(|l| offset.saturating_add(l).min(self.items.len()))
             .unwrap_or(self.items.len());
         Collection::new(self.items[offset..end].to_vec())
     }
@@ -471,7 +467,7 @@ impl<T> Collection<T> {
     where
         T: Clone,
     {
-        let offset = page.saturating_sub(1) * per_page;
+        let offset = page.saturating_sub(1).saturating_mul(per_page);
         self.slice(offset, Some(per_page))
     }
 
@@ -562,12 +558,21 @@ impl<T> Collection<T> {
         self.items.get(n)
     }
 
-    /// Split collection into chunks
-    pub fn split(self, size: usize) -> Vec<Collection<T>>
-    where
-        T: Clone,
-    {
-        self.chunk(size)
+    /// Split into at most the requested number of groups. Give the first
+    /// groups one extra item when the division is uneven. Use chunk for a size.
+    pub fn split(self, groups: usize) -> Vec<Collection<T>> {
+        let groups = groups.min(self.count());
+        if groups == 0 {
+            return Vec::new();
+        }
+        let (base, remainder) = (self.count() / groups, self.count() % groups);
+        let mut iter = self.into_iter();
+        (0..groups)
+            .map(|index| {
+                let size = base + usize::from(index < remainder);
+                iter.by_ref().take(size).collect()
+            })
+            .collect()
     }
 
     /// Sliding window over collection
@@ -637,7 +642,7 @@ impl<T> Collection<T> {
     /// Replace items at specified indices
     pub fn splice(mut self, start: usize, length: usize, replacement: Vec<T>) -> Self {
         let start = start.min(self.items.len());
-        let end = (start + length).min(self.items.len());
+        let end = start.saturating_add(length).min(self.items.len());
         self.items.splice(start..end, replacement);
         self
     }
@@ -673,8 +678,8 @@ impl<T> Collection<T> {
 }
 
 /// Helper function to create a collection.
-pub fn collect<T>(items: Vec<T>) -> Collection<T> {
-    Collection::new(items)
+pub fn collect<T>(items: impl IntoIterator<Item = T>) -> Collection<T> {
+    items.into_iter().collect()
 }
 
 #[cfg(test)]

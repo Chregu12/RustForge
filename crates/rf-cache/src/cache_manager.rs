@@ -1,16 +1,15 @@
 //! Global cache manager
 
-use once_cell::sync::Lazy;
 use crate::{Cache as CacheTrait, CacheResult, MemoryCache};
+use once_cell::sync::Lazy;
 use serde::{de::DeserializeOwned, Serialize};
 use std::sync::RwLock;
 use std::time::Duration;
 
 /// Global cache manager instance
 /// Uses std::sync::RwLock for synchronous access (no .await needed)
-pub static GLOBAL_CACHE: Lazy<RwLock<CacheManager>> = Lazy::new(|| {
-    RwLock::new(CacheManager::new())
-});
+pub static GLOBAL_CACHE: Lazy<RwLock<CacheManager>> =
+    Lazy::new(|| RwLock::new(CacheManager::new()));
 
 /// Cache manager that holds the cache backend.
 ///
@@ -57,29 +56,36 @@ impl CacheManager {
         }
     }
 
+    pub(crate) fn get_serialized(&self, key: &str) -> CacheResult<Option<Vec<u8>>> {
+        self.run(self.backend.get_serialized(key))
+    }
+
+    pub(crate) fn put_serialized(
+        &self,
+        key: &str,
+        data: Vec<u8>,
+        ttl: Duration,
+    ) -> CacheResult<()> {
+        self.run(self.backend.set_serialized(key, data, ttl))
+    }
+
     /// Get a value from cache
     pub fn get<T: DeserializeOwned + Send>(&self, key: &str) -> CacheResult<Option<T>> {
         self.run(self.backend.get(key))
     }
 
     /// Put a value in cache
-    pub fn put<T: Serialize + Sync>(
-        &self,
-        key: &str,
-        value: &T,
-        ttl: Duration,
-    ) -> CacheResult<()> {
+    pub fn put<T: Serialize + Sync>(&self, key: &str, value: &T, ttl: Duration) -> CacheResult<()> {
         self.run(self.backend.set(key, value, ttl))
     }
 
     /// Store a value forever (very long TTL)
-    pub fn forever<T: Serialize + Sync>(
-        &self,
-        key: &str,
-        value: &T,
-    ) -> CacheResult<()> {
+    pub fn forever<T: Serialize + Sync>(&self, key: &str, value: &T) -> CacheResult<()> {
         // Use a very long TTL (1 year)
-        self.run(self.backend.set(key, value, Duration::from_secs(365 * 24 * 3600)))
+        self.run(
+            self.backend
+                .set(key, value, Duration::from_secs(365 * 24 * 3600)),
+        )
     }
 
     /// Remove a value from cache
@@ -104,12 +110,7 @@ impl CacheManager {
     }
 
     /// Remember pattern: get from cache or compute and store
-    pub fn remember<T, F, Fut>(
-        &self,
-        key: &str,
-        ttl: Duration,
-        f: F,
-    ) -> CacheResult<T>
+    pub fn remember<T, F, Fut>(&self, key: &str, ttl: Duration, f: F) -> CacheResult<T>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
         F: FnOnce() -> Fut + Send,
@@ -119,11 +120,7 @@ impl CacheManager {
     }
 
     /// Remember forever: get from cache or compute and store forever
-    pub fn remember_forever<T, F, Fut>(
-        &self,
-        key: &str,
-        f: F,
-    ) -> CacheResult<T>
+    pub fn remember_forever<T, F, Fut>(&self, key: &str, f: F) -> CacheResult<T>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
         F: FnOnce() -> Fut + Send,
@@ -188,7 +185,9 @@ mod tests {
     fn test_cache_manager_put_get() {
         let manager = CacheManager::new();
 
-        manager.put("key", &"value", Duration::from_secs(60)).unwrap();
+        manager
+            .put("key", &"value", Duration::from_secs(60))
+            .unwrap();
 
         let value: Option<String> = manager.get("key").unwrap();
         assert_eq!(value, Some("value".to_string()));
@@ -198,7 +197,9 @@ mod tests {
     fn test_cache_manager_forget() {
         let manager = CacheManager::new();
 
-        manager.put("key", &"value", Duration::from_secs(60)).unwrap();
+        manager
+            .put("key", &"value", Duration::from_secs(60))
+            .unwrap();
         assert!(manager.has("key").unwrap());
 
         manager.forget("key").unwrap();
@@ -209,7 +210,9 @@ mod tests {
     fn test_cache_manager_pull() {
         let manager = CacheManager::new();
 
-        manager.put("key", &"value", Duration::from_secs(60)).unwrap();
+        manager
+            .put("key", &"value", Duration::from_secs(60))
+            .unwrap();
 
         let value: Option<String> = manager.pull("key").unwrap();
         assert_eq!(value, Some("value".to_string()));
@@ -223,11 +226,15 @@ mod tests {
         let manager = CacheManager::new();
 
         // First add should succeed
-        let added = manager.add("key", &"value1", Duration::from_secs(60)).unwrap();
+        let added = manager
+            .add("key", &"value1", Duration::from_secs(60))
+            .unwrap();
         assert!(added);
 
         // Second add should fail
-        let added = manager.add("key", &"value2", Duration::from_secs(60)).unwrap();
+        let added = manager
+            .add("key", &"value2", Duration::from_secs(60))
+            .unwrap();
         assert!(!added);
 
         // Value should still be the first one

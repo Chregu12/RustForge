@@ -5,7 +5,7 @@ use rf_plugins::{CommandResult, ExecutionOptions, ResponseFormat};
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct InvocationRequest {
     #[serde(default)]
     pub command: String,
@@ -17,6 +17,16 @@ pub struct InvocationRequest {
     pub correlation_id: Option<String>,
     #[serde(default)]
     pub options: ExecutionOptions,
+}
+
+impl std::fmt::Debug for InvocationRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InvocationRequest")
+            .field("command", &self.command)
+            .field("args", &rf_plugins::audit_arguments(&self.args))
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
 }
 
 impl InvocationRequest {
@@ -81,7 +91,7 @@ impl FoundryInvoker {
 
 #[async_trait]
 impl CommandInvoker for FoundryInvoker {
-    #[instrument(name = "foundry.invoke", skip(self), fields(command = %request.command))]
+    #[instrument(name = "foundry.invoke", skip(self, request), fields(command = %request.command, num_args = request.args.len()))]
     async fn invoke(&self, request: InvocationRequest) -> Result<CommandResult, ApplicationError> {
         self.app
             .dispatch(

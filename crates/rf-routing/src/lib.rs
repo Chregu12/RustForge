@@ -83,6 +83,7 @@
 pub mod controller;
 pub mod facade;
 pub mod groups;
+pub mod ingress;
 pub mod middleware_pipeline;
 pub mod middleware_stack;
 pub mod model_binding;
@@ -98,7 +99,9 @@ pub mod versioning;
 pub mod macros;
 
 pub use controller::{Controller, ControllerAction, ControllerRegistry, ControllerRouteBuilder};
+pub use facade::signature::{require_signed_route, SignedRouteVerifier};
 pub use groups::{RouteGroup, RouteGroupBuilder, RouteGroupRegistry};
+pub use ingress::{trusted_ingress, IngressConfigError, TrustedIngress};
 pub use middleware_pipeline::{
     global_registry, pipeline, register_middleware, MiddlewareGroup, MiddlewareGroupRegistry,
     MiddlewarePipeline, MiddlewareRegistry,
@@ -124,7 +127,26 @@ pub use facade::{
     group::GroupBuilder as FacadeGroupBuilder,
     registry::{delete, get, global_router, patch, post, put, GlobalRouter},
     route::{MiddlewareGroupBuilder, Route as RouteFacade},
+    RouteBuildError, SingletonResource, SingletonRouteError,
 };
+
+/// A named DNS label captured by a facade domain pattern such as
+/// `{account}.example.com`. Read it through `axum::Extension<DomainParams>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainParams {
+    name: String,
+    value: String,
+}
+
+impl DomainParams {
+    pub(crate) fn new(name: String, value: String) -> Self {
+        Self { name, value }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        (self.name == name).then_some(self.value.as_str())
+    }
+}
 
 #[cfg(test)]
 mod tests {

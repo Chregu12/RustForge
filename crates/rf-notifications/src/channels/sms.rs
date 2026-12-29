@@ -68,7 +68,13 @@ impl TwilioProvider {
             account_sid: account_sid.into(),
             auth_token: auth_token.into(),
             from_number: from_number.into(),
-            client: reqwest::Client::new(),
+            client: rf_tls::http_client_builder()
+                .expect("initialize Twilio HTTPS policy")
+                .https_only(true)
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("initialize Twilio HTTPS transport"),
         }
     }
 }
@@ -86,10 +92,12 @@ struct TwilioRequest {
 #[async_trait]
 impl SmsProvider for TwilioProvider {
     async fn send(&self, to: &str, message: &str) -> NotificationResult<()> {
-        let url = format!(
-            "https://api.twilio.com/2010-04-01/Accounts/{}/Messages.json",
-            self.account_sid
-        );
+        let mut url = reqwest::Url::parse("https://api.twilio.com/2010-04-01/Accounts")
+            .expect("static Twilio API origin");
+        url.path_segments_mut()
+            .expect("Twilio URL supports path segments")
+            .push(&self.account_sid)
+            .push("Messages.json");
 
         let params = TwilioRequest {
             to: to.to_string(),
@@ -99,20 +107,17 @@ impl SmsProvider for TwilioProvider {
 
         let response = self
             .client
-            .post(&url)
+            .post(url)
             .basic_auth(&self.account_sid, Some(&self.auth_token))
             .form(&params)
             .send()
-            .await?;
+            .await
+            .map_err(|_| NotificationError::SendError("Twilio request failed".into()))?;
 
         if !response.status().is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(NotificationError::SendError(format!(
-                "Twilio API error: {}",
-                error_text
+                "Twilio API returned HTTP {}",
+                response.status().as_u16()
             )));
         }
 

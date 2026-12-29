@@ -79,11 +79,52 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
-use quote::quote;
+use quote::{quote, ToTokens};
 use syn::{
-    braced, ext::IdentExt, parse::{Parse, ParseStream}, parse_macro_input,
-    punctuated::Punctuated, Ident, Token, Type,
+    braced,
+    ext::IdentExt,
+    parse::{Parse, ParseStream},
+    parse_macro_input,
+    punctuated::Punctuated,
+    Ident, Token, Type,
 };
+
+struct ModelPaths {
+    serde: syn::Path,
+    json: syn::Path,
+    jiff: syn::Path,
+    db: syn::Path,
+    validation: syn::Path,
+    serde_crate: syn::LitStr,
+}
+
+impl ModelPaths {
+    fn resolve() -> Self {
+        let root = crate::helpers::facade_path();
+        let resolve = |name: &str| {
+            let name = Ident::new(name, proc_macro2::Span::call_site());
+            if let Some(root) = &root {
+                syn::parse_quote!(#root::__macro_support::#name)
+            } else {
+                // Direct macro consumers retain their existing crate paths.
+                syn::parse_quote!(#name)
+            }
+        };
+        let serde: syn::Path = resolve("serde");
+        let serde_crate = syn::LitStr::new(
+            &serde.to_token_stream().to_string().replace(' ', ""),
+            proc_macro2::Span::call_site(),
+        );
+        Self {
+            serde,
+            json: resolve("serde_json"),
+            jiff: resolve("jiff"),
+            db: resolve("rf_db_facade"),
+            validation: resolve("rf_validation"),
+            serde_crate,
+        }
+    }
+}
 
 mod kw {
     syn::custom_keyword!(hidden);
@@ -132,8 +173,8 @@ enum FieldOverride {
     /// `@ min(N)` — string length must be `>= N`.
     Min(usize),
     /// `@ range(min, max)` — numeric value must satisfy `min <= value <= max`
-    /// (numeric `iN`/`uN`/`fN` fields only). Bounds are stored as `f64`.
-    Range(f64, f64),
+    /// (numeric `iN`/`uN`/`fN` fields only).
+    Range(RangeBound, RangeBound),
     /// `@ regex("pattern")` — value must match the given regex pattern
     /// (String fields only). Reuses the real `rf_validation` regex validator.
     Regex(String),
@@ -166,21 +207,50 @@ struct SimpleField {
     overrides: Vec<FieldOverride>,
 }
 
-/// Parse a single numeric bound for `@ range(min, max)`, accepting an optional
-/// leading `-` and either an integer or float literal, normalised to `f64`.
-fn parse_f64_bound(input: ParseStream) -> syn::Result<f64> {
-    let negative = if input.peek(Token![-]) {
-        input.parse::<Token![-]>()?;
-        true
-    } else {
-        false
-    };
-    let value: f64 = if input.peek(syn::LitFloat) {
-        input.parse::<syn::LitFloat>()?.base10_parse()?
-    } else {
-        input.parse::<syn::LitInt>()?.base10_parse::<i64>()? as f64
-    };
-    Ok(if negative { -value } else { value })
+/// Preserve integral literals so that distinct i64 values above 2^53 do not
+/// collapse into the same floating-point number during validation.
+#[derive(Debug, Clone, Copy)]
+enum RangeBound {
+    Integer(i128),
+    Float(f64),
+}
+
+impl RangeBound {
+    fn as_float(self) -> f64 {
+        match self {
+            Self::Integer(n) => n as f64,
+            Self::Float(n) => n,
+        }
+    }
+}
+
+impl std::fmt::Display for RangeBound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Integer(n) => write!(f, "{n}"),
+            Self::Float(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+fn parse_bound(input: ParseStream) -> syn::Result<RangeBound> {
+    let negative = input.parse::<Option<Token![-]>>()?.is_some();
+    if input.peek(syn::LitFloat) {
+        let value = input.parse::<syn::LitFloat>()?.base10_parse::<f64>()?;
+        if !value.is_finite() {
+            return Err(input.error("Range bounds must be finite"));
+        }
+        return Ok(RangeBound::Float(if negative { -value } else { value }));
+    }
+    let lit = input.parse::<syn::LitInt>()?;
+    let mut digits = lit.base10_digits().to_string();
+    if negative {
+        digits.insert(0, '-');
+    }
+    digits
+        .parse()
+        .map(RangeBound::Integer)
+        .map_err(|_| syn::Error::new(lit.span(), "Range bound must fit an i128"))
 }
 
 impl Parse for SimpleField {
@@ -218,9 +288,16 @@ impl Parse for SimpleField {
                     input.parse::<kw::range>()?;
                     let content;
                     syn::parenthesized!(content in input);
-                    let min = parse_f64_bound(&content)?;
+                    let min = parse_bound(&content)?;
                     content.parse::<Token![,]>()?;
-                    let max = parse_f64_bound(&content)?;
+                    let max = parse_bound(&content)?;
+                    let reversed = match (min, max) {
+                        (RangeBound::Integer(a), RangeBound::Integer(b)) => a > b,
+                        _ => min.as_float() > max.as_float(),
+                    };
+                    if reversed || !content.is_empty() {
+                        return Err(content.error("Expected exactly two ordered range bounds"));
+                    }
                     overrides.push(FieldOverride::Range(min, max));
                 } else if input.peek(kw::regex) {
                     input.parse::<kw::regex>()?;
@@ -274,7 +351,12 @@ impl Parse for SimpleField {
             }
         }
 
-        Ok(SimpleField { hidden, name, ty, overrides })
+        Ok(SimpleField {
+            hidden,
+            name,
+            ty,
+            overrides,
+        })
     }
 }
 
@@ -388,9 +470,11 @@ impl Scope {
             let method = Ident::parse_any(input)?;
             let content;
             syn::parenthesized!(content in input);
-            let args: Punctuated<syn::Lit, Token![,]> =
-                Punctuated::parse_terminated(&content)?;
-            calls.push(ScopeCall { method, args: args.into_iter().collect() });
+            let args: Punctuated<syn::Lit, Token![,]> = Punctuated::parse_terminated(&content)?;
+            calls.push(ScopeCall {
+                method,
+                args: args.into_iter().collect(),
+            });
         }
 
         if calls.is_empty() {
@@ -417,7 +501,12 @@ fn emit_scope_call(call: &ScopeCall) -> syn::Result<TokenStream2> {
         if args.len() != n {
             Err(syn::Error::new(
                 span,
-                format!("scope method `{}` expects {} argument(s), got {}", method, n, args.len()),
+                format!(
+                    "scope method `{}` expects {} argument(s), got {}",
+                    method,
+                    n,
+                    args.len()
+                ),
             ))
         } else {
             Ok(())
@@ -425,25 +514,80 @@ fn emit_scope_call(call: &ScopeCall) -> syn::Result<TokenStream2> {
     };
     let ts = match method.as_str() {
         // `where("col", val)` -> the real `r#where` (2-arg equality).
-        "where" => { expect(2)?; let a = &args[0]; let b = &args[1]; quote! { .r#where(#a, #b) } }
+        "where" => {
+            expect(2)?;
+            let a = &args[0];
+            let b = &args[1];
+            quote! { .r#where(#a, #b) }
+        }
         // `filter("col", val)` -> alias of `r#where`.
-        "filter" => { expect(2)?; let a = &args[0]; let b = &args[1]; quote! { .filter(#a, #b) } }
+        "filter" => {
+            expect(2)?;
+            let a = &args[0];
+            let b = &args[1];
+            quote! { .filter(#a, #b) }
+        }
         // `where_eq("col", val)` -> alias of `r#where`.
-        "where_eq" => { expect(2)?; let a = &args[0]; let b = &args[1]; quote! { .where_eq(#a, #b) } }
+        "where_eq" => {
+            expect(2)?;
+            let a = &args[0];
+            let b = &args[1];
+            quote! { .where_eq(#a, #b) }
+        }
         // `where_op("col", "op", val)` -> custom operator.
-        "where_op" => { expect(3)?; let a = &args[0]; let b = &args[1]; let c = &args[2]; quote! { .where_op(#a, #b, #c) } }
+        "where_op" => {
+            expect(3)?;
+            let a = &args[0];
+            let b = &args[1];
+            let c = &args[2];
+            quote! { .where_op(#a, #b, #c) }
+        }
         // `where_like("col", "pattern")`.
-        "where_like" => { expect(2)?; let a = &args[0]; let b = &args[1]; quote! { .where_like(#a, #b) } }
+        "where_like" => {
+            expect(2)?;
+            let a = &args[0];
+            let b = &args[1];
+            quote! { .where_like(#a, #b) }
+        }
         // `where_null("col")` / `where_not_null("col")`.
-        "where_null" => { expect(1)?; let a = &args[0]; quote! { .where_null(#a) } }
-        "where_not_null" => { expect(1)?; let a = &args[0]; quote! { .where_not_null(#a) } }
+        "where_null" => {
+            expect(1)?;
+            let a = &args[0];
+            quote! { .where_null(#a) }
+        }
+        "where_not_null" => {
+            expect(1)?;
+            let a = &args[0];
+            quote! { .where_not_null(#a) }
+        }
         // `order_by("col", "DIR")` + shorthands.
-        "order_by" => { expect(2)?; let a = &args[0]; let b = &args[1]; quote! { .order_by(#a, #b) } }
-        "order_by_asc" => { expect(1)?; let a = &args[0]; quote! { .order_by_asc(#a) } }
-        "order_by_desc" => { expect(1)?; let a = &args[0]; quote! { .order_by_desc(#a) } }
+        "order_by" => {
+            expect(2)?;
+            let a = &args[0];
+            let b = &args[1];
+            quote! { .order_by(#a, #b) }
+        }
+        "order_by_asc" => {
+            expect(1)?;
+            let a = &args[0];
+            quote! { .order_by_asc(#a) }
+        }
+        "order_by_desc" => {
+            expect(1)?;
+            let a = &args[0];
+            quote! { .order_by_desc(#a) }
+        }
         // `limit(N)` / `offset(N)` — usize literals.
-        "limit" => { expect(1)?; let a = &args[0]; quote! { .limit(#a) } }
-        "offset" => { expect(1)?; let a = &args[0]; quote! { .offset(#a) } }
+        "limit" => {
+            expect(1)?;
+            let a = &args[0];
+            quote! { .limit(#a) }
+        }
+        "offset" => {
+            expect(1)?;
+            let a = &args[0];
+            quote! { .offset(#a) }
+        }
         other => {
             return Err(syn::Error::new(
                 span,
@@ -461,7 +605,11 @@ fn emit_scope_call(call: &ScopeCall) -> syn::Result<TokenStream2> {
 /// a `pub fn <name>() -> rf_db_facade::QueryBuilder` that constructs the real
 /// builder for `table_name` and applies the declared call-chain, returning the
 /// builder so callers can keep chaining (`Post::active().r#where(..).get()`).
-fn build_scope_methods(scopes: &[Scope], table_name: &str) -> syn::Result<Vec<TokenStream2>> {
+fn build_scope_methods(
+    scopes: &[Scope],
+    table_name: &str,
+    db: &syn::Path,
+) -> syn::Result<Vec<TokenStream2>> {
     scopes.iter().map(|scope| {
         let sname = &scope.name;
         let sname_str = sname.to_string();
@@ -476,8 +624,8 @@ fn build_scope_methods(scopes: &[Scope], table_name: &str) -> syn::Result<Vec<To
         );
         Ok(quote! {
             #[doc = #doc]
-            pub fn #sname() -> rf_db_facade::QueryBuilder {
-                rf_db_facade::QueryBuilder::new(#table_name)
+            pub fn #sname() -> #db::QueryBuilder {
+                #db::QueryBuilder::new(#table_name)
                     #(#calls)*
             }
         })
@@ -527,8 +675,7 @@ impl Parse for ModelDef {
         if input.peek(Token![:]) && !input.peek2(Token![:]) {
             // Simple syntax: Model!(User: name, email)
             input.parse::<Token![:]>()?;
-            let fields: Punctuated<InferredField, Token![,]> =
-                Punctuated::parse_terminated(input)?;
+            let fields: Punctuated<InferredField, Token![,]> = Punctuated::parse_terminated(input)?;
             Ok(ModelDef::Simple {
                 name,
                 fields: fields.into_iter().collect(),
@@ -639,7 +786,17 @@ impl Parse for ModelDef {
                 let _ = content.parse::<Token![,]>();
             }
 
-            Ok(ModelDef::Full { name, table, fields, relationships, scopes, timestamps, soft_deletes, validated, guarded })
+            Ok(ModelDef::Full {
+                name,
+                table,
+                fields,
+                relationships,
+                scopes,
+                timestamps,
+                soft_deletes,
+                validated,
+                guarded,
+            })
         }
     }
 }
@@ -647,13 +804,31 @@ impl Parse for ModelDef {
 pub fn simple_model_impl(input: TokenStream) -> TokenStream {
     let model = parse_macro_input!(input as ModelDef);
 
+    let paths = ModelPaths::resolve();
     match model {
-        ModelDef::Full { name, table, fields, relationships, scopes, timestamps, soft_deletes, validated, guarded } => {
-            generate_full_model(name, table, fields, relationships, scopes, timestamps, soft_deletes, validated, guarded)
-        }
-        ModelDef::Simple { name, fields } => {
-            generate_simple_model(name, fields)
-        }
+        ModelDef::Full {
+            name,
+            table,
+            fields,
+            relationships,
+            scopes,
+            timestamps,
+            soft_deletes,
+            validated,
+            guarded,
+        } => generate_full_model(
+            name,
+            table,
+            fields,
+            relationships,
+            scopes,
+            timestamps,
+            soft_deletes,
+            validated,
+            guarded,
+            &paths,
+        ),
+        ModelDef::Simple { name, fields } => generate_simple_model(name, fields, &paths),
     }
 }
 
@@ -668,7 +843,16 @@ fn generate_full_model(
     soft_deletes: bool,
     validated: bool,
     guarded: bool,
+    paths: &ModelPaths,
 ) -> TokenStream {
+    let ModelPaths {
+        serde,
+        json,
+        jiff,
+        db,
+        validation,
+        serde_crate,
+    } = paths;
     let table_name = table.unwrap_or_else(|| {
         let s = name.to_string();
         format!("{}s", to_snake_case(&s))
@@ -680,32 +864,40 @@ fn generate_full_model(
     // constraints and returns the real builder, so it composes with the existing
     // chainable methods + `.get()`. Unknown methods / bad arg counts are a clean
     // compile error (surfaced here as a `compile_error!` in the caller's crate).
-    let scope_methods = match build_scope_methods(&scopes, &table_name) {
+    let scope_methods = match build_scope_methods(&scopes, &table_name, db) {
         Ok(methods) => methods,
         Err(e) => return e.to_compile_error().into(),
     };
 
-    let field_defs: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = &f.name;
-        let ftype = &f.ty;
-        if f.hidden {
-            quote! { #[serde(skip_serializing)] pub #fname: #ftype }
-        } else {
-            quote! { pub #fname: #ftype }
-        }
-    }).collect();
+    let field_defs: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            let ftype = &f.ty;
+            if f.hidden {
+                quote! { #[serde(skip_serializing)] pub #fname: #ftype }
+            } else {
+                quote! { pub #fname: #ftype }
+            }
+        })
+        .collect();
 
-    let field_defaults: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = &f.name;
-        quote! { #fname: Default::default() }
-    }).collect();
+    let field_defaults: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            quote! { #fname: Default::default() }
+        })
+        .collect();
 
-    let fillable: Vec<String> = fields.iter()
+    let fillable: Vec<String> = fields
+        .iter()
         .filter(|f| !f.hidden)
         .map(|f| f.name.to_string())
         .collect();
 
-    let hidden: Vec<String> = fields.iter()
+    let hidden: Vec<String> = fields
+        .iter()
         .filter(|f| f.hidden)
         .map(|f| f.name.to_string())
         .collect();
@@ -716,18 +908,19 @@ fn generate_full_model(
     // `password` are legitimate INPUTS (mirroring the Create DTO, which also
     // keeps them), so they stay mass-assignable — `hidden` only affects the
     // model's serialization, not what may be submitted.
-    let mass_assignable: Vec<String> = fields.iter()
-        .map(|f| f.name.to_string())
-        .collect();
+    let mass_assignable: Vec<String> = fields.iter().map(|f| f.name.to_string()).collect();
 
     // Infer validation rules from declared field types (convention over
     // configuration). Every declared field (including `hidden` ones like
     // passwords) contributes a `(name, type_keyword, required)` tuple.
-    let validation_rules: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = f.name.to_string();
-        let (kw, required) = infer_field_rule(&f.ty);
-        quote! { (#fname, #kw, #required) }
-    }).collect();
+    let validation_rules: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = f.name.to_string();
+            let (kw, required) = infer_field_rule(&f.ty);
+            quote! { (#fname, #kw, #required) }
+        })
+        .collect();
 
     // ---- Companion request DTOs (convention over configuration) ----------
     // A single Model! declaration also emits `Create<Name>` (all declared,
@@ -742,34 +935,43 @@ fn generate_full_model(
     // Create-DTO fields: every declared field verbatim (hidden fields such as
     // `password` are legitimate *inputs*, so they are kept — `hidden` only
     // affects the model's serialization, not what may be submitted).
-    let create_field_defs: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = &f.name;
-        let ftype = &f.ty;
-        quote! { pub #fname: #ftype }
-    }).collect();
+    let create_field_defs: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            let ftype = &f.ty;
+            quote! { pub #fname: #ftype }
+        })
+        .collect();
 
     // Update-DTO fields: same names, Option-wrapped (partial update semantics).
-    let update_field_defs: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = &f.name;
-        let wrapped = option_wrap(&f.ty);
-        quote! { pub #fname: #wrapped }
-    }).collect();
+    let update_field_defs: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            let wrapped = option_wrap(&f.ty);
+            quote! { pub #fname: #wrapped }
+        })
+        .collect();
 
     // Create-DTO rules mirror the entity's inferred rules (required as declared).
     let create_validation_rules = validation_rules.clone();
     // Update-DTO rules: every field is optional, so requiredness is dropped but
     // the inferred TYPE keyword is preserved (still type-checked when present).
-    let update_validation_rules: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = f.name.to_string();
-        let (kw, _required) = infer_field_rule(&f.ty);
-        quote! { (#fname, #kw, false) }
-    }).collect();
+    let update_validation_rules: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = f.name.to_string();
+            let (kw, _required) = infer_field_rule(&f.ty);
+            quote! { (#fname, #kw, false) }
+        })
+        .collect();
 
     let dto_defs = quote! {
         /// Request DTO for creating a `#name` (generated from the single Model!
         /// declaration). Fields mirror the declared, non-`id` model fields.
-        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-        #[serde(crate = "serde")]
+        #[derive(Debug, Clone, #serde::Serialize, #serde::Deserialize)]
+        #[serde(crate = #serde_crate)]
         pub struct #create_name {
             #(#create_field_defs,)*
         }
@@ -789,8 +991,8 @@ fn generate_full_model(
 
         /// Request DTO for partially updating a `#name` (generated). Every field
         /// is `Option`-wrapped so only the submitted fields are touched.
-        #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-        #[serde(crate = "serde")]
+        #[derive(Debug, Clone, Default, #serde::Serialize, #serde::Deserialize)]
+        #[serde(crate = #serde_crate)]
         pub struct #update_name {
             #(#update_field_defs,)*
         }
@@ -823,31 +1025,37 @@ fn generate_full_model(
     let emit_validate = validated || fields.iter().any(|f| !f.overrides.is_empty());
     let dto_validate_impls = if emit_validate {
         // Create DTO: fields verbatim (Option<T> stays optional).
-        let create_checks: Vec<TokenStream2> = fields.iter().map(|f| {
-            let is_opt = is_option_type(&f.ty);
-            let (kw, _) = infer_field_rule(&f.ty);
-            dto_field_checks(&f.name, is_opt, &kw, &f.overrides)
-        }).collect();
+        let create_checks: Vec<TokenStream2> = fields
+            .iter()
+            .map(|f| {
+                let is_opt = is_option_type(&f.ty);
+                let (kw, _) = infer_field_rule(&f.ty);
+                dto_field_checks(&f.name, is_opt, &kw, &f.overrides, validation)
+            })
+            .collect();
         // Update DTO: every field Option-wrapped -> all optional.
-        let update_checks: Vec<TokenStream2> = fields.iter().map(|f| {
-            let (kw, _) = infer_field_rule(&f.ty);
-            dto_field_checks(&f.name, true, &kw, &f.overrides)
-        }).collect();
+        let update_checks: Vec<TokenStream2> = fields
+            .iter()
+            .map(|f| {
+                let (kw, _) = infer_field_rule(&f.ty);
+                dto_field_checks(&f.name, true, &kw, &f.overrides, validation)
+            })
+            .collect();
 
         quote! {
             #[automatically_derived]
-            impl rf_validation::Validate for #create_name {
-                fn validate(&self) -> ::std::result::Result<(), rf_validation::ext_validator::ValidationErrors> {
-                    let mut errors = rf_validation::ext_validator::ValidationErrors::new();
+            impl #validation::Validate for #create_name {
+                fn validate(&self) -> ::std::result::Result<(), #validation::ext_validator::ValidationErrors> {
+                    let mut errors = #validation::ext_validator::ValidationErrors::new();
                     #(#create_checks)*
                     if errors.is_empty() { ::std::result::Result::Ok(()) } else { ::std::result::Result::Err(errors) }
                 }
             }
 
             #[automatically_derived]
-            impl rf_validation::Validate for #update_name {
-                fn validate(&self) -> ::std::result::Result<(), rf_validation::ext_validator::ValidationErrors> {
-                    let mut errors = rf_validation::ext_validator::ValidationErrors::new();
+            impl #validation::Validate for #update_name {
+                fn validate(&self) -> ::std::result::Result<(), #validation::ext_validator::ValidationErrors> {
+                    let mut errors = #validation::ext_validator::ValidationErrors::new();
                     #(#update_checks)*
                     if errors.is_empty() { ::std::result::Result::Ok(()) } else { ::std::result::Result::Err(errors) }
                 }
@@ -860,8 +1068,8 @@ fn generate_full_model(
     // Generate timestamp fields
     let timestamp_fields = if timestamps {
         quote! {
-            pub created_at: Option<jiff::Timestamp>,
-            pub updated_at: Option<jiff::Timestamp>,
+            pub created_at: Option<#jiff::Timestamp>,
+            pub updated_at: Option<#jiff::Timestamp>,
         }
     } else {
         quote! {}
@@ -879,7 +1087,7 @@ fn generate_full_model(
     // Generate soft delete field
     let soft_delete_field = if soft_deletes {
         quote! {
-            pub deleted_at: Option<jiff::Timestamp>,
+            pub deleted_at: Option<#jiff::Timestamp>,
         }
     } else {
         quote! {}
@@ -899,42 +1107,48 @@ fn generate_full_model(
     // (`load_<name>_for`) generated further below alongside the plural accessors.
     let model_name_lower = to_snake_case(&name.to_string());
 
-    let relation_field_defs: Vec<TokenStream2> = relationships.iter().map(|rel| {
-        let field_name = &rel.name;
-        let related_type = &rel.related;
-        match rel.rel_type {
-            RelationType::BelongsTo | RelationType::HasOne => quote! {
-                #[serde(default, skip_serializing_if = "Option::is_none")]
-                pub #field_name: ::std::option::Option<#related_type>
-            },
-            // Eager plural relation FIELD: a populated `Vec<Child>` (default empty
-            // vec, `serde(default)` so it deserializes from rows lacking the key
-            // AND keeps `Default` derivable). Populated by the `load_<name>_for`
-            // grouping batch loader emitted below.
-            // Eager MANY-to-many relation FIELD: a populated `Vec<Related>`
-            // hydrated THROUGH the pivot table by `load_<name>_for` (below).
-            // Same shape as hasMany (default empty vec, `serde(default)` so it
-            // deserializes from rows lacking the key AND keeps `Default`
-            // derivable) — the difference is purely how it is loaded (via the
-            // pivot), not how it is stored.
-            RelationType::HasMany | RelationType::BelongsToMany => quote! {
-                #[serde(default)]
-                pub #field_name: ::std::vec::Vec<#related_type>
-            },
-        }
-    }).collect();
+    let relation_field_defs: Vec<TokenStream2> = relationships
+        .iter()
+        .map(|rel| {
+            let field_name = &rel.name;
+            let related_type = &rel.related;
+            match rel.rel_type {
+                RelationType::BelongsTo | RelationType::HasOne => quote! {
+                    #[serde(default, skip_serializing_if = "Option::is_none")]
+                    pub #field_name: ::std::option::Option<#related_type>
+                },
+                // Eager plural relation FIELD: a populated `Vec<Child>` (default empty
+                // vec, `serde(default)` so it deserializes from rows lacking the key
+                // AND keeps `Default` derivable). Populated by the `load_<name>_for`
+                // grouping batch loader emitted below.
+                // Eager MANY-to-many relation FIELD: a populated `Vec<Related>`
+                // hydrated THROUGH the pivot table by `load_<name>_for` (below).
+                // Same shape as hasMany (default empty vec, `serde(default)` so it
+                // deserializes from rows lacking the key AND keeps `Default`
+                // derivable) — the difference is purely how it is loaded (via the
+                // pivot), not how it is stored.
+                RelationType::HasMany | RelationType::BelongsToMany => quote! {
+                    #[serde(default)]
+                    pub #field_name: ::std::vec::Vec<#related_type>
+                },
+            }
+        })
+        .collect();
 
-    let relation_field_defaults: Vec<TokenStream2> = relationships.iter().map(|rel| {
-        let field_name = &rel.name;
-        match rel.rel_type {
-            RelationType::BelongsTo | RelationType::HasOne => quote! {
-                #field_name: ::std::option::Option::None
-            },
-            RelationType::HasMany | RelationType::BelongsToMany => quote! {
-                #field_name: ::std::vec::Vec::new()
-            },
-        }
-    }).collect();
+    let relation_field_defaults: Vec<TokenStream2> = relationships
+        .iter()
+        .map(|rel| {
+            let field_name = &rel.name;
+            match rel.rel_type {
+                RelationType::BelongsTo | RelationType::HasOne => quote! {
+                    #field_name: ::std::option::Option::None
+                },
+                RelationType::HasMany | RelationType::BelongsToMany => quote! {
+                    #field_name: ::std::vec::Vec::new()
+                },
+            }
+        })
+        .collect();
 
     // Generate relationship methods (plural accessors) + singular batch loaders.
     let relationship_methods: Vec<TokenStream2> = relationships.iter().map(|rel| {
@@ -977,14 +1191,14 @@ fn generate_full_model(
                         // rejects. SELECT ... WHERE <child_fk> IN (?, ?, ...).
                         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
                         let sql = format!("SELECT * FROM {} WHERE {} IN ({})", #related_table, #hasmany_fk, placeholders);
-                        let bindings: Vec<serde_json::Value> =
-                            ids.iter().map(|&i| serde_json::Value::from(i)).collect();
-                        let children = rf_db_facade::DB::select(&sql, &bindings)?;
+                        let bindings: Vec<#json::Value> =
+                            ids.iter().map(|&i| #json::Value::from(i)).collect();
+                        let children = #db::DB::select(&sql, &bindings)?;
                         // Group children by their foreign key value.
                         let mut by_key: HashMap<i64, Vec<#related_type>> = HashMap::new();
                         for child in children {
                             if let Some(k) = child.get(#hasmany_fk).and_then(|v| v.as_i64()) {
-                                let model: #related_type = serde_json::from_value(child)
+                                let model: #related_type = #json::from_value(child)
                                     .map_err(|e| e.to_string())?;
                                 by_key.entry(k).or_default().push(model);
                             }
@@ -1002,13 +1216,13 @@ fn generate_full_model(
                     /// query gains a parametrized `AND <column> = <value>`, so
                     /// each parent's `#method_name` Vec holds ONLY children
                     /// matching that equality (still one batched query, no N+1).
-                    pub async fn #loader_where<V: ::std::convert::Into<serde_json::Value>>(
+                    pub async fn #loader_where<V: ::std::convert::Into<#json::Value>>(
                         rows: &mut [Self],
                         column: &str,
                         value: V,
                     ) -> ::std::result::Result<(), String> {
                         use ::std::collections::HashMap;
-                        let value: serde_json::Value = value.into();
+                        let value: #json::Value = value.into();
                         let mut ids: Vec<i64> = Vec::new();
                         for row in rows.iter() {
                             if let Some(id) = row.id {
@@ -1023,14 +1237,14 @@ fn generate_full_model(
                             "SELECT * FROM {} WHERE {} IN ({}) AND {} = ?",
                             #related_table, #hasmany_fk, placeholders, column,
                         );
-                        let mut bindings: Vec<serde_json::Value> =
-                            ids.iter().map(|&i| serde_json::Value::from(i)).collect();
+                        let mut bindings: Vec<#json::Value> =
+                            ids.iter().map(|&i| #json::Value::from(i)).collect();
                         bindings.push(value);
-                        let children = rf_db_facade::DB::select(&sql, &bindings)?;
+                        let children = #db::DB::select(&sql, &bindings)?;
                         let mut by_key: HashMap<i64, Vec<#related_type>> = HashMap::new();
                         for child in children {
                             if let Some(k) = child.get(#hasmany_fk).and_then(|v| v.as_i64()) {
-                                let model: #related_type = serde_json::from_value(child)
+                                let model: #related_type = #json::from_value(child)
                                     .map_err(|e| e.to_string())?;
                                 by_key.entry(k).or_default().push(model);
                             }
@@ -1069,13 +1283,13 @@ fn generate_full_model(
                         // rusqlite-backed manager): SELECT ... WHERE fk IN (?, ?, ...).
                         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
                         let sql = format!("SELECT * FROM {} WHERE {} IN ({})", #related_table, #hasone_fk, placeholders);
-                        let bindings: Vec<serde_json::Value> =
-                            ids.iter().map(|&i| serde_json::Value::from(i)).collect();
-                        let children = rf_db_facade::DB::select(&sql, &bindings)?;
+                        let bindings: Vec<#json::Value> =
+                            ids.iter().map(|&i| #json::Value::from(i)).collect();
+                        let children = #db::DB::select(&sql, &bindings)?;
                         let mut by_key: HashMap<i64, #related_type> = HashMap::new();
                         for child in children {
                             if let Some(k) = child.get(#hasone_fk).and_then(|v| v.as_i64()) {
-                                let model: #related_type = serde_json::from_value(child)
+                                let model: #related_type = #json::from_value(child)
                                     .map_err(|e| e.to_string())?;
                                 by_key.entry(k).or_insert(model);
                             }
@@ -1093,13 +1307,13 @@ fn generate_full_model(
                     /// gains a parametrized `AND <column> = <value>`, so each
                     /// parent's `#method_name` is set ONLY from a matching child
                     /// (still one batched query, no N+1).
-                    pub async fn #loader_where<V: ::std::convert::Into<serde_json::Value>>(
+                    pub async fn #loader_where<V: ::std::convert::Into<#json::Value>>(
                         rows: &mut [Self],
                         column: &str,
                         value: V,
                     ) -> ::std::result::Result<(), String> {
                         use ::std::collections::HashMap;
-                        let value: serde_json::Value = value.into();
+                        let value: #json::Value = value.into();
                         let mut ids: Vec<i64> = Vec::new();
                         for row in rows.iter() {
                             if let Some(id) = row.id {
@@ -1112,14 +1326,14 @@ fn generate_full_model(
                             "SELECT * FROM {} WHERE {} IN ({}) AND {} = ?",
                             #related_table, #hasone_fk, placeholders, column,
                         );
-                        let mut bindings: Vec<serde_json::Value> =
-                            ids.iter().map(|&i| serde_json::Value::from(i)).collect();
+                        let mut bindings: Vec<#json::Value> =
+                            ids.iter().map(|&i| #json::Value::from(i)).collect();
                         bindings.push(value);
-                        let children = rf_db_facade::DB::select(&sql, &bindings)?;
+                        let children = #db::DB::select(&sql, &bindings)?;
                         let mut by_key: HashMap<i64, #related_type> = HashMap::new();
                         for child in children {
                             if let Some(k) = child.get(#hasone_fk).and_then(|v| v.as_i64()) {
-                                let model: #related_type = serde_json::from_value(child)
+                                let model: #related_type = #json::from_value(child)
                                     .map_err(|e| e.to_string())?;
                                 by_key.entry(k).or_insert(model);
                             }
@@ -1153,7 +1367,7 @@ fn generate_full_model(
                         // works whether the FK field is `i64` or `Option<i64>`).
                         let mut ids: Vec<i64> = Vec::new();
                         for row in rows.iter() {
-                            let v = serde_json::to_value(&*row).map_err(|e| e.to_string())?;
+                            let v = #json::to_value(&*row).map_err(|e| e.to_string())?;
                             if let Some(fk) = v.get(#fk).and_then(|x| x.as_i64()) {
                                 if !ids.contains(&fk) { ids.push(fk); }
                             }
@@ -1163,19 +1377,19 @@ fn generate_full_model(
                         // rusqlite-backed manager): SELECT ... WHERE id IN (?, ?, ...).
                         let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
                         let sql = format!("SELECT * FROM {} WHERE id IN ({})", #related_table, placeholders);
-                        let bindings: Vec<serde_json::Value> =
-                            ids.iter().map(|&i| serde_json::Value::from(i)).collect();
-                        let parents = rf_db_facade::DB::select(&sql, &bindings)?;
+                        let bindings: Vec<#json::Value> =
+                            ids.iter().map(|&i| #json::Value::from(i)).collect();
+                        let parents = #db::DB::select(&sql, &bindings)?;
                         let mut by_id: HashMap<i64, #related_type> = HashMap::new();
                         for parent in parents {
                             if let Some(id) = parent.get("id").and_then(|v| v.as_i64()) {
-                                let model: #related_type = serde_json::from_value(parent)
+                                let model: #related_type = #json::from_value(parent)
                                     .map_err(|e| e.to_string())?;
                                 by_id.insert(id, model);
                             }
                         }
                         for row in rows.iter_mut() {
-                            let v = serde_json::to_value(&*row).map_err(|e| e.to_string())?;
+                            let v = #json::to_value(&*row).map_err(|e| e.to_string())?;
                             let fk = v.get(#fk).and_then(|x| x.as_i64());
                             row.#method_name = fk.and_then(|k| by_id.get(&k).cloned());
                         }
@@ -1187,16 +1401,16 @@ fn generate_full_model(
                     /// query gains a parametrized `AND <column> = <value>` on the
                     /// parent table, so a row's `#method_name` resolves ONLY to a
                     /// matching parent (still one batched query, no N+1).
-                    pub async fn #loader_where<V: ::std::convert::Into<serde_json::Value>>(
+                    pub async fn #loader_where<V: ::std::convert::Into<#json::Value>>(
                         rows: &mut [Self],
                         column: &str,
                         value: V,
                     ) -> ::std::result::Result<(), String> {
                         use ::std::collections::HashMap;
-                        let value: serde_json::Value = value.into();
+                        let value: #json::Value = value.into();
                         let mut ids: Vec<i64> = Vec::new();
                         for row in rows.iter() {
-                            let v = serde_json::to_value(&*row).map_err(|e| e.to_string())?;
+                            let v = #json::to_value(&*row).map_err(|e| e.to_string())?;
                             if let Some(fk) = v.get(#fk).and_then(|x| x.as_i64()) {
                                 if !ids.contains(&fk) { ids.push(fk); }
                             }
@@ -1207,20 +1421,20 @@ fn generate_full_model(
                             "SELECT * FROM {} WHERE id IN ({}) AND {} = ?",
                             #related_table, placeholders, column,
                         );
-                        let mut bindings: Vec<serde_json::Value> =
-                            ids.iter().map(|&i| serde_json::Value::from(i)).collect();
+                        let mut bindings: Vec<#json::Value> =
+                            ids.iter().map(|&i| #json::Value::from(i)).collect();
                         bindings.push(value);
-                        let parents = rf_db_facade::DB::select(&sql, &bindings)?;
+                        let parents = #db::DB::select(&sql, &bindings)?;
                         let mut by_id: HashMap<i64, #related_type> = HashMap::new();
                         for parent in parents {
                             if let Some(id) = parent.get("id").and_then(|v| v.as_i64()) {
-                                let model: #related_type = serde_json::from_value(parent)
+                                let model: #related_type = #json::from_value(parent)
                                     .map_err(|e| e.to_string())?;
                                 by_id.insert(id, model);
                             }
                         }
                         for row in rows.iter_mut() {
-                            let v = serde_json::to_value(&*row).map_err(|e| e.to_string())?;
+                            let v = #json::to_value(&*row).map_err(|e| e.to_string())?;
                             let fk = v.get(#fk).and_then(|x| x.as_i64());
                             row.#method_name = fk.and_then(|k| by_id.get(&k).cloned());
                         }
@@ -1276,9 +1490,9 @@ fn generate_full_model(
                             "SELECT {}, {} FROM {} WHERE {} IN ({})",
                             #self_fk, #related_fk, #pivot_table, #self_fk, placeholders
                         );
-                        let bindings: Vec<serde_json::Value> =
-                            ids.iter().map(|&i| serde_json::Value::from(i)).collect();
-                        let pivot_rows = rf_db_facade::DB::select(&sql, &bindings)?;
+                        let bindings: Vec<#json::Value> =
+                            ids.iter().map(|&i| #json::Value::from(i)).collect();
+                        let pivot_rows = #db::DB::select(&sql, &bindings)?;
                         // Per-parent list of related ids + the distinct related ids.
                         let mut parent_to_related: HashMap<i64, Vec<i64>> = HashMap::new();
                         let mut related_ids: Vec<i64> = Vec::new();
@@ -1302,14 +1516,14 @@ fn generate_full_model(
                             "SELECT * FROM {} WHERE id IN ({})",
                             #related_table, placeholders2
                         );
-                        let bindings2: Vec<serde_json::Value> =
-                            related_ids.iter().map(|&i| serde_json::Value::from(i)).collect();
-                        let related_records = rf_db_facade::DB::select(&sql2, &bindings2)?;
+                        let bindings2: Vec<#json::Value> =
+                            related_ids.iter().map(|&i| #json::Value::from(i)).collect();
+                        let related_records = #db::DB::select(&sql2, &bindings2)?;
                         // Index related models by id.
                         let mut by_id: HashMap<i64, #related_type> = HashMap::new();
                         for rec in related_records {
                             if let Some(id) = rec.get("id").and_then(|v| v.as_i64()) {
-                                let model: #related_type = serde_json::from_value(rec)
+                                let model: #related_type = #json::from_value(rec)
                                     .map_err(|e| e.to_string())?;
                                 by_id.insert(id, model);
                             }
@@ -1335,13 +1549,13 @@ fn generate_full_model(
                     /// matching related rows are indexed, so each parent's
                     /// `#method_name` Vec keeps ONLY related models satisfying the
                     /// equality (still exactly two batched queries, no N+1).
-                    pub async fn #loader_where<V: ::std::convert::Into<serde_json::Value>>(
+                    pub async fn #loader_where<V: ::std::convert::Into<#json::Value>>(
                         rows: &mut [Self],
                         column: &str,
                         value: V,
                     ) -> ::std::result::Result<(), String> {
                         use ::std::collections::HashMap;
-                        let value: serde_json::Value = value.into();
+                        let value: #json::Value = value.into();
                         let mut ids: Vec<i64> = Vec::new();
                         for row in rows.iter() {
                             if let Some(id) = row.id {
@@ -1355,9 +1569,9 @@ fn generate_full_model(
                             "SELECT {}, {} FROM {} WHERE {} IN ({})",
                             #self_fk, #related_fk, #pivot_table, #self_fk, placeholders
                         );
-                        let bindings: Vec<serde_json::Value> =
-                            ids.iter().map(|&i| serde_json::Value::from(i)).collect();
-                        let pivot_rows = rf_db_facade::DB::select(&sql, &bindings)?;
+                        let bindings: Vec<#json::Value> =
+                            ids.iter().map(|&i| #json::Value::from(i)).collect();
+                        let pivot_rows = #db::DB::select(&sql, &bindings)?;
                         let mut parent_to_related: HashMap<i64, Vec<i64>> = HashMap::new();
                         let mut related_ids: Vec<i64> = Vec::new();
                         for pr in pivot_rows {
@@ -1378,14 +1592,14 @@ fn generate_full_model(
                             "SELECT * FROM {} WHERE id IN ({}) AND {} = ?",
                             #related_table, placeholders2, column,
                         );
-                        let mut bindings2: Vec<serde_json::Value> =
-                            related_ids.iter().map(|&i| serde_json::Value::from(i)).collect();
+                        let mut bindings2: Vec<#json::Value> =
+                            related_ids.iter().map(|&i| #json::Value::from(i)).collect();
                         bindings2.push(value);
-                        let related_records = rf_db_facade::DB::select(&sql2, &bindings2)?;
+                        let related_records = #db::DB::select(&sql2, &bindings2)?;
                         let mut by_id: HashMap<i64, #related_type> = HashMap::new();
                         for rec in related_records {
                             if let Some(id) = rec.get("id").and_then(|v| v.as_i64()) {
-                                let model: #related_type = serde_json::from_value(rec)
+                                let model: #related_type = #json::from_value(rec)
                                     .map_err(|e| e.to_string())?;
                                 by_id.insert(id, model);
                             }
@@ -1420,25 +1634,29 @@ fn generate_full_model(
     // belongsToMany) generates a field-populating loader, so all are
     // dispatchable. Unknown names are a clean error naming the offending
     // relation, matching Laravel's "call to undefined relationship".
-    let with_relations_arms: Vec<TokenStream2> = relationships.iter().map(|rel| {
-        match rel.rel_type {
-            // Every eager relation FAMILY now generates a field-populating
-            // `load_<name>_for` batch loader (belongsTo / hasOne / hasMany
-            // direct-FK, belongsToMany through the pivot), so all four are
-            // dispatchable here — each still costs its own batched queries, never
-            // N+1.
-            RelationType::BelongsTo
-            | RelationType::HasOne
-            | RelationType::HasMany
-            | RelationType::BelongsToMany => {
-                let name_str = rel.name.to_string();
-                let loader = syn::Ident::new(&format!("load_{}_for", rel.name), rel.name.span());
-                quote! {
-                    #name_str => { Self::#loader(rows).await?; }
+    let with_relations_arms: Vec<TokenStream2> = relationships
+        .iter()
+        .map(|rel| {
+            match rel.rel_type {
+                // Every eager relation FAMILY now generates a field-populating
+                // `load_<name>_for` batch loader (belongsTo / hasOne / hasMany
+                // direct-FK, belongsToMany through the pivot), so all four are
+                // dispatchable here — each still costs its own batched queries, never
+                // N+1.
+                RelationType::BelongsTo
+                | RelationType::HasOne
+                | RelationType::HasMany
+                | RelationType::BelongsToMany => {
+                    let name_str = rel.name.to_string();
+                    let loader =
+                        syn::Ident::new(&format!("load_{}_for", rel.name), rel.name.span());
+                    quote! {
+                        #name_str => { Self::#loader(rows).await?; }
+                    }
                 }
             }
-        }
-    }).collect();
+        })
+        .collect();
 
     // ---- Constrained eager-load dispatch (`with_where`) ----------------------
     // One match arm per declared relation, inlined into the fetch-time builder's
@@ -1449,15 +1667,19 @@ fn generate_full_model(
     // (belongsTo / hasOne / hasMany / belongsToMany) generates a `_where` loader,
     // so all are dispatchable; the value is a `serde_json::Value` bound exactly
     // like the base loader's `WHERE IN` params.
-    let with_where_arms: Vec<TokenStream2> = relationships.iter().map(|rel| {
-        let name_str = rel.name.to_string();
-        let loader_where = syn::Ident::new(&format!("load_{}_where", rel.name), rel.name.span());
-        quote! {
-            #name_str => {
-                #name::#loader_where(&mut rows, __rf_col.as_str(), __rf_val.clone()).await?;
+    let with_where_arms: Vec<TokenStream2> = relationships
+        .iter()
+        .map(|rel| {
+            let name_str = rel.name.to_string();
+            let loader_where =
+                syn::Ident::new(&format!("load_{}_where", rel.name), rel.name.span());
+            quote! {
+                #name_str => {
+                    #name::#loader_where(&mut rows, __rf_col.as_str(), __rf_val.clone()).await?;
+                }
             }
-        }
-    }).collect();
+        })
+        .collect();
 
     // ---- Nested dot-notation eager loads (Laravel `with("a.b")`) -------------
     // One level of nesting `a.b`: (1) load the first segment `a` with THIS
@@ -1473,68 +1695,71 @@ fn generate_full_model(
     // futures stays a finite, sized type. Because step (3) re-enters
     // `with_relations`, a deeper `rest` (e.g. `a.b.c`) is handled recursively
     // by the child level — the leading arm here only owns the FIRST segment.
-    let nested_arms: Vec<TokenStream2> = relationships.iter().map(|rel| {
-        let name_str = rel.name.to_string();
-        let field_name = &rel.name;
-        let child = &rel.related;
-        let loader = syn::Ident::new(&format!("load_{}_for", rel.name), rel.name.span());
-        let (collect_stmt, regroup_stmt) = match rel.rel_type {
-            RelationType::HasMany | RelationType::BelongsToMany => (
-                quote! { for c in row.#field_name.iter() { children.push(c.clone()); } },
-                quote! {
-                    for c in row.#field_name.iter_mut() {
-                        if let ::std::option::Option::Some(cid) = c.id {
-                            if let ::std::option::Option::Some(h) = by_id.get(&cid) {
-                                *c = h.clone();
+    let nested_arms: Vec<TokenStream2> = relationships
+        .iter()
+        .map(|rel| {
+            let name_str = rel.name.to_string();
+            let field_name = &rel.name;
+            let child = &rel.related;
+            let loader = syn::Ident::new(&format!("load_{}_for", rel.name), rel.name.span());
+            let (collect_stmt, regroup_stmt) = match rel.rel_type {
+                RelationType::HasMany | RelationType::BelongsToMany => (
+                    quote! { for c in row.#field_name.iter() { children.push(c.clone()); } },
+                    quote! {
+                        for c in row.#field_name.iter_mut() {
+                            if let ::std::option::Option::Some(cid) = c.id {
+                                if let ::std::option::Option::Some(h) = by_id.get(&cid) {
+                                    *c = h.clone();
+                                }
                             }
                         }
-                    }
-                },
-            ),
-            RelationType::BelongsTo | RelationType::HasOne => (
-                quote! {
-                    if let ::std::option::Option::Some(c) = row.#field_name.as_ref() {
-                        children.push(c.clone());
-                    }
-                },
-                quote! {
-                    if let ::std::option::Option::Some(c) = row.#field_name.as_mut() {
-                        if let ::std::option::Option::Some(cid) = c.id {
-                            if let ::std::option::Option::Some(h) = by_id.get(&cid) {
-                                *c = h.clone();
+                    },
+                ),
+                RelationType::BelongsTo | RelationType::HasOne => (
+                    quote! {
+                        if let ::std::option::Option::Some(c) = row.#field_name.as_ref() {
+                            children.push(c.clone());
+                        }
+                    },
+                    quote! {
+                        if let ::std::option::Option::Some(c) = row.#field_name.as_mut() {
+                            if let ::std::option::Option::Some(cid) = c.id {
+                                if let ::std::option::Option::Some(h) = by_id.get(&cid) {
+                                    *c = h.clone();
+                                }
                             }
                         }
+                    },
+                ),
+            };
+            quote! {
+                #name_str => {
+                    // (1) load the first segment with THIS model's own loader.
+                    Self::#loader(rows).await?;
+                    // (2) collect the hydrated children into one flat vec.
+                    let mut children: ::std::vec::Vec<#child> = ::std::vec::Vec::new();
+                    for row in rows.iter() { #collect_stmt }
+                    // (3) hydrate the remaining path on the CHILD type. The child's
+                    // `with_relations` now itself returns a CONCRETE boxed
+                    // `Pin<Box<dyn Future + Send>>` (see its definition), so the
+                    // mutual `with_relations` recursion is already a finite, sized,
+                    // NAMED type — no extra boxing needed here, and the opaque-type
+                    // inference cycle that a bidirectional model graph would
+                    // otherwise form (E0391) never arises. The one-element name
+                    // slice is bound to a `let` so it outlives the future.
+                    let rest_names = [rest];
+                    #child::with_relations(&mut children, &rest_names).await?;
+                    // (4) regroup the hydrated children back by their own id.
+                    let mut by_id: ::std::collections::HashMap<i64, #child> =
+                        ::std::collections::HashMap::new();
+                    for c in children {
+                        if let ::std::option::Option::Some(cid) = c.id { by_id.insert(cid, c); }
                     }
-                },
-            ),
-        };
-        quote! {
-            #name_str => {
-                // (1) load the first segment with THIS model's own loader.
-                Self::#loader(rows).await?;
-                // (2) collect the hydrated children into one flat vec.
-                let mut children: ::std::vec::Vec<#child> = ::std::vec::Vec::new();
-                for row in rows.iter() { #collect_stmt }
-                // (3) hydrate the remaining path on the CHILD type. The child's
-                // `with_relations` now itself returns a CONCRETE boxed
-                // `Pin<Box<dyn Future + Send>>` (see its definition), so the
-                // mutual `with_relations` recursion is already a finite, sized,
-                // NAMED type — no extra boxing needed here, and the opaque-type
-                // inference cycle that a bidirectional model graph would
-                // otherwise form (E0391) never arises. The one-element name
-                // slice is bound to a `let` so it outlives the future.
-                let rest_names = [rest];
-                #child::with_relations(&mut children, &rest_names).await?;
-                // (4) regroup the hydrated children back by their own id.
-                let mut by_id: ::std::collections::HashMap<i64, #child> =
-                    ::std::collections::HashMap::new();
-                for c in children {
-                    if let ::std::option::Option::Some(cid) = c.id { by_id.insert(cid, c); }
+                    for row in rows.iter_mut() { #regroup_stmt }
                 }
-                for row in rows.iter_mut() { #regroup_stmt }
             }
-        }
-    }).collect();
+        })
+        .collect();
 
     // ---- Constrained nested dot-notation eager loads -------------------------
     // Same one-level nesting as `nested_arms`, but the FIRST segment is loaded
@@ -1545,68 +1770,72 @@ fn generate_full_model(
     // hydrate the remaining path `b` on the CHILD type, regroup by child id.
     // Constraining DEEPER segments (`b`) stays a documented follow-up; the first
     // segment's constraint is what these arms guarantee.
-    let nested_where_arms: Vec<TokenStream2> = relationships.iter().map(|rel| {
-        let name_str = rel.name.to_string();
-        let field_name = &rel.name;
-        let child = &rel.related;
-        let loader_where = syn::Ident::new(&format!("load_{}_where", rel.name), rel.name.span());
-        let (collect_stmt, regroup_stmt) = match rel.rel_type {
-            RelationType::HasMany | RelationType::BelongsToMany => (
-                quote! { for c in row.#field_name.iter() { children.push(c.clone()); } },
-                quote! {
-                    for c in row.#field_name.iter_mut() {
-                        if let ::std::option::Option::Some(cid) = c.id {
-                            if let ::std::option::Option::Some(h) = by_id.get(&cid) {
-                                *c = h.clone();
+    let nested_where_arms: Vec<TokenStream2> = relationships
+        .iter()
+        .map(|rel| {
+            let name_str = rel.name.to_string();
+            let field_name = &rel.name;
+            let child = &rel.related;
+            let loader_where =
+                syn::Ident::new(&format!("load_{}_where", rel.name), rel.name.span());
+            let (collect_stmt, regroup_stmt) = match rel.rel_type {
+                RelationType::HasMany | RelationType::BelongsToMany => (
+                    quote! { for c in row.#field_name.iter() { children.push(c.clone()); } },
+                    quote! {
+                        for c in row.#field_name.iter_mut() {
+                            if let ::std::option::Option::Some(cid) = c.id {
+                                if let ::std::option::Option::Some(h) = by_id.get(&cid) {
+                                    *c = h.clone();
+                                }
                             }
                         }
-                    }
-                },
-            ),
-            RelationType::BelongsTo | RelationType::HasOne => (
-                quote! {
-                    if let ::std::option::Option::Some(c) = row.#field_name.as_ref() {
-                        children.push(c.clone());
-                    }
-                },
-                quote! {
-                    if let ::std::option::Option::Some(c) = row.#field_name.as_mut() {
-                        if let ::std::option::Option::Some(cid) = c.id {
-                            if let ::std::option::Option::Some(h) = by_id.get(&cid) {
-                                *c = h.clone();
+                    },
+                ),
+                RelationType::BelongsTo | RelationType::HasOne => (
+                    quote! {
+                        if let ::std::option::Option::Some(c) = row.#field_name.as_ref() {
+                            children.push(c.clone());
+                        }
+                    },
+                    quote! {
+                        if let ::std::option::Option::Some(c) = row.#field_name.as_mut() {
+                            if let ::std::option::Option::Some(cid) = c.id {
+                                if let ::std::option::Option::Some(h) = by_id.get(&cid) {
+                                    *c = h.clone();
+                                }
                             }
                         }
+                    },
+                ),
+            };
+            quote! {
+                #name_str => {
+                    // (1) load the FIRST segment CONSTRAINED so `with_where` applies.
+                    #name::#loader_where(&mut rows, __rf_col.as_str(), __rf_val.clone()).await?;
+                    // (2) collect the (constrained) hydrated children into one vec.
+                    let mut children: ::std::vec::Vec<#child> = ::std::vec::Vec::new();
+                    for row in rows.iter() { #collect_stmt }
+                    // (3) hydrate the remaining path on the CHILD type.
+                    let rest_names = [__rf_rest];
+                    #child::with_relations(&mut children, &rest_names).await?;
+                    // (4) regroup the hydrated children back by their own id.
+                    let mut by_id: ::std::collections::HashMap<i64, #child> =
+                        ::std::collections::HashMap::new();
+                    for c in children {
+                        if let ::std::option::Option::Some(cid) = c.id { by_id.insert(cid, c); }
                     }
-                },
-            ),
-        };
-        quote! {
-            #name_str => {
-                // (1) load the FIRST segment CONSTRAINED so `with_where` applies.
-                #name::#loader_where(&mut rows, __rf_col.as_str(), __rf_val.clone()).await?;
-                // (2) collect the (constrained) hydrated children into one vec.
-                let mut children: ::std::vec::Vec<#child> = ::std::vec::Vec::new();
-                for row in rows.iter() { #collect_stmt }
-                // (3) hydrate the remaining path on the CHILD type.
-                let rest_names = [__rf_rest];
-                #child::with_relations(&mut children, &rest_names).await?;
-                // (4) regroup the hydrated children back by their own id.
-                let mut by_id: ::std::collections::HashMap<i64, #child> =
-                    ::std::collections::HashMap::new();
-                for c in children {
-                    if let ::std::option::Option::Some(cid) = c.id { by_id.insert(cid, c); }
+                    for row in rows.iter_mut() { #regroup_stmt }
                 }
-                for row in rows.iter_mut() { #regroup_stmt }
             }
-        }
-    }).collect();
+        })
+        .collect();
 
     // Generate soft delete methods
     let soft_delete_methods = if soft_deletes {
         quote! {
             /// Soft delete this record
             pub async fn soft_delete(&mut self) -> Result<(), String> {
-                self.deleted_at = Some(jiff::Timestamp::now());
+                self.deleted_at = Some(#jiff::Timestamp::now());
                 Ok(())
             }
 
@@ -1622,19 +1851,19 @@ fn generate_full_model(
             }
 
             /// Query including soft-deleted records
-            pub fn with_trashed() -> rf_db_facade::QueryBuilder {
-                rf_db_facade::QueryBuilder::new(#table_name)
+            pub fn with_trashed() -> #db::QueryBuilder {
+                #db::QueryBuilder::new(#table_name)
             }
 
             /// Query only soft-deleted records
-            pub fn only_trashed() -> rf_db_facade::QueryBuilder {
-                rf_db_facade::QueryBuilder::new(#table_name)
+            pub fn only_trashed() -> #db::QueryBuilder {
+                #db::QueryBuilder::new(#table_name)
                     .whereNotNull("deleted_at")
             }
 
             /// Force delete (permanent)
             pub async fn force_delete(&self) -> Result<u64, String> {
-                rf_db_facade::QueryBuilder::new(#table_name)
+                #db::QueryBuilder::new(#table_name)
                     .r#where("id", self.id.unwrap_or(0))
                     .delete()
                     .await
@@ -1666,7 +1895,7 @@ fn generate_full_model(
         /// `get().await` for a typed `Vec<#name>` with those relations
         /// populated (K relations + 1 fetch = K+1 queries, never N+1).
         pub struct #builder_name {
-            query: rf_db_facade::QueryBuilder,
+            query: #db::QueryBuilder,
             relations: ::std::vec::Vec<::std::string::String>,
             // Constrained eager loads (`with_where`): per-relation ONE equality
             // constraint `(column, value)`. When a requested relation has an
@@ -1676,13 +1905,13 @@ fn generate_full_model(
             // `load_<name>_for`. Empty by default -> identical to the old path.
             constraints: ::std::collections::HashMap<
                 ::std::string::String,
-                (::std::string::String, serde_json::Value),
+                (::std::string::String, #json::Value),
             >,
         }
 
         impl #builder_name {
             /// Add a `column = value` filter (delegates to the inner QueryBuilder).
-            pub fn r#where<V: ::std::convert::Into<serde_json::Value>>(
+            pub fn r#where<V: ::std::convert::Into<#json::Value>>(
                 mut self,
                 column: impl ::std::convert::Into<::std::string::String>,
                 value: V,
@@ -1692,7 +1921,7 @@ fn generate_full_model(
             }
 
             /// Alias for [`Self::where`] (delegates to the inner QueryBuilder).
-            pub fn filter<V: ::std::convert::Into<serde_json::Value>>(
+            pub fn filter<V: ::std::convert::Into<#json::Value>>(
                 mut self,
                 column: impl ::std::convert::Into<::std::string::String>,
                 value: V,
@@ -1705,7 +1934,7 @@ fn generate_full_model(
             /// `QueryBuilder` uses (`where_eq`) — one consistent equality-filter
             /// name across both builders, no `r#` escape needed. Delegates to
             /// the inner QueryBuilder identically to `r#where`.
-            pub fn where_eq<V: ::std::convert::Into<serde_json::Value>>(
+            pub fn where_eq<V: ::std::convert::Into<#json::Value>>(
                 mut self,
                 column: impl ::std::convert::Into<::std::string::String>,
                 value: V,
@@ -1715,7 +1944,7 @@ fn generate_full_model(
             }
 
             /// Add a `column <op> value` filter (delegates to the inner QueryBuilder).
-            pub fn where_op<V: ::std::convert::Into<serde_json::Value>>(
+            pub fn where_op<V: ::std::convert::Into<#json::Value>>(
                 mut self,
                 column: impl ::std::convert::Into<::std::string::String>,
                 operator: impl ::std::convert::Into<::std::string::String>,
@@ -1758,7 +1987,7 @@ fn generate_full_model(
             /// constraint keep the plain unconstrained path. Calling this again
             /// for the same relation replaces its constraint (one per relation
             /// this slice; multiple/operators are a follow-up).
-            pub fn with_where<V: ::std::convert::Into<serde_json::Value>>(
+            pub fn with_where<V: ::std::convert::Into<#json::Value>>(
                 mut self,
                 relation: impl ::std::convert::Into<::std::string::String>,
                 column: impl ::std::convert::Into<::std::string::String>,
@@ -1781,7 +2010,7 @@ fn generate_full_model(
                 let values = query.get().await?;
                 let mut rows: ::std::vec::Vec<#name> = values
                     .into_iter()
-                    .filter_map(|v| serde_json::from_value(v).ok())
+                    .filter_map(|v| #json::from_value(v).ok())
                     .collect();
                 // Per-relation dispatch: a relation carrying a `with_where`
                 // constraint is hydrated by its constrained `load_<name>_where`
@@ -1884,11 +2113,11 @@ fn generate_full_model(
             /// the `with(...).get()` builder). Named `all_typed` so it does NOT
             /// shadow the `Model` trait's `all()`.
             pub async fn all_typed() -> ::std::result::Result<::std::vec::Vec<#name>, String> {
-                let values = rf_db_facade::QueryBuilder::new(#table_name).get().await?;
+                let values = #db::QueryBuilder::new(#table_name).get().await?;
                 ::std::result::Result::Ok(
                     values
                         .into_iter()
-                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .filter_map(|v| #json::from_value(v).ok())
                         .collect(),
                 )
             }
@@ -1902,13 +2131,13 @@ fn generate_full_model(
             /// the engine's real `total` / `per_page` / `current_page` /
             /// `last_page` metadata. `page` is 1-based.
             pub async fn paginate(per_page: usize, page: usize) -> ::std::result::Result<#page_name, String> {
-                let result = rf_db_facade::QueryBuilder::new(#table_name)
+                let result = #db::QueryBuilder::new(#table_name)
                     .paginate(per_page, page)
                     .await?;
                 let data: ::std::vec::Vec<#name> = result
                     .data
                     .into_iter()
-                    .filter_map(|v| serde_json::from_value(v).ok())
+                    .filter_map(|v| #json::from_value(v).ok())
                     .collect();
                 ::std::result::Result::Ok(#page_name {
                     data,
@@ -1953,11 +2182,11 @@ fn generate_full_model(
                 /// `create!(#name, ...)` (which expands to that UFCS call). The
                 /// permissive default is still reachable via the explicit
                 /// `<#name as rf_db_facade::Model>::create(...)`.
-                pub async fn create<D: serde::Serialize>(
+                pub async fn create<D: #serde::Serialize>(
                     data: D,
-                ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
+                ) -> ::std::result::Result<#json::Value, ::std::string::String> {
                     let filtered = Self::fill_guarded(data)?;
-                    rf_db_facade::QueryBuilder::new(#table_name).create(filtered).await
+                    #db::QueryBuilder::new(#table_name).create(filtered).await
                 }
             }
         }
@@ -1966,8 +2195,8 @@ fn generate_full_model(
     };
 
     let expanded = quote! {
-        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-        #[serde(crate = "serde")]
+        #[derive(Debug, Clone, #serde::Serialize, #serde::Deserialize)]
+        #[serde(crate = #serde_crate)]
         pub struct #name {
             pub id: Option<i64>,
             #(#field_defs,)*
@@ -1988,7 +2217,7 @@ fn generate_full_model(
             }
         }
 
-        impl rf_db_facade::Model for #name {
+        impl #db::Model for #name {
             const TABLE: &'static str = #table_name;
         }
 
@@ -2012,11 +2241,11 @@ fn generate_full_model(
             /// mass-assignment protection). Non-object input passes through
             /// unchanged. This is the OPT-IN guard: the permissive
             /// `Model::create` remains available and its behavior is unchanged.
-            pub fn fill_guarded<D: serde::Serialize>(
+            pub fn fill_guarded<D: #serde::Serialize>(
                 data: D,
-            ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
-                let value = serde_json::to_value(data).map_err(|e| e.to_string())?;
-                if let serde_json::Value::Object(ref map) = value {
+            ) -> ::std::result::Result<#json::Value, ::std::string::String> {
+                let value = #json::to_value(data).map_err(|e| e.to_string())?;
+                if let #json::Value::Object(ref map) = value {
                     for key in map.keys() {
                         if !Self::MASS_ASSIGNABLE.contains(&key.as_str()) {
                             return ::std::result::Result::Err(::std::format!(
@@ -2034,11 +2263,11 @@ fn generate_full_model(
             /// offender via [`Self::fill_guarded`]), otherwise inserts exactly
             /// the permitted fields through the same real `Model::create` path.
             /// The permissive `create` remains available and unchanged.
-            pub async fn create_guarded<D: serde::Serialize>(
+            pub async fn create_guarded<D: #serde::Serialize>(
                 data: D,
-            ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
+            ) -> ::std::result::Result<#json::Value, ::std::string::String> {
                 let filtered = Self::fill_guarded(data)?;
-                <Self as rf_db_facade::Model>::create(filtered).await
+                <Self as #db::Model>::create(filtered).await
             }
 
             /// Validation rules inferred from the declared field types.
@@ -2078,7 +2307,7 @@ fn generate_full_model(
             /// Passing an empty slice is a plain typed fetch.
             pub fn with(names: &[&str]) -> #builder_name {
                 #builder_name {
-                    query: rf_db_facade::QueryBuilder::new(#table_name),
+                    query: #db::QueryBuilder::new(#table_name),
                     relations: names.iter().map(|s| s.to_string()).collect(),
                     constraints: ::std::collections::HashMap::new(),
                 }
@@ -2172,29 +2401,49 @@ fn generate_full_model(
     TokenStream::from(expanded)
 }
 
-fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream {
+fn generate_simple_model(
+    name: Ident,
+    fields: Vec<InferredField>,
+    paths: &ModelPaths,
+) -> TokenStream {
+    let ModelPaths {
+        serde,
+        json,
+        jiff,
+        db,
+        serde_crate,
+        ..
+    } = paths;
     let table_name = format!("{}s", to_snake_case(&name.to_string()));
 
-    let field_defs: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = &f.name;
-        if f.hidden {
-            quote! { #[serde(skip_serializing)] pub #fname: String }
-        } else {
-            quote! { pub #fname: String }
-        }
-    }).collect();
+    let field_defs: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            if f.hidden {
+                quote! { #[serde(skip_serializing)] pub #fname: String }
+            } else {
+                quote! { pub #fname: String }
+            }
+        })
+        .collect();
 
-    let field_defaults: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = &f.name;
-        quote! { #fname: String::new() }
-    }).collect();
+    let field_defaults: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            quote! { #fname: String::new() }
+        })
+        .collect();
 
-    let fillable: Vec<String> = fields.iter()
+    let fillable: Vec<String> = fields
+        .iter()
         .filter(|f| !f.hidden)
         .map(|f| f.name.to_string())
         .collect();
 
-    let hidden: Vec<String> = fields.iter()
+    let hidden: Vec<String> = fields
+        .iter()
         .filter(|f| f.hidden)
         .map(|f| f.name.to_string())
         .collect();
@@ -2202,16 +2451,17 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
     // Mass-assignable (Laravel's `$fillable`): every declared field. `hidden`
     // fields are legitimate inputs, so they stay mass-assignable. See
     // `generate_full_model` for the full rationale.
-    let mass_assignable: Vec<String> = fields.iter()
-        .map(|f| f.name.to_string())
-        .collect();
+    let mass_assignable: Vec<String> = fields.iter().map(|f| f.name.to_string()).collect();
 
     // Simple-syntax fields are all `String`, so every one infers a required
     // string validation rule.
-    let validation_rules: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = f.name.to_string();
-        quote! { (#fname, "string", true) }
-    }).collect();
+    let validation_rules: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = f.name.to_string();
+            quote! { (#fname, "string", true) }
+        })
+        .collect();
 
     // ---- Companion request DTOs (see generate_full_model) ----------------
     // Simple-syntax fields are all `String`, so Create<Name> takes `String`
@@ -2219,27 +2469,36 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
     let create_name = syn::Ident::new(&format!("Create{}", name), name.span());
     let update_name = syn::Ident::new(&format!("Update{}", name), name.span());
 
-    let create_field_defs: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = &f.name;
-        quote! { pub #fname: String }
-    }).collect();
+    let create_field_defs: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            quote! { pub #fname: String }
+        })
+        .collect();
 
-    let update_field_defs: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = &f.name;
-        quote! { pub #fname: ::std::option::Option<String> }
-    }).collect();
+    let update_field_defs: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = &f.name;
+            quote! { pub #fname: ::std::option::Option<String> }
+        })
+        .collect();
 
     let create_validation_rules = validation_rules.clone();
-    let update_validation_rules: Vec<TokenStream2> = fields.iter().map(|f| {
-        let fname = f.name.to_string();
-        quote! { (#fname, "string", false) }
-    }).collect();
+    let update_validation_rules: Vec<TokenStream2> = fields
+        .iter()
+        .map(|f| {
+            let fname = f.name.to_string();
+            quote! { (#fname, "string", false) }
+        })
+        .collect();
 
     let dto_defs = quote! {
         /// Request DTO for creating a `#name` (generated from the single Model!
         /// declaration).
-        #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-        #[serde(crate = "serde")]
+        #[derive(Debug, Clone, Default, #serde::Serialize, #serde::Deserialize)]
+        #[serde(crate = #serde_crate)]
         pub struct #create_name {
             #(#create_field_defs,)*
         }
@@ -2258,8 +2517,8 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
 
         /// Request DTO for partially updating a `#name` (generated); all fields
         /// `Option`-wrapped.
-        #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-        #[serde(crate = "serde")]
+        #[derive(Debug, Clone, Default, #serde::Serialize, #serde::Deserialize)]
+        #[serde(crate = #serde_crate)]
         pub struct #update_name {
             #(#update_field_defs,)*
         }
@@ -2306,11 +2565,11 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
             /// but concrete rows instead of the trait's `Vec<serde_json::Value>`).
             /// Named `all_typed` so it does NOT shadow the `Model` trait `all()`.
             pub async fn all_typed() -> ::std::result::Result<::std::vec::Vec<#name>, String> {
-                let values = rf_db_facade::QueryBuilder::new(#table_name).get().await?;
+                let values = #db::QueryBuilder::new(#table_name).get().await?;
                 ::std::result::Result::Ok(
                     values
                         .into_iter()
-                        .filter_map(|v| serde_json::from_value(v).ok())
+                        .filter_map(|v| #json::from_value(v).ok())
                         .collect(),
                 )
             }
@@ -2321,13 +2580,13 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
             /// `total` / `per_page` / `current_page` / `last_page`. `page` is
             /// 1-based.
             pub async fn paginate(per_page: usize, page: usize) -> ::std::result::Result<#page_name, String> {
-                let result = rf_db_facade::QueryBuilder::new(#table_name)
+                let result = #db::QueryBuilder::new(#table_name)
                     .paginate(per_page, page)
                     .await?;
                 let data: ::std::vec::Vec<#name> = result
                     .data
                     .into_iter()
-                    .filter_map(|v| serde_json::from_value(v).ok())
+                    .filter_map(|v| #json::from_value(v).ok())
                     .collect();
                 ::std::result::Result::Ok(#page_name {
                     data,
@@ -2341,13 +2600,13 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
     };
 
     let expanded = quote! {
-        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-        #[serde(crate = "serde")]
+        #[derive(Debug, Clone, #serde::Serialize, #serde::Deserialize)]
+        #[serde(crate = #serde_crate)]
         pub struct #name {
             pub id: Option<i64>,
             #(#field_defs,)*
-            pub created_at: Option<jiff::Timestamp>,
-            pub updated_at: Option<jiff::Timestamp>,
+            pub created_at: Option<#jiff::Timestamp>,
+            pub updated_at: Option<#jiff::Timestamp>,
         }
 
         impl Default for #name {
@@ -2361,7 +2620,7 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
             }
         }
 
-        impl rf_db_facade::Model for #name {
+        impl #db::Model for #name {
             const TABLE: &'static str = #table_name;
         }
 
@@ -2379,11 +2638,11 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
             /// REJECTING any field not in [`Self::MASS_ASSIGNABLE`] with a clear
             /// error naming the offender. OPT-IN guard; non-object input passes
             /// through unchanged. The permissive `Model::create` is unchanged.
-            pub fn fill_guarded<D: serde::Serialize>(
+            pub fn fill_guarded<D: #serde::Serialize>(
                 data: D,
-            ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
-                let value = serde_json::to_value(data).map_err(|e| e.to_string())?;
-                if let serde_json::Value::Object(ref map) = value {
+            ) -> ::std::result::Result<#json::Value, ::std::string::String> {
+                let value = #json::to_value(data).map_err(|e| e.to_string())?;
+                if let #json::Value::Object(ref map) = value {
                     for key in map.keys() {
                         if !Self::MASS_ASSIGNABLE.contains(&key.as_str()) {
                             return ::std::result::Result::Err(::std::format!(
@@ -2399,11 +2658,11 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
             /// Guarded counterpart of `create`: rejects mass-assignment of any
             /// field not in [`Self::MASS_ASSIGNABLE`], else inserts the
             /// permitted fields through the real `Model::create` path.
-            pub async fn create_guarded<D: serde::Serialize>(
+            pub async fn create_guarded<D: #serde::Serialize>(
                 data: D,
-            ) -> ::std::result::Result<serde_json::Value, ::std::string::String> {
+            ) -> ::std::result::Result<#json::Value, ::std::string::String> {
                 let filtered = Self::fill_guarded(data)?;
-                <Self as rf_db_facade::Model>::create(filtered).await
+                <Self as #db::Model>::create(filtered).await
             }
 
             /// Validation rules inferred from the declared fields. In the simple
@@ -2536,6 +2795,7 @@ fn dto_field_checks(
     is_option: bool,
     keyword: &str,
     overrides: &[FieldOverride],
+    validation: &syn::Path,
 ) -> TokenStream2 {
     let name_str = name.to_string();
     let is_string = keyword == "string";
@@ -2557,10 +2817,13 @@ fn dto_field_checks(
         match ov {
             FieldOverride::Max(n) if is_string => {
                 let n = *n;
-                let msg = msg_for(format!("The {} field must be at most {} characters.", name_str, n));
+                let msg = msg_for(format!(
+                    "The {} field must be at most {} characters.",
+                    name_str, n
+                ));
                 inner.push(quote! {
                     if value.len() > #n {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("length");
+                        let mut error = #validation::ext_validator::ValidationError::new("length");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2568,20 +2831,26 @@ fn dto_field_checks(
             }
             FieldOverride::Min(n) if is_string => {
                 let n = *n;
-                let msg = msg_for(format!("The {} field must be at least {} characters.", name_str, n));
+                let msg = msg_for(format!(
+                    "The {} field must be at least {} characters.",
+                    name_str, n
+                ));
                 inner.push(quote! {
                     if value.len() < #n {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("length");
+                        let mut error = #validation::ext_validator::ValidationError::new("length");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
                 });
             }
             FieldOverride::Email => {
-                let msg = msg_for(format!("The {} field must be a valid email address.", name_str));
+                let msg = msg_for(format!(
+                    "The {} field must be a valid email address.",
+                    name_str
+                ));
                 inner.push(quote! {
-                    if !rf_validation::validators::email::validate_email(value) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("email");
+                    if !#validation::validators::email::validate_email(value) {
+                        let mut error = #validation::ext_validator::ValidationError::new("email");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2592,8 +2861,8 @@ fn dto_field_checks(
             FieldOverride::Url if is_string => {
                 let msg = msg_for(format!("The {} field must be a valid URL.", name_str));
                 inner.push(quote! {
-                    if !rf_validation::validators::url::validate_url(value) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("url");
+                    if !#validation::validators::url::validate_url(value) {
+                        let mut error = #validation::ext_validator::ValidationError::new("url");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2604,8 +2873,8 @@ fn dto_field_checks(
             FieldOverride::Uuid if is_string => {
                 let msg = msg_for(format!("The {} field must be a valid UUID.", name_str));
                 inner.push(quote! {
-                    if !rf_validation::validators::uuid::validate_uuid(value) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("uuid");
+                    if !#validation::validators::uuid::validate_uuid(value) {
+                        let mut error = #validation::ext_validator::ValidationError::new("uuid");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2614,29 +2883,41 @@ fn dto_field_checks(
             // `@ ip` parallels `@ url`, reusing the real rf_validation ip
             // validator (accepts IPv4 OR IPv6). String fields only.
             FieldOverride::Ip if is_string => {
-                let msg = msg_for(format!("The {} field must be a valid IP address.", name_str));
+                let msg = msg_for(format!(
+                    "The {} field must be a valid IP address.",
+                    name_str
+                ));
                 inner.push(quote! {
-                    if !rf_validation::validators::ip::validate_ip(value) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("ip");
+                    if !#validation::validators::ip::validate_ip(value) {
+                        let mut error = #validation::ext_validator::ValidationError::new("ip");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
                 });
             }
-            // `@ range(min, max)` — numeric between check on `iN`/`uN`/`fN`
-            // fields. `value` is `&T`; cast the dereferenced numeric to `f64` and
-            // bound-check it (closes the run-9 numeric-range gap).
             FieldOverride::Range(min, max) if is_numeric => {
-                let min = *min;
-                let max = *max;
                 let msg = msg_for(format!(
                     "The {} field must be between {} and {}.",
                     name_str, min, max
                 ));
+                let in_range = match (*min, *max) {
+                    (RangeBound::Integer(lower), RangeBound::Integer(upper))
+                        if keyword == "integer" =>
+                    {
+                        quote! {
+                            ::std::convert::TryInto::<i128>::try_into(*value)
+                                .is_ok_and(|number| (#lower..=#upper).contains(&number))
+                        }
+                    }
+                    _ => {
+                        let lower = min.as_float();
+                        let upper = max.as_float();
+                        quote! { (#lower..=#upper).contains(&(*value as f64)) }
+                    }
+                };
                 inner.push(quote! {
-                    let __rf_range_value = *value as f64;
-                    if __rf_range_value < #min || __rf_range_value > #max {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("range");
+                    if !(#in_range) {
+                        let mut error = #validation::ext_validator::ValidationError::new("range");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2651,8 +2932,8 @@ fn dto_field_checks(
                     name_str, pattern
                 ));
                 inner.push(quote! {
-                    if !rf_validation::validators::regex::validate_regex(value, #pattern) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("regex");
+                    if !#validation::validators::regex::validate_regex(value, #pattern) {
+                        let mut error = #validation::ext_validator::ValidationError::new("regex");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2665,7 +2946,7 @@ fn dto_field_checks(
                 let msg = msg_for(format!("The {} field must contain only letters.", name_str));
                 inner.push(quote! {
                     if value.is_empty() || !value.chars().all(|c| c.is_alphabetic()) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("alpha");
+                        let mut error = #validation::ext_validator::ValidationError::new("alpha");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2674,10 +2955,13 @@ fn dto_field_checks(
             // `@ alphanumeric` parallels `@ alpha`: letters+digits check inlined
             // exactly as rf_validation `AlphaNumericRule`. String fields only.
             FieldOverride::AlphaNumeric if is_string => {
-                let msg = msg_for(format!("The {} field must contain only letters and numbers.", name_str));
+                let msg = msg_for(format!(
+                    "The {} field must contain only letters and numbers.",
+                    name_str
+                ));
                 inner.push(quote! {
                     if value.is_empty() || !value.chars().all(|c| c.is_alphanumeric()) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("alpha_numeric");
+                        let mut error = #validation::ext_validator::ValidationError::new("alpha_numeric");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2686,10 +2970,13 @@ fn dto_field_checks(
             // `@ starts_with("prefix")` parallels `@ regex`: prefix check inlined
             // exactly as rf_validation `StartsWithRule`. String fields only.
             FieldOverride::StartsWith(prefix) if is_string => {
-                let msg = msg_for(format!("The {} field must start with '{}'.", name_str, prefix));
+                let msg = msg_for(format!(
+                    "The {} field must start with '{}'.",
+                    name_str, prefix
+                ));
                 inner.push(quote! {
                     if !value.starts_with(#prefix) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("starts_with");
+                        let mut error = #validation::ext_validator::ValidationError::new("starts_with");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2698,10 +2985,13 @@ fn dto_field_checks(
             // `@ ends_with("suffix")` parallels `@ starts_with`: suffix check
             // inlined exactly as rf_validation `EndsWithRule`. String fields only.
             FieldOverride::EndsWith(suffix) if is_string => {
-                let msg = msg_for(format!("The {} field must end with '{}'.", name_str, suffix));
+                let msg = msg_for(format!(
+                    "The {} field must end with '{}'.",
+                    name_str, suffix
+                ));
                 inner.push(quote! {
                     if !value.ends_with(#suffix) {
-                        let mut error = rf_validation::ext_validator::ValidationError::new("ends_with");
+                        let mut error = #validation::ext_validator::ValidationError::new("ends_with");
                         error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                         errors.add(#name_str, error);
                     }
@@ -2729,7 +3019,7 @@ fn dto_field_checks(
             let msg = msg_for(format!("The {} field is required.", name_str));
             quote! {
                 if self.#name.is_empty() {
-                    let mut error = rf_validation::ext_validator::ValidationError::new("required");
+                    let mut error = #validation::ext_validator::ValidationError::new("required");
                     error.message = ::std::option::Option::Some(::std::borrow::Cow::Borrowed(#msg));
                     errors.add(#name_str, error);
                 }
@@ -2755,8 +3045,8 @@ fn dto_field_checks(
 fn keyword_for_ident(ident: &str) -> String {
     match ident {
         "String" | "str" => "string",
-        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64"
-        | "u128" | "usize" => "integer",
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128"
+        | "usize" => "integer",
         "f32" | "f64" => "numeric",
         "bool" => "boolean",
         _ => "",

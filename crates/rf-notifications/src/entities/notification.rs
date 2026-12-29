@@ -12,9 +12,9 @@ pub struct Model {
     pub notifiable_id: i64,
     pub notifiable_type: String,
     pub data: Json,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, with = "utc_rfc3339::option")]
     pub read_at: Option<TimeDateTimeWithTimeZone>,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "utc_rfc3339")]
     pub created_at: TimeDateTimeWithTimeZone,
 }
 
@@ -23,11 +23,13 @@ pub enum Relation {}
 
 impl ActiveModelBehavior for ActiveModel {}
 
-/// SQLite schema. TEXT affinity keeps JSON payloads intact, even bare numbers.
-/// On PostgreSQL use [`MIGRATION_SQL_POSTGRES`] to match the entity's column types.
+/// SQLite migration for creating the notifications table.
+///
+/// TEXT affinity preserves the JSON document for the SQLite driver.
+/// On PostgreSQL use [`MIGRATION_SQL_POSTGRES`] instead.
 pub const MIGRATION_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS notifications (
-    id UUID PRIMARY KEY,
+    id UUID PRIMARY KEY NOT NULL,
     type VARCHAR NOT NULL,
     notifiable_id BIGINT NOT NULL,
     notifiable_type VARCHAR NOT NULL,
@@ -36,16 +38,18 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
-CREATE INDEX idx_notifications_read_at ON notifications(read_at);
-CREATE INDEX idx_notifications_created_at ON notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
+CREATE INDEX IF NOT EXISTS idx_notifications_read_at ON notifications(read_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
 "#;
 
-/// PostgreSQL schema with native JSON and absolute instants. Existing naive
-/// timestamps need a separate migration using the original storage time zone.
+/// PostgreSQL migration with native JSON and UTC-capable timestamps.
+///
+/// Existing PostgreSQL installations created with the previous TIMESTAMP
+/// definitions can use [`MIGRATION_SQL_POSTGRES_LEGACY`] to align their schema.
 pub const MIGRATION_SQL_POSTGRES: &str = r#"
 CREATE TABLE IF NOT EXISTS notifications (
-    id UUID PRIMARY KEY,
+    id UUID PRIMARY KEY NOT NULL,
     type VARCHAR NOT NULL,
     notifiable_id BIGINT NOT NULL,
     notifiable_type VARCHAR NOT NULL,
@@ -54,10 +58,63 @@ CREATE TABLE IF NOT EXISTS notifications (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
-CREATE INDEX idx_notifications_read_at ON notifications(read_at);
-CREATE INDEX idx_notifications_created_at ON notifications(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_notifications_notifiable ON notifications(notifiable_id, notifiable_type);
+CREATE INDEX IF NOT EXISTS idx_notifications_read_at ON notifications(read_at);
+CREATE INDEX IF NOT EXISTS idx_notifications_created_at ON notifications(created_at DESC);
 "#;
+
+/// One-time PostgreSQL upgrade for tables created by the previous SQL constants.
+///
+/// Run in a transaction on the previous schema with both timestamps declared
+/// as TIMESTAMP without a timezone. The conversion interprets those timestamps
+/// as UTC. Invalid legacy JSON aborts the migration.
+pub const MIGRATION_SQL_POSTGRES_LEGACY: &str = r#"
+ALTER TABLE notifications
+    ALTER COLUMN data TYPE JSONB USING data::jsonb,
+    ALTER COLUMN read_at TYPE TIMESTAMPTZ USING read_at AT TIME ZONE 'UTC',
+    ALTER COLUMN created_at TYPE TIMESTAMPTZ USING created_at AT TIME ZONE 'UTC';
+"#;
+
+// Persist interoperable RFC3339 instants and keep the historical UTC wire form.
+mod utc_rfc3339 {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::{OffsetDateTime, UtcOffset};
+
+    #[derive(Deserialize)]
+    struct Wire(#[serde(with = "time::serde::rfc3339")] OffsetDateTime);
+
+    pub fn serialize<S: Serializer>(
+        value: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        time::serde::rfc3339::serialize(&value.to_offset(UtcOffset::UTC), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        Wire::deserialize(deserializer).map(|value| value.0.to_offset(UtcOffset::UTC))
+    }
+
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            value: &Option<OffsetDateTime>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let utc = value.map(|value| value.to_offset(UtcOffset::UTC));
+            time::serde::rfc3339::option::serialize(&utc, serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<OffsetDateTime>, D::Error> {
+            Option::<Wire>::deserialize(deserializer)
+                .map(|value| value.map(|value| value.0.to_offset(UtcOffset::UTC)))
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -94,8 +151,8 @@ mod tests {
         let model = legacy_notification();
         assert_eq!((model.read_at.unwrap() - model.created_at).whole_hours(), 1);
         let mut payload = serde_json::to_value(&model).unwrap();
-        assert_eq!(payload["created_at"], "2026-10-25T02:30:00.123456+02:00");
-        assert_eq!(payload["read_at"], "2026-10-25T02:30:00.123456+01:00");
+        assert_eq!(payload["created_at"], "2026-10-25T00:30:00.123456Z");
+        assert_eq!(payload["read_at"], "2026-10-25T01:30:00.123456Z");
         payload.as_object_mut().unwrap().remove("read_at");
         let unread: Model = serde_json::from_value(payload).unwrap();
         assert!(unread.read_at.is_none());

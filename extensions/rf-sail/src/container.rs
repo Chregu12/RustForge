@@ -39,11 +39,9 @@ impl ContainerManager {
     /// Get container by name
     pub async fn get(&self, name: &str) -> SailResult<Option<ContainerInfo>> {
         let containers = self.list().await?;
-        Ok(containers.into_iter().find(|c| {
-            c.names
-                .iter()
-                .any(|n| n.trim_start_matches('/') == name)
-        }))
+        Ok(containers
+            .into_iter()
+            .find(|c| c.names.iter().any(|n| n.trim_start_matches('/') == name)))
     }
 
     /// Start a container
@@ -166,10 +164,7 @@ impl ContainerManager {
             .await
             .map_err(|e| SailError::ContainerError(e.to_string()))?;
 
-        Ok(inspect
-            .state
-            .and_then(|s| s.running)
-            .unwrap_or(false))
+        Ok(inspect.state.and_then(|s| s.running).unwrap_or(false))
     }
 
     /// Wait for container to be ready

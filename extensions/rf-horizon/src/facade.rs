@@ -14,6 +14,7 @@ use crate::{
     supervisor::{Supervisor, SupervisorManager},
     tags::TagRegistry,
     workers::WorkerRegistry,
+    MetricsCollector, RedisSupervisor,
 };
 
 /// Horizon status
@@ -41,6 +42,25 @@ struct HorizonFacadeInstance {
     snapshot_store: SnapshotStore,
     recent_jobs_store: RecentJobsStore,
     paused: bool,
+    metrics_source: Option<MetricsSource>,
+}
+
+#[derive(Clone)]
+enum MetricsSource {
+    Collector(MetricsCollector),
+    Redis(RedisSupervisor),
+}
+
+impl MetricsSource {
+    async fn read(&self) -> Result<std::collections::HashMap<String, QueueMetrics>> {
+        match self {
+            Self::Collector(collector) => {
+                collector.collect().await?;
+                Ok(collector.get_metrics().await)
+            }
+            Self::Redis(supervisor) => supervisor.queue_metrics().await,
+        }
+    }
 }
 
 impl HorizonFacadeInstance {
@@ -55,6 +75,7 @@ impl HorizonFacadeInstance {
             snapshot_store: SnapshotStore::with_default_capacity(),
             recent_jobs_store: RecentJobsStore::with_default_capacity(),
             paused: false,
+            metrics_source: None,
         }
     }
 }
@@ -171,13 +192,64 @@ impl HorizonFacade {
         })
     }
 
-    /// Get metrics for a queue (placeholder - would integrate with actual metrics)
-    pub fn queue_metrics(queue: &str) -> Option<QueueMetrics> {
+    /// Read metrics from the application's legacy collector.
+    pub fn use_metrics_collector(collector: MetricsCollector) {
+        Self::set_metrics_source(MetricsSource::Collector(collector));
+    }
+
+    /// Read metrics for an explicitly selected Redis supervisor.
+    pub fn use_redis_supervisor(supervisor: RedisSupervisor) {
+        Self::set_metrics_source(MetricsSource::Redis(supervisor));
+    }
+
+    fn set_metrics_source(source: MetricsSource) {
         block_on(async {
-            Self::ensure_init_async().await;
-            // In a real implementation, this would fetch from the metrics system
-            // For now, return a placeholder
-            Some(QueueMetrics::new(queue))
+            let mut instance = HORIZON_INSTANCE.write().await;
+            instance
+                .get_or_insert_with(HorizonFacadeInstance::new)
+                .metrics_source = Some(source);
+        });
+    }
+
+    /// Get metrics for a configured queue. Use [Self::try_queue_metrics] to
+    /// distinguish backend failures from missing queues.
+    pub fn queue_metrics(queue: &str) -> Option<QueueMetrics> {
+        Self::try_queue_metrics(queue).ok().flatten()
+    }
+
+    /// Get live queue metrics and propagate backend errors.
+    pub fn try_queue_metrics(queue: &str) -> Result<Option<QueueMetrics>> {
+        block_on(async {
+            let source = HORIZON_INSTANCE
+                .read()
+                .await
+                .as_ref()
+                .and_then(|instance| instance.metrics_source.clone());
+            match source {
+                Some(source) => Ok(source.read().await?.remove(queue)),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// Sample the attached source into the facade's bounded snapshot store.
+    pub fn capture_metrics_snapshot() -> Result<()> {
+        block_on(async {
+            let (source, store) = HORIZON_INSTANCE
+                .read()
+                .await
+                .as_ref()
+                .and_then(|instance| {
+                    Some((
+                        instance.metrics_source.clone()?,
+                        instance.snapshot_store.clone(),
+                    ))
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Horizon facade metrics source is not configured")
+                })?;
+            store.take_snapshot(&source.read().await?).await;
+            Ok(())
         })
     }
 
@@ -356,11 +428,13 @@ impl HorizonFacade {
 mod tests {
     use super::*;
 
-    // Each test owns the global facade through its final assertion. Otherwise
-    // another test can reset it between add_supervisor() and status().
-    fn isolated_horizon() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let guard = LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    // These tests intentionally reset the process-wide facade. Keep each
+    // reset, operation and observation together while other tests run in parallel.
+    fn fresh_facade() -> std::sync::MutexGuard<'static, ()> {
+        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = GUARD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         HorizonFacade::reset();
         HorizonFacade::init();
         guard
@@ -368,7 +442,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_init() {
-        let _guard = isolated_horizon();
+        let _guard = fresh_facade();
         let status = HorizonFacade::status();
         assert_eq!(status.total_supervisors, 0);
         assert!(!status.is_paused);
@@ -376,7 +450,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_pause_continue() {
-        let _guard = isolated_horizon();
+        let _guard = fresh_facade();
 
         HorizonFacade::pause().unwrap();
         assert!(HorizonFacade::is_paused());
@@ -387,7 +461,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_add_supervisor() {
-        let _guard = isolated_horizon();
+        let _guard = fresh_facade();
 
         let supervisor = Supervisor::new("test-supervisor", "default");
         HorizonFacade::add_supervisor(supervisor).unwrap();
@@ -398,7 +472,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_supervisors() {
-        let _guard = isolated_horizon();
+        let _guard = fresh_facade();
 
         let supervisor = Supervisor::new("test-supervisor", "default");
         HorizonFacade::add_supervisor(supervisor).unwrap();
@@ -410,7 +484,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_worker_registry() {
-        let _guard = isolated_horizon();
+        let _guard = fresh_facade();
 
         let registry = HorizonFacade::worker_registry();
         block_on(async {
@@ -420,7 +494,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_recent_jobs_stats() {
-        let _guard = isolated_horizon();
+        let _guard = fresh_facade();
 
         let stats = HorizonFacade::recent_jobs_stats();
         assert_eq!(stats.total, 0);
@@ -429,7 +503,7 @@ mod tests {
 
     #[test]
     fn test_horizon_facade_clear_metrics() {
-        let _guard = isolated_horizon();
+        let _guard = fresh_facade();
 
         HorizonFacade::clear_metrics().unwrap();
 

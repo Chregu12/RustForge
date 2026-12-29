@@ -70,6 +70,22 @@ impl Default for MemoryStorage {
 
 #[async_trait]
 impl Storage for MemoryStorage {
+    async fn put_if_absent(
+        &self,
+        path: &str,
+        contents: Vec<u8>,
+    ) -> Result<Option<bool>, StorageError> {
+        use std::collections::hash_map::Entry;
+        Ok(Some(
+            match self.files.lock().unwrap().entry(path.to_owned()) {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(entry) => {
+                    entry.insert(contents);
+                    true
+                }
+            },
+        ))
+    }
     async fn put(&self, path: &str, contents: Vec<u8>) -> Result<(), StorageError> {
         let size = contents.len();
         self.files
@@ -93,6 +109,17 @@ impl Storage for MemoryStorage {
             .get(path)
             .cloned()
             .ok_or_else(|| StorageError::FileNotFound(path.to_string()))
+    }
+
+    async fn get_bounded(&self, path: &str, limit: usize) -> Result<Vec<u8>, StorageError> {
+        let files = self.files.lock().unwrap();
+        let contents = files
+            .get(path)
+            .ok_or_else(|| StorageError::FileNotFound(path.to_owned()))?;
+        if contents.len() > limit {
+            return Err(StorageError::ReadLimit { limit });
+        }
+        Ok(contents.clone())
     }
 
     async fn delete(&self, path: &str) -> Result<(), StorageError> {

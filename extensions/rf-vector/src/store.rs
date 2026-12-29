@@ -99,7 +99,11 @@ impl VectorStore for InMemoryVectorStore {
             existing.vector = vector;
             existing.metadata = metadata;
         } else {
-            self.entries.push(Entry { id, vector, metadata });
+            self.entries.push(Entry {
+                id,
+                vector,
+                metadata,
+            });
         }
     }
 
@@ -215,7 +219,10 @@ mod adversarial {
             .iter()
             .filter(|(_, v)| v.len() == query.dimension())
             .map(|(id, v)| {
-                ((*id).to_string(), metric.score(query, &Vector::new(v.clone())))
+                (
+                    (*id).to_string(),
+                    metric.score(query, &Vector::new(v.clone())),
+                )
             })
             .collect();
         scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
@@ -280,11 +287,7 @@ mod adversarial {
     fn truncation_to_k() {
         let mut store = InMemoryVectorStore::new();
         for i in 0..10 {
-            store.add(
-                format!("v{i}"),
-                Vector::new(vec![i as f32, 0.0]),
-                json!(i),
-            );
+            store.add(format!("v{i}"), Vector::new(vec![i as f32, 0.0]), json!(i));
         }
         let q = Vector::new(vec![1.0, 0.0]);
         assert_eq!(store.search(&q, 3, DistanceMetric::Cosine).len(), 3);
@@ -311,7 +314,10 @@ mod adversarial {
 
         // Euclidean: closest in L2 is origin_ish.
         let euc = store.search(&q, 1, DistanceMetric::Euclidean);
-        assert_eq!(euc[0].id, brute_force_rank(&items, &q, DistanceMetric::Euclidean)[0]);
+        assert_eq!(
+            euc[0].id,
+            brute_force_rank(&items, &q, DistanceMetric::Euclidean)[0]
+        );
         assert_eq!(euc[0].id, "origin_ish");
 
         // Dot product: largest dot with q is big_same_dir.

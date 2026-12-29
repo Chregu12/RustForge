@@ -1,0 +1,157 @@
+//! Compile-time command discovery. Each local module or linked package
+//! submits a typed handler. No files are loaded as code at runtime.
+use anyhow::{bail, ensure, Context, Result};
+use clap::{Arg, ArgAction, ArgMatches, Command, Parser};
+use std::{collections::BTreeMap, fs, future::Future, pin::Pin};
+
+type Run = Pin<Box<dyn Future<Output = Result<u8>> + Send>>;
+
+pub trait Handler: Parser + Send + 'static {
+    /// The status is passed back to the shell. Failures may use anyhow.
+    fn handle(self) -> impl Future<Output = Result<u8>> + Send;
+}
+
+pub struct Registration {
+    command: fn() -> Command,
+    execute: fn(ArgMatches) -> Run,
+}
+
+inventory::collect!(Registration);
+
+impl Registration {
+    pub const fn new<T: Handler>() -> Self {
+        Self {
+            command: T::command,
+            execute: |mut matches| {
+                Box::pin(async move {
+                    let handler = T::from_arg_matches_mut(&mut matches)?;
+                    handler.handle().await
+                })
+            },
+        }
+    }
+}
+
+fn discover() -> Result<BTreeMap<String, (Command, &'static Registration)>> {
+    let mut registered = BTreeMap::new();
+    for handler in inventory::iter::<Registration> {
+        let command = (handler.command)();
+        let name = command.get_name().to_owned();
+        ensure!(
+            name.len() <= 96
+                && !matches!(name.as_str(), "list" | "help")
+                && name
+                    .split(':')
+                    .all(|part| part.starts_with(|c: char| c.is_ascii_lowercase())
+                        && part.bytes().all(|b| b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || b == b'-'
+                            || b == b'_')),
+            "invalid or reserved command name {name:?}"
+        );
+        ensure!(
+            !command
+                .get_arguments()
+                .any(|a| a.get_long() == Some("isolated") || a.get_id() == "isolated"),
+            "--isolated belongs to the command runner"
+        );
+        let command = command.bin_name(format!("forge app:{name}")).arg(
+            Arg::new("isolated")
+                .long("isolated")
+                .action(ArgAction::SetTrue)
+                .help("Return status 75 when another isolated instance holds this project's lock"),
+        );
+        ensure!(
+            registered
+                .insert(name.clone(), (command, handler))
+                .is_none(),
+            "duplicate command {name}"
+        );
+    }
+    Ok(registered)
+}
+
+fn try_isolate(name: &str) -> Result<Option<fs::File>> {
+    // The lock is on the open handle. Keep the inode across invocations.
+    let directory = std::path::Path::new("storage/framework/commands");
+    fs::create_dir_all(directory)?;
+    let filename = format!("cmd-{}.lock", name.replace(':', "."));
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(directory.join(filename))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Use from another command or an integration test with already split arguments.
+pub async fn call(args: &[String]) -> Result<u8> {
+    let mut commands = discover()?;
+    let name = args.first().map(String::as_str).unwrap_or("list");
+    let tail = args.get(1..).unwrap_or_default();
+    match name {
+        "list" | "--help" | "-h" => {
+            let items = commands
+                .iter()
+                .map(|(name, (command, _))| {
+                    (
+                        name.as_str(),
+                        command
+                            .get_about()
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>();
+            match tail {
+                [] => {
+                    println!("Application commands (forge app:<name> --help)");
+                    for (key, about) in items {
+                        println!("  {key:<24} {about}");
+                    }
+                }
+                [flag] if flag == "--json" => println!("{}", serde_json::to_string(&items)?),
+                _ => bail!("usage: forge app:list [--json]"),
+            }
+            Ok(0)
+        }
+        "help" => {
+            let [key] = tail else {
+                bail!("usage: forge app:help <name>")
+            };
+            let (command, _) = commands
+                .get_mut(key)
+                .context("unknown application command")?;
+            command.print_long_help()?;
+            println!();
+            Ok(0)
+        }
+        _ => {
+            let (command, handler) = commands.remove(name).with_context(|| {
+                format!("unknown application command {name:?}, see forge app:list")
+            })?;
+            let matches = match command.try_get_matches_from(args) {
+                Ok(matches) => matches,
+                Err(error) => {
+                    error.print()?;
+                    return Ok(error.exit_code() as u8);
+                }
+            };
+            let _lock = if matches.get_flag("isolated") {
+                let Some(file) = try_isolate(name)? else {
+                    eprintln!("An isolated instance of {name} is already running");
+                    return Ok(75);
+                };
+                Some(file)
+            } else {
+                None
+            };
+            (handler.execute)(matches).await
+        }
+    }
+}

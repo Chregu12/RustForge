@@ -1,6 +1,7 @@
 //! Project scaffolding
 
-use crate::{ProjectOptions, ProjectType, ScaffoldEngine, ScaffoldResult};
+use crate::naming::is_portable_name;
+use crate::{ProjectOptions, ProjectType, ScaffoldEngine, ScaffoldError, ScaffoldResult};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use tokio::fs;
@@ -17,7 +18,18 @@ impl<'a> ProjectScaffolder<'a> {
 
     /// Create a new project
     pub async fn create(&self, options: &ProjectOptions<'_>) -> ScaffoldResult<PathBuf> {
-        let project_path = self.engine.base_path().join(options.name);
+        if !is_portable_name(options.name) {
+            return Err(ScaffoldError::InvalidName(options.name.to_owned()));
+        }
+        let base_path = self.engine.base_path();
+        let project_path = base_path.join(options.name);
+        fs::create_dir_all(base_path).await?;
+        if let Err(error) = fs::create_dir(&project_path).await {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err(ScaffoldError::FileExists(project_path));
+            }
+            return Err(error.into());
+        }
 
         // Create project structure
         self.create_directory_structure(&project_path, options)
@@ -168,7 +180,7 @@ argon2 = "0.5"
         options: &ProjectOptions<'_>,
     ) -> ScaffoldResult<()> {
         let mut content = String::from("# Application Configuration\n");
-        content.push_str("APP_NAME=my-app\n");
+        content.push_str(&format!("APP_NAME={}\n", options.name));
         content.push_str("APP_ENV=development\n");
         content.push_str("HOST=127.0.0.1\n");
         content.push_str("PORT=3000\n\n");
@@ -406,7 +418,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_create_api_project() {
-        let dir = tempdir().unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("scaffold workspace Zürich ")
+            .tempdir()
+            .unwrap();
         let engine = ScaffoldEngine::new(dir.path()).unwrap();
         let scaffolder = ProjectScaffolder::new(&engine);
 

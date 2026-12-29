@@ -1,51 +1,53 @@
 # rf-facades
 
-rf facades for RustForge
+Macro accessors for the existing RustForge database, cache, configuration,
+and logging backends. The accessors share state with the underlying crates.
 
-## Overview
+```rust,no_run
+use rf_facades::{Cache, Config, Log, DB};
+use serde_json::json;
 
-This crate is part of the RustForge framework, providing essential functionality for building modern web applications in Rust.
+async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    DB!().connect(":memory:")?;
+    DB!().statement("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT NOT NULL)")?;
+    DB!().table("notes").insert(json!({"id": 1, "title": "First"})).await?;
 
-## Features
+    let note = DB!()
+        .query("SELECT title FROM notes WHERE id = ?")
+        .bind(1)
+        .first()
+        .await?;
 
-- Type-safe and performant
-- Async/await support with Tokio
-- Seamless integration with other RustForge components
-- Production-ready implementations
+    Cache!().put("latest", "First".into(), 60).await?;
+    let cached = Cache!().get("latest").await?;
+    Cache!().forget("latest").await?;
 
-## Installation
-
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-rf-facades = { path = "../rf-facades" }
+    Config!().set("app.env", "production".into());
+    Log!().info("Note stored")?;
+    Ok(())
+}
 ```
 
-## Usage
+- `DB!().table()` exposes the full `rf_orm` query builder. Raw reads take
+  driver-native placeholders and typed JSON bindings. The connection
+  accessor reports the active database driver.
+- `Cache!()` uses the shared default in-memory cache. TTLs are in seconds.
+  Use the named-store APIs in `rf-cache` for a shared Redis backend.
+- `Config!()` reads and writes the shared flat configuration store. Its
+  environment accessor checks `app.env`, then `APP_ENV`, then
+  `development`.
+- `Log!()` writes through `rf_logging::Log`. Set its minimum severity using
+  `set_level(rf_logging::Severity::Warning)`. Active channels retain their
+  own thresholds and writer failures propagate to the caller.
 
-```rust
-use rf-facades::*;
-
-// Example usage here
-```
-
-## Documentation
-
-For detailed documentation, run:
+Database and cache reads distinguish a missing value from a backend error
+through `Result`. Cache writes and log calls also return their backend errors.
 
 ```bash
-cargo doc --package rf-facades --open
+cargo test --locked -p rf-facades --test builtin_facades
 ```
 
-## License
-
-This project is licensed under the MIT OR Apache-2.0 license.
-
-## Contributing
-
-Contributions are welcome! Please see the main RustForge repository for guidelines.
-
-## Part of RustForge
-
-This crate is part of [RustForge](https://github.com/RustForge/RustForge), a comprehensive full-stack application framework for Rust.
+The integration test drives the exported macros through real SQLite SQL,
+the shared memory cache and configuration store, and a scoped log writer.
+It exercises read, write and failure paths, including filtered events and
+a failing log sink.

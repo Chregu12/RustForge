@@ -4,14 +4,21 @@ fn app(env: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_reference-app"));
     command
         .env("APP_ENV", env)
-        .env("PORT", "invalid-port")
+        .env("HOST", "127.0.0.1")
+        .env("PORT", "0")
         .env("RUST_LOG", "info")
         .env_remove("SMTP_HOST")
         .env_remove("SMTP_PORT")
         .env_remove("SMTP_USER")
         .env_remove("SMTP_PASS")
         .env_remove("MAIL_FROM")
-        .env_remove("SMTP_CA_DER")
+        .env_remove("SMTP_CA_FILE")
+        .env_remove("SMTP_PASS_FILE")
+        .env_remove("SMTP_ENCRYPTION")
+        .env_remove("JWT_SECRET_FILE")
+        .env_remove("DATABASE_URL_FILE")
+        .env_remove("RF_TLS_KEY_FILE")
+        .env_remove("RF_TLS_CERT_FILE")
         .env_remove("RF_STORAGE_DISK")
         .env_remove("RF_STORAGE_ROOT")
         .env_remove("S3_ENDPOINT")
@@ -77,8 +84,7 @@ fn invalid_postgres_configuration_stops_startup_without_exposing_credentials() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
         assert!(
-            stderr
-                .contains("could not connect to the Postgres database configured by DATABASE_URL"),
+            stderr.contains("Could not connect to DATABASE_URL"),
             "{scheme} startup error: {stderr}"
         );
         assert!(!stdout.contains(password) && !stderr.contains(password));
@@ -96,6 +102,7 @@ fn production_requires_its_own_jwt_secret() {
         Some("REPLACE_WITH_RANDOM_32_CHAR_HEX_SECRET"),
     ] {
         let mut command = app("production");
+        command.env("DATABASE_URL", "postgres://localhost/db");
         if let Some(secret) = secret {
             command.env("JWT_SECRET", secret);
         }
@@ -103,7 +110,11 @@ fn production_requires_its_own_jwt_secret() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
         assert!(
-            stderr.contains("production requires a deployment-specific JWT_SECRET"),
+            stderr.contains(if secret == Some("") {
+                "JWT_SECRET must not be empty"
+            } else {
+                "production requires JWT_SECRET generated"
+            }),
             "{stderr}"
         );
     }
@@ -120,7 +131,7 @@ fn production_requires_persistent_storage() {
         Some("file::memory:?cache=shared"),
         Some("file:example?mode=memory&cache=shared"),
     ] {
-        let mut command = app("prod");
+        let mut command = app("production");
         command.env("JWT_SECRET", "test-value-for-reference-app-only-123");
         if let Some(database) = database {
             command.env("DATABASE_URL", database);
@@ -129,7 +140,11 @@ fn production_requires_persistent_storage() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
         assert!(
-            stderr.contains("production requires DATABASE_URL to point to a persistent database"),
+            stderr.contains(if database == Some("") {
+                "DATABASE_URL must not be empty"
+            } else {
+                "production requires a PostgreSQL DATABASE_URL"
+            }),
             "{database:?}: {stderr}"
         );
     }
@@ -153,7 +168,11 @@ fn postgres_only_build_refuses_implicit_and_explicit_sqlite() {
         let message = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success());
         assert!(
-            message.contains("requires a PostgreSQL DATABASE_URL"),
+            message.contains(if value == Some("") {
+                "DATABASE_URL must not be empty"
+            } else {
+                "requires a PostgreSQL DATABASE_URL"
+            }),
             "{message}"
         );
     }
@@ -166,14 +185,20 @@ fn invalid_worker_and_mail_options_stop_startup() {
         ("RF_QUEUE_WORKER", "no", "RF_QUEUE_WORKER must be"),
         ("RF_QUEUE_WORKER", "false", "persistent database"),
         ("SMTP_PORT", "0", "SMTP_PORT must be"),
-        ("SMTP_PORT", "not-a-port", "SMTP_PORT must be"),
-        ("SMTP_HOST", "", "SMTP_HOST must be"),
-        ("SMTP_USER", "only-username", "invalid SMTP configuration"),
-        ("SMTP_PASS", "only-password", "invalid SMTP configuration"),
-        ("MAIL_FROM", "bad-sender", "invalid SMTP configuration"),
-        ("SMTP_CA_DER", "", "cannot read SMTP_CA_DER"),
+        ("SMTP_PORT", "not-a-port", "Invalid SMTP_PORT"),
+        ("SMTP_HOST", "", "SMTP_HOST must not be empty"),
+        ("SMTP_USER", "only-username", "SMTP_HOST requires SMTP_PASS"),
+        ("SMTP_PASS", "only-password", "SMTP_HOST requires SMTP_USER"),
+        ("MAIL_FROM", "bad-sender", "Invalid MAIL_FROM mailbox"),
+        ("SMTP_CA_FILE", "", "SMTP_CA_FILE must not be empty"),
     ] {
-        let output = app("development")
+        let mut command = app("development");
+        if name == "MAIL_FROM" {
+            command
+                .env("SMTP_USER", "tester")
+                .env("SMTP_PASS", "example");
+        }
+        let output = command
             .env("SMTP_HOST", "localhost")
             .env(name, value)
             .output()

@@ -119,8 +119,13 @@ pub mod resource_router;
 pub mod routes;
 
 // Re-export main types
-pub use action::{Action, ActionError, ActionField, ActionFields, ActionResponse, ActionResult, ExportAction, ExportFormat};
-pub use authorization::{AdminOnlyPolicy, AllowAllPolicy, OwnerPolicy, ReadOnlyPolicy, ResourcePolicy};
+pub use action::{
+    Action, ActionError, ActionField, ActionFields, ActionResponse, ActionResult, ExportAction,
+    ExportFormat,
+};
+pub use authorization::{
+    AdminOnlyPolicy, AllowAllPolicy, OwnerPolicy, ReadOnlyPolicy, ResourcePolicy,
+};
 pub use card::{Card, CardError, HelpCard, ProgressCard, TableCard, TableColumn};
 pub use dashboard::{Dashboard, DashboardCards, MainDashboard};
 pub use filter::{
@@ -136,7 +141,6 @@ pub use metric::{
     PartitionMetric, PartitionSegment, TrendData, TrendDirection, TrendMetric, ValueMetric,
 };
 pub use nova::{Nova, NovaBuilder, NovaConfig};
-pub use resource_router::resource_router;
 pub use resource::{
     crud::{create, destroy, export, index, show, update},
     field::{
@@ -144,10 +148,11 @@ pub use resource::{
         Password, Select, SelectOption, Text, Textarea, ID,
     },
     resource::{
-        PaginatedResponse, PaginationMeta, Resource, ResourceError, ResourceQuery,
-        ResourceResult, ResourceSchema,
+        PaginatedResponse, PaginationMeta, Resource, ResourceError, ResourceQuery, ResourceResult,
+        ResourceSchema,
     },
 };
+pub use resource_router::resource_router;
 
 // Re-export derive macros
 pub use rf_nova_macros::{
@@ -159,7 +164,14 @@ pub use rf_nova_macros::{
 /// Prelude module for convenient imports
 pub mod prelude {
     pub use super::{
-        action::*, authorization::*, card::*, dashboard::*, filter::*, lens::*, metric::*, nova::*,
+        action::*,
+        authorization::*,
+        card::*,
+        dashboard::*,
+        filter::*,
+        lens::*,
+        metric::*,
+        nova::*,
         resource::{crud::*, field::*, resource::*},
     };
 

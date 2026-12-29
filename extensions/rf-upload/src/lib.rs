@@ -2,13 +2,20 @@
 //!
 //! This crate provides file upload handling, validation, and image processing.
 
-use axum::extract::Multipart;
-use bytes::Bytes;
+use axum::{
+    extract::{multipart::MultipartError, Multipart},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use bytes::{Bytes, BytesMut};
 use mime::Mime;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
+const DEFAULT_MAX_SIZE: u64 = 10 * 1024 * 1024;
 
 /// Upload errors
 #[derive(Debug, Error)]
@@ -22,6 +29,12 @@ pub enum UploadError {
     #[error("No file provided")]
     NoFile,
 
+    #[error("Invalid upload filename")]
+    InvalidFilename,
+
+    #[error("Multipart request is too large")]
+    MultipartBodyTooLarge,
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -32,14 +45,40 @@ pub enum UploadError {
     ImageProcessing(String),
 }
 
+impl From<MultipartError> for UploadError {
+    fn from(error: MultipartError) -> Self {
+        match error.status() {
+            StatusCode::PAYLOAD_TOO_LARGE => Self::MultipartBodyTooLarge,
+            StatusCode::INTERNAL_SERVER_ERROR => Self::Io(std::io::Error::other(error)),
+            _ => Self::Multipart(error.body_text()),
+        }
+    }
+}
+
+impl IntoResponse for UploadError {
+    fn into_response(self) -> Response {
+        let status = match self {
+            Self::InvalidMimeType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::FileTooLarge(..) | Self::MultipartBodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::NoFile | Self::InvalidFilename | Self::Multipart(_) => StatusCode::BAD_REQUEST,
+            Self::ImageProcessing(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                StatusCode::CONFLICT
+            }
+            Self::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        status.into_response()
+    }
+}
+
 pub type UploadResult<T> = Result<T, UploadError>;
 
 /// File upload configuration
 #[derive(Debug, Clone)]
 pub struct UploadConfig {
-    /// Allowed MIME types (empty = allow all)
+    /// Allowed client-declared MIME types (empty = allow all)
     pub allowed_mime_types: Vec<String>,
-    /// Maximum file size in bytes
+    /// Maximum file size in bytes. `None` leaves only the route's body limit.
     pub max_size: Option<u64>,
     /// Storage directory
     pub storage_dir: PathBuf,
@@ -49,7 +88,7 @@ impl Default for UploadConfig {
     fn default() -> Self {
         Self {
             allowed_mime_types: vec![],
-            max_size: Some(10 * 1024 * 1024), // 10MB
+            max_size: Some(DEFAULT_MAX_SIZE),
             storage_dir: PathBuf::from("uploads"),
         }
     }
@@ -58,7 +97,7 @@ impl Default for UploadConfig {
 /// Uploaded file information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UploadedFile {
-    /// Original filename
+    /// Name under which the file was stored.
     pub filename: String,
     /// Stored path
     pub path: PathBuf,
@@ -84,35 +123,63 @@ pub struct FileUpload {
 }
 
 impl FileUpload {
-    /// Create from multipart field
+    /// Read the first multipart file with the default 10 MiB per-file limit.
+    /// Configure Axum's route body limit separately to include multipart framing.
     pub async fn from_multipart(multipart: &mut Multipart) -> UploadResult<Self> {
-        let field = multipart
-            .next_field()
-            .await
-            .map_err(|e| UploadError::Multipart(e.to_string()))?
-            .ok_or(UploadError::NoFile)?;
-
-        let filename = field.file_name().ok_or(UploadError::NoFile)?.to_string();
-
-        let content_type = field.content_type().unwrap_or("application/octet-stream");
-
-        let mime_type: Mime = content_type
-            .parse()
-            .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-
-        let content = field
-            .bytes()
-            .await
-            .map_err(|e| UploadError::Multipart(e.to_string()))?;
-
-        Ok(Self {
-            filename,
-            content,
-            mime_type,
-        })
+        Self::read_multipart(multipart, Some(DEFAULT_MAX_SIZE), &[]).await
     }
 
-    /// Validate MIME type
+    /// Read the first multipart file and enforce the configured limit while
+    /// streaming. The declared MIME type is checked before buffering file bytes.
+    pub async fn from_multipart_with_config(
+        multipart: &mut Multipart,
+        config: &UploadConfig,
+    ) -> UploadResult<Self> {
+        let allowed = config
+            .allowed_mime_types
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        Self::read_multipart(multipart, config.max_size, &allowed).await
+    }
+
+    async fn read_multipart(
+        multipart: &mut Multipart,
+        limit: Option<u64>,
+        allowed: &[&str],
+    ) -> UploadResult<Self> {
+        while let Some(mut field) = multipart.next_field().await? {
+            let Some(filename) = field.file_name().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            let mime_type = field
+                .content_type()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+            let upload = Self {
+                filename: filename.to_owned(),
+                content: Bytes::new(),
+                mime_type,
+            }
+            .validate_mime_type(allowed)?;
+
+            let mut content = BytesMut::new();
+            while let Some(chunk) = field.chunk().await? {
+                let size = (content.len() as u64).saturating_add(chunk.len() as u64);
+                if let Some(maximum) = limit.filter(|maximum| size > *maximum) {
+                    return Err(UploadError::FileTooLarge(size, maximum));
+                }
+                content.extend_from_slice(&chunk);
+            }
+            return Ok(Self {
+                content: content.freeze(),
+                ..upload
+            });
+        }
+        Err(UploadError::NoFile)
+    }
+
+    /// Validate the MIME type declared by the multipart client.
     pub fn validate_mime_type(self, allowed: &[&str]) -> UploadResult<Self> {
         if allowed.is_empty() {
             return Ok(self);
@@ -159,62 +226,115 @@ impl FileUpload {
         &self.filename
     }
 
-    /// Store file to disk
-    pub async fn store<P: AsRef<Path>>(self, directory: P) -> UploadResult<UploadedFile> {
-        let dir = directory.as_ref();
-        tokio::fs::create_dir_all(dir).await?;
-
-        // Generate unique filename to prevent overwrites
-        let sanitized = sanitize_filename(&self.filename);
-        let filename = format!(
-            "{}_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            sanitized
-        );
-        let path = dir.join(&filename);
-
-        // Write file
-        let mut file = tokio::fs::File::create(&path).await?;
-        file.write_all(&self.content).await?;
-        file.flush().await?;
-
-        Ok(UploadedFile {
-            filename,
-            path,
-            size: self.content.len() as u64,
-            mime_type: self.mime_type.to_string(),
-        })
+    /// Access the bytes read from the multipart file.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.content
     }
 
-    /// Store with custom filename
+    /// Store the file under a random name that includes its sanitized filename.
+    pub async fn store<P: AsRef<Path>>(self, directory: P) -> UploadResult<UploadedFile> {
+        let filename = safe_filename(&self.filename).unwrap_or_else(|_| "upload".to_owned());
+        self.store_file(directory.as_ref(), filename, true).await
+    }
+
+    /// Store with a sanitized custom filename. An existing path is a conflict.
     pub async fn store_as<P: AsRef<Path>>(
         self,
         directory: P,
         filename: &str,
     ) -> UploadResult<UploadedFile> {
-        let dir = directory.as_ref();
-        tokio::fs::create_dir_all(dir).await?;
+        self.store_file(directory.as_ref(), safe_filename(filename)?, false)
+            .await
+    }
 
-        let filename = sanitize_filename(filename);
-        let path = dir.join(&filename);
-
-        let mut file = tokio::fs::File::create(&path).await?;
-        file.write_all(&self.content).await?;
-        file.flush().await?;
-
-        Ok(UploadedFile {
-            filename,
-            path,
-            size: self.content.len() as u64,
-            mime_type: self.mime_type.to_string(),
+    async fn store_file(
+        self,
+        directory: &Path,
+        filename: String,
+        randomize: bool,
+    ) -> UploadResult<UploadedFile> {
+        let directory = directory.to_owned();
+        blocking(move || {
+            store_file(
+                &directory,
+                filename,
+                randomize,
+                self.mime_type.to_string(),
+                |file| {
+                    file.write_all(&self.content)?;
+                    Ok(())
+                },
+            )
         })
+        .await
     }
 }
 
-/// Sanitize filename for security
+async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> UploadResult<T> + Send + 'static,
+) -> UploadResult<T> {
+    tokio::task::spawn_blocking(operation)
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn store_file(
+    directory: &Path,
+    filename: String,
+    randomize: bool,
+    mime_type: String,
+    write: impl FnOnce(&mut std::fs::File) -> UploadResult<()>,
+) -> UploadResult<UploadedFile> {
+    const TEMP_PREFIX: &str = ".rf-upload-";
+    std::fs::create_dir_all(directory)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .rand_bytes(16)
+        .tempfile_in(directory)?;
+    let filename = if randomize {
+        let suffix = temporary
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(TEMP_PREFIX))
+            .ok_or_else(|| std::io::Error::other("temporary filename is unavailable"))?;
+        format!("{suffix}_{filename}")
+    } else {
+        filename
+    };
+    let path = directory.join(&filename);
+    write(temporary.as_file_mut())?;
+    let size = temporary.as_file().metadata()?.len();
+    temporary
+        .persist_noclobber(&path)
+        .map_err(|error| error.error)?;
+    Ok(UploadedFile {
+        filename,
+        path,
+        size,
+        mime_type,
+    })
+}
+
+fn safe_filename(filename: &str) -> UploadResult<String> {
+    let name = sanitize_filename(filename);
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|number| {
+                matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+            })
+        });
+    if name.is_empty() || name.ends_with('.') || name.len() > 220 || reserved {
+        return Err(UploadError::InvalidFilename);
+    }
+    Ok(name)
+}
+
 fn sanitize_filename(filename: &str) -> String {
     filename
         .chars()
@@ -228,85 +348,9 @@ fn sanitize_filename(filename: &str) -> String {
         .collect()
 }
 
-/// Image processing (requires "image-processing" feature)
+/// Image processing (requires the `image-processing` feature).
 #[cfg(feature = "image-processing")]
-pub mod image_processing {
-    use super::*;
-    use image::{DynamicImage, ImageFormat};
-
-    /// Image resize mode
-    #[derive(Debug, Clone, Copy)]
-    pub enum ResizeMode {
-        /// Fit within dimensions (preserves aspect ratio)
-        Fit,
-        /// Fill dimensions (may crop)
-        Fill,
-        /// Exact dimensions (may distort)
-        Exact,
-    }
-
-    /// Image processor
-    pub struct ImageProcessor {
-        image: DynamicImage,
-    }
-
-    impl ImageProcessor {
-        /// Load from file
-        pub fn from_path<P: AsRef<Path>>(path: P) -> UploadResult<Self> {
-            let image =
-                image::open(path).map_err(|e| UploadError::ImageProcessing(e.to_string()))?;
-            Ok(Self { image })
-        }
-
-        /// Load from bytes
-        pub fn from_bytes(bytes: &[u8]) -> UploadResult<Self> {
-            let image = image::load_from_memory(bytes)
-                .map_err(|e| UploadError::ImageProcessing(e.to_string()))?;
-            Ok(Self { image })
-        }
-
-        /// Resize image
-        pub fn resize(mut self, width: u32, height: u32, mode: ResizeMode) -> Self {
-            self.image = match mode {
-                ResizeMode::Fit => {
-                    self.image
-                        .resize(width, height, image::imageops::FilterType::Lanczos3)
-                }
-                ResizeMode::Fill => {
-                    self.image
-                        .resize_to_fill(width, height, image::imageops::FilterType::Lanczos3)
-                }
-                ResizeMode::Exact => {
-                    self.image
-                        .resize_exact(width, height, image::imageops::FilterType::Lanczos3)
-                }
-            };
-            self
-        }
-
-        /// Crop image
-        pub fn crop(mut self, x: u32, y: u32, width: u32, height: u32) -> Self {
-            self.image = self.image.crop_imm(x, y, width, height);
-            self
-        }
-
-        /// Save to file
-        pub fn save<P: AsRef<Path>>(self, path: P) -> UploadResult<()> {
-            self.image
-                .save(path)
-                .map_err(|e| UploadError::ImageProcessing(e.to_string()))
-        }
-
-        /// Convert to bytes
-        pub fn to_bytes(self, format: ImageFormat) -> UploadResult<Vec<u8>> {
-            let mut bytes = Vec::new();
-            self.image
-                .write_to(&mut std::io::Cursor::new(&mut bytes), format)
-                .map_err(|e| UploadError::ImageProcessing(e.to_string()))?;
-            Ok(bytes)
-        }
-    }
-}
+pub mod image_processing;
 
 #[cfg(test)]
 mod tests {
@@ -429,3 +473,6 @@ mod tests {
         assert_eq!(uploaded.size, 13);
     }
 }
+
+#[cfg(feature = "storage-images")]
+pub mod storage_images;

@@ -6,13 +6,14 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+jiff.workspace = true
+rf-tls = { path = "../rf-tls", optional = true }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 tokio.workspace = true
-jiff.workspace = true
 uuid.workspace = true
 axum = { workspace = true, features = ["ws"] }
 dashmap.workspace = true
@@ -31,14 +32,20 @@ hmac = { version = "0.12", optional = true }
 sha2 = { version = "0.10", optional = true }
 hex = { version = "0.4", optional = true }
 md5 = { version = "0.7", optional = true }
+crypto_secretbox = { version = "0.1.1", optional = true }
+zeroize = { version = "1.8", optional = true }
+base64 = { version = "0.22", optional = true }
 
 [dev-dependencies]
+tokio-tungstenite = "0.26"
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 [features]
 default = []
-redis-backend = ["redis", "deadpool-redis"]
-pusher = ["reqwest", "hmac", "sha2", "hex", "md5"]
+redis-backend = ["redis", "deadpool-redis", "rf-tls/redis"]
+redis-sentinel = ["redis-backend", "redis/sentinel"]
+pusher = ["reqwest", "hmac", "sha2", "hex", "md5", "rf-tls/reqwest"]
+encrypted-channels = ["pusher", "dep:crypto_secretbox", "dep:zeroize", "dep:base64"]
 
 [package.metadata.rustforge]
 tier = "stable"

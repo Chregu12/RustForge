@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn test_init_logging() {
-        init_logging("info", false).expect("install the test subscriber");
-        assert!(init_logging("info", false).is_err());
+        init_logging("info", false).expect("install the process subscriber once");
+        assert!(init_logging("info", true).is_err());
     }
 }

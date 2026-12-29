@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn test_metrics_registry_exists() {
-        lazy_static::initialize(&METRICS);
+        let _ = &*METRICS;
         assert!(REGISTRY
             .gather()
             .iter()
@@ -346,12 +346,7 @@ mod tests {
     fn test_http_timing_appears_in_global_gather() {
         // Ensure METRICS lazy_static is initialised (registers collectors on
         // the default registry via REGISTRY).
-        METRICS.record_http_request(
-            "GET",
-            "/probe",
-            200,
-            std::time::Duration::from_millis(1),
-        );
+        METRICS.record_http_request("GET", "/probe", 200, std::time::Duration::from_millis(1));
 
         let families = prometheus::gather();
         let names: Vec<&str> = families.iter().map(|f| f.name()).collect();

@@ -4,23 +4,43 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// Treat an unrepresentable configured lifetime as already expired.
-fn expiry(now: OffsetDateTime, lifetime: i64) -> OffsetDateTime {
+fn expiration(now: OffsetDateTime, lifetime: i64) -> OffsetDateTime {
     now.checked_add(time::Duration::seconds(lifetime))
         .unwrap_or(now)
 }
 
+macro_rules! private_debug {
+    ($model:ident) => {
+        impl std::fmt::Debug for $model {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($model))
+                    .field("id", &self.id)
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+private_debug!(User);
+private_debug!(Session);
+private_debug!(PasswordReset);
+private_debug!(EmailVerification);
+
 /// User Model
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub id: Uuid,
     pub name: String,
     pub email: String,
+    #[serde(skip_serializing)]
     pub password_hash: String,
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub email_verified_at: Option<OffsetDateTime>,
+    #[serde(skip_serializing)]
     pub two_factor_secret: Option<String>,
+    #[serde(skip_serializing)]
     pub two_factor_recovery_codes: Option<Vec<String>>,
+    #[serde(skip_serializing)]
     pub remember_token: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
@@ -78,10 +98,11 @@ impl User {
 }
 
 /// Session Model
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: Uuid,
     pub user_id: Uuid,
+    #[serde(skip_serializing)]
     pub token: String,
     pub ip_address: Option<String>,
     pub user_agent: Option<String>,
@@ -103,7 +124,7 @@ impl Session {
             ip_address: None,
             user_agent: None,
             last_activity: now,
-            expires_at: expiry(now, lifetime),
+            expires_at: expiration(now, lifetime),
             created_at: now,
         }
     }
@@ -120,10 +141,11 @@ impl Session {
 }
 
 /// Password Reset Token
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PasswordReset {
     pub id: Uuid,
     pub email: String,
+    #[serde(skip_serializing)]
     pub token: String,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
@@ -138,7 +160,7 @@ impl PasswordReset {
             id: Uuid::new_v4(),
             email,
             token,
-            expires_at: expiry(now, lifetime),
+            expires_at: expiration(now, lifetime),
             created_at: now,
         }
     }
@@ -149,10 +171,11 @@ impl PasswordReset {
 }
 
 /// Email Verification Token
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EmailVerification {
     pub id: Uuid,
     pub user_id: Uuid,
+    #[serde(skip_serializing)]
     pub token: String,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
@@ -167,7 +190,7 @@ impl EmailVerification {
             id: Uuid::new_v4(),
             user_id,
             token,
-            expires_at: expiry(now, lifetime),
+            expires_at: expiration(now, lifetime),
             created_at: now,
         }
     }
@@ -208,6 +231,8 @@ mod tests {
         assert_eq!(json["email_verified_at"], json["updated_at"]);
         assert!(json["created_at"].as_str().unwrap().ends_with('Z'));
         assert!(json["updated_at"].as_str().unwrap().ends_with('Z'));
+        assert!(json.get("password_hash").is_none());
+        json["password_hash"] = serde_json::json!("persistence-fixture");
         let loaded: User = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(loaded.email_verified_at, user.email_verified_at);
         json.as_object_mut().unwrap().remove("email_verified_at");
@@ -222,14 +247,22 @@ mod tests {
         let session = Session::new(id, "session".into(), 3600);
         let reset = PasswordReset::new("user@example.com".into(), "reset".into(), 3600);
         let verification = EmailVerification::new(id, "verify".into(), 3600);
-        let session_json = serde_json::to_value(&session).unwrap();
-        let reset_json = serde_json::to_value(&reset).unwrap();
-        let verification_json = serde_json::to_value(&verification).unwrap();
+        let mut session_json = serde_json::to_value(&session).unwrap();
+        let mut reset_json = serde_json::to_value(&reset).unwrap();
+        let mut verification_json = serde_json::to_value(&verification).unwrap();
         for json in [&session_json, &reset_json, &verification_json] {
             assert!(json["created_at"].as_str().unwrap().ends_with('Z'));
             assert!(json["expires_at"].as_str().unwrap().ends_with('Z'));
         }
         assert_eq!(session_json["last_activity"], session_json["created_at"]);
+        for (json, token) in [
+            (&mut session_json, "session"),
+            (&mut reset_json, "reset"),
+            (&mut verification_json, "verify"),
+        ] {
+            assert!(json.get("token").is_none());
+            json["token"] = serde_json::json!(token);
+        }
         let loaded: Session = serde_json::from_value(session_json).unwrap();
         assert_eq!(loaded.expires_at, session.expires_at);
         assert_eq!(

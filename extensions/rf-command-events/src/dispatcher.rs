@@ -56,7 +56,7 @@ impl EventDispatcher {
         entries.push(entry);
 
         // Sort by priority (highest first)
-        entries.sort_by(|a, b| b.priority.cmp(&a.priority));
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.priority));
 
         debug!("Registered listener {} for event type {:?}", id, type_id);
 
@@ -122,7 +122,9 @@ impl EventDispatcher {
         for (id, listener_arc, once) in entries {
             let listener = listener_arc
                 .downcast::<Box<dyn EventListener<E>>>()
-                .map_err(|_| EventError::DispatchError("Failed to downcast listener".to_string()))?;
+                .map_err(|_| {
+                    EventError::DispatchError("Failed to downcast listener".to_string())
+                })?;
 
             match listener.handle(&event).await {
                 Ok(_) => {
@@ -348,9 +350,7 @@ mod tests {
     async fn test_clear_listeners() {
         let dispatcher = EventDispatcher::new();
 
-        let listener = FunctionListener::new(|_event: &CommandFinished| {
-            Box::pin(async { Ok(()) })
-        });
+        let listener = FunctionListener::new(|_event: &CommandFinished| Box::pin(async { Ok(()) }));
 
         dispatcher.listen(listener).await;
         assert_eq!(dispatcher.listener_count::<CommandFinished>().await, 1);
@@ -366,9 +366,7 @@ mod tests {
 
         // First listener that fails
         let listener1 = FunctionListener::new(|_event: &CommandFinished| {
-            Box::pin(async {
-                Err(EventError::ListenerError("Test error".to_string()))
-            })
+            Box::pin(async { Err(EventError::ListenerError("Test error".to_string())) })
         });
 
         // Second listener that succeeds

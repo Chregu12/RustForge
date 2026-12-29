@@ -1,15 +1,16 @@
 //! Uploads are published only after both the object write and the SQL
 //! visibility update succeed. An interrupted write leaves a private record.
 
-use super::{internal_error_response, AppState};
+use super::{ApiError, AppState};
 use axum::{
     extract::{Extension, Multipart, Path, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
 };
+use rf::prelude::{Storage, DB};
 #[cfg(feature = "s3")]
-use rf::prelude::S3Config;
-use rf::prelude::{Storage, StorageDisk, DB};
+use rf::services::storage::S3Config;
+use rf::services::storage::StorageDisk;
 use rf_auth::Claims;
 use rf_health::{CheckResult, HealthCheck};
 use serde_json::json;
@@ -164,9 +165,21 @@ impl Uploads {
     }
 }
 
-// Existing rows never carried authenticated ownership. Leave them inaccessible
-// until the operator has reconciled the original files and their owners.
-pub fn migrate(postgres: bool) -> Result<(), String> {
+// Only the previous authenticated reference app had a revocation table and
+// stored server-generated keys as uploads/<logged-in user>/<uuid>. Other
+// legacy layouts may contain client-selected paths and stay unpublished.
+pub fn previous_local_schema(postgres: bool) -> Result<bool, String> {
+    let tables = if postgres {
+        "SELECT count(*) AS n FROM information_schema.tables WHERE table_schema=current_schema() AND table_name IN ('files','revoked_tokens')"
+    } else {
+        "SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('files','revoked_tokens')"
+    };
+    Ok(DB::select(tables, &[])?
+        .first()
+        .is_some_and(|row| row["n"] == 2))
+}
+
+pub fn migrate(postgres: bool, upgrade_local: bool) -> Result<(), String> {
     let columns = if postgres {
         DB::select(
             "SELECT column_name AS name FROM information_schema.columns
@@ -176,9 +189,22 @@ pub fn migrate(postgres: bool) -> Result<(), String> {
     } else {
         DB::select("PRAGMA table_info(files)", &[])?
     };
+    // An authenticated older release only inserts path and filename. Tag
+    // those inserts at the database boundary, including writes made while
+    // rolling back. Current writers always supply the actual disk. A legacy
+    // unauthenticated catalog must never acquire this default on a later boot.
+    let trusted_legacy = upgrade_local
+        && !columns
+            .iter()
+            .any(|c| matches!(c["name"].as_str(), Some("user_id" | "disk" | "ready")));
+    let disk = if trusted_legacy {
+        "ALTER TABLE files ADD COLUMN disk TEXT DEFAULT 'previous_local'"
+    } else {
+        "ALTER TABLE files ADD COLUMN disk TEXT"
+    };
     for (name, sql) in [
         ("user_id", "ALTER TABLE files ADD COLUMN user_id BIGINT"),
-        ("disk", "ALTER TABLE files ADD COLUMN disk TEXT"),
+        ("disk", disk),
         (
             "ready",
             "ALTER TABLE files ADD COLUMN ready INTEGER NOT NULL DEFAULT 0",
@@ -188,6 +214,49 @@ pub fn migrate(postgres: bool) -> Result<(), String> {
             DB::statement(sql)?;
         }
     }
+    DB::statement("CREATE INDEX IF NOT EXISTS files_previous_local ON files(id) WHERE disk = 'previous_local' AND user_id IS NULL AND ready = 0")?;
+    if upgrade_local {
+        // Bound memory while upgrading large storage catalogs. Partially
+        // published writes in a newer schema are never promoted on restart.
+        let mut cursor = 0i64;
+        loop {
+            let rows = DB::select(
+                "SELECT id, path FROM files WHERE disk = 'previous_local'
+                 AND user_id IS NULL AND ready = 0 AND id > ? ORDER BY id LIMIT 500",
+                &[cursor.into()],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                cursor = row["id"].as_i64().ok_or("Invalid file id")?;
+                let Some(path) = row["path"].as_str() else {
+                    continue;
+                };
+                let Some((owner, key)) = path
+                    .strip_prefix("uploads/")
+                    .and_then(|s| s.split_once('/'))
+                else {
+                    continue;
+                };
+                let (Ok(owner), Ok(key)) = (owner.parse::<i64>(), Uuid::parse_str(key)) else {
+                    continue;
+                };
+                if owner <= 0 || path != format!("uploads/{owner}/{key}") {
+                    continue;
+                }
+                DB::update(
+                    "UPDATE files SET user_id = ?, disk = 'local', ready = 1
+                     WHERE id = ? AND disk = 'previous_local' AND user_id IS NULL AND ready = 0
+                     AND EXISTS (SELECT 1 FROM users WHERE id = ?)",
+                    &[owner.into(), cursor.into(), owner.into()],
+                )?;
+            }
+        }
+        // Never assign an orphan to an account created in the future.
+        DB::statement("UPDATE files SET disk = NULL WHERE disk = 'previous_local' AND user_id IS NULL AND ready = 0")?;
+    }
+    DB::statement("CREATE INDEX IF NOT EXISTS files_owner_path ON files(user_id, path)")?;
     Ok(())
 }
 
@@ -260,8 +329,8 @@ pub async fn upload(
         .await
         {
             Ok(Ok(id)) => id,
-            Ok(Err(e)) => return internal_error_response(e).into_response(),
-            Err(e) => return internal_error_response(e).into_response(),
+            Ok(Err(e)) => return ApiError::internal(e).into_response(),
+            Err(e) => return ApiError::internal(e).into_response(),
         };
         if store.disk.put_async(&path, data).await.is_err() {
             *store.needs_write_check.lock().await = true;
@@ -278,7 +347,7 @@ pub async fn upload(
         .await
         {
             Ok(Ok(1)) => (),
-            _ => return internal_error_response("Could not publish file metadata").into_response(),
+            _ => return ApiError::internal("Could not publish file metadata").into_response(),
         }
         return (StatusCode::CREATED, axum::Json(json!({
             "id": id, "path": path, "filename": filename, "storage_url": format!("/storage/{id}")
@@ -291,20 +360,42 @@ pub async fn download(
     Extension(claims): Extension<Claims>,
     Path(id): Path<i64>,
 ) -> Response {
-    let store = &state.uploads;
-    let owner = i64::from(claims.user_id);
+    retrieve(&state.uploads, i64::from(claims.user_id), FileKey::Id(id)).await
+}
+
+pub async fn private_file(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<Claims>,
+    Path(file): Path<String>,
+) -> Response {
+    let Ok(id) = Uuid::parse_str(&file) else {
+        return missing();
+    };
+    retrieve(&state.uploads, i64::from(claims.user_id), FileKey::Uuid(id)).await
+}
+
+enum FileKey {
+    Id(i64),
+    Uuid(Uuid),
+}
+
+async fn retrieve(store: &Uploads, owner: i64, key: FileKey) -> Response {
     let driver = store.driver;
     let row = tokio::task::spawn_blocking(move || {
+        let (column, value) = match key {
+            FileKey::Id(id) => ("id", serde_json::Value::from(id)),
+            FileKey::Uuid(id) => ("path", serde_json::Value::from(format!("uploads/{owner}/{id}"))),
+        };
         DB::select(
-            "SELECT path FROM files WHERE id = ? AND user_id = ? AND disk = ? AND ready = 1",
-            &[id.into(), owner.into(), driver.into()],
+            &format!("SELECT path FROM files WHERE {column} = ? AND user_id = ? AND disk = ? AND ready = 1 LIMIT 1"),
+            &[value, owner.into(), driver.into()],
         )
     })
     .await;
     let rows = match row {
         Ok(Ok(rows)) => rows,
-        Ok(Err(e)) => return internal_error_response(e).into_response(),
-        Err(e) => return internal_error_response(e).into_response(),
+        Ok(Err(e)) => return ApiError::internal(e).into_response(),
+        Err(e) => return ApiError::internal(e).into_response(),
     };
     let Some(path) = rows.first().and_then(|row| row["path"].as_str()) else {
         return missing();

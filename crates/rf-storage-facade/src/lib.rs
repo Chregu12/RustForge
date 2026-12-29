@@ -2,17 +2,8 @@
 //!
 //! Laravel-style `Storage` facade for the RustForge framework.
 //!
-//! This crate used to carry its **own** duplicate `Storage`/`StorageManager`
-//! implementation backed by a *separate* in-memory `HashMap` global — data was
-//! never written to disk and it lived in a different global than `rf::Storage`
-//! (which resolves to `rf_storage::StorageFacade`). The `storage!` helper macro
-//! expands to `rf_storage_facade::Storage::…`, so it hit that mock store instead
-//! of the real one — a split-brain bug.
-//!
-//! It now simply **re-exports the single real implementation from
-//! [`rf_storage`]** (which persists to real files on disk through the global
-//! storage manager), so there is exactly one source of truth shared by the
-//! prelude facade and the `storage!` macro.
+//! `Storage` re-exports the same [`rf_storage::StorageFacade`] as `rf::Storage`.
+//! Both names share the local filesystem manager and honor the same fake scope.
 //!
 //! The default `s3` feature forwards to `rf-storage/s3`. For a local-only
 //! build, disable default features here and on other dependencies enabling S3.
@@ -27,12 +18,22 @@
 //! use rf_storage_facade::Storage;
 //! ```
 
-// One source of truth: the real Storage facade + global manager live in
-// `rf-storage`. The real facade is named `StorageFacade`; re-export it under the
-// historical `Storage` name so `rf_storage_facade::Storage::…` (emitted by the
-// `storage!` macro and used by `rustforge::Storage`) keeps resolving.
 pub use rf_storage::StorageFacade as Storage;
 pub use rf_storage::{StorageManager, GLOBAL_STORAGE};
 
-// Re-export commonly used types from rf-storage (kept for API stability).
-pub use rf_storage::{StorageError, StorageResult};
+pub use rf_storage::{StorageError, StorageFake, StorageResult};
+
+#[cfg(test)]
+mod tests {
+    use super::{Storage, StorageFake};
+
+    #[test]
+    fn reexport_and_direct_facade_use_the_same_fake() {
+        let fake: StorageFake = Storage::fake().unwrap();
+        fake.scope_sync(|| {
+            rf_storage::StorageFacade::put("hello.txt", b"shared".to_vec()).unwrap();
+            assert_eq!(Storage::get("hello.txt").unwrap(), b"shared");
+        });
+        fake.assert_contents("hello.txt", b"shared");
+    }
+}

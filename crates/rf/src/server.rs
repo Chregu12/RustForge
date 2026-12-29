@@ -13,28 +13,18 @@ pub fn app() -> Router {
         .layer(axum::middleware::from_fn(crate::head::capture_head))
 }
 
-/// Serve a router on an existing Tokio runtime. On Ctrl-C or Unix SIGTERM,
-/// stop accepting new connections and let active requests finish.
+/// Serve with the same TLS and shutdown configuration as [`crate::Application`].
+/// A listener outside loopback requires configured HTTPS credentials.
 pub async fn serve(listener: TcpListener, router: Router) -> io::Result<()> {
-    #[cfg(unix)]
-    let shutdown = {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut interrupt = signal(SignalKind::interrupt())?;
-        let mut terminate = signal(SignalKind::terminate())?;
-        async move {
-            tokio::select! {
-                _ = interrupt.recv() => {},
-                _ = terminate.recv() => {},
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
-
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
+    let tls = rf_tls::Https::from_env()?;
+    if !listener.local_addr()?.ip().is_loopback() && tls.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Binding outside loopback requires RF_TLS_CERT_FILE and RF_TLS_KEY_FILE",
+        ));
+    }
+    crate::Application::from_router(router)
+        .serve_configured(listener, tls)
         .await
 }
 

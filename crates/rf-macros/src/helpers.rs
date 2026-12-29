@@ -24,7 +24,12 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{parse::{Parse, ParseStream}, parse_macro_input, punctuated::Punctuated, Expr, Ident, LitStr, Token};
+use syn::{
+    parse::{Parse, ParseStream},
+    parse_macro_input,
+    punctuated::Punctuated,
+    Expr, Ident, LitStr, Token,
+};
 
 /// Parse collect! arguments: collect![1, 2, 3]
 struct CollectArgs {
@@ -42,11 +47,12 @@ impl Parse for CollectArgs {
 pub fn collect_impl(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as CollectArgs);
     let items = args.items.iter();
+    let (collection, _) = facade_paths("Collection", syn::parse_quote!(rf_collections::Collection));
 
     let expanded = quote! {
         {
             let items = vec![#(#items),*];
-            rf_collection::Collection::new(items)
+            #collection::new(items)
         }
     };
 
@@ -75,15 +81,16 @@ impl Parse for ConfigArgs {
 /// Implements the config! macro for accessing configuration values
 pub fn config_impl(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as ConfigArgs);
+    let (config, _) = facade_paths("Config", syn::parse_quote!(rf_config::Config));
     let key = &args.key;
 
     let expanded = if let Some(default) = args.default {
         quote! {
-            rf_config::Config::get(#key).unwrap_or_else(|| #default.into())
+            #config::get(#key).unwrap_or_else(|| ::core::convert::Into::into(#default))
         }
     } else {
         quote! {
-            rf_config::Config::get(#key)
+            #config::get(#key)
         }
     };
 
@@ -157,23 +164,16 @@ impl Parse for RouteArgs {
 pub fn route_impl(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as RouteArgs);
     let name = &args.name;
-
-    let expanded = if args.params.is_empty() {
-        quote! {
-            rf_route_facade::Route::url(#name, &[])
-        }
-    } else {
-        let param_array: Vec<TokenStream2> = args.params.iter().map(|(k, v)| {
-            let key_str = k.to_string();
-            quote! { (#key_str, &#v.to_string()) }
-        }).collect();
-
-        quote! {
-            rf_route_facade::Route::url(#name, &[#(#param_array),*])
-        }
-    };
-
-    TokenStream::from(expanded)
+    let params = args.params.iter().map(|(key, value)| {
+        let key = key.to_string();
+        quote!((#key.to_owned(), ::std::string::ToString::to_string(&(#value))))
+    });
+    let (route, _) = facade_paths("Route", syn::parse_quote!(rf_route_facade::Route));
+    quote! {
+        #route::registry().url(#name, &::std::collections::HashMap::from([#(#params),*]))
+            .filter(|path| !path.contains(['{', '}']))
+    }
+    .into()
 }
 
 /// Parse response! arguments
@@ -226,40 +226,35 @@ impl Parse for ResponseArgs {
 /// Implements the response! macro for creating various response types
 pub fn response_impl(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as ResponseArgs);
-
-    let expanded = match args.response_type {
-        ResponseType::Json(data) => quote! {
-            rf_response::Response::json(#data)
-        },
-        ResponseType::Text(text) => quote! {
-            rf_response::Response::text(#text)
-        },
-        ResponseType::Redirect(url) => quote! {
-            rf_response::Response::redirect(#url)
-        },
-        ResponseType::View(name, data) => {
-            if let Some(data) = data {
-                quote! {
-                    rf_response::Response::view(#name, #data)
+    let (response, json) = facade_paths("Response", syn::parse_quote!(rf_response::Response));
+    match args.response_type {
+        ResponseType::Json(data) => quote!(#response::json(&(#data))),
+        ResponseType::Text(text) => quote!(#response::text(#text)),
+        ResponseType::Redirect(url) => {
+            if let Some(path) = facade_path() {
+                // External locations are permitted for explicit literals only,
+                // the same rule as the redirect! helper.
+                if matches!(&url, Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_))) {
+                    quote!(#path::__macro_support::literal_redirect(#url))
+                } else {
+                    quote!(#path::__macro_support::local_redirect(#url))
                 }
             } else {
-                quote! {
-                    rf_response::Response::view(#name, serde_json::json!({}))
-                }
+                quote!(#response::redirect(#url))
             }
+        }
+        ResponseType::View(name, data) => {
+            let data = data.unwrap_or_else(|| syn::parse_quote!(#json::json!({})));
+            quote!(#response::view(#name, #data))
+        }
+        ResponseType::Status(code) => quote!(#response::status(#code)),
+        ResponseType::Download(path) => match facade_path() {
+            Some(root) => quote!(#root::web::download(#path)),
+            None => quote!(rf_response::download(#path)),
         },
-        ResponseType::Status(code) => quote! {
-            rf_response::Response::status(#code)
-        },
-        ResponseType::Download(path) => quote! {
-            rf_response::Response::download(#path)
-        },
-        ResponseType::File(path) => quote! {
-            rf_response::Response::file(#path)
-        },
-    };
-
-    TokenStream::from(expanded)
+        ResponseType::File(path) => quote!(#response::file(#path)),
+    }
+    .into()
 }
 
 /// Parse abort! arguments: abort!(404) or abort!(404, "Not found")
@@ -283,20 +278,13 @@ impl Parse for AbortArgs {
 
 /// Implements the abort! macro for HTTP error responses
 pub fn abort_impl(input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(input as AbortArgs);
-    let code = &args.code;
-
-    let expanded = if let Some(message) = args.message {
-        quote! {
-            return rf_response::Response::error(#code, #message)
-        }
+    let AbortArgs { code, message } = parse_macro_input!(input as AbortArgs);
+    let (response, _) = facade_paths("Response", syn::parse_quote!(rf_response::Response));
+    if let Some(message) = message {
+        quote!(return #response::status(#code).text(#message)).into()
     } else {
-        quote! {
-            return rf_response::Response::status(#code)
-        }
-    };
-
-    TokenStream::from(expanded)
+        quote!(return #response::status(#code)).into()
+    }
 }
 
 /// Parse dd! (dump and die) arguments
@@ -316,12 +304,17 @@ pub fn dd_impl(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as DdArgs);
     let _values = args.values.iter();
 
-    let debug_stmts: Vec<TokenStream2> = args.values.iter().enumerate().map(|(i, v)| {
-        let v_str = quote!(#v).to_string();
-        quote! {
-            eprintln!("[{}] {} = {:#?}", #i, #v_str, #v);
-        }
-    }).collect();
+    let debug_stmts: Vec<TokenStream2> = args
+        .values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let v_str = quote!(#v).to_string();
+            quote! {
+                eprintln!("[{}] {} = {:#?}", #i, #v_str, #v);
+            }
+        })
+        .collect();
 
     let expanded = quote! {
         {
@@ -339,12 +332,17 @@ pub fn dd_impl(input: TokenStream) -> TokenStream {
 pub fn dump_impl(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as DdArgs);
 
-    let debug_stmts: Vec<TokenStream2> = args.values.iter().enumerate().map(|(i, v)| {
-        let v_str = quote!(#v).to_string();
-        quote! {
-            eprintln!("[{}] {} = {:#?}", #i, #v_str, #v);
-        }
-    }).collect();
+    let debug_stmts: Vec<TokenStream2> = args
+        .values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let v_str = quote!(#v).to_string();
+            quote! {
+                eprintln!("[{}] {} = {:#?}", #i, #v_str, #v);
+            }
+        })
+        .collect();
 
     let expanded = quote! {
         {
@@ -532,6 +530,41 @@ pub fn bcrypt_impl(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
+pub(crate) fn facade_path() -> Option<syn::Path> {
+    for package in ["rf", "rf-full"] {
+        match proc_macro_crate::crate_name(package) {
+            Ok(proc_macro_crate::FoundCrate::Itself) => {
+                return Some(if package == "rf" {
+                    syn::parse_quote!(::rf)
+                } else {
+                    syn::parse_quote!(::rf_full)
+                });
+            }
+            Ok(proc_macro_crate::FoundCrate::Name(name)) => {
+                let name = Ident::new(&name, proc_macro2::Span::call_site());
+                return Some(syn::parse_quote!(::#name));
+            }
+            Err(_) => continue,
+        }
+    }
+    None
+}
+
+/// Resolve a public facade and the matching JSON re-export together. Applications
+/// may rename either umbrella. Direct rf-macros users retain the legacy paths.
+fn facade_paths(item: &str, fallback: syn::Path) -> (syn::Path, syn::Path) {
+    match facade_path() {
+        Some(path) => {
+            let item = Ident::new(item, proc_macro2::Span::call_site());
+            (
+                syn::parse_quote!(#path::#item),
+                syn::parse_quote!(#path::__macro_support::serde_json),
+            )
+        }
+        None => (fallback, syn::parse_quote!(serde_json)),
+    }
+}
+
 /// Implements the back! macro for redirect back
 ///
 /// ```rust,ignore
@@ -540,15 +573,15 @@ pub fn bcrypt_impl(input: TokenStream) -> TokenStream {
 /// return back!().with("message", "Success!");  // With flash data
 /// ```
 pub fn back_impl(input: TokenStream) -> TokenStream {
-    let expanded = if input.is_empty() {
-        quote! {
-            rf_response::Response::back()
-        }
+    let fallback = if input.is_empty() {
+        LitStr::new("/", proc_macro2::Span::call_site())
     } else {
-        let fallback = parse_macro_input!(input as LitStr);
-        quote! {
-            rf_response::Response::back_or(#fallback)
-        }
+        parse_macro_input!(input as LitStr)
+    };
+    let expanded = if let Some(facade) = facade_path() {
+        quote!(#facade::__macro_support::back_redirect(#fallback))
+    } else {
+        quote!(rf_response::Response::back_or(#fallback))
     };
 
     TokenStream::from(expanded)
@@ -559,7 +592,7 @@ pub fn back_impl(input: TokenStream) -> TokenStream {
 /// ```rust,ignore
 /// return view!("welcome");                    // Simple view
 /// return view!("users.index", users);         // View with data
-/// return view!("posts.show", { title, body }); // View with multiple vars
+/// return view!("posts.show", post);           // Serialize the supplied data
 /// ```
 pub fn view_impl(input: TokenStream) -> TokenStream {
     struct ViewArgs {
@@ -580,20 +613,10 @@ pub fn view_impl(input: TokenStream) -> TokenStream {
         }
     }
 
-    let args = parse_macro_input!(input as ViewArgs);
-    let name = &args.name;
-
-    let expanded = if let Some(data) = args.data {
-        quote! {
-            rf_response::Response::view(#name, #data)
-        }
-    } else {
-        quote! {
-            rf_response::Response::view(#name, serde_json::json!({}))
-        }
-    };
-
-    TokenStream::from(expanded)
+    let ViewArgs { name, data } = parse_macro_input!(input as ViewArgs);
+    let (response, json) = facade_paths("Response", syn::parse_quote!(rf_response::Response));
+    let data = data.unwrap_or_else(|| syn::parse_quote!(#json::json!({})));
+    quote!(#response::view(#name, #data)).into()
 }
 
 /// Implements the redirect! macro for redirects
@@ -620,19 +643,23 @@ pub fn redirect_impl(input: TokenStream) -> TokenStream {
             if input.peek(Ident) {
                 let lookahead: Ident = input.fork().parse()?;
                 if lookahead == "route" {
-                    input.parse::<Ident>()?;  // consume "route"
+                    input.parse::<Ident>()?; // consume "route"
                     input.parse::<Token![:]>()?;
                     let name: LitStr = input.parse()?;
                     let mut params = Vec::new();
                     while input.peek(Token![,]) {
                         input.parse::<Token![,]>()?;
-                        if input.is_empty() { break; }
+                        if input.is_empty() {
+                            break;
+                        }
                         let param_name: Ident = input.parse()?;
                         input.parse::<Token![=]>()?;
                         let param_value: Expr = input.parse()?;
                         params.push((param_name, param_value));
                     }
-                    return Ok(RedirectArgs { target: RedirectTarget::Route(name, params) });
+                    return Ok(RedirectArgs {
+                        target: RedirectTarget::Route(name, params),
+                    });
                 }
             }
 
@@ -642,40 +669,52 @@ pub fn redirect_impl(input: TokenStream) -> TokenStream {
             if input.peek(Token![,]) {
                 input.parse::<Token![,]>()?;
                 let args = Punctuated::parse_terminated(input)?;
-                Ok(RedirectArgs { target: RedirectTarget::Formatted(url, args) })
+                let target = if args.is_empty() {
+                    RedirectTarget::Url(url)
+                } else {
+                    RedirectTarget::Formatted(url, args)
+                };
+                Ok(RedirectArgs { target })
             } else {
-                Ok(RedirectArgs { target: RedirectTarget::Url(url) })
+                Ok(RedirectArgs {
+                    target: RedirectTarget::Url(url),
+                })
             }
         }
     }
 
     let args = parse_macro_input!(input as RedirectArgs);
 
+    let facade = facade_path();
     let expanded = match args.target {
-        RedirectTarget::Url(url) => {
-            quote! {
-                rf_response::Response::redirect(#url)
-            }
-        }
+        RedirectTarget::Url(url) => match &facade {
+            Some(facade) => quote!(#facade::__macro_support::literal_redirect(#url)),
+            None => quote!(rf_response::Response::redirect(#url)),
+        },
         RedirectTarget::Formatted(format_str, args) => {
-            let args_iter = args.iter();
-            quote! {
-                rf_response::Response::redirect(&format!(#format_str, #(#args_iter),*))
+            let target = quote!(::std::format!(#format_str, #args));
+            match &facade {
+                Some(facade) => quote!(#facade::__macro_support::local_redirect(#target)),
+                None => quote!(rf_response::Response::redirect(#target)),
             }
         }
         RedirectTarget::Route(name, params) => {
-            if params.is_empty() {
-                quote! {
-                    rf_response::Response::redirect(&rf_route_facade::Route::url(#name, &[]))
+            let params = params.iter().map(|(key, value)| {
+                let key = key.to_string();
+                quote!((#key, ::std::string::ToString::to_string(&(#value))))
+            });
+            match &facade {
+                Some(facade) => {
+                    quote!(#facade::__macro_support::named_redirect(#name, &[#(#params),*]))
                 }
-            } else {
-                let param_array: Vec<TokenStream2> = params.iter().map(|(k, v)| {
-                    let key_str = k.to_string();
-                    quote! { (#key_str, &#v.to_string()) }
-                }).collect();
-                quote! {
-                    rf_response::Response::redirect(&rf_route_facade::Route::url(#name, &[#(#param_array),*]))
-                }
+                None => quote!({
+                    let params: ::std::collections::HashMap<_, _> =
+                        ::std::iter::IntoIterator::into_iter([#(#params),*])
+                            .map(|(key, value): (&str, ::std::string::String)| (key.to_owned(), value))
+                            .collect();
+                    rf_route_facade::Route::registry().url(#name, &params)
+                        .map(rf_response::Response::redirect)
+                }),
             }
         }
     };
@@ -687,9 +726,9 @@ pub fn redirect_impl(input: TokenStream) -> TokenStream {
 ///
 /// ```rust,ignore
 /// let value = session!("key");             // Get value
-/// session!(set: "key", value);             // Set value
+/// session!(set: "key", value)?;            // Serialize and store
 /// session!(forget: "key");                 // Remove value
-/// session!(flash: "message", "Success!");  // Flash data
+/// session!(flash: "message", "Success!")?; // Serialize and flash
 /// ```
 pub fn session_impl(input: TokenStream) -> TokenStream {
     struct SessionArgs {
@@ -720,13 +759,17 @@ pub fn session_impl(input: TokenStream) -> TokenStream {
                         let key: LitStr = input.parse()?;
                         input.parse::<Token![,]>()?;
                         let value: Expr = input.parse()?;
-                        return Ok(SessionArgs { action: SessionAction::Set(key, value) });
+                        return Ok(SessionArgs {
+                            action: SessionAction::Set(key, value),
+                        });
                     }
                     "forget" => {
                         input.parse::<Ident>()?;
                         input.parse::<Token![:]>()?;
                         let key: LitStr = input.parse()?;
-                        return Ok(SessionArgs { action: SessionAction::Forget(key) });
+                        return Ok(SessionArgs {
+                            action: SessionAction::Forget(key),
+                        });
                     }
                     "flash" => {
                         input.parse::<Ident>()?;
@@ -734,21 +777,29 @@ pub fn session_impl(input: TokenStream) -> TokenStream {
                         let key: LitStr = input.parse()?;
                         input.parse::<Token![,]>()?;
                         let value: Expr = input.parse()?;
-                        return Ok(SessionArgs { action: SessionAction::Flash(key, value) });
+                        return Ok(SessionArgs {
+                            action: SessionAction::Flash(key, value),
+                        });
                     }
                     "has" => {
                         input.parse::<Ident>()?;
                         input.parse::<Token![:]>()?;
                         let key: LitStr = input.parse()?;
-                        return Ok(SessionArgs { action: SessionAction::Has(key) });
+                        return Ok(SessionArgs {
+                            action: SessionAction::Has(key),
+                        });
                     }
                     "all" => {
                         input.parse::<Ident>()?;
-                        return Ok(SessionArgs { action: SessionAction::All });
+                        return Ok(SessionArgs {
+                            action: SessionAction::All,
+                        });
                     }
                     "flush" => {
                         input.parse::<Ident>()?;
-                        return Ok(SessionArgs { action: SessionAction::Flush });
+                        return Ok(SessionArgs {
+                            action: SessionAction::Flush,
+                        });
                     }
                     _ => {}
                 }
@@ -762,54 +813,37 @@ pub fn session_impl(input: TokenStream) -> TokenStream {
             } else {
                 None
             };
-            Ok(SessionArgs { action: SessionAction::Get(key, default) })
+            Ok(SessionArgs {
+                action: SessionAction::Get(key, default),
+            })
         }
     }
 
     let args = parse_macro_input!(input as SessionArgs);
 
+    let (session, json) = match facade_path() {
+        Some(facade) => (
+            quote!(#facade::__macro_support::Session),
+            quote!(#facade::__macro_support::serde_json),
+        ),
+        None => (quote!(rf_web::SessionFacade), quote!(serde_json)),
+    };
+
     let expanded = match args.action {
-        SessionAction::Get(key, default) => {
-            if let Some(def) = default {
-                quote! {
-                    rf_session::Session::get(#key).unwrap_or_else(|| #def)
-                }
-            } else {
-                quote! {
-                    rf_session::Session::get(#key)
-                }
-            }
+        SessionAction::Get(key, Some(default)) => {
+            quote!(#session::get(#key).unwrap_or_else(|| ::core::convert::Into::into(#default)))
         }
+        SessionAction::Get(key, None) => quote!(#session::get(#key)),
         SessionAction::Set(key, value) => {
-            quote! {
-                rf_session::Session::put(#key, #value)
-            }
-        }
-        SessionAction::Forget(key) => {
-            quote! {
-                rf_session::Session::forget(#key)
-            }
+            quote!(#json::to_value(#value).map(|value| #session::put(#key, value)))
         }
         SessionAction::Flash(key, value) => {
-            quote! {
-                rf_session::Session::flash(#key, #value)
-            }
+            quote!(#json::to_value(#value).map(|value| #session::flash(#key, value)))
         }
-        SessionAction::Has(key) => {
-            quote! {
-                rf_session::Session::has(#key)
-            }
-        }
-        SessionAction::All => {
-            quote! {
-                rf_session::Session::all()
-            }
-        }
-        SessionAction::Flush => {
-            quote! {
-                rf_session::Session::flush()
-            }
-        }
+        SessionAction::Forget(key) => quote!(#session::forget(#key)),
+        SessionAction::Has(key) => quote!(#session::has(#key)),
+        SessionAction::All => quote!(#session::all()),
+        SessionAction::Flush => quote!(#session::flush()),
     };
 
     TokenStream::from(expanded)
@@ -826,82 +860,39 @@ pub fn session_impl(input: TokenStream) -> TokenStream {
 /// auth!(logout);                   // Log out
 /// ```
 pub fn auth_impl(input: TokenStream) -> TokenStream {
-    if input.is_empty() {
-        return TokenStream::from(quote! {
-            rf_auth_facade::Auth::user::<serde_json::Value>()
-        });
-    }
-
     struct AuthArgs {
-        action: AuthAction,
+        action: Ident,
+        argument: Option<Expr>,
     }
-
-    enum AuthAction {
-        User,
-        Id,
-        Check,
-        Guest,
-        Login(Expr),
-        Logout,
-        Attempt(Expr),
-    }
-
     impl Parse for AuthArgs {
         fn parse(input: ParseStream) -> syn::Result<Self> {
-            if input.peek(Ident) {
-                let action: Ident = input.parse()?;
-                let action_str = action.to_string();
-
-                match action_str.as_str() {
-                    "id" => return Ok(AuthArgs { action: AuthAction::Id }),
-                    "check" => return Ok(AuthArgs { action: AuthAction::Check }),
-                    "guest" => return Ok(AuthArgs { action: AuthAction::Guest }),
-                    "logout" => return Ok(AuthArgs { action: AuthAction::Logout }),
-                    "login" => {
-                        input.parse::<Token![:]>()?;
-                        let user: Expr = input.parse()?;
-                        return Ok(AuthArgs { action: AuthAction::Login(user) });
-                    }
-                    "attempt" => {
-                        input.parse::<Token![:]>()?;
-                        let credentials: Expr = input.parse()?;
-                        return Ok(AuthArgs { action: AuthAction::Attempt(credentials) });
-                    }
-                    _ => {}
-                }
-            }
-
-            Ok(AuthArgs { action: AuthAction::User })
+            let action: Ident = input.parse()?;
+            let argument = if action == "login" || action == "attempt" {
+                input.parse::<Token![:]>()?;
+                Some(input.parse()?)
+            } else {
+                None
+            };
+            Ok(Self { action, argument })
         }
     }
-
-    let args = parse_macro_input!(input as AuthArgs);
-
-    let expanded = match args.action {
-        AuthAction::User => quote! {
-            rf_auth_facade::Auth::user::<serde_json::Value>()
-        },
-        AuthAction::Id => quote! {
-            rf_auth_facade::Auth::id()
-        },
-        AuthAction::Check => quote! {
-            rf_auth_facade::Auth::check()
-        },
-        AuthAction::Guest => quote! {
-            !rf_auth_facade::Auth::check()
-        },
-        AuthAction::Login(user) => quote! {
-            rf_auth_facade::Auth::login(#user)
-        },
-        AuthAction::Logout => quote! {
-            rf_auth_facade::Auth::logout()
-        },
-        AuthAction::Attempt(credentials) => quote! {
-            rf_auth_facade::Auth::attempt(#credentials)
-        },
-    };
-
-    TokenStream::from(expanded)
+    let (auth, json) = facade_paths("Auth", syn::parse_quote!(rf_auth_facade::Auth));
+    if input.is_empty() {
+        return quote!(#auth::user::<#json::Value>()).into();
+    }
+    let AuthArgs { action, argument } = parse_macro_input!(input as AuthArgs);
+    match action.to_string().as_str() {
+        "user" => quote!(#auth::user::<#json::Value>()),
+        "id" | "check" | "logout" => quote!(#auth::#action()),
+        "guest" => quote!(!#auth::check()),
+        "login" | "attempt" => quote!(#auth::#action(#argument)),
+        _ => syn::Error::new(
+            action.span(),
+            "expected user, id, check, guest, login, logout or attempt",
+        )
+        .into_compile_error(),
+    }
+    .into()
 }
 
 /// Implements the csrf! macro for CSRF token
@@ -912,185 +903,83 @@ pub fn auth_impl(input: TokenStream) -> TokenStream {
 /// csrf!(meta);                   // Meta tag HTML
 /// ```
 pub fn csrf_impl(input: TokenStream) -> TokenStream {
-    if input.is_empty() {
-        return TokenStream::from(quote! {
-            rf_session::Session::csrf_token()
-        });
-    }
-
-    let action: Ident = parse_macro_input!(input as Ident);
-    let action_str = action.to_string();
-
-    let expanded = match action_str.as_str() {
-        "field" => quote! {
-            format!(r#"<input type="hidden" name="_token" value="{}">"#, rf_session::Session::csrf_token())
-        },
-        "meta" => quote! {
-            format!(r#"<meta name="csrf-token" content="{}">"#, rf_session::Session::csrf_token())
-        },
-        "token" => quote! {
-            rf_session::Session::csrf_token()
-        },
-        _ => quote! {
-            rf_session::Session::csrf_token()
-        },
+    let action = if input.is_empty() {
+        Ident::new("token", proc_macro2::Span::call_site())
+    } else {
+        parse_macro_input!(input as Ident)
     };
-
-    TokenStream::from(expanded)
+    let facade = facade_path();
+    match (action.to_string().as_str(), facade) {
+        ("token", Some(root)) => quote!(#root::csrf_token()),
+        ("field", Some(root)) => quote!(#root::csrf_field()),
+        ("meta", Some(root)) => quote!(#root::csrf_meta()),
+        ("token", None) => quote!(rf_session::Session::csrf_token()),
+        ("field", None) => quote!(::std::format!(
+            r#"<input type="hidden" name="_token" value="{}">"#,
+            rf_session::Session::csrf_token()
+        )),
+        ("meta", None) => quote!(::std::format!(
+            r#"<meta name="csrf-token" content="{}">"#,
+            rf_session::Session::csrf_token()
+        )),
+        _ => syn::Error::new(action.span(), "expected token, field or meta").into_compile_error(),
+    }
+    .into()
 }
 
-/// Implements the cache! macro for caching
-///
-/// ```rust,ignore
-/// let value = cache!("key");                    // Get from cache
-/// cache!(put: "key", value, 3600);              // Cache for 1 hour
-/// cache!(forever: "key", value);                // Cache forever
-/// cache!(forget: "key");                        // Remove from cache
-/// let value = cache!(remember: "key", 3600, || { ... }); // Remember pattern
-/// ```
+/// An optional `action:` followed by expressions. A path like `keys::current()`
+/// is an ordinary key, not an action. Never pass unchecked method names through.
+struct KeyedArgs {
+    action: Ident,
+    operands: Vec<Expr>,
+}
+
+impl Parse for KeyedArgs {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let action = if input.peek(Ident) && input.peek2(Token![:]) && !input.peek2(Token![::]) {
+            let action = input.parse()?;
+            input.parse::<Token![:]>()?;
+            action
+        } else {
+            Ident::new("get", input.span())
+        };
+        let operands = Punctuated::<Expr, Token![,]>::parse_terminated(input)?
+            .into_iter()
+            .collect();
+        Ok(Self { action, operands })
+    }
+}
+
+fn borrowed_key(key: &Expr) -> TokenStream2 {
+    quote!(::core::convert::AsRef::<str>::as_ref(&(#key)))
+}
+
+/// `cache!(key)` returns `CacheResult<Option<T>>`. With a default expression,
+/// evaluate it only for a cache miss and preserve backend errors.
 pub fn cache_impl(input: TokenStream) -> TokenStream {
-    struct CacheArgs {
-        action: CacheAction,
+    let (cache, _) = facade_paths("Cache", syn::parse_quote!(rf_cache_facade::Cache));
+    if syn::parse::<Ident>(input.clone()).is_ok_and(|name| name == "flush") {
+        return quote!(#cache::flush()).into();
     }
-
-    enum CacheAction {
-        Get(LitStr, Option<Expr>),
-        Put(LitStr, Expr, Expr),
-        Forever(LitStr, Expr),
-        Forget(LitStr),
-        Has(LitStr),
-        Flush,
-        Remember(LitStr, Expr, Expr),      // key, ttl, closure
-        RememberForever(LitStr, Expr),     // key, closure
-    }
-
-    impl Parse for CacheArgs {
-        fn parse(input: ParseStream) -> syn::Result<Self> {
-            if input.peek(Ident) {
-                let lookahead: Ident = input.fork().parse()?;
-                let action_str = lookahead.to_string();
-
-                match action_str.as_str() {
-                    "put" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let key: LitStr = input.parse()?;
-                        input.parse::<Token![,]>()?;
-                        let value: Expr = input.parse()?;
-                        input.parse::<Token![,]>()?;
-                        let ttl: Expr = input.parse()?;
-                        return Ok(CacheArgs { action: CacheAction::Put(key, value, ttl) });
-                    }
-                    "forever" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let key: LitStr = input.parse()?;
-                        input.parse::<Token![,]>()?;
-                        let value: Expr = input.parse()?;
-                        return Ok(CacheArgs { action: CacheAction::Forever(key, value) });
-                    }
-                    "forget" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let key: LitStr = input.parse()?;
-                        return Ok(CacheArgs { action: CacheAction::Forget(key) });
-                    }
-                    "has" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let key: LitStr = input.parse()?;
-                        return Ok(CacheArgs { action: CacheAction::Has(key) });
-                    }
-                    "flush" => {
-                        input.parse::<Ident>()?;
-                        return Ok(CacheArgs { action: CacheAction::Flush });
-                    }
-                    "remember" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let key: LitStr = input.parse()?;
-                        input.parse::<Token![,]>()?;
-                        let ttl: Expr = input.parse()?;
-                        input.parse::<Token![,]>()?;
-                        let closure: Expr = input.parse()?;
-                        return Ok(CacheArgs { action: CacheAction::Remember(key, ttl, closure) });
-                    }
-                    "remember_forever" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let key: LitStr = input.parse()?;
-                        input.parse::<Token![,]>()?;
-                        let closure: Expr = input.parse()?;
-                        return Ok(CacheArgs { action: CacheAction::RememberForever(key, closure) });
-                    }
-                    _ => {}
-                }
-            }
-
-            // Default: get with optional default
-            let key: LitStr = input.parse()?;
-            let default = if input.peek(Token![,]) {
-                input.parse::<Token![,]>()?;
-                Some(input.parse()?)
-            } else {
-                None
-            };
-            Ok(CacheArgs { action: CacheAction::Get(key, default) })
-        }
-    }
-
-    let args = parse_macro_input!(input as CacheArgs);
-
-    let expanded = match args.action {
-        CacheAction::Get(key, default) => {
-            if let Some(def) = default {
-                quote! {
-                    rf_cache_facade::Cache::get(#key).unwrap_or_else(|| #def)
-                }
-            } else {
-                quote! {
-                    rf_cache_facade::Cache::get(#key)
-                }
-            }
-        }
-        CacheAction::Put(key, value, ttl) => {
-            quote! {
-                rf_cache_facade::Cache::put(#key, #value, #ttl)
-            }
-        }
-        CacheAction::Forever(key, value) => {
-            quote! {
-                rf_cache_facade::Cache::forever(#key, #value)
-            }
-        }
-        CacheAction::Forget(key) => {
-            quote! {
-                rf_cache_facade::Cache::forget(#key)
-            }
-        }
-        CacheAction::Has(key) => {
-            quote! {
-                rf_cache_facade::Cache::has(#key)
-            }
-        }
-        CacheAction::Flush => {
-            quote! {
-                rf_cache_facade::Cache::flush()
-            }
-        }
-        CacheAction::Remember(key, ttl, closure) => {
-            quote! {
-                rf_cache_facade::Cache::remember(#key, #ttl, #closure)
-            }
-        }
-        CacheAction::RememberForever(key, closure) => {
-            quote! {
-                rf_cache_facade::Cache::remember_forever(#key, #closure)
-            }
-        }
+    let KeyedArgs { action, operands } = parse_macro_input!(input as KeyedArgs);
+    let Some((key, rest)) = operands.split_first() else {
+        return syn::Error::new(action.span(), "expected cache key")
+            .into_compile_error()
+            .into();
     };
-
-    TokenStream::from(expanded)
+    let key = borrowed_key(key);
+    match (action.to_string().as_str(), rest) {
+        ("get", [default]) => quote!(#cache::get(#key).map(|hit| hit.unwrap_or_else(|| #default))),
+        ("get" | "forget" | "has" | "pull", [])
+        | ("forever" | "remember_forever", [_])
+        | ("put" | "remember", [_, _]) => quote!(#cache::#action(#key #(, #rest)*)),
+        _ => syn::Error::new(
+            action.span(),
+            "unknown cache action or wrong number of arguments",
+        )
+        .into_compile_error(),
+    }
+    .into()
 }
 
 /// Implements the logger! macro for logging
@@ -1121,7 +1010,11 @@ pub fn logger_impl(input: TokenStream) -> TokenStream {
                 Punctuated::new()
             };
 
-            Ok(LogArgs { level, message, args })
+            Ok(LogArgs {
+                level,
+                message,
+                args,
+            })
         }
     }
 
@@ -1153,11 +1046,15 @@ pub fn logger_impl(input: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
+fn event_paths() -> (syn::Path, syn::Path) {
+    facade_paths("Event", syn::parse_quote!(rf_event_facade::Event))
+}
+
 /// Implements the event! macro for dispatching events
 ///
 /// ```rust,ignore
 /// event!(UserCreated { user_id: 123 });
-/// event!(dispatch: OrderShipped { order_id: 456 });
+/// event!(OrderShipped { order_id: 456 });
 /// ```
 pub fn event_impl(input: TokenStream) -> TokenStream {
     let event: Expr = parse_macro_input!(input as Expr);
@@ -1166,114 +1063,66 @@ pub fn event_impl(input: TokenStream) -> TokenStream {
     // listener registered for that concrete event type. Returns the listener
     // count. This is the vision's `event(payload)` surface, not the string-keyed
     // `Event::dispatch("name", data)` facade.
-    let expanded = quote! {
-        rf_event_facade::event(#event)
-    };
+    let (bus, _) = event_paths();
+    let expanded = quote! { #bus::fire(#event) };
 
     TokenStream::from(expanded)
 }
 
-/// Implements the storage! macro for file storage
-///
-/// ```rust,ignore
-/// let contents = storage!("file.txt");           // Get file
-/// storage!(put: "file.txt", contents);           // Put file
-/// storage!(delete: "file.txt");                  // Delete file
-/// let url = storage!(url: "file.txt");           // Get URL
-/// storage!(disk: "uploads").put("file.txt", data)?; // Configured local disk
-/// ```
+/// Apply a file operation to the active storage scope. Keys can be owned,
+/// borrowed or computed. `disk: name` sets the facade's disk label.
 pub fn storage_impl(input: TokenStream) -> TokenStream {
-    struct StorageArgs {
-        action: StorageAction,
-    }
-
-    enum StorageAction {
-        Get(LitStr),
-        Put(LitStr, Expr),
-        Delete(LitStr),
-        Url(LitStr),
-        Exists(LitStr),
-        Disk(LitStr),
-    }
-
-    impl Parse for StorageArgs {
-        fn parse(input: ParseStream) -> syn::Result<Self> {
-            if input.peek(Ident) {
-                let lookahead: Ident = input.fork().parse()?;
-                let action_str = lookahead.to_string();
-
-                match action_str.as_str() {
-                    "put" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let path: LitStr = input.parse()?;
-                        input.parse::<Token![,]>()?;
-                        let contents: Expr = input.parse()?;
-                        return Ok(StorageArgs { action: StorageAction::Put(path, contents) });
-                    }
-                    "delete" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let path: LitStr = input.parse()?;
-                        return Ok(StorageArgs { action: StorageAction::Delete(path) });
-                    }
-                    "url" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let path: LitStr = input.parse()?;
-                        return Ok(StorageArgs { action: StorageAction::Url(path) });
-                    }
-                    "exists" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let path: LitStr = input.parse()?;
-                        return Ok(StorageArgs { action: StorageAction::Exists(path) });
-                    }
-                    "disk" => {
-                        input.parse::<Ident>()?;
-                        input.parse::<Token![:]>()?;
-                        let name: LitStr = input.parse()?;
-                        return Ok(StorageArgs { action: StorageAction::Disk(name) });
-                    }
-                    _ => {}
-                }
-            }
-
-            // Default: get file
-            let path: LitStr = input.parse()?;
-            Ok(StorageArgs { action: StorageAction::Get(path) })
-        }
-    }
-
-    let args = parse_macro_input!(input as StorageArgs);
-
-    let expanded = match args.action {
-        StorageAction::Get(path) => quote! {
-            rf_storage_facade::Storage::get(#path)
-        },
-        StorageAction::Put(path, contents) => quote! {
-            rf_storage_facade::Storage::put(#path, #contents)
-        },
-        StorageAction::Delete(path) => quote! {
-            rf_storage_facade::Storage::delete(#path)
-        },
-        StorageAction::Url(path) => quote! {
-            rf_storage_facade::Storage::url(#path)
-        },
-        StorageAction::Exists(path) => quote! {
-            rf_storage_facade::Storage::exists(#path)
-        },
-        StorageAction::Disk(name) => quote! {
-            rf_storage_facade::Storage::disk(#name)
-        },
+    let (storage, _) = facade_paths("Storage", syn::parse_quote!(rf_storage_facade::Storage));
+    let KeyedArgs { action, operands } = parse_macro_input!(input as KeyedArgs);
+    let Some((path, rest)) = operands.split_first() else {
+        return syn::Error::new(action.span(), "expected storage key")
+            .into_compile_error()
+            .into();
     };
-
-    TokenStream::from(expanded)
+    let path = borrowed_key(path);
+    match (action.to_string().as_str(), rest) {
+        ("get" | "get_string" | "exists" | "delete" | "url" | "disk" | "size" | "files_in", []) => {
+            quote!(#storage::#action(#path))
+        }
+        ("put" | "append" | "prepend", [contents]) => quote!(#storage::#action(#path, #contents)),
+        ("copy" | "move_file", [destination]) => {
+            let destination = borrowed_key(destination);
+            quote!(#storage::#action(#path, #destination))
+        }
+        _ => syn::Error::new(
+            action.span(),
+            "unknown storage action or wrong number of arguments",
+        )
+        .into_compile_error(),
+    }
+    .into()
 }
 
 // =============================================================================
 // Laravel-style Eloquent Macros (update!, create!, find!, delete!)
 // =============================================================================
+
+// An inherent create() (for example a guarded model) must take precedence.
+// Import the fallback trait only inside the expansion.
+fn model_call(expression: TokenStream2) -> TokenStream {
+    if let Some(root) = facade_path() {
+        quote!({
+            #[allow(unused_imports)]
+            use #root::__macro_support::rf_db_facade::Model as _;
+            #expression
+        })
+        .into()
+    } else {
+        expression.into()
+    }
+}
+
+fn json_path() -> syn::Path {
+    match facade_path() {
+        Some(root) => syn::parse_quote!(#root::__macro_support::serde_json),
+        None => syn::parse_quote!(serde_json),
+    }
+}
 
 /// Parse key = value pairs for update/create macros
 struct FieldAssignment {
@@ -1322,16 +1171,17 @@ pub fn update_impl(input: TokenStream) -> TokenStream {
     let model = &args.model;
     let id = &args.id;
 
+    let json = json_path();
     let field_names: Vec<_> = args.fields.iter().map(|f| f.key.to_string()).collect();
     let field_values: Vec<_> = args.fields.iter().map(|f| &f.value).collect();
 
     let expanded = quote! {
-        #model::update_by_id(#id, serde_json::json!({
+        #model::update_by_id(#id, #json::json!({
             #( #field_names: #field_values ),*
         })).await
     };
 
-    TokenStream::from(expanded)
+    model_call(expanded)
 }
 
 /// Parse create! arguments: create!(Model, field = value, ...)
@@ -1366,16 +1216,17 @@ pub fn create_impl(input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(input as CreateArgs);
     let model = &args.model;
 
+    let json = json_path();
     let field_names: Vec<_> = args.fields.iter().map(|f| f.key.to_string()).collect();
     let field_values: Vec<_> = args.fields.iter().map(|f| &f.value).collect();
 
     let expanded = quote! {
-        #model::create(serde_json::json!({
+        #model::create(#json::json!({
             #( #field_names: #field_values ),*
         })).await
     };
 
-    TokenStream::from(expanded)
+    model_call(expanded)
 }
 
 /// Parse find! arguments: find!(Model, id)
@@ -1411,7 +1262,7 @@ pub fn find_impl(input: TokenStream) -> TokenStream {
         #model::find(#id).await
     };
 
-    TokenStream::from(expanded)
+    model_call(expanded)
 }
 
 /// Implements the delete! macro for Laravel-style deletion
@@ -1424,7 +1275,7 @@ pub fn find_impl(input: TokenStream) -> TokenStream {
 /// // User::destroy(1).await
 /// ```
 pub fn delete_impl(input: TokenStream) -> TokenStream {
-    let args = parse_macro_input!(input as FindArgs);  // Same structure as find
+    let args = parse_macro_input!(input as FindArgs); // Same structure as find
     let model = &args.model;
     let id = &args.id;
 
@@ -1432,152 +1283,116 @@ pub fn delete_impl(input: TokenStream) -> TokenStream {
         #model::destroy(#id).await
     };
 
-    TokenStream::from(expanded)
+    model_call(expanded)
 }
 
 // =============================================================================
 // MEDIUM PRIORITY Laravel Helper Macros
 // =============================================================================
 
-/// Implements the mail! macro for sending emails Laravel-style
-///
-/// ```rust,ignore
-/// // Simple email
-/// mail!(to = "user@example.com", subject = "Welcome!", body = "Hello!");
-///
-/// // With template and data
-/// mail!(
-///     to = "user@example.com",
-///     subject = "Order Confirmation",
-///     template = "emails.order",
-///     data = { order_id: 123, total: 99.99 },
-/// );
-///
-/// // With attachments and queueing
-/// mail!(
-///     to = "user@example.com",
-///     subject = "Invoice",
-///     template = "emails.invoice",
-///     data = invoice_data,
-///     attach = "/path/to/invoice.pdf",
-///     queue,
-/// );
-/// ```
+/// Build a single message through the same transport as `Mail::to`.
+/// The `queue` flag returns a future. Attachment and template failures
+/// short-circuit before the draft is sent or queued.
 pub fn mail_impl(input: TokenStream) -> TokenStream {
+    #[derive(Default)]
     struct MailArgs {
-        options: Vec<MailOption>,
-    }
-
-    enum MailOption {
-        To(Expr),
-        Subject(Expr),
-        Body(Expr),
-        Template(Expr),
-        Data(Expr),
-        Attach(Expr),
-        Queue,
+        to: Option<Expr>,
+        from: Option<Expr>,
+        subject: Option<Expr>,
+        body: Option<Expr>,
+        html: Option<Expr>,
+        template: Option<Expr>,
+        data: Option<Expr>,
+        attachments: Vec<Expr>,
+        queue: bool,
     }
 
     impl Parse for MailArgs {
         fn parse(input: ParseStream) -> syn::Result<Self> {
-            let mut options = Vec::new();
-
+            let mut args = Self::default();
             while !input.is_empty() {
                 let key: Ident = input.parse()?;
-                let key_str = key.to_string();
-
-                match key_str.as_str() {
-                    "queue" => {
-                        options.push(MailOption::Queue);
+                let duplicate =
+                    || syn::Error::new(key.span(), format!("duplicate mail option '{key}'"));
+                if key == "queue" {
+                    if args.queue {
+                        return Err(duplicate());
                     }
-                    _ => {
-                        input.parse::<Token![=]>()?;
-                        let value: Expr = input.parse()?;
-
-                        match key_str.as_str() {
-                            "to" => options.push(MailOption::To(value)),
-                            "subject" => options.push(MailOption::Subject(value)),
-                            "body" => options.push(MailOption::Body(value)),
-                            "template" => options.push(MailOption::Template(value)),
-                            "data" => options.push(MailOption::Data(value)),
-                            "attach" => options.push(MailOption::Attach(value)),
-                            _ => return Err(syn::Error::new(
-                                key.span(),
-                                format!("Unknown mail option: {}. Use to, subject, body, template, data, attach, or queue", key_str)
-                            )),
+                    args.queue = true;
+                } else {
+                    input.parse::<Token![=]>()?;
+                    let value: Expr = input.parse()?;
+                    let previous = match key.to_string().as_str() {
+                        "to" => args.to.replace(value),
+                        "from" => args.from.replace(value),
+                        "subject" => args.subject.replace(value),
+                        "body" | "text" => args.body.replace(value),
+                        "html" => args.html.replace(value),
+                        "template" => args.template.replace(value),
+                        "data" => args.data.replace(value),
+                        "attach" => {
+                            args.attachments.push(value);
+                            None
                         }
+                        _ => return Err(syn::Error::new(key.span(), "unknown mail option")),
+                    };
+                    if previous.is_some() {
+                        return Err(duplicate());
                     }
                 }
-
-                if input.peek(Token![,]) {
+                if !input.is_empty() {
                     input.parse::<Token![,]>()?;
-                } else {
-                    break;
                 }
             }
-
-            Ok(MailArgs { options })
+            if args.data.is_some() && args.template.is_none() {
+                return Err(input.error("data requires a template"));
+            }
+            if args.html.is_some() && args.template.is_some() {
+                return Err(input.error("choose either html or template"));
+            }
+            Ok(args)
         }
     }
 
     let args = parse_macro_input!(input as MailArgs);
-
-    // Extract individual options
-    let mut to_expr = None;
-    let mut subject_expr = None;
-    let mut body_expr = None;
-    let mut template_expr = None;
-    let mut data_expr = None;
-    let mut attach_expr = None;
-    let mut is_queue = false;
-
-    for option in args.options {
-        match option {
-            MailOption::To(expr) => to_expr = Some(expr),
-            MailOption::Subject(expr) => subject_expr = Some(expr),
-            MailOption::Body(expr) => body_expr = Some(expr),
-            MailOption::Template(expr) => template_expr = Some(expr),
-            MailOption::Data(expr) => data_expr = Some(expr),
-            MailOption::Attach(expr) => attach_expr = Some(expr),
-            MailOption::Queue => is_queue = true,
-        }
-    }
-
-    // Build the mail chain
-    let mut mail_chain = quote! { rf_mail_facade::Mail::new() };
-
-    if let Some(to) = to_expr {
-        mail_chain = quote! { #mail_chain.to(#to) };
-    }
-
-    if let Some(subject) = subject_expr {
-        mail_chain = quote! { #mail_chain.subject(#subject) };
-    }
-
-    if let Some(body) = body_expr {
-        mail_chain = quote! { #mail_chain.body(#body) };
-    }
-
-    if let Some(template) = template_expr {
-        if let Some(data) = data_expr {
-            mail_chain = quote! { #mail_chain.template(#template, #data) };
-        } else {
-            mail_chain = quote! { #mail_chain.template(#template, serde_json::json!({})) };
-        }
-    }
-
-    if let Some(attach) = attach_expr {
-        mail_chain = quote! { #mail_chain.attach(#attach) };
-    }
-
-    // Add send or queue
-    let expanded = if is_queue {
-        quote! { #mail_chain.queue() }
-    } else {
-        quote! { #mail_chain.send() }
+    let (mail, json) = facade_paths("Mail", syn::parse_quote!(rf_mail_facade::Mail));
+    let Some(to) = args.to else {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "missing mail recipient (to)",
+        )
+        .into_compile_error()
+        .into();
     };
-
-    TokenStream::from(expanded)
+    let subject = args.subject.unwrap_or_else(|| syn::parse_quote!(""));
+    let mut draft = quote!(#mail::to(#to).subject(#subject));
+    if let Some(from) = args.from {
+        draft = quote!(#draft.from(#from));
+    }
+    if let Some(text) = args.body {
+        draft = quote!(#draft.text(#text));
+    }
+    if let Some(html) = args.html {
+        draft = quote!(#draft.html(#html));
+    }
+    let fallible = args.template.is_some() || !args.attachments.is_empty();
+    if let Some(name) = args.template {
+        let name = borrowed_key(&name);
+        let data = args
+            .data
+            .unwrap_or_else(|| syn::parse_quote!(#json::json!({})));
+        draft = quote!(#draft.template(#name, #data)?);
+    }
+    for attachment in args.attachments {
+        draft = quote!(#draft.attach(#attachment)?);
+    }
+    if args.queue {
+        quote!(async move { #draft.queue().await }).into()
+    } else if fallible {
+        quote!((|| { #draft.send() })()).into()
+    } else {
+        quote!(#draft.send()).into()
+    }
 }
 
 /// Implements the dispatch! macro for event dispatching
@@ -1590,7 +1405,7 @@ pub fn mail_impl(input: TokenStream) -> TokenStream {
 /// dispatch!(UserRegistered { user_id: 1, email: "john@example.com".into() });
 ///
 /// // Delayed dispatch
-/// dispatch!(order.shipped, order_id = 123, delay = 3600);
+/// dispatch!(delay: 3600, OrderShipped { order_id: 123 });
 ///
 /// // With explicit delay method
 /// dispatch!(delay: 3600, OrderShipped { order_id: 123 });
@@ -1602,8 +1417,8 @@ pub fn dispatch_impl(input: TokenStream) -> TokenStream {
     }
 
     enum DispatchEvent {
-        Named(LitStr, Vec<(Ident, Expr)>),  // "event.name", [(field, value), ...]
-        Struct(Expr),                        // EventStruct { ... }
+        Named(LitStr, Vec<(Ident, Expr)>), // "event.name", [(field, value), ...]
+        Struct(Expr),                      // EventStruct { ... }
     }
 
     impl Parse for DispatchArgs {
@@ -1614,7 +1429,7 @@ pub fn dispatch_impl(input: TokenStream) -> TokenStream {
             if input.peek(Ident) {
                 let lookahead: Ident = input.fork().parse()?;
                 if lookahead == "delay" {
-                    input.parse::<Ident>()?;  // consume "delay"
+                    input.parse::<Ident>()?; // consume "delay"
                     input.parse::<Token![:]>()?;
                     delay = Some(input.parse()?);
                     input.parse::<Token![,]>()?;
@@ -1672,6 +1487,8 @@ pub fn dispatch_impl(input: TokenStream) -> TokenStream {
 
     let args = parse_macro_input!(input as DispatchArgs);
 
+    let (bus, json) = event_paths();
+
     // Two real backends:
     //  * Named events ("user.registered", field = value) route through the
     //    string-keyed facade `Event::dispatch(name, json_payload)`.
@@ -1682,7 +1499,7 @@ pub fn dispatch_impl(input: TokenStream) -> TokenStream {
             let field_names: Vec<_> = fields.iter().map(|(k, _)| k.to_string()).collect();
             let field_values: Vec<_> = fields.iter().map(|(_, v)| v).collect();
             let payload = quote! {
-                serde_json::json!({ #( #field_names: #field_values ),* })
+                #json::json!({ #( #field_names: #field_values ),* })
             };
             if args.delay.is_some() {
                 // The string facade has no delayed variant; a delayed dispatch
@@ -1697,18 +1514,18 @@ pub fn dispatch_impl(input: TokenStream) -> TokenStream {
                 }
             } else {
                 quote! {
-                    rf_event_facade::Event::dispatch(#name, #payload)
+                    #bus::dispatch(#name, #payload)
                 }
             }
         }
         DispatchEvent::Struct(expr) => {
             if let Some(delay_expr) = args.delay {
                 quote! {
-                    rf_event_facade::Event::dispatch_later(#expr, #delay_expr)
+                    #bus::dispatch_later(#expr, #delay_expr)
                 }
             } else {
                 quote! {
-                    rf_event_facade::event(#expr)
+                    #bus::fire(#expr)
                 }
             }
         }
@@ -1727,7 +1544,6 @@ pub fn dispatch_impl(input: TokenStream) -> TokenStream {
 ///
 ///     retries = 3,
 ///     timeout = 300,
-///     backoff = [60, 300, 900],
 /// }
 ///
 /// job! {
@@ -1742,13 +1558,16 @@ pub fn dispatch_impl(input: TokenStream) -> TokenStream {
 /// }
 /// ```
 pub fn job_impl(input: TokenStream) -> TokenStream {
-    use syn::{braced, Type};
+    use syn::{Block, Stmt, Type};
 
     struct JobDefinition {
         name: Ident,
         fields: Punctuated<JobField, Token![,]>,
-        body: Vec<syn::Stmt>,
-        options: Vec<JobOption>,
+        body: Block,
+        retries: Option<Expr>,
+        timeout: Option<Expr>,
+        backoff: Option<Expr>,
+        queue: Option<Expr>,
     }
 
     struct JobField {
@@ -1757,16 +1576,9 @@ pub fn job_impl(input: TokenStream) -> TokenStream {
         ty: Type,
     }
 
-    enum JobOption {
-        Retries(Expr),
-        Timeout(Expr),
-        Backoff(Expr),
-        Queue(Expr),
-    }
-
     impl Parse for JobField {
         fn parse(input: ParseStream) -> syn::Result<Self> {
-            Ok(JobField {
+            Ok(Self {
                 name: input.parse()?,
                 _colon: input.parse()?,
                 ty: input.parse()?,
@@ -1776,144 +1588,124 @@ pub fn job_impl(input: TokenStream) -> TokenStream {
 
     impl Parse for JobDefinition {
         fn parse(input: ParseStream) -> syn::Result<Self> {
-            // Parse job name
-            let name: Ident = input.parse()?;
+            let name = input.parse()?;
+            let fields;
+            syn::parenthesized!(fields in input);
+            let mut result = Self {
+                name,
+                fields: Punctuated::parse_terminated(&fields)?,
+                body: input.parse()?,
+                retries: None,
+                timeout: None,
+                backoff: None,
+                queue: None,
+            };
 
-            // Parse fields in parentheses
-            let fields_content;
-            syn::parenthesized!(fields_content in input);
-            let fields = Punctuated::parse_terminated(&fields_content)?;
-
-            // Parse body in braces
-            let body_content;
-            braced!(body_content in input);
-            let mut body = Vec::new();
-            while !body_content.is_empty() {
-                body.push(body_content.parse()?);
-            }
-
-            // Parse options (comma-separated key = value)
-            let mut options = Vec::new();
-            while input.peek(Token![,]) || (!input.is_empty() && input.peek(Ident)) {
+            while !input.is_empty() {
                 if input.peek(Token![,]) {
                     input.parse::<Token![,]>()?;
+                    if input.is_empty() {
+                        break;
+                    }
                 }
-                if input.is_empty() {
-                    break;
-                }
-
-                let option_name: Ident = input.parse()?;
-                input.parse::<Token![=]>()?;
-                let option_value: Expr = input.parse()?;
-
-                let option = match option_name.to_string().as_str() {
-                    "retries" => JobOption::Retries(option_value),
-                    "timeout" => JobOption::Timeout(option_value),
-                    "backoff" => JobOption::Backoff(option_value),
-                    "queue" => JobOption::Queue(option_value),
-                    other => return Err(syn::Error::new(
-                        option_name.span(),
-                        format!("Unknown job option: {}. Use retries, timeout, backoff, or queue", other)
-                    )),
+                let name: Ident = input.parse()?;
+                let slot = match name.to_string().as_str() {
+                    "retries" => &mut result.retries,
+                    "timeout" => &mut result.timeout,
+                    "queue" => &mut result.queue,
+                    "backoff" => &mut result.backoff,
+                    _ => {
+                        return Err(syn::Error::new_spanned(
+                            name,
+                            "expected retries, timeout, backoff, or queue",
+                        ))
+                    }
                 };
-                options.push(option);
+                input.parse::<Token![=]>()?;
+                if slot.replace(input.parse()?).is_some() {
+                    return Err(syn::Error::new_spanned(name, "duplicate job option"));
+                }
             }
 
-            Ok(JobDefinition { name, fields, body, options })
+            Ok(result)
         }
     }
 
-    let job_def = parse_macro_input!(input as JobDefinition);
-    let name = &job_def.name;
-    let body_stmts = &job_def.body;
-
-    // Extract field names and types
-    let field_names: Vec<_> = job_def.fields.iter().map(|f| &f.name).collect();
-    let field_types: Vec<_> = job_def.fields.iter().map(|f| &f.ty).collect();
-
-    // Extract options
-    let mut retries = None;
-    let mut timeout = None;
-    let mut backoff = None;
-    let mut queue = None;
-
-    for option in job_def.options {
-        match option {
-            JobOption::Retries(expr) => retries = Some(expr),
-            JobOption::Timeout(expr) => timeout = Some(expr),
-            JobOption::Backoff(expr) => backoff = Some(expr),
-            JobOption::Queue(expr) => queue = Some(expr),
-        }
+    let mut job = parse_macro_input!(input as JobDefinition);
+    if !matches!(job.body.stmts.last(), Some(Stmt::Expr(_, None))) {
+        job.body
+            .stmts
+            .push(syn::parse_quote!(::core::result::Result::Ok(())));
     }
-
-    // Build option implementations
-    let retries_impl = if let Some(r) = retries {
-        quote! {
-            fn retries(&self) -> u32 {
-                #r
-            }
-        }
-    } else {
-        quote! {}
+    let (queue, serde) = match facade_path() {
+        Some(facade) => (
+            quote!(#facade::__macro_support::rf_queue),
+            quote!(#facade::__macro_support::serde),
+        ),
+        None => (quote!(rf_queue), quote!(serde)),
     };
+    let serde_path = serde.to_string().replace(' ', "");
+    let name = &job.name;
+    let body = &job.body;
+    let field_names: Vec<_> = job.fields.iter().map(|field| &field.name).collect();
+    let field_types: Vec<_> = job.fields.iter().map(|field| &field.ty).collect();
 
-    let timeout_impl = if let Some(t) = timeout {
-        quote! {
-            fn timeout(&self) -> u64 {
-                #t
+    let retries = job
+        .retries
+        .map(|value| quote!(fn max_retries(&self) -> u32 { #value }));
+    let timeout = job.timeout.map(|value| {
+        quote!(
+            fn timeout(&self) -> ::std::time::Duration {
+                ::std::time::Duration::from_secs(#value)
             }
-        }
-    } else {
-        quote! {}
+        )
+    });
+    let backoff = match job
+        .backoff
+        .as_ref()
+        .map(crate::job_derive::expand_backoff)
+        .transpose()
+    {
+        Ok(backoff) => backoff,
+        Err(error) => return error.into_compile_error().into(),
     };
+    let queue_name = job
+        .queue
+        .map(|value| quote!(fn queue(&self) -> &str { #value }));
 
-    let backoff_impl = if let Some(b) = backoff {
-        quote! {
-            fn backoff(&self) -> Vec<u64> {
-                #b.to_vec()
-            }
-        }
-    } else {
-        quote! {}
-    };
-
-    let queue_impl = if let Some(q) = queue {
-        quote! {
-            fn queue(&self) -> &str {
-                #q
-            }
-        }
-    } else {
-        quote! {}
-    };
-
-    let expanded = quote! {
-        #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    quote! {
+        #[derive(Debug, Clone, #serde::Serialize, #serde::Deserialize)]
+        #[serde(crate = #serde_path)]
         pub struct #name {
             #( pub #field_names: #field_types ),*
         }
 
         impl #name {
             pub fn new(#( #field_names: #field_types ),*) -> Self {
-                Self {
-                    #( #field_names ),*
-                }
+                Self { #( #field_names ),* }
+            }
+
+            pub async fn dispatch(self) -> ::core::result::Result<::std::string::String, #queue::QueueError> {
+                #queue::Jobs::enqueue(self, None, ::std::time::Duration::ZERO).await
             }
         }
 
-        #[async_trait::async_trait]
-        impl rf_job_facade::Job for #name {
-            async fn handle(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-                #( #body_stmts )*
-                Ok(())
+        #[#queue::async_trait::async_trait]
+        impl #queue::Job for #name {
+            async fn handle(&self) -> ::core::result::Result<(), #queue::QueueError> {
+                let result: ::core::result::Result<(), ::std::boxed::Box<dyn ::std::error::Error + Send + Sync>> =
+                    (async #body).await;
+                result.map_err(|error| match error.downcast::<#queue::QueueError>() {
+                    ::core::result::Result::Ok(error) => *error,
+                    ::core::result::Result::Err(error) => #queue::QueueError::JobFailed(error.to_string()),
+                })
             }
 
-            #retries_impl
-            #timeout_impl
-            #backoff_impl
-            #queue_impl
+            fn job_type(&self) -> &'static str { ::core::stringify!(#name) }
+            #retries
+            #timeout
+            #backoff
+            #queue_name
         }
-    };
-
-    TokenStream::from(expanded)
+    }.into()
 }

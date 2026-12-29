@@ -20,19 +20,22 @@
 //! # }
 //! ```
 
-use once_cell::sync::Lazy;
 use crate::backends::file::DeliveryKey;
 use crate::bridge::BridgedSmtpMailer;
-use crate::{Address, FileMailer, Mail as MailMessage, MailBuilder, MemoryMailer, MailResult, Mailable, SmtpConfig};
-use std::path::PathBuf;
+use crate::{
+    Address, FileMailer, Mail as MailMessage, MailBuilder, MailResult, Mailable, MemoryMailer,
+    SmtpConfig,
+};
+use once_cell::sync::Lazy;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 /// Global in-memory mailer instance (kept for backwards-compatible inspection).
 ///
 /// Uses `std::sync::RwLock` for synchronous access (no `.await` needed).
-pub static GLOBAL_MAILER: Lazy<RwLock<MemoryMailer>> = Lazy::new(|| {
-    RwLock::new(MemoryMailer::new())
-});
+pub static GLOBAL_MAILER: Lazy<RwLock<MemoryMailer>> =
+    Lazy::new(|| RwLock::new(MemoryMailer::new()));
 
 /// Default mailbox directory used by the file transport when `MAIL_MAILBOX`
 /// is not set.
@@ -84,6 +87,24 @@ fn default_from() -> String {
 pub struct Mail;
 
 impl Mail {
+    /// Record sends and queue requests globally. Use [`Self::with_fake`] for
+    /// tests that can run concurrently, and [`Self::restore`] to stop recording.
+    pub fn fake() -> std::sync::Arc<crate::testing::MailFake> {
+        crate::testing::fake()
+    }
+
+    /// Stop global recording. An active task-local recorder remains active.
+    pub fn restore() {
+        crate::testing::restore();
+    }
+
+    /// Isolate this test's mail from other concurrent users of the facade.
+    pub async fn with_fake<F: std::future::Future>(
+        run: impl FnOnce(std::sync::Arc<crate::testing::MailFake>) -> F,
+    ) -> F::Output {
+        crate::testing::with_fake(run).await
+    }
+
     /// Send a mailable
     ///
     /// # Examples
@@ -111,6 +132,34 @@ impl Mail {
     pub fn send_with_key<M: Mailable>(mailable: M, key: &str) -> MailResult<()> {
         let key = DeliveryKey::parse(key)?;
         deliver(mailable, None, Some(&key))
+    }
+
+    /// Send a mailable using the current asynchronous transport. Await SMTP
+    /// in the caller's task so cancellation can stop an in-progress exchange.
+    /// Cancellation cannot recall a message already accepted by the relay.
+    pub async fn send_async(mailable: impl Mailable) -> MailResult<()> {
+        deliver_mail_async(build_mail(&mailable, None)?).await
+    }
+
+    /// Send asynchronously with the same file-delivery key contract as
+    /// [Self::send_with_key]. A cancelled caller may leave a file containing
+    /// the complete message. Retrying the same key preserves that delivery.
+    pub async fn send_async_with_key(mailable: impl Mailable, key: &str) -> MailResult<()> {
+        let key = DeliveryKey::parse(key)?;
+        deliver_mail_async_with_key(build_mail(&mailable, None)?, Some(key)).await
+    }
+
+    /// Queue a mailable on its configured connection. Configure the queue and
+    /// register `SendMailJob` on a worker before accepting traffic.
+    #[cfg(feature = "queue")]
+    pub async fn queue(mailable: impl Mailable) -> MailResult<()> {
+        Self::later(std::time::Duration::ZERO, mailable).await
+    }
+
+    /// Schedule a mailable for delivery after the given delay.
+    #[cfg(feature = "queue")]
+    pub async fn later(delay: std::time::Duration, mailable: impl Mailable) -> MailResult<()> {
+        enqueue(mailable, None, delay).await
     }
 
     /// Create a mailer for a specific recipient
@@ -228,13 +277,11 @@ impl Mail {
         Ok(())
     }
 
-    /// Configure implicit TLS with an additional DER-encoded root certificate
-    /// for this relay. The client still verifies the configured hostname.
-    pub fn smtp_with_root_certificate(config: SmtpConfig, der: &[u8]) -> MailResult<()> {
-        let transport = crate::SmtpMailer::build(config, Some(der))?;
+    /// Install an already configured SMTP transport, for example a private
+    /// relay built with [`crate::SmtpMailer::with_private_roots`].
+    pub fn use_smtp_transport(transport: crate::SmtpMailer) {
         let mailer = BridgedSmtpMailer::new(transport);
         *GLOBAL_SMTP_MAILER.write().unwrap() = Some(mailer);
-        Ok(())
     }
 
     /// Revert the synchronous facade to the default filesystem transport,
@@ -244,35 +291,35 @@ impl Mail {
     }
 }
 
-/// Build a mailable synchronously and deliver it through the real default
-/// transport.
-///
-/// When mail faking is enabled (see [`crate::testing::fake`]), the message is
-/// recorded there instead of being written to disk, mirroring Laravel's
-/// `Mail::fake()`. Otherwise the message is written as an `.eml` file via the
-/// global [`FileMailer`]. Delivery is synchronous and never blocks on an async
-/// runtime.
-fn deliver<M: Mailable>(
-    mailable: M,
-    to_override: Option<&str>,
+/// A mailable's explicit sender and recipients take precedence over facade defaults.
+fn build_mail(mailable: &impl Mailable, recipient: Option<&str>) -> MailResult<MailMessage> {
+    mailable
+        .build()
+        .facade_defaults(default_from, recipient)
+        .build()
+}
+
+fn deliver(
+    mailable: impl Mailable,
+    recipient: Option<&str>,
     key: Option<&DeliveryKey>,
 ) -> MailResult<()> {
-    let mut mail = mailable.build().build()?;
+    deliver_mail_with_key(build_mail(&mailable, recipient)?, key)
+}
 
-    // `Mail::to(addr)` acts as a recipient override only when the mailable did
-    // not specify its own recipients, preserving prior facade behavior.
-    if let Some(addr) = to_override {
-        if mail.to.is_empty() {
-            mail.to.push(crate::Address::new(addr));
-        }
-    }
-
-    deliver_mail_with_key(mail, key)
+#[cfg(feature = "queue")]
+async fn enqueue(
+    mailable: impl Mailable,
+    recipient: Option<&str>,
+    delay: std::time::Duration,
+) -> MailResult<()> {
+    let mail = build_mail(&mailable, recipient)?;
+    crate::MailQueue::enqueue_global(mail, mailable.queue_name(), delay).await
 }
 
 /// Route an already-built [`Mail`](crate::Mail) through the real facade transport
 /// chain: mail-fake recorder (if enabled) ➜ configured SMTP ➜ the default
-/// `.eml`-on-disk [`FileMailer`]. Shared by the [`Mailable`] path ([`deliver`])
+/// `.eml`-on-disk [`FileMailer`]. Shared by the [`Mailable`] path (`deliver`)
 /// and the convenience one-liners ([`Mail::raw`] / [`DraftMail::send`]).
 ///
 /// Exposed publicly so the background queue worker ([`crate::queue::SendMailJob`])
@@ -291,7 +338,8 @@ fn deliver_mail_with_key(mail: MailMessage, key: Option<&DeliveryKey>) -> MailRe
 
     // Prefer a configured real SMTP transport (delivered over the deadlock-safe
     // bridge), falling back to the default `.eml`-on-disk file transport.
-    if let Some(smtp) = GLOBAL_SMTP_MAILER.read().unwrap().as_ref() {
+    let transport = GLOBAL_SMTP_MAILER.read().unwrap().clone();
+    if let Some(smtp) = transport {
         return smtp.deliver(mail);
     }
 
@@ -299,6 +347,41 @@ fn deliver_mail_with_key(mail: MailMessage, key: Option<&DeliveryKey>) -> MailRe
     match key {
         Some(key) => mailer.deliver_once(&mail, key),
         None => mailer.deliver(&mail).map(|_| ()),
+    }
+}
+
+/// Send a built message without blocking the async executor on SMTP. The
+/// transport is selected once, before any await point. No configuration lock
+/// is held across I/O. The file transport publishes on a blocking thread.
+pub async fn deliver_mail_async(mail: MailMessage) -> MailResult<()> {
+    deliver_mail_async_with_key(mail, None).await
+}
+
+async fn deliver_mail_async_with_key(
+    mail: MailMessage,
+    key: Option<DeliveryKey>,
+) -> MailResult<()> {
+    use crate::Mailer as _;
+
+    if let Some(fake) = crate::testing::get_fake() {
+        fake.record(mail);
+        return Ok(());
+    }
+    let smtp = GLOBAL_SMTP_MAILER
+        .read()
+        .map_err(|_| crate::MailError::ConfigError("SMTP configuration unavailable".into()))?
+        .as_ref()
+        .map(|bridge| bridge.inner().clone());
+    if let Some(mailer) = smtp {
+        return mailer.send(mail).await;
+    }
+    let mailer = GLOBAL_FILE_MAILER
+        .read()
+        .map_err(|_| crate::MailError::ConfigError("Mailbox configuration unavailable".into()))?
+        .clone();
+    match key {
+        Some(key) => mailer.send_once(mail, key).await,
+        None => mailer.send(mail).await,
     }
 }
 
@@ -327,6 +410,28 @@ impl Mailer {
         deliver(mailable, Some(&self.to), None)
     }
 
+    /// Send to this recipient through the same transport as [Mail::send_async].
+    pub async fn send_async(self, mailable: impl Mailable) -> MailResult<()> {
+        deliver_mail_async(build_mail(&mailable, Some(&self.to))?).await
+    }
+
+    /// Queue a mailable on its configured connection. Configure the queue and
+    /// register `SendMailJob` on a worker before accepting traffic.
+    #[cfg(feature = "queue")]
+    pub async fn queue(self, mailable: impl Mailable) -> MailResult<()> {
+        self.later(std::time::Duration::ZERO, mailable).await
+    }
+
+    /// Schedule a mailable for delivery after the given delay.
+    #[cfg(feature = "queue")]
+    pub async fn later(
+        self,
+        delay: std::time::Duration,
+        mailable: impl Mailable,
+    ) -> MailResult<()> {
+        enqueue(mailable, Some(&self.to), delay).await
+    }
+
     /// Begin a fluent one-off text/HTML message to this recipient by setting its
     /// subject. Returns a [`DraftMail`] whose `.text(..)` / `.html(..)` set the
     /// body and whose `.send()` delivers it — no `Mailable` struct required:
@@ -346,6 +451,11 @@ impl Mailer {
         DraftMail::new(self.to).subject(subject)
     }
 
+    /// Set the sender for this message only.
+    pub fn from(self, address: impl Into<String>) -> DraftMail {
+        DraftMail::new(self.to).from(address)
+    }
+
     /// Begin a fluent one-off message to this recipient by setting a plain-text
     /// body (see [`Mailer::subject`]).
     pub fn text(self, body: impl Into<String>) -> DraftMail {
@@ -360,76 +470,79 @@ impl Mailer {
 }
 
 /// A one-off message under construction, produced by [`Mail::to`]`(..).subject(..)`
-/// (or `.text(..)`/`.html(..)`). Accumulates subject/body/sender and delivers
-/// through the real facade transport on [`send`](DraftMail::send) — the
-/// no-`Mailable` convenience path.
+/// (or `.text(..)`/`.html(..)`). Build it with content and attachments, then
+/// send it through the facade or enqueue it for background delivery.
 pub struct DraftMail {
-    to: String,
-    from: Option<String>,
-    subject: String,
-    text: Option<String>,
-    html: Option<String>,
+    builder: MailBuilder,
 }
 
 impl DraftMail {
     fn new(to: String) -> Self {
         Self {
-            to,
-            from: None,
-            subject: String::new(),
-            text: None,
-            html: None,
+            builder: MailBuilder::new().to(Address::new(to)),
         }
     }
 
     /// Set the subject line.
     pub fn subject(mut self, subject: impl Into<String>) -> Self {
-        self.subject = subject.into();
+        self.builder = self.builder.subject(subject);
         self
     }
 
     /// Set the plain-text body.
     pub fn text(mut self, body: impl Into<String>) -> Self {
-        self.text = Some(body.into());
+        self.builder = self.builder.text(body);
         self
     }
 
     /// Set the HTML body.
     pub fn html(mut self, body: impl Into<String>) -> Self {
-        self.html = Some(body.into());
+        self.builder = self.builder.html(body);
         self
+    }
+
+    /// Render a registered template as HTML. An existing plain-text body
+    /// remains available as a multipart alternative.
+    pub fn template(mut self, name: impl AsRef<str>, data: impl Serialize) -> MailResult<Self> {
+        self.builder = self.builder.view(name.as_ref(), data)?;
+        Ok(self)
+    }
+
+    /// Read a local attachment into the draft, using the basename as its MIME
+    /// filename. Repeat this call to add more files.
+    pub fn attach(mut self, path: impl AsRef<Path>) -> MailResult<Self> {
+        self.builder = self.builder.attach(path)?;
+        Ok(self)
     }
 
     /// Override the sender for this message (defaults to [`Mail::from`]).
     pub fn from(mut self, address: impl Into<String>) -> Self {
-        self.from = Some(address.into());
+        self.builder = self.builder.from(Address::new(address));
         self
     }
 
     /// Build the real [`Mail`](crate::Mail) and deliver it through the facade's
     /// transport chain (fake ➜ SMTP ➜ default file transport).
     pub fn send(self) -> MailResult<()> {
-        let from = self.from.unwrap_or_else(default_from);
+        deliver_mail(self.build()?)
+    }
 
-        let has_html = self.html.is_some();
-        let mut builder = MailBuilder::new()
-            .from(Address::new(from))
-            .to(Address::new(self.to))
-            .subject(self.subject);
+    /// Deliver this draft without blocking on the synchronous SMTP bridge.
+    pub async fn send_async(self) -> MailResult<()> {
+        deliver_mail_async(self.build()?).await
+    }
 
-        if let Some(html) = self.html {
-            builder = builder.html(html);
-        }
-        // Default to an empty text body when neither body was supplied so a bare
-        // `Mail::to(x).subject(y).send()` still produces a valid message rather
-        // than failing MailBuilder's "at least one body required" validation.
-        if let Some(text) = self.text {
-            builder = builder.text(text);
-        } else if !has_html {
-            builder = builder.text(String::new());
-        }
+    /// Submit the built mail to the background queue. A mail fake records it
+    /// as queued. Builds without the `queue` feature return a configuration
+    /// error when no fake is active.
+    pub async fn queue(self) -> MailResult<()> {
+        crate::MailQueue::push_global(self.build()?).await
+    }
 
-        deliver_mail(builder.build()?)
+    fn build(self) -> MailResult<MailMessage> {
+        self.builder
+            .facade_defaults(default_from, None)
+            .build_draft()
     }
 }
 
@@ -514,44 +627,46 @@ mod tests {
         assert_eq!(Mail::mailbox_path(), dir);
     }
 
-    #[test]
-    fn test_raw_and_builder_one_liners_build_and_deliver() {
+    #[tokio::test]
+    async fn test_raw_and_builder_one_liners_build_and_deliver() {
         // `Mail::raw` and the `Mail::to(..).subject(..).text(..).send()` builder
         // must build a real Mail (correct sender/recipient/subject/body) and route
         // it through the SAME facade transport chain as the Mailable path — with no
         // Mailable struct defined. The mail fake records the actual built Mail, so
         // asserting through it proves the message content without racing the
-        // process-global file-transport dir. (The real `.eml`-on-disk proof lives
-        // in the single-threaded sandbox probe.) Run sequentially in one test: the
-        // fake recorder is process-global, so parallel `#[test]`s would race on it.
-        crate::testing::fake();
-        Mail::from("sender@rustforge.test");
+        // process-global file-transport dir.
+        Mail::with_fake(|_| async {
+            Mail::from("sender@rustforge.test");
 
-        // (1) The `raw` one-liner.
-        Mail::raw("recipient@example.com", "Upload complete", "Your file is ready.")
+            // (1) The `raw` one-liner.
+            Mail::raw(
+                "recipient@example.com",
+                "Upload complete",
+                "Your file is ready.",
+            )
             .expect("Mail::raw should deliver a message");
-        crate::testing::assert_sent(|m| {
-            m.subject == "Upload complete"
-                && m.from.email == "sender@rustforge.test"
-                && m.to.iter().any(|a| a.email == "recipient@example.com")
-                && m.text() == Some("Your file is ready.")
-        });
+            crate::testing::assert_sent(|m| {
+                m.subject == "Upload complete"
+                    && m.from.email == "sender@rustforge.test"
+                    && m.to.iter().any(|a| a.email == "recipient@example.com")
+                    && m.text() == Some("Your file is ready.")
+            });
 
-        // (2) The fluent builder, with a per-message sender override.
-        Mail::to("builder@example.com")
-            .subject("Hi there")
-            .text("builder body")
-            .from("other@rustforge.test")
-            .send()
-            .expect("builder send should succeed");
-        crate::testing::assert_sent(|m| {
-            m.subject == "Hi there"
-                && m.from.email == "other@rustforge.test"
-                && m.to.iter().any(|a| a.email == "builder@example.com")
-                && m.text() == Some("builder body")
-        });
-
-        crate::testing::restore();
+            // (2) The fluent builder, with a per-message sender override.
+            Mail::to("builder@example.com")
+                .subject("Hi there")
+                .text("builder body")
+                .from("other@rustforge.test")
+                .send()
+                .expect("builder send should succeed");
+            crate::testing::assert_sent(|m| {
+                m.subject == "Hi there"
+                    && m.from.email == "other@rustforge.test"
+                    && m.to.iter().any(|a| a.email == "builder@example.com")
+                    && m.text() == Some("builder body")
+            });
+        })
+        .await;
     }
 
     #[test]
@@ -576,8 +691,14 @@ mod tests {
         assert_eq!(path.extension().and_then(|e| e.to_str()), Some("eml"));
 
         let eml = std::fs::read_to_string(&path).expect("written .eml should be readable");
-        assert!(eml.contains("Subject: Smoke Subject"), "eml missing subject: {eml}");
-        assert!(eml.contains("recipient@example.com"), "eml missing recipient: {eml}");
+        assert!(
+            eml.contains("Subject: Smoke Subject"),
+            "eml missing subject: {eml}"
+        );
+        assert!(
+            eml.contains("recipient@example.com"),
+            "eml missing recipient: {eml}"
+        );
         assert!(eml.contains("smoke body"), "eml missing body: {eml}");
 
         let _ = std::fs::remove_dir_all(&dir);

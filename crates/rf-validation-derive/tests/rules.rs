@@ -10,7 +10,7 @@ fn derive_checks_calendar_dates_and_full_timestamps_separately() {
         submitted: String,
     }
 
-    let leap_day = jiff::civil::date(2024, 2, 29);
+    let leap_day = "2024-02-29";
     let mut form = Booking {
         day: leap_day.to_string(),
         submitted: "2024-03-01T00:15:00+01:00".into(),

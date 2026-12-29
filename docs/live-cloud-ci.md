@@ -1,84 +1,57 @@
-# Optional services in CI
+# External integration checks
 
-The [CI workflow](../.github/workflows/ci.yml) has separate jobs for
-disposable services, configured backends and the reference application.
-A passing workflow alone tells you little about which external systems ran.
-Check each step's log for a skip message and record the tested revision.
+The [CI workflow](../.github/workflows/ci.yml) uses disposable Redis, PostgreSQL,
+Memcached, MinIO, ElasticMQ and MailHog services for routine tests. A separate
+`live-cloud` job calls external providers. It only runs when a maintainer selects
+a service from **Actions → CI → Run workflow → cloud**. Use a trusted revision
+and dedicated test accounts. The default `none` leaves the job skipped.
+A local integration pass provides no evidence of a cloud connection.
 
-## Which job to inspect
+The choices are `redis`, `s3`, `smtp` and `all`. Missing settings, a failed
+request or a skipped test fail the selected job. The scripts check for exactly
+one matching test. Store values in GitHub Actions secrets and keep them out of
+the repository, logs and command history.
 
-| Job | What it runs | What you can conclude |
+| Selection | Required secrets | Effect |
 | --- | --- | --- |
-| `live-backends` | Redis, MailHog, SeaweedFS and PostgreSQL via Compose | Tests the configured drivers against disposable services on the runner. |
-| `live-cloud` | The optional tests below | A service without its settings prints a skip line. Configured tests must execute. |
-| `reference-app-smoke` | The release server on loopback, including a private TLS SMTP server and temporary databases | Tests requests, recovery, mail redelivery and the worker lifecycle. |
-| `reference-image` | The image built with the [reference Dockerfile](../examples/reference-app/Dockerfile) | Tests the container as a non-root user, including signup, delivery to a file and shutdown. |
-| `staging-deploy` | The [hello smoke script](../scripts/deploy-smoke.sh) | Checks two HTTP endpoints on the CI runner. A deployment to staging still needs verification. |
+| `redis` | `REDIS_URL` | Publishes to an isolated random channel, checks exact and pattern subscribers and waits for receiver cleanup. Allow publish, subscribe, psubscribe and PUBSUB NUMSUB. |
+| `s3` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `S3_TEST_BUCKET` | Puts, reads, checks and deletes a small object under a unique `rf_live_test/` prefix. Use an existing test bucket with a short lifecycle policy for interrupted runs. |
+| `smtp` | `RF_SMTP_TEST_ADDR`, `RF_SMTP_TEST_USERNAME`, `RF_SMTP_TEST_PASSWORD`, `RF_SMTP_TEST_FROM`, `RF_SMTP_TEST_RECIPIENT` | Submits one real message to the designated test mailbox. This verifies relay acceptance. Inbox delivery and bounce processing require independent observation. |
 
-## Configuring an optional service
+SMTP accepts `hostname:port`. Submission on 587, 2587 or 25 requires STARTTLS.
+Other ports, including 465, use implicit TLS. Use an authorized test sender and
+a test-only destination. The local MailHog test accepts loopback addresses only.
+Use a `rediss://` URL for remote Redis. The cloud job enables `rf-cache/redis-tls`
+and verifies the server name and certificate with the runner's trust store.
+An insecure TLS URL is rejected. Use `redis://` only on an isolated network.
 
-Use repository or environment secrets in GitHub Actions. Use isolated test
-resources with no production data. The [test runner](../scripts/test-live-backend.sh)
-checks the number of executed tests and rejects a graceful skip after the
-workflow selects a service. To reproduce a step locally, provide the
-corresponding variables in your environment before running the command.
+## Local equivalents
 
-### Redis
+Start the services from [the test Compose file](../docker-compose.test.yml)
+with [the CI override](../docker-compose.ci.yml) on a development host. The
+workflow creates a bucket called `test-bucket` with the MinIO client.
+With the services ready, run the following from the workspace root.
 
-Set `REDIS_URL` to an instance available from the runner. The
-[Pub/Sub test](../crates/rf-cache/src/pubsub.rs) uses the Redis client to
-parse the connection string. It subscribes, publishes a JSON message and
-checks both the received channel and payload.
+```bash
+RF_CACHE_TEST_REDIS_URL=redis://127.0.0.1:6379 \
+  bash scripts/run-required-test.sh --lib -p rf-cache --features redis-backend \
+    -- --ignored --exact pubsub::tests::test_pubsub_publish_subscribe_roundtrip
 
-```sh
-bash scripts/test-live-backend.sh redis
+RF_S3_TEST_ADDR=127.0.0.1:9000 \
+  bash scripts/run-required-test.sh --lib -p rf-storage \
+    -- --ignored --exact s3::tests::test_s3_operations
+
+RF_SMTP_TEST_ADDR=127.0.0.1:1025 \
+  bash scripts/run-required-test.sh --lib -p rf-mail \
+    -- --ignored --exact backends::smtp::tests::test_smtp_send_via_mailhog
 ```
 
-### AWS S3
+With the base Compose file alone, supply the configured MinIO password as
+`RF_S3_TEST_PASSWORD`. Use an isolated service for all tests. The local S3
+check creates its own key prefix, requests one result per page, verifies the
+object contents and metadata, then deletes its own objects.
 
-Set all four secrets for the [S3 check](../crates/rf-storage/src/s3.rs).
-If only some are set, the job fails before making a request.
-
-| Secret | Purpose |
-| --- | --- |
-| `AWS_ACCESS_KEY_ID` | Access key for the test identity |
-| `AWS_SECRET_ACCESS_KEY` | Corresponding secret key |
-| `AWS_REGION` | Region of the bucket |
-| `S3_TEST_BUCKET` | Existing dedicated test bucket |
-
-The test uses `rf_live_test/<pid>/smoke.txt`. It deletes any old object
-at that path, uploads a test file, checks its contents and size, deletes it
-and verifies absence. Isolate test runs because process IDs can repeat
-across machines. A failed run can leave data in the bucket.
-
-```sh
-bash scripts/test-live-backend.sh s3-aws
-```
-
-For local testing use the [SeaweedFS setup](PRODUCTION_BACKENDS.md#storage)
-and `bash scripts/test-live-backend.sh s3-local`.
-
-### SMTP capture service
-
-Use `RF_SMTP_TEST_ADDR` only with a dedicated capture service such as MailHog
-that accepts plaintext mail without authentication and does not forward it.
-The [test](../crates/rf-mail/src/backends/smtp.rs) uses a fixed test envelope.
-For example, with MailHog listening locally on port 1025, run
-
-```sh
-RF_SMTP_TEST_ADDR=127.0.0.1:1025 bash scripts/test-live-backend.sh mailhog
-```
-
-For authenticated SMTP, the [reference application test](../scripts/reference-app-smtp.py)
-starts a separate loopback relay. It generates temporary certificates and
-credentials and checks what happens if a worker dies after sending the body.
-It needs Python 3.9 or later and OpenSSL. It does not contact a mail provider.
-
-```sh
-cargo build --locked --release -p reference-app
-python3 scripts/reference-app-smtp.py target/release/reference-app
-```
-
-Verify the actual provider separately with the deployment's approved sender
-and test inbox. See [SMTP configuration](../examples/reference-app/README.md#smtp-delivery)
-and the [release report](PRODUCTION_READINESS.md).
+On Linux, `bash scripts/test-redis-tls.sh` creates an ephemeral Redis container
+with just its encrypted listener enabled. It checks cache operations, Pub/Sub
+and rejection of the server after the temporary CA is removed. The private
+key stays inside the temporary test directory.

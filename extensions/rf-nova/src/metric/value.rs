@@ -128,22 +128,22 @@ macro_rules! value_metric {
     (
         name: $name:expr,
         calculate: || $body:expr
-    ) => {
-        {
-            struct CustomValueMetric;
+    ) => {{
+        struct CustomValueMetric;
 
-            #[async_trait::async_trait]
-            impl $crate::metric::ValueMetric for CustomValueMetric {
-                fn name(&self) -> &str {
-                    $name
-                }
-
-                async fn calculate(&self) -> Result<$crate::metric::MetricValue, $crate::metric::MetricError> {
-                    $body
-                }
+        #[async_trait::async_trait]
+        impl $crate::metric::ValueMetric for CustomValueMetric {
+            fn name(&self) -> &str {
+                $name
             }
 
-            Box::new(CustomValueMetric) as Box<dyn $crate::metric::ValueMetric>
+            async fn calculate(
+                &self,
+            ) -> Result<$crate::metric::MetricValue, $crate::metric::MetricError> {
+                $body
+            }
         }
-    };
+
+        Box::new(CustomValueMetric) as Box<dyn $crate::metric::ValueMetric>
+    }};
 }

@@ -66,6 +66,12 @@ fn with_ctx_required<R>(fn_name: &str, f: impl FnOnce(&RequestContext) -> R) -> 
     }
 }
 
+/// Borrow the parsed fields and uploads for the duration of a callback.
+/// The request cannot escape into another task. Panics outside a captured request.
+pub fn request<R>(read: impl FnOnce(&RequestContext) -> R) -> R {
+    with_ctx_required("request", read)
+}
+
 /// Deserialize a stored field [`Value`] into `T`, coercing a `Value::String`
 /// holding a numeric/bool literal into the requested scalar when a *direct*
 /// deserialize fails.
@@ -223,7 +229,7 @@ where
 }
 
 /// Middleware that parses the incoming request once and exposes it to the global
-/// helpers ([`input`]/[`has`]/[`file`]/[`all`]) for the duration of the handler.
+/// helpers ([`input`]/[`has`]/[`file()`]/[`all`]) for the duration of the handler.
 ///
 /// It buffers the body to parse the globals, then re-inserts the JSON/urlencoded
 /// bytes on the downstream request — so a handler behind this middleware can use
@@ -244,8 +250,7 @@ pub async fn capture_request(req: AxumRequest, next: Next) -> Response {
             let ctx = Arc::new(RequestContext { fields, files });
             with_request_context(ctx, next.run(inner)).await
         }
-        // Oversized JSON, urlencoded or multipart bodies are rejected as 413
-        // Payload Too Large with the framework's stable JSON envelope.
+        // Keep the same response for the route limit and the hard ceiling across body types.
         Err(crate::error::RequestError::PayloadTooLarge(_)) => (
             StatusCode::PAYLOAD_TOO_LARGE,
             axum::Json(serde_json::json!({
@@ -304,8 +309,7 @@ pub async fn capture_path_params(req: AxumRequest, next: Next) -> Response {
     let req = AxumRequest::from_parts(parts, body);
 
     // Start from the context set by `capture_request` (or an empty one).
-    let (mut fields, files) =
-        with_ctx(|c| (c.fields.clone(), c.files.clone())).unwrap_or_default();
+    let (mut fields, files) = with_ctx(|c| (c.fields.clone(), c.files.clone())).unwrap_or_default();
 
     let mut merged = false;
     if let Some(params) = &params {
@@ -332,13 +336,16 @@ mod tests {
     async fn test_globals_read_current_scope() {
         let mut fields = HashMap::new();
         fields.insert("q".to_string(), Value::String("rust".into()));
-        let ctx = Arc::new(RequestContext { fields, files: HashMap::new() });
+        let ctx = Arc::new(RequestContext {
+            fields,
+            files: HashMap::new(),
+        });
 
         with_request_context(ctx, async {
             // Inside a scope: present key works, absent key returns None/false (legit).
             assert_eq!(input::<String>("q"), Some("rust".to_string()));
             assert!(has("q"));
-            assert!(!has("missing"));      // absent key → false (legitimate, no panic)
+            assert!(!has("missing")); // absent key → false (legitimate, no panic)
             assert_eq!(input::<String>("missing"), None); // absent key → None (legitimate)
             assert!(file("nope").is_none()); // absent file → None (legitimate)
             assert!(all().contains_key("q"));
@@ -380,7 +387,10 @@ mod tests {
     fn test_path_param_value_coercion() {
         assert_eq!(path_param_value("5"), Value::from(5_i64));
         assert_eq!(path_param_value("-12"), Value::from(-12_i64));
-        assert_eq!(path_param_value("hello-world"), Value::String("hello-world".into()));
+        assert_eq!(
+            path_param_value("hello-world"),
+            Value::String("hello-world".into())
+        );
         // A value that overflows i64 stays a string rather than being mangled.
         assert_eq!(
             path_param_value("99999999999999999999"),
@@ -394,7 +404,10 @@ mod tests {
         assert_eq!(coerce_value::<usize>(&Value::String("2".into())), Some(2));
         assert_eq!(coerce_value::<i64>(&Value::String("-12".into())), Some(-12));
         assert_eq!(coerce_value::<f64>(&Value::String("1.5".into())), Some(1.5));
-        assert_eq!(coerce_value::<bool>(&Value::String("true".into())), Some(true));
+        assert_eq!(
+            coerce_value::<bool>(&Value::String("true".into())),
+            Some(true)
+        );
         // A very large positive integer (above i64::MAX) coerces via u64.
         assert_eq!(
             coerce_value::<u64>(&Value::String("18446744073709551615".into())),
@@ -418,7 +431,10 @@ mod tests {
         fields.insert("active".to_string(), Value::String("true".into()));
         fields.insert("name".to_string(), Value::String("rust".into()));
         fields.insert("bad".to_string(), Value::String("abc".into()));
-        let ctx = Arc::new(RequestContext { fields, files: HashMap::new() });
+        let ctx = Arc::new(RequestContext {
+            fields,
+            files: HashMap::new(),
+        });
 
         with_request_context(ctx, async {
             assert_eq!(input::<usize>("page"), Some(2));
@@ -458,7 +474,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         // Path param merged (typed as i64); query is NOT parsed here (that is
         // `capture_request`'s job) so `q` is absent — proving this layer is
         // strictly additive over whatever context already exists.

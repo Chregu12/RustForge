@@ -375,7 +375,7 @@ fn full_login_flow_benchmarks(c: &mut Criterion) {
 // Password Reset Benchmarks
 // ============================================================================
 
-fn password_reset_benchmarks(c: &mut Criterion) {
+fn account_recovery_benchmarks(c: &mut Criterion) {
     let mut group = c.benchmark_group("password_reset");
 
     use rf_auth_scaffolding::password::PasswordResetManager;
@@ -497,7 +497,7 @@ criterion_group!(
     user_registration_benchmarks,
     authentication_flow_benchmarks,
     full_login_flow_benchmarks,
-    password_reset_benchmarks,
+    account_recovery_benchmarks,
     argon2_complexity_comparison
 );
 
@@ -510,7 +510,7 @@ criterion_group!(
     user_registration_benchmarks,
     authentication_flow_benchmarks,
     full_login_flow_benchmarks,
-    password_reset_benchmarks,
+    account_recovery_benchmarks,
     argon2_complexity_comparison
 );
 

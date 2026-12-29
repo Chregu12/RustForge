@@ -2,7 +2,7 @@
 
 This design sketch describes a proposed application. The directory has no
 Cargo manifest. The installation and deployment sections illustrate the plan.
-To run a blog today, use the [tested example](../../README.md#run-the-blog).
+To run a blog today, use the [tested example](../../README.md#try-it).
 For deployment checks see the [reference API](../reference-app/README.md).
 
 ---

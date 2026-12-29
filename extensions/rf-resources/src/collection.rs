@@ -4,7 +4,7 @@ use crate::{Pagination, PaginationMeta, Resource, ResourceContext};
 use serde::{Deserialize, Serialize};
 
 /// Options for collection transformation
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CollectionOptions {
     /// Pagination settings
     pub pagination: Option<Pagination>,
@@ -12,16 +12,6 @@ pub struct CollectionOptions {
     pub context: ResourceContext,
     /// Collection metadata
     pub metadata: std::collections::HashMap<String, serde_json::Value>,
-}
-
-impl Default for CollectionOptions {
-    fn default() -> Self {
-        Self {
-            pagination: None,
-            context: ResourceContext::default(),
-            metadata: std::collections::HashMap::new(),
-        }
-    }
 }
 
 /// A collection of API resources with pagination

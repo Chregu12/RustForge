@@ -11,7 +11,6 @@ use crate::{
 use async_trait::async_trait;
 use sea_orm::DatabaseConnection;
 use serde::Deserialize;
-use time::OffsetDateTime;
 
 /// Password grant token request
 #[derive(Debug, Deserialize)]
@@ -90,16 +89,19 @@ impl<'a> PasswordGrant<'a> {
 
         // Create access token
         let token_repo = TokenRepository::new(self.db);
-        let access_expires_at = OffsetDateTime::now_utc() + self.config.access_token_duration();
+        let access_expires_at = crate::credential::expires_at(self.config.access_token_lifetime)?;
+        let refresh_expires_at = self
+            .config
+            .enable_refresh_token_grant
+            .then(|| crate::credential::expires_at(self.config.refresh_token_lifetime))
+            .transpose()?;
 
         let access_token = token_repo
             .create_access_token(Some(user_id), client.id, scopes, access_expires_at, None)
             .await?;
 
         // Create refresh token if enabled
-        let refresh_token = if self.config.enable_refresh_token_grant {
-            let refresh_expires_at =
-                OffsetDateTime::now_utc() + self.config.refresh_token_duration();
+        let refresh_token = if let Some(refresh_expires_at) = refresh_expires_at {
             let refresh = token_repo
                 .create_refresh_token(access_token.id.clone(), refresh_expires_at)
                 .await?;

@@ -1,0 +1,5 @@
+use crate::project_commands::ScheduleCommands;
+
+pub async fn run(_: ScheduleCommands) -> anyhow::Result<()> {
+    anyhow::bail!("Schedules require a current RustForge checkout. Recreate the starter with forge new --framework-path /path/to/RustForge.")
+}

@@ -17,7 +17,7 @@
 //!         // Register bindings
 //!         app.bind("database", || {
 //!             Box::new("Database connection") as Box<dyn std::any::Any + Send + Sync>
-//!         });
+//!         }).await;
 //!         Ok(())
 //!     }
 //!
@@ -31,5 +31,23 @@
 mod application;
 mod provider;
 
-pub use application::{Application, Container};
+pub use anyhow::{Error, Result};
+pub use application::{Application, BoxedService, Container, Injectable, Lifetime};
+pub use async_trait::async_trait;
 pub use provider::{DeferredProvider, ServiceProvider};
+
+/// Add package providers selected by `forge package:discover` to an application.
+///
+/// The registry is a compile-time input in the calling package. The providers
+/// implement [`Default`] and [`ServiceProvider`]. Call [`Application::boot`]
+/// as usual or pass the result to `rf::Application::with_providers`.
+#[macro_export]
+macro_rules! discover_packages {
+    ($app:expr $(,)?) => {{
+        let install: fn($crate::Application) -> $crate::Application = include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/bootstrap/cache/providers.rs"
+        ));
+        install($app)
+    }};
+}

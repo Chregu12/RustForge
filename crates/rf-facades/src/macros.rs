@@ -10,7 +10,7 @@ macro_rules! create_facade {
         $(#[$meta])*
         #[allow(non_snake_case)]
         pub fn $name() -> &'static $type {
-            static INSTANCE: once_cell::sync::Lazy<$type> = once_cell::sync::Lazy::new(|| {
+            static INSTANCE: $crate::FacadeLazy<$type> = $crate::FacadeLazy::new(|| {
                 <$type>::default()
             });
             &INSTANCE
@@ -28,7 +28,7 @@ macro_rules! define_facade {
         $(#[$meta])*
         #[allow(non_snake_case)]
         pub fn $name() -> &'static $type {
-            static INSTANCE: once_cell::sync::Lazy<$type> = once_cell::sync::Lazy::new(|| {
+            static INSTANCE: $crate::FacadeLazy<$type> = $crate::FacadeLazy::new(|| {
                 $init
             });
             &INSTANCE

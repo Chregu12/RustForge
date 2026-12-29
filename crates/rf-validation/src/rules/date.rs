@@ -490,6 +490,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timestamp_boundaries_preserve_pre_epoch_fractional_instants() {
+        let boundary = "1969-12-31T23:59:59.999999999Z".parse().unwrap();
+        let rule = DateComparisonRule {
+            order: DateOrder::Equal,
+            boundary: DateBoundary::Fixed(boundary),
+        };
+        assert!(rule
+            .validate(
+                &json!("1970-01-01T00:59:59.999999999+01:00"),
+                &HashMap::new()
+            )
+            .await
+            .is_ok());
+        assert!(rule
+            .validate(&json!("1970-01-01T00:00:00Z"), &HashMap::new())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn calendar_end_includes_fractional_seconds_but_timestamp_bounds_are_exact() {
         let data = HashMap::new();
         let last = json!("2024-03-01T00:59:59.999999999+01:00");
@@ -669,5 +689,149 @@ mod tests {
             .validate(&json!("2023-12-31"), &HashMap::new())
             .await
             .is_err());
+    }
+}
+
+/// A date comparison boundary, resolved against an explicit calendar date,
+/// another input field, or a relative offset measured from the supplied clock.
+#[derive(Clone, Debug)]
+pub enum DateBoundary {
+    Fixed(Timestamp),
+    Field(String),
+    RelativeDays { days: i64, now: Timestamp },
+}
+
+impl DateBoundary {
+    pub fn relative_days(days: i64) -> Self {
+        Self::RelativeDays {
+            days,
+            now: Timestamp::now(),
+        }
+    }
+
+    fn resolve(&self, field: &str, data: &HashMap<String, Value>) -> Option<DateTime> {
+        match self {
+            Self::Fixed(value) => Some(Offset::UTC.to_datetime(*value)),
+            Self::Field(other) => crate::field_path::associated_value(data, field, other)
+                .and_then(DateRule::parse_date),
+            Self::RelativeDays { days, now } => Offset::UTC
+                .to_datetime(*now)
+                .date()
+                .checked_add(jiff::Span::new().try_days(*days).ok()?)
+                .ok()
+                .map(|date| date.to_datetime(Time::MIN)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DateOrder {
+    After,
+    AfterOrEqual,
+    Before,
+    BeforeOrEqual,
+    Equal,
+}
+
+/// Compare RFC3339 values, calendar dates or Unix timestamps with an explicit boundary.
+#[derive(Clone, Debug)]
+pub struct DateComparisonRule {
+    pub order: DateOrder,
+    pub boundary: DateBoundary,
+}
+
+#[async_trait]
+impl Rule for DateComparisonRule {
+    fn name(&self) -> &str {
+        match self.order {
+            DateOrder::After => "after",
+            DateOrder::AfterOrEqual => "after_or_equal",
+            DateOrder::Before => "before",
+            DateOrder::BeforeOrEqual => "before_or_equal",
+            DateOrder::Equal => "date_equals",
+        }
+    }
+
+    async fn validate(&self, value: &Value, data: &HashMap<String, Value>) -> RuleResult {
+        self.validate_field("", Some(value), data).await
+    }
+
+    async fn validate_field(
+        &self,
+        field: &str,
+        value: Option<&Value>,
+        data: &HashMap<String, Value>,
+    ) -> RuleResult {
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let Some((date, boundary)) =
+            DateRule::parse_date(value).zip(self.boundary.resolve(field, data))
+        else {
+            return Err(self.message());
+        };
+        let valid = match self.order {
+            DateOrder::After => date > boundary,
+            DateOrder::AfterOrEqual => date >= boundary,
+            DateOrder::Before => date < boundary,
+            DateOrder::BeforeOrEqual => date <= boundary,
+            DateOrder::Equal => date == boundary,
+        };
+        valid.then_some(()).ok_or_else(|| self.message())
+    }
+
+    fn message(&self) -> String {
+        format!("This date failed the {} comparison", self.name())
+    }
+}
+
+/// Validate a name against the bundled IANA time zone database.
+#[derive(Clone, Debug, Default)]
+pub struct TimezoneRule {
+    prefixes: Vec<String>,
+}
+
+impl TimezoneRule {
+    /// Restrict to a set of IANA areas such as `Europe` or `America`.
+    pub fn regions(mut self, areas: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.prefixes = areas.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
+#[async_trait]
+impl Rule for TimezoneRule {
+    fn name(&self) -> &str {
+        "timezone"
+    }
+
+    async fn validate(&self, value: &Value, _: &HashMap<String, Value>) -> RuleResult {
+        value
+            .as_str()
+            .is_some_and(|zone| {
+                (self.prefixes.is_empty()
+                    || zone
+                        .split_once('/')
+                        .is_some_and(|(prefix, _)| self.prefixes.iter().any(|area| area == prefix)))
+                    && jiff::tz::db().get(zone).is_ok()
+            })
+            .then_some(())
+            .ok_or_else(|| self.message())
+    }
+
+    async fn validate_field(
+        &self,
+        _: &str,
+        value: Option<&Value>,
+        data: &HashMap<String, Value>,
+    ) -> RuleResult {
+        match value {
+            Some(value) => self.validate(value, data).await,
+            None => Ok(()),
+        }
+    }
+
+    fn message(&self) -> String {
+        "This field must name an allowed IANA time zone".to_owned()
     }
 }

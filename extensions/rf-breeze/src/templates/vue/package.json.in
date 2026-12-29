@@ -1,0 +1,19 @@
+{
+  "name": "breeze-vue",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:ssr": "vite build --ssr resources/breeze/ssr.js",
+    "serve:ssr": "node bootstrap/ssr/ssr.js"
+  },
+  "dependencies": {
+    "@inertiajs/vue3": "3.12.0",
+    "vue": "3.5.48"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.1.2",
+    "vite": "8.4.4"
+  }
+}

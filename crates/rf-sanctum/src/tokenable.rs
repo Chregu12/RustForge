@@ -76,7 +76,10 @@ pub trait Tokenable: Send + Sync + Sized {
         hours: i64,
         db: &DatabaseConnection,
     ) -> Result<NewToken, SanctumError> {
-        let expires_at = OffsetDateTime::now_utc() + Duration::hours(hours);
+        let expires_at = hours
+            .checked_mul(3600)
+            .and_then(|seconds| OffsetDateTime::now_utc().checked_add(Duration::seconds(seconds)))
+            .ok_or(SanctumError::InvalidToken)?;
         self.create_token(name, abilities, Some(expires_at), db)
             .await
     }
@@ -104,14 +107,15 @@ pub trait Tokenable: Send + Sync + Sized {
             .await
     }
 
-    /// Revoke a specific token
+    /// Revoke a specific token belonging to this account
     async fn revoke_token(
         &self,
         token_id: i64,
         db: &DatabaseConnection,
     ) -> Result<(), SanctumError> {
         let repo = TokenRepository::new(db);
-        repo.revoke(token_id).await
+        repo.revoke_for(Self::tokenable_type(), self.tokenable_id(), token_id)
+            .await
     }
 }
 

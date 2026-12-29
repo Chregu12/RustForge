@@ -3,6 +3,7 @@
 #[cfg(feature = "s3")]
 use crate::{BridgedStorage, S3Config, S3Storage, Storage};
 
+use crate::local_path;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::fs;
@@ -69,21 +70,6 @@ impl ObjectDisk {
     }
 }
 
-pub(crate) fn encoded_url(base: &str, path: &str) -> String {
-    let mut url = format!("{}/", base);
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
-            url.push(char::from(byte));
-        } else {
-            url.push('%');
-            url.push(char::from(HEX[usize::from(byte >> 4)]));
-            url.push(char::from(HEX[usize::from(byte & 15)]));
-        }
-    }
-    url
-}
-
 pub(crate) fn object_key(path: &str) -> Result<&str, String> {
     if path.len() > 1024
         || path.contains('\\')
@@ -123,7 +109,8 @@ impl StorageDisk {
         #[cfg(not(feature = "s3"))]
         let Backend::Local(disk) = self.backend()?;
         #[cfg(feature = "s3")]
-        let Backend::Local(disk) = self.backend()? else {
+        let Backend::Local(disk) = self.backend()?
+        else {
             return Err("This operation requires a local storage disk".into());
         };
         let _guard = disk
@@ -453,21 +440,20 @@ impl LocalDisk {
         } else {
             path.trim_start_matches('/')
         };
+        let relative = local_path::relative_key(key).map_err(|error| error.to_string())?;
+        if self.canonical && (key.starts_with('/') || Path::new(key).is_absolute()) {
+            return Err(format!("Invalid storage path: {path:?}"));
+        }
         let mut full = self.root.clone();
-        for component in Path::new(key).components() {
-            match component {
-                Component::CurDir => continue,
-                Component::Normal(part) => {
-                    if cfg!(windows) && part.to_string_lossy().ends_with(['.', ' ']) {
-                        return Err(format!("Invalid storage path: {path:?}"));
-                    }
-                    full.push(part);
-                }
-                _ => return Err(format!("Invalid storage path: {path:?}")),
+        for component in relative.components() {
+            if let Component::Normal(part) = component {
+                full.push(part);
             }
-
             match fs::symlink_metadata(&full) {
-                Ok(metadata) if !(metadata.is_file() || metadata.is_dir()) => {
+                Ok(metadata)
+                    if local_path::is_link(&metadata)
+                        || !(metadata.is_file() || metadata.is_dir()) =>
+                {
                     return Err(format!("Unsupported storage path: {path:?}"));
                 }
                 Ok(_) => {}
@@ -475,7 +461,6 @@ impl LocalDisk {
                 Err(error) => return Err(error.to_string()),
             }
         }
-
         if !allow_root && full == self.root {
             return Err(format!("Invalid storage path: {path:?}"));
         }
@@ -643,6 +628,10 @@ impl StorageManagerFacade {
         let root = std::env::var_os(STORAGE_ROOT_ENV)
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_STORAGE_ROOT));
+        Self::rooted_at(root)
+    }
+
+    pub(crate) fn rooted_at(root: PathBuf) -> Self {
         Self {
             disks: HashMap::from([("local".into(), Arc::new(LocalDisk::new(root, false)))]),
             disk: "local".to_string(),
@@ -715,6 +704,17 @@ impl StorageManagerFacade {
         }
         self.disk = disk;
         Ok(())
+    }
+
+    pub(crate) fn resolve(&self, path: &str) -> Result<PathBuf, String> {
+        self.disks[&self.disk].resolve(path, false)
+    }
+
+    pub(crate) fn alias_default_disk_for_fake(&mut self, name: &str) -> StorageDisk {
+        let current = Arc::clone(&self.disks[&self.disk]);
+        self.disks.insert(name.to_owned(), current);
+        self.disk = name.to_owned();
+        self.disk(name)
     }
 
     /// Get the current default disk's root.

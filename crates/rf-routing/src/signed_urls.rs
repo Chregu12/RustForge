@@ -1,7 +1,10 @@
 //! Signed URLs with expiration support.
 
+use hmac::{Hmac, Mac};
 use jiff::{SignedDuration, Timestamp};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
 use std::fmt;
 
 /// A signed URL.
@@ -15,9 +18,13 @@ pub struct SignedUrl {
 impl SignedUrl {
     /// Create a new signed URL.
     pub fn new(url: impl Into<String>, secret: &str, expires_at: Option<Timestamp>) -> Self {
-        let url = url.into();
-        let signature = Self::generate_signature(&url, secret, expires_at.as_ref());
-
+        let mut url = url.into();
+        if let Some(expires_at) = expires_at {
+            let separator = query_separator(&url);
+            url.push(separator);
+            url.push_str(&format!("expires={}", expires_at.as_second()));
+        }
+        let signature = hex::encode(mac(secret, &url).finalize().into_bytes());
         Self {
             url,
             signature,
@@ -25,46 +32,13 @@ impl SignedUrl {
         }
     }
 
-    /// Generate a signature for the URL.
-    fn generate_signature(url: &str, secret: &str, expires_at: Option<&Timestamp>) -> String {
-        let mut hasher = Sha256::new();
-        hasher.update(url.as_bytes());
-        hasher.update(secret.as_bytes());
-
-        if let Some(expires) = expires_at {
-            hasher.update(expires.as_second().to_string().as_bytes());
-        }
-
-        let result = hasher.finalize();
-        hex::encode(result)
-    }
-
-    /// Verify the signature.
+    /// Verify the HMAC and expiration. The URL's exact path and query bytes
+    /// are signed, with the signature parameter itself omitted.
     pub fn verify(&self, secret: &str) -> bool {
-        let expected_sig = Self::generate_signature(&self.url, secret, self.expires_at.as_ref());
-
-        // Use constant-time comparison to prevent timing attacks
-        let sig_bytes = self.signature.as_bytes();
-        let expected_bytes = expected_sig.as_bytes();
-        if sig_bytes.len() != expected_bytes.len() {
-            return false;
-        }
-        let mut result = 0u8;
-        for (a, b) in sig_bytes.iter().zip(expected_bytes.iter()) {
-            result |= a ^ b;
-        }
-        if result != 0 {
-            return false;
-        }
-
-        // Check expiration
-        if let Some(expires) = self.expires_at {
-            if Timestamp::now() > expires {
-                return false;
-            }
-        }
-
-        true
+        let mut signature = [0; 32];
+        !self.is_expired()
+            && hex::decode_to_slice(&self.signature, &mut signature).is_ok()
+            && mac(secret, &self.url).verify_slice(&signature).is_ok()
     }
 
     /// Check if the URL has expired.
@@ -87,17 +61,33 @@ impl SignedUrl {
     }
 }
 
-/// Display the full signed URL string (base URL + `?signature=…[&expires=…]`).
+fn mac(secret: &str, url: &str) -> HmacSha256 {
+    let mut mac =
+        HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(url.as_bytes());
+    mac
+}
+
+fn query_separator(url: &str) -> char {
+    if url.contains('?') {
+        '&'
+    } else {
+        '?'
+    }
+}
+
+/// Display the full signed URL with its signature as the final query parameter.
 /// Calling `.to_string()` on a `SignedUrl` uses this impl via the blanket
 /// `Display → ToString` derivation.
 impl fmt::Display for SignedUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let separator = if self.url.contains('?') { '&' } else { '?' };
-        write!(f, "{}{}signature={}", self.url, separator, self.signature)?;
-        if let Some(expires) = self.expires_at {
-            write!(f, "&expires={}", expires.as_second())?;
-        }
-        Ok(())
+        write!(
+            f,
+            "{}{}signature={}",
+            self.url,
+            query_separator(&self.url),
+            self.signature
+        )
     }
 }
 
@@ -157,54 +147,73 @@ impl SignedUrlBuilder {
     }
 }
 
-/// Parse a signed URL from a string.
+/// Parse a signed URL and its expiration metadata.
+///
+/// Call [`SignedUrl::verify`] to check the signature and expiration.
 pub fn parse_signed_url(url: &str, _secret: &str) -> Option<SignedUrl> {
-    // Extract query parameters
-    let parts: Vec<&str> = url.splitn(2, '?').collect();
-    if parts.len() != 2 {
+    parse_signature(url, &[])
+}
+
+pub(crate) fn parse_signature(url: &str, ignore: &[&str]) -> Option<SignedUrl> {
+    if url.contains('#') {
         return None;
     }
+    let (base_url, query) = url.split_once('?')?;
+    let mut signature = None;
+    let mut expires_at = None;
+    let mut original_params = Vec::new();
 
-    let base_url = parts[0];
-    let query = parts[1];
-
-    // Use Vec to preserve original parameter order so the reconstructed URL matches
-    // the URL that was signed (HashMap iteration order is non-deterministic).
-    let mut params_ordered: Vec<(String, String)> = Vec::new();
     for param in query.split('&') {
-        let kv: Vec<&str> = param.splitn(2, '=').collect();
-        if kv.len() == 2 {
-            params_ordered.push((kv[0].to_string(), kv[1].to_string()));
+        let (key, value) = param
+            .split_once('=')
+            .map_or((param, None), |(key, value)| (key, Some(value)));
+        match query_key(key)?.as_str() {
+            "signature" if signature.is_none() && key == "signature" => {
+                signature = Some(value?.to_owned());
+            }
+            "expires" if expires_at.is_none() && key == "expires" => {
+                expires_at = Some(Timestamp::from_second(value?.parse().ok()?).ok()?);
+                original_params.push(param);
+            }
+            "signature" | "expires" => return None,
+            // Ignore only canonical occurrences of explicitly allowed, exact
+            // names. Other encodings remain in the signed payload.
+            _ if ignore.contains(&key) => {}
+            _ => original_params.push(param),
         }
     }
 
-    let signature = params_ordered
-        .iter()
-        .find(|(k, _)| k == "signature")
-        .map(|(_, v)| v.clone())?;
-    let expires_at = match params_ordered.iter().find(|(k, _)| k == "expires") {
-        Some((_, raw)) => Some(Timestamp::from_second(raw.parse().ok()?).ok()?),
-        None => None,
-    };
-
-    // Reconstruct the original URL preserving the original parameter order.
-    let original_params: Vec<String> = params_ordered
-        .iter()
-        .filter(|(k, _)| k.as_str() != "signature" && k.as_str() != "expires")
-        .map(|(k, v)| format!("{}={}", k, v))
-        .collect();
-
-    let original_url = if original_params.is_empty() {
-        base_url.to_string()
+    // Preserve query order and encoding, including bare flags and empty
+    // segments that formed part of the signed URL.
+    let url = if original_params.is_empty() {
+        base_url.to_owned()
     } else {
-        format!("{}?{}", base_url, original_params.join("&"))
+        format!("{base_url}?{}", original_params.join("&"))
     };
 
     Some(SignedUrl {
-        url: original_url,
-        signature,
+        url,
+        signature: signature?,
         expires_at,
     })
+}
+
+pub(crate) fn query_key(key: &str) -> Option<String> {
+    let mut decoded = Vec::with_capacity(key.len());
+    let mut bytes = key.bytes();
+    while let Some(byte) = bytes.next() {
+        let byte = match byte {
+            b'%' => {
+                let high = char::from(bytes.next()?).to_digit(16)?;
+                let low = char::from(bytes.next()?).to_digit(16)?;
+                (high * 16 + low) as u8
+            }
+            b'+' => b' ',
+            byte => byte,
+        };
+        decoded.push(byte);
+    }
+    String::from_utf8(decoded).ok()
 }
 
 #[cfg(test)]

@@ -1,21 +1,13 @@
 use async_trait::async_trait;
-use jiff::Timestamp;
 use rf_domain::{CommandDescriptor, CommandKind};
-use rf_plugins::{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand};
-use serde::{Deserialize, Serialize};
+use rf_plugins::{CommandContext, CommandError, CommandResult, FoundryCommand};
+use rf_queue::DatabaseQueue;
 use serde_json::json;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct FailedJob {
-    name: String,
-    error: String,
-    retry_count: u32,
-    created_at: Timestamp,
-    payload: serde_json::Value,
-}
+use std::{fmt::Write, sync::Arc};
 
 pub struct QueueFailedCommand {
     descriptor: CommandDescriptor,
+    queue: Option<Arc<DatabaseQueue>>,
 }
 
 impl Default for QueueFailedCommand {
@@ -26,107 +18,18 @@ impl Default for QueueFailedCommand {
 
 impl QueueFailedCommand {
     pub fn new() -> Self {
-        let descriptor = CommandDescriptor::builder("core.queue_failed", "queue:failed")
-            .summary("Shows failed queue jobs")
-            .description("Zeigt fehlgeschlagene Jobs aus der Queue mit Details zu Fehlern und Retry-Zählern.")
-            .category(CommandKind::Utility)
-            .build();
-
-        Self { descriptor }
-    }
-
-    fn parse_limit(args: &[String]) -> usize {
-        for arg in args {
-            if arg.starts_with("--limit=") {
-                if let Some(value) = arg.strip_prefix("--limit=") {
-                    if let Ok(limit) = value.parse::<usize>() {
-                        return limit;
-                    }
-                }
-            }
+        Self {
+            descriptor: CommandDescriptor::builder("core.queue_failed", "queue:failed")
+                .summary("List or replay failed jobs from the configured database queue")
+                .category(CommandKind::Utility)
+                .build(),
+            queue: None,
         }
-        10 // Default limit
     }
 
-    fn has_retry_flag(args: &[String]) -> bool {
-        args.iter().any(|arg| arg == "--retry")
-    }
-
-    async fn get_failed_jobs(
-        _ctx: &CommandContext,
-        limit: usize,
-    ) -> Result<Vec<FailedJob>, CommandError> {
-        // In a real implementation, this would query the queue store for failed jobs
-        // For now, we return mock data to demonstrate the functionality
-
-        // Simulate some failed jobs
-        let mock_jobs = vec![
-            FailedJob {
-                name: "send_email".to_string(),
-                error: "SMTP connection timeout".to_string(),
-                retry_count: 3,
-                created_at: Timestamp::now() - jiff::SignedDuration::from_hours(2),
-                payload: json!({"to": "user@example.com", "subject": "Welcome"}),
-            },
-            FailedJob {
-                name: "process_upload".to_string(),
-                error: "File not found: /tmp/upload_123.jpg".to_string(),
-                retry_count: 1,
-                created_at: Timestamp::now() - jiff::SignedDuration::from_mins(30),
-                payload: json!({"file_id": "123", "user_id": 456}),
-            },
-            FailedJob {
-                name: "generate_report".to_string(),
-                error: "Database query timeout".to_string(),
-                retry_count: 5,
-                created_at: Timestamp::now() - jiff::SignedDuration::from_hours(24),
-                payload: json!({"report_type": "monthly", "period": "2025-01"}),
-            },
-        ];
-
-        // Apply limit
-        let limited_jobs: Vec<FailedJob> = mock_jobs.into_iter().take(limit).collect();
-        Ok(limited_jobs)
-    }
-
-    async fn retry_failed_jobs(
-        _ctx: &CommandContext,
-        jobs: &[FailedJob],
-    ) -> Result<usize, CommandError> {
-        // In a real implementation, this would re-queue the failed jobs
-        // For now, we simulate retrying all jobs
-        Ok(jobs.len())
-    }
-
-    fn format_as_table(jobs: &[FailedJob]) -> String {
-        let mut lines = vec![
-            String::from("╭────────────────────┬──────────────────────────────────────┬───────────┬─────────────────────╮"),
-            String::from("│ JOB NAME           │ ERROR                                │ RETRIES   │ CREATED AT          │"),
-            String::from("├────────────────────┼──────────────────────────────────────┼───────────┼─────────────────────┤"),
-        ];
-
-        for job in jobs {
-            let formatted_date = job.created_at.strftime("%Y-%m-%d %H:%M:%S").to_string();
-            let line = format!(
-                "│ {:<18} │ {:<36} │ {:<9} │ {:<19} │",
-                truncate(&job.name, 18),
-                truncate(&job.error, 36),
-                job.retry_count,
-                formatted_date
-            );
-            lines.push(line);
-        }
-
-        lines.push(String::from("╰────────────────────┴──────────────────────────────────────┴───────────┴─────────────────────╯"));
-        lines.join("\n")
-    }
-}
-
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() > max_len {
-        format!("{}...", &s[0..max_len - 3])
-    } else {
-        s.to_string()
+    pub fn with_database_queue(mut self, queue: Arc<DatabaseQueue>) -> Self {
+        self.queue = Some(queue);
+        self
     }
 }
 
@@ -137,163 +40,167 @@ impl FoundryCommand for QueueFailedCommand {
     }
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
-        let limit = Self::parse_limit(&ctx.args);
-        let retry = Self::has_retry_flag(&ctx.args);
-
-        // Check for --format flag
-        let use_json = ctx
-            .args
-            .iter()
-            .any(|arg| arg == "--format=json" || arg == "--json");
-
-        // Get failed jobs
-        let failed_jobs = Self::get_failed_jobs(&ctx, limit).await?;
-        let total = failed_jobs.len();
-
-        // If retry flag is set, attempt to retry the jobs
-        let retried = if retry {
-            let count = Self::retry_failed_jobs(&ctx, &failed_jobs).await?;
-            Some(count)
-        } else {
-            None
-        };
-
-        let message = if retry {
-            if total == 0 {
-                "No failed jobs to retry".to_string()
-            } else {
-                format!("Retried {} failed job(s)", retried.unwrap_or(0))
+        let queue = self.queue.as_ref().ok_or_else(|| {
+            CommandError::Message("No database failed-job store is configured".into())
+        })?;
+        let mut limit = 10;
+        let mut retry = false;
+        let mut scope = None;
+        let mut json_output = false;
+        for argument in &ctx.args {
+            match argument.as_str() {
+                "--retry" => retry = true,
+                "--format=json" | "--json" => json_output = true,
+                value if value.starts_with("--queue=") && value.len() > 8 => {
+                    scope = Some(&value[8..])
+                }
+                value if value.starts_with("--limit=") => {
+                    limit = value[8..]
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|limit| (1..=10_000).contains(limit))
+                        .ok_or_else(|| {
+                            CommandError::Message("Failed-job limit must be 1–10000".into())
+                        })?;
+                }
+                _ => {
+                    return Err(CommandError::Message(
+                        "Unsupported queue:failed argument".into(),
+                    ))
+                }
             }
-        } else if use_json {
-            format!("{} failed job(s) found", total)
-        } else if total == 0 {
-            "No failed jobs found".to_string()
-        } else {
-            let table = Self::format_as_table(&failed_jobs);
-            format!(
-                "{}\n\n{} failed job(s) found (limit: {})",
-                table, total, limit
-            )
-        };
-
-        let mut data = json!({
-            "total": total,
-            "limit": limit,
-            "jobs": failed_jobs,
-        });
-
-        if let Some(retried_count) = retried {
-            data["retried"] = json!(retried_count);
         }
-
-        Ok(CommandResult {
-            status: CommandStatus::Success,
-            message: Some(message),
-            data: Some(data),
-            error: None,
-        })
+        let entries = queue
+            .list_failed(scope)
+            .await
+            .map_err(|error| CommandError::Message(error.to_string()))?;
+        let total = entries.len();
+        let mut retried = 0;
+        let mut jobs = Vec::new();
+        let mut rows = String::new();
+        for entry in entries.into_iter().take(limit) {
+            if retry && !ctx.options.dry_run {
+                retried += queue
+                    .retry_failed(Some(entry.id), scope)
+                    .await
+                    .map_err(|error| {
+                        CommandError::Message(format!(
+                            "Replay stopped after {retried} job(s): {error}"
+                        ))
+                    })?;
+            }
+            if !retry {
+                let name: String = entry.queue.chars().filter(|ch| !ch.is_control()).collect();
+                let connection: String = entry
+                    .connection
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .collect();
+                let _ = write!(
+                    rows,
+                    "\n{}  {connection}/{name}  {}",
+                    entry.id, entry.failed_at
+                );
+            }
+            jobs.push(json!({"id": entry.id, "queue": entry.queue, "connection": entry.connection, "failed_at": entry.failed_at}));
+        }
+        let mut message = if retry && ctx.options.dry_run {
+            format!("Prepared replay of {} failed job(s)", jobs.len())
+        } else if retry {
+            format!("Replayed {retried} failed job(s)")
+        } else {
+            format!("{total} failed job(s){rows}")
+        };
+        let data = json!({
+            "total": total, "limit": limit, "jobs": jobs, "retried": retried, "dry_run": ctx.options.dry_run,
+        });
+        if json_output {
+            message = serde_json::to_string_pretty(&data)
+                .map_err(|error| CommandError::Message(error.to_string()))?;
+        }
+        Ok(CommandResult::success(message).with_data(data))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rf_plugins::ResponseFormat;
-    use serde_json::Value;
+pub(crate) struct QueueRetryCommand {
+    descriptor: CommandDescriptor,
+    queue: Option<Arc<DatabaseQueue>>,
+}
 
-    fn create_test_context(args: Vec<String>) -> CommandContext {
-        CommandContext {
-            args,
-            format: ResponseFormat::Human,
-            metadata: Value::Null,
-            config: Value::Null,
-            options: Default::default(),
-            artifacts: std::sync::Arc::new(crate::stubs::LocalArtifactPort::default()),
-            migrations: std::sync::Arc::new(crate::stubs::SeaOrmMigrationService::default()),
-            seeds: std::sync::Arc::new(crate::stubs::SeaOrmSeedService::default()),
-            validation: std::sync::Arc::new(crate::stubs::SimpleValidationService::default()),
-            storage: std::sync::Arc::new(crate::stubs::InMemoryStorage::default()),
-            cache: std::sync::Arc::new(crate::stubs::InMemoryCacheStore::default()),
-            queue: std::sync::Arc::new(crate::stubs::InMemoryQueue::default()),
-            events: std::sync::Arc::new(crate::stubs::InMemoryEventBus::default()),
+impl QueueRetryCommand {
+    pub(crate) fn new(queue: Option<Arc<DatabaseQueue>>) -> Self {
+        Self {
+            descriptor: CommandDescriptor::builder("core.queue_retry", "queue:retry")
+                .summary("Replay a failed database job or all failures in the selected queue")
+                .category(CommandKind::Utility)
+                .build(),
+            queue,
         }
     }
+}
 
-    #[tokio::test]
-    async fn test_queue_failed_default() {
-        let command = QueueFailedCommand::new();
-        let ctx = create_test_context(vec![]);
-
-        let result = command.execute(ctx).await.unwrap();
-        assert_eq!(result.status, CommandStatus::Success);
-        assert!(result.message.is_some());
+#[async_trait]
+impl FoundryCommand for QueueRetryCommand {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.descriptor
     }
 
-    #[tokio::test]
-    async fn test_queue_failed_with_limit() {
-        let command = QueueFailedCommand::new();
-        let ctx = create_test_context(vec!["--limit=5".to_string()]);
-
-        let result = command.execute(ctx).await.unwrap();
-        assert_eq!(result.status, CommandStatus::Success);
-
-        let data = result.data.unwrap();
-        assert_eq!(data["limit"], 5);
-    }
-
-    #[tokio::test]
-    async fn test_queue_failed_json_format() {
-        let command = QueueFailedCommand::new();
-        let ctx = create_test_context(vec!["--format=json".to_string()]);
-
-        let result = command.execute(ctx).await.unwrap();
-        assert_eq!(result.status, CommandStatus::Success);
-
-        let data = result.data.unwrap();
-        assert!(data["total"].is_number());
-        assert!(data["jobs"].is_array());
-    }
-
-    #[tokio::test]
-    async fn test_queue_failed_with_retry() {
-        let command = QueueFailedCommand::new();
-        let ctx = create_test_context(vec!["--retry".to_string()]);
-
-        let result = command.execute(ctx).await.unwrap();
-        assert_eq!(result.status, CommandStatus::Success);
-
-        let data = result.data.unwrap();
-        assert!(data["retried"].is_number());
-    }
-
-    #[test]
-    fn test_parse_limit() {
-        assert_eq!(QueueFailedCommand::parse_limit(&[]), 10);
-        assert_eq!(
-            QueueFailedCommand::parse_limit(&["--limit=20".to_string()]),
-            20
-        );
-        assert_eq!(
-            QueueFailedCommand::parse_limit(&["--limit=invalid".to_string()]),
-            10
-        );
-    }
-
-    #[test]
-    fn test_has_retry_flag() {
-        assert!(!QueueFailedCommand::has_retry_flag(&[]));
-        assert!(QueueFailedCommand::has_retry_flag(&["--retry".to_string()]));
-        assert!(!QueueFailedCommand::has_retry_flag(&[
-            "--limit=10".to_string()
-        ]));
-    }
-
-    #[tokio::test]
-    async fn test_queue_failed_descriptor() {
-        let command = QueueFailedCommand::new();
-        let descriptor = command.descriptor();
-
-        assert_eq!(descriptor.name, "queue:failed");
-        assert_eq!(descriptor.category, CommandKind::Utility);
+    async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
+        let queue = self.queue.as_ref().ok_or_else(|| {
+            CommandError::Message("No database failed-job store is configured".into())
+        })?;
+        let invalid = || {
+            CommandError::Message("Expected queue:retry <positive ID|all> [--queue=<name>]".into())
+        };
+        let mut args = ctx.args.iter();
+        let target = args.next().ok_or_else(invalid)?;
+        let id = if target == "all" {
+            None
+        } else {
+            Some(
+                target
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(invalid)?,
+            )
+        };
+        let scope = args
+            .next()
+            .map(|argument| {
+                argument
+                    .strip_prefix("--queue=")
+                    .filter(|queue| !queue.trim().is_empty())
+                    .ok_or_else(invalid)
+            })
+            .transpose()?;
+        if args.next().is_some() {
+            return Err(invalid());
+        }
+        let count = if ctx.options.dry_run {
+            queue
+                .list_failed(scope)
+                .await
+                .map_err(|error| CommandError::Message(error.to_string()))?
+                .iter()
+                .filter(|entry| id.is_none_or(|id| entry.id == id))
+                .count() as u64
+        } else {
+            queue
+                .retry_failed(id, scope)
+                .await
+                .map_err(|error| CommandError::Message(error.to_string()))?
+        };
+        if id.is_some() && count == 0 {
+            return Err(CommandError::Message("No matching failed job".into()));
+        }
+        let message = if ctx.options.dry_run {
+            format!("Prepared replay of {count} failed job(s)")
+        } else {
+            format!("Replayed {count} failed job(s)")
+        };
+        Ok(CommandResult::success(message).with_data(
+            json!({"matched": count, "retried": if ctx.options.dry_run { 0 } else { count }}),
+        ))
     }
 }

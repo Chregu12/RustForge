@@ -7,6 +7,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+jiff.workspace = true
 # Core dependencies
 anyhow.workspace = true
 async-trait.workspace = true
@@ -14,28 +15,38 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-jiff.workspace = true
 axum.workspace = true
 
 # OpenTelemetry dependencies
-opentelemetry = { version = "0.33", features = ["trace", "metrics"] }
-opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic", "tls-ring", "tls-webpki-roots"] }
-opentelemetry_sdk = { version = "0.33.1", features = ["trace", "metrics"] }
-tracing-opentelemetry = "0.34"
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "grpc-tonic"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
+tonic = { version = "0.14.10", default-features = false, features = ["channel"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 
 # Prometheus dependencies
-prometheus = { workspace = true, features = ["process"] }
+prometheus = { version = "0.14.0", default-features = false, features = ["process"] }
 lazy_static = "1.5"
 
 # HTTP and utilities
 http = "1.0"
+rf-tls = { path = "../../crates/rf-tls" }
+tokio-rustls = { version = "0.26.4", default-features = false }
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
 
 [dev-dependencies]
-tower.workspace = true
-opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["trace", "gen-tonic"] }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic", "trace"] }
 tokio-stream = { version = "0.1", features = ["net"] }
-tonic = { version = "0.14", features = ["transport"] }
+tonic = { version = "0.14.10", default-features = false, features = ["router", "transport"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3.10"
+tokio-test = "0.4"
+
+# [[example]]
+# name = "basic_usage_foundry_observability"
+# path = "examples/basic_usage.rs"
 
 [package.metadata.rustforge]
 tier = "beta"

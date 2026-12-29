@@ -1,0 +1,36 @@
+import { Head, Link } from '@inertiajs/react';
+import { profileForms } from './profile.js';
+
+export default function AccountPage({ section, user }) {
+  const profile = section === 'Profile';
+  return <main className="breeze-page">
+    <Head title={section} />
+    <h1>{section}</h1>
+    {profile ? (
+      <>
+        <dl>
+          <dt>Name</dt><dd>{user.name}</dd>
+          <dt>Email</dt><dd>{user.email}</dd>
+          <dt>Verification</dt><dd>{user.email_verified ? 'Verified' : 'Unverified'}</dd>
+        </dl>
+        {profileForms(user).map(({ heading, label, action, fields }) => (
+          <section key={action}>
+            <h2>{heading}</h2>
+            <form action={action} method="post">
+              {fields.map((field) => (
+                <label key={field.name}>
+                  {field.label}
+                  <input name={field.name} type={field.type ?? 'text'}
+                    defaultValue={field.value} autoComplete={field.autocomplete} required={field.required} />
+                </label>
+              ))}
+              <button type="submit">{label}</button>
+            </form>
+          </section>
+        ))}
+        <Link href="/dashboard">Dashboard</Link>
+      </>
+    ) : <Link href="/profile">Profile</Link>}
+    <form action="/logout" method="post"><button type="submit">Sign out</button></form>
+  </main>;
+}

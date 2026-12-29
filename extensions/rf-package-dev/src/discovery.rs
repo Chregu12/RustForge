@@ -63,6 +63,15 @@ impl Discovery {
             packages.extend(discovered);
         }
 
+        packages.sort_by(|a, b| a.name.cmp(&b.name));
+        for pair in packages.windows(2) {
+            if pair[0].name == pair[1].name {
+                return Err(PackageError::PublishError(format!(
+                    "duplicate package {}",
+                    pair[0].name
+                )));
+            }
+        }
         Ok(packages)
     }
 
@@ -74,7 +83,10 @@ impl Discovery {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = PackageResult<Vec<Package>>> + 'a>>
     {
         Box::pin(async move {
-            if depth > self.config.max_depth {
+            if depth > self.config.max_depth
+                || depth > 64
+                || crate::manifest::linked(&std::fs::symlink_metadata(path)?)
+            {
                 return Ok(Vec::new());
             }
 
@@ -82,7 +94,9 @@ impl Discovery {
 
             // Check if this directory contains a package manifest
             if let Some(package) = self.load_package(path).await? {
-                packages.push(package);
+                if self.validate_package_name(&package.name) {
+                    packages.push(package);
+                }
             }
 
             // Search subdirectories if recursive
@@ -92,7 +106,7 @@ impl Discovery {
                     let entry = entry?;
                     let path = entry.path();
 
-                    if path.is_dir() {
+                    if entry.file_type()?.is_dir() {
                         let discovered = self.discover_in_path(&path, depth + 1).await?;
                         packages.extend(discovered);
                     }
@@ -120,11 +134,7 @@ impl Discovery {
 
     /// Load package from a manifest file
     async fn load_from_manifest(&self, manifest_path: &Path) -> PackageResult<Package> {
-        let contents = std::fs::read_to_string(manifest_path)?;
-        let package: Package = toml::from_str(&contents)
-            .map_err(|e| PackageError::PublishError(format!("Failed to parse manifest: {}", e)))?;
-
-        Ok(package)
+        Package::from_manifest(manifest_path)
     }
 
     /// Validate package name against patterns

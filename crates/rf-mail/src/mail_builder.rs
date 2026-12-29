@@ -71,6 +71,19 @@ impl MailBuilder {
         self
     }
 
+    /// Apply facade defaults before validating the complete envelope.
+    pub(crate) fn facade_defaults(
+        mut self,
+        from: impl FnOnce() -> String,
+        recipient: Option<&str>,
+    ) -> Self {
+        self.from.get_or_insert_with(|| Address::new(from()));
+        if let (true, Some(recipient)) = (self.to.is_empty(), recipient) {
+            self.to.push(Address::new(recipient));
+        }
+        self
+    }
+
     /// Add a cc address
     pub fn cc(mut self, address: impl Into<Address>) -> Self {
         self.cc.push(address.into());
@@ -293,6 +306,13 @@ impl MailBuilder {
         self
     }
 
+    pub(crate) fn build_draft(mut self) -> Result<Mail, MailError> {
+        if self.html.is_none() && self.text.is_none() {
+            self.text = Some(String::new());
+        }
+        self.build()
+    }
+
     /// Build the final Mail object
     pub fn build(self) -> Result<Mail, MailError> {
         // Determine the body type
@@ -412,17 +432,17 @@ mod tests {
         // Previously `view` spun up a fresh empty engine and always errored with
         // "Template not found". Use a uniquely-named template so this never
         // collides with other tests sharing the global engine.
-        crate::templates::register_template(
-            "mail_builder_shared_probe",
-            "<h1>Hi, {{name}}!</h1>",
-        )
-        .expect("register into shared engine");
+        crate::templates::register_template("mail_builder_shared_probe", "<h1>Hi, {{name}}!</h1>")
+            .expect("register into shared engine");
 
         let mail = MailBuilder::new()
             .from(Address::new("noreply@example.com"))
             .to(Address::new("user@example.com"))
             .subject("Welcome")
-            .view("mail_builder_shared_probe", serde_json::json!({ "name": "Bob" }))
+            .view(
+                "mail_builder_shared_probe",
+                serde_json::json!({ "name": "Bob" }),
+            )
             .expect("view must resolve the shared template")
             .build()
             .expect("mail builds");

@@ -95,9 +95,10 @@ impl RetryStrategy {
     pub fn delay(&self, retry_count: u32) -> SignedDuration {
         match self {
             RetryStrategy::Immediate => SignedDuration::from_secs(0),
-            RetryStrategy::Linear { base_delay_seconds } => {
-                SignedDuration::from_secs((retry_count as i64) * (*base_delay_seconds as i64))
-            }
+            RetryStrategy::Linear { base_delay_seconds } => SignedDuration::from_secs(
+                i64::try_from(u64::from(retry_count).saturating_mul(*base_delay_seconds))
+                    .unwrap_or(i64::MAX),
+            ),
             RetryStrategy::Exponential { base_delay_seconds } => {
                 let multiplier = 2_u64.checked_pow(retry_count).unwrap_or(u64::MAX);
                 let seconds = (*base_delay_seconds).saturating_mul(multiplier).min(604800); // cap at 7 days
@@ -296,7 +297,10 @@ impl FailedJobHandler {
 
     /// Prune failed jobs older than specified days
     pub async fn prune(&self, older_than_days: i64) -> Result<usize> {
-        let cutoff = Timestamp::now() - SignedDuration::from_hours((older_than_days) * 24);
+        let seconds = older_than_days
+            .checked_mul(86_400)
+            .ok_or_else(|| anyhow::anyhow!("Failed job age is out of range"))?;
+        let cutoff = Timestamp::now().checked_sub(SignedDuration::from_secs(seconds))?;
         let mut jobs = self.failed_jobs.write().await;
 
         let to_remove: Vec<String> = jobs
@@ -530,7 +534,7 @@ mod tests {
 
         // Create an old job
         let mut old_job = FailedJob::new("default", "OldJob", "{}", "Error");
-        old_job.failed_at = Timestamp::now() - SignedDuration::from_hours(960);
+        old_job.failed_at = Timestamp::now() - SignedDuration::from_hours(40 * 24);
         handler.record(old_job).await;
 
         // Create a recent job

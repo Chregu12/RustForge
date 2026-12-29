@@ -2,11 +2,11 @@
 //!
 //! This module provides functions for generating and validating CSRF tokens.
 
-use uuid::Uuid;
 use once_cell::sync::Lazy;
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
+use uuid::Uuid;
 
 /// CSRF token with expiration
 #[derive(Debug, Clone)]
@@ -32,16 +32,13 @@ impl CsrfToken {
 }
 
 /// CSRF token storage (in production, this would use sessions)
-static CSRF_TOKENS: Lazy<RwLock<HashMap<String, CsrfToken>>> = Lazy::new(|| {
-    RwLock::new(HashMap::new())
-});
+static CSRF_TOKENS: Lazy<RwLock<HashMap<String, CsrfToken>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
 
 /// Default token TTL (1 hour)
 const TOKEN_TTL: Duration = Duration::from_secs(3600);
 
-/// Generate a new CSRF token.
-///
-/// In production, this would be tied to a user's session.
+/// Generate a standalone token. Use `csrf_token_for_session` for the explicit session store.
 ///
 /// # Examples
 ///
@@ -52,14 +49,7 @@ const TOKEN_TTL: Duration = Duration::from_secs(3600);
 /// assert!(!token.is_empty());
 /// ```
 pub fn csrf_token() -> String {
-    let token = CsrfToken::new();
-    let token_str = token.token.clone();
-
-    // Store token (in production, would use session ID)
-    let session_id = Uuid::new_v4().to_string();
-    CSRF_TOKENS.write().insert(session_id, token);
-
-    token_str
+    Uuid::new_v4().to_string()
 }
 
 /// Generate a CSRF token for a specific session.
@@ -76,9 +66,7 @@ pub fn csrf_token_for_session(session_id: &str) -> String {
     let token = CsrfToken::new();
     let token_str = token.token.clone();
 
-    CSRF_TOKENS
-        .write()
-        .insert(session_id.to_string(), token);
+    CSRF_TOKENS.write().insert(session_id.to_string(), token);
 
     token_str
 }
@@ -150,7 +138,10 @@ pub fn delete_csrf_token(session_id: &str) {
 /// ```
 pub fn csrf_field() -> String {
     let token = csrf_token();
-    format!("<input type=\"hidden\" name=\"_token\" value=\"{}\" />", token)
+    format!(
+        "<input type=\"hidden\" name=\"_token\" value=\"{}\" />",
+        token
+    )
 }
 
 /// Generate an HTML meta tag with the CSRF token.

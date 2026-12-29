@@ -1,7 +1,8 @@
 //! Durable queues that participate in the DB facade's current transaction.
 use crate::DB;
-use rf_queue::{Job, JobMetadata, Queue, QueueError, QueueResult};
+use rf_queue::{Job, JobMetadata, JobReservation, Queue, QueueError, QueueResult};
 use serde_json::Value;
+use std::time::Duration;
 
 /// A durable, at-least-once queue on the database selected by [`DB`].
 ///
@@ -25,6 +26,7 @@ pub struct TransactionalQueue;
 impl TransactionalQueue {
     /// Create the queue table and lookup index on SQLite or PostgreSQL.
     pub fn migrate() -> Result<(), String> {
+        Self::clock()?;
         DB::statement(
             "CREATE TABLE IF NOT EXISTS rf_queue_jobs (
                 id TEXT PRIMARY KEY NOT NULL,
@@ -38,8 +40,10 @@ impl TransactionalQueue {
                 receipt TEXT UNIQUE,
                 last_error TEXT,
                 failed_at BIGINT
-            );
-            CREATE INDEX IF NOT EXISTS rf_queue_ready
+            )",
+        )?;
+        DB::statement(
+            "CREATE INDEX IF NOT EXISTS rf_queue_ready
                 ON rf_queue_jobs (queue_name, available_at) WHERE failed_at IS NULL",
         )?;
         Ok(())
@@ -52,6 +56,12 @@ impl TransactionalQueue {
     }
 
     fn insert(job: JobMetadata) -> Result<String, String> {
+        if job.enqueue_policy.is_some() {
+            return Err("TransactionalQueue does not support atomic uniqueness or debounce".into());
+        }
+        if job.queue.trim().is_empty() || job.queue.chars().any(char::is_control) {
+            return Err("Invalid transactional queue name".into());
+        }
         let payload = serde_json::to_string(&job).map_err(|error| error.to_string())?;
         let lease = job
             .timeout_secs
@@ -62,16 +72,19 @@ impl TransactionalQueue {
             .filter(|&millis| millis <= i64::MAX / 2)
             .ok_or("Job timeout is too large")?;
         // Use the database clock for immediate work, including across hosts.
-        let available = job.execute_at.map_or(0, |time| {
-            time.unix_timestamp_nanos().div_euclid(1_000_000) as i64
+        let available = job.execute_at.map(|time| {
+            // Round up to the first millisecond that is not earlier than the instant.
+            let nanos = time.unix_timestamp_nanos();
+            let millis = nanos.div_euclid(1_000_000) + i128::from(nanos.rem_euclid(1_000_000) != 0);
+            i64::try_from(millis).expect("OffsetDateTime range fits signed milliseconds")
         });
         // DB::insert expects a generated integer ID. The queue supplies its own.
         let inserted = DB::update(
             &format!(
                 "INSERT INTO rf_queue_jobs
              (id, queue_name, payload, priority, available_at, lease_ms, attempts, max_attempts)
-             VALUES (?, ?, ?, ?, COALESCE(NULLIF(?, CAST(0 AS BIGINT)), {}), ?, ?, ?)",
-                Self::clock()
+             VALUES (?, ?, ?, ?, COALESCE(CAST(? AS BIGINT), {}), ?, ?, ?)",
+                Self::clock()?
             ),
             &[
                 job.id.clone().into(),
@@ -81,7 +94,7 @@ impl TransactionalQueue {
                 available.into(),
                 lease.into(),
                 job.attempts.into(),
-                job.max_retries.max(1).into(),
+                job.max_attempts.unwrap_or(job.max_retries.max(1)).into(),
             ],
         )?;
         if inserted != 1 {
@@ -98,18 +111,18 @@ impl TransactionalQueue {
             &format!(
                 "UPDATE rf_queue_jobs SET failed_at = NULL, last_error = NULL, attempts = 0,
                  available_at = {} WHERE id = ? AND failed_at IS NOT NULL",
-                Self::clock()
+                Self::clock()?
             ),
             &[id.into()],
         )
         .map(|rows| rows == 1)
     }
 
-    fn clock() -> &'static str {
-        if DB::connection_name().starts_with("postgres") {
-            "CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)"
-        } else {
-            "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"
+    fn clock() -> Result<&'static str, String> {
+        match DB::driver_name() {
+            "pgsql" => Ok("CAST(EXTRACT(EPOCH FROM statement_timestamp()) * 1000 AS BIGINT)"),
+            "sqlite" => Ok("CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)"),
+            _ => Err("TransactionalQueue supports SQLite and PostgreSQL".into()),
         }
     }
 
@@ -129,7 +142,7 @@ impl TransactionalQueue {
     }
 
     fn claim(queue: String) -> Result<Option<JobMetadata>, String> {
-        let (lock, nonce) = if DB::connection_name().starts_with("postgres") {
+        let (lock, nonce) = if DB::driver_name() == "pgsql" {
             (
                 "FOR UPDATE SKIP LOCKED",
                 "CAST(pg_catalog.gen_random_uuid() AS TEXT)",
@@ -137,7 +150,7 @@ impl TransactionalQueue {
         } else {
             ("", "lower(hex(randomblob(16)))")
         };
-        let now = Self::clock();
+        let now = Self::clock()?;
         // One atomic update, including recovery after a crash. Final expired
         // reservations become failed rows without invoking the handler again.
         let sql = format!("UPDATE rf_queue_jobs SET
@@ -153,7 +166,7 @@ impl TransactionalQueue {
               ) RETURNING payload, receipt, attempts, last_error");
         let params = [queue.into()];
         loop {
-            let rows = DB::select(&sql, &params)?;
+            let rows = DB::select_from_write_connection(&sql, &params)?;
             let Some(row) = rows.first() else {
                 return Ok(None);
             };
@@ -163,6 +176,17 @@ impl TransactionalQueue {
             // An expired final attempt went to the failed list. Continue
             // polling so ready jobs behind it are visible to work_once.
         }
+    }
+
+    fn count(queue: String, filter: &str) -> Result<usize, String> {
+        let rows = DB::select_from_write_connection(
+            &format!("SELECT COUNT(*) AS n FROM rf_queue_jobs WHERE queue_name = ? AND failed_at IS NULL {filter}"),
+            &[queue.into()],
+        )?;
+        rows.first()
+            .and_then(|row| row["n"].as_u64())
+            .and_then(|count| usize::try_from(count).ok())
+            .ok_or_else(|| "Invalid queue size".into())
     }
 
     fn acknowledge(sql: &str, params: &[Value]) -> Result<(), String> {
@@ -177,10 +201,22 @@ impl TransactionalQueue {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> QueueResult<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| QueueError::WorkerError(error.to_string()))?
-        .map_err(QueueError::BackendError)
+    if DB::transaction_level() != 0 {
+        return Err(QueueError::ConfigError(
+            "Use TransactionalQueue::enqueue inside the active transaction".into(),
+        ));
+    }
+    let expected = DB::connection_name();
+    tokio::task::spawn_blocking(move || {
+        if DB::connection_name() != expected {
+            return Err(QueueError::ConfigError(
+                "Transactional queue worker requires the configured default database".into(),
+            ));
+        }
+        work().map_err(QueueError::BackendError)
+    })
+    .await
+    .map_err(|error| QueueError::WorkerError(error.to_string()))?
 }
 
 #[rf_queue::async_trait::async_trait]
@@ -194,11 +230,21 @@ impl Queue for TransactionalQueue {
         blocking(move || Self::claim(queue)).await
     }
 
+    async fn reserve_job(&self, queue: &str) -> QueueResult<Option<JobReservation>> {
+        Ok(self.reserve(queue).await?.map(|metadata| {
+            let attempt = metadata.attempts;
+            JobReservation::at_attempt(metadata, attempt)
+        }))
+    }
+
     async fn complete(&self, job_id: &str) -> QueueResult<()> {
         let receipt = job_id.to_owned();
         blocking(move || {
             Self::acknowledge(
-                "DELETE FROM rf_queue_jobs WHERE receipt = ?",
+                &format!(
+                    "DELETE FROM rf_queue_jobs WHERE receipt = ? AND available_at > {}",
+                    Self::clock()?
+                ),
                 &[receipt.into()],
             )
         })
@@ -211,8 +257,9 @@ impl Queue for TransactionalQueue {
             Self::acknowledge(
                 &format!(
                     "UPDATE rf_queue_jobs SET receipt = NULL, failed_at = {}, last_error = ?
-                      WHERE receipt = ?",
-                    Self::clock()
+                      WHERE receipt = ? AND available_at > {clock}",
+                    Self::clock()?,
+                    clock = Self::clock()?
                 ),
                 &[error.into(), receipt.into()],
             )
@@ -221,18 +268,30 @@ impl Queue for TransactionalQueue {
     }
 
     async fn retry(&self, metadata: JobMetadata) -> QueueResult<()> {
-        // Exponential backoff from 1s to 64s. Keep the original payload.
-        let delay = 1000_i64 << metadata.attempts.saturating_sub(1).min(6);
+        let default_delay =
+            Duration::from_millis(1000_u64 << metadata.attempts.saturating_sub(1).min(6));
+        let delay = metadata
+            .retry_backoff(metadata.attempts)
+            .unwrap_or(default_delay);
+        let millis = delay
+            .as_millis()
+            .saturating_add(u128::from(!delay.subsec_nanos().is_multiple_of(1_000_000)));
+        let millis = i64::try_from(millis)
+            .ok()
+            .filter(|value| *value <= i64::MAX / 2)
+            .ok_or_else(|| QueueError::ConfigError("Job retry delay is too large".into()))?;
         blocking(move || {
+            let clock = Self::clock()?;
             Self::acknowledge(
                 &format!(
-                    "UPDATE rf_queue_jobs SET receipt = NULL, available_at = {} + ?, last_error = ?
-                      WHERE receipt = ? AND attempts < max_attempts",
-                    Self::clock()
+                    "UPDATE rf_queue_jobs SET receipt = NULL, available_at = {clock} + ?,
+                    last_error = CASE WHEN ? THEN last_error ELSE ? END
+                    WHERE receipt = ? AND attempts < max_attempts AND available_at > {clock}"
                 ),
                 &[
-                    delay.into(),
-                    metadata.last_error.unwrap_or_default().into(),
+                    millis.into(),
+                    metadata.release_after.is_some().into(),
+                    metadata.last_error.into(),
                     metadata.id.into(),
                 ],
             )
@@ -242,7 +301,7 @@ impl Queue for TransactionalQueue {
 
     async fn failed(&self) -> QueueResult<Vec<JobMetadata>> {
         blocking(|| {
-            DB::select(
+            DB::select_from_write_connection(
                 "SELECT payload, receipt, attempts, last_error FROM rf_queue_jobs
              WHERE failed_at IS NOT NULL ORDER BY failed_at, id",
                 &[],
@@ -256,14 +315,34 @@ impl Queue for TransactionalQueue {
 
     async fn size(&self, queue: &str) -> QueueResult<usize> {
         let queue = queue.to_owned();
+        blocking(move || Self::count(queue, "")).await
+    }
+
+    async fn pending_size(&self, queue: &str) -> QueueResult<usize> {
+        let queue = queue.to_owned();
         blocking(move || {
-            let rows = DB::select(
-                "SELECT COUNT(*) AS n FROM rf_queue_jobs WHERE queue_name = ? AND failed_at IS NULL",
-                &[queue.into()],
-            )?;
-            rows.first().and_then(|row| row["n"].as_u64())
-                .and_then(|count| usize::try_from(count).ok()).ok_or_else(|| "Invalid queue size".into())
-        }).await
+            Self::count(
+                queue,
+                &format!("AND receipt IS NULL AND available_at <= {}", Self::clock()?),
+            )
+        })
+        .await
+    }
+
+    async fn delayed_size(&self, queue: &str) -> QueueResult<usize> {
+        let queue = queue.to_owned();
+        blocking(move || {
+            Self::count(
+                queue,
+                &format!("AND receipt IS NULL AND available_at > {}", Self::clock()?),
+            )
+        })
+        .await
+    }
+
+    async fn reserved_size(&self, queue: &str) -> QueueResult<usize> {
+        let queue = queue.to_owned();
+        blocking(move || Self::count(queue, "AND receipt IS NOT NULL")).await
     }
 
     async fn clear(&self, queue: &str) -> QueueResult<()> {

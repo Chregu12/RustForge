@@ -137,10 +137,10 @@ mod tests {
             "Hello, world!"
         }
 
-        async fn user(&self) -> User {
+        async fn user(&self, id: ID) -> User {
             User {
-                id: ID::from("1"),
-                name: "Ada".to_string(),
+                id,
+                name: "Ada".to_owned(),
             }
         }
     }
@@ -161,19 +161,24 @@ mod tests {
             .complexity_limit(100)
             .build();
 
-        let query = r#"{ hello }"#;
+        let query = r#"{ user(id: "7") { id name } }"#;
         let result = schema.execute(query).await;
-        assert!(result.errors.is_empty());
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(
+            result.data,
+            async_graphql::value!({ "user": { "id": "7", "name": "Ada" } })
+        );
     }
 
     #[tokio::test]
     async fn test_build_schema() {
         let schema = build_schema(QueryRoot, MutationRoot);
-        let result = schema.execute("{ hello user { id name } }").await;
+        let query = r#"{ hello }"#;
+        let result = schema.execute(query).await;
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(
-            result.data.into_json().unwrap(),
-            serde_json::json!({"hello": "Hello, world!", "user": {"id": "1", "name": "Ada"}})
+            result.data,
+            async_graphql::value!({ "hello": "Hello, world!" })
         );
     }
 }

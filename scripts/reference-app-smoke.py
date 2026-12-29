@@ -8,7 +8,7 @@ import tempfile
 from contextlib import closing, ExitStack
 from pathlib import Path
 
-from reference_app import check_mail, databases, running_app
+from reference_app import check_mail, databases, running_app, wait_for_mail
 
 
 def probe(request, root, database):
@@ -109,6 +109,53 @@ def probe(request, root, database):
     return recipients
 
 
+def rollback_uploads(binary, work):
+    """An old authenticated writer may run again after the first upgrade."""
+    work.mkdir()
+    database = work / "rollback.db"
+    key = secrets.token_hex(32)
+    credentials = {"email": "owner@example.org", "password": secrets.token_hex(24)}
+    first, second, orphan, pending = (f"uploads/{owner}/00000000-0000-4000-8000-{i:012}"
+                                      for i, owner in enumerate((1, 1, 2, 1)))
+    for path in (first, second, orphan, pending):
+        destination = work / "storage" / path
+        destination.parent.mkdir(exist_ok=True, parents=True)
+        destination.write_bytes(path.encode())
+
+    with running_app(binary, work, database, key, worker=False) as app:
+        owner = app.request("POST", "/auth/register", 201, credentials)
+        assert owner["id"] == 1
+    with closing(sqlite3.connect(database, isolation_level=None)) as db:
+        # Only the fresh, private fixture's file table is replaced with the old layout.
+        db.executescript("""
+            DROP TABLE files;
+            CREATE TABLE files (id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT NOT NULL, filename TEXT NOT NULL);
+        """)
+        db.executemany("INSERT INTO files (path, filename) VALUES (?, 'legacy.txt')", [(first,), (orphan,)])
+        with running_app(binary, work, database, key, worker=False) as app:
+            assert db.execute("SELECT disk, user_id, ready FROM files ORDER BY id").fetchall() == [
+                ("local", 1, 1), (None, None, 0)]
+            other = app.request("POST", "/auth/register", 201,
+                                {**credentials, "email": "other@example.org"})
+            assert other["id"] == 2
+        # Both the new interrupted write and the old INSERT coexist after rollback.
+        db.execute("INSERT INTO files (path,filename,user_id,disk) VALUES (?, 'pending.txt',1,'local')", (pending,))
+        db.execute("INSERT INTO files (path,filename) VALUES (?, 'rollback.txt')", (second,))
+        with running_app(binary, work, database, key, worker=False) as app:
+            assert db.execute("SELECT disk, user_id, ready FROM files ORDER BY id").fetchall() == [
+                ("local", 1, 1), (None, None, 0), ("local", 1, 0), ("local", 1, 1)]
+            owner = app.request("POST", "/auth/login", 200, credentials)["token"]
+            for row, path in ((1, first), (4, second)):
+                assert app.request("GET", f"/storage/{row}", 200, token=owner) == path.encode()
+                assert app.request("GET", "/files/" + path.split("/")[-1], 200, token=owner) == path.encode()
+            app.request("GET", "/storage/3", 404, token=owner)
+            login = app.request("POST", "/auth/login", 200,
+                                {**credentials, "email": "other@example.org"})
+            for row in (1, 2, 3, 4):
+                app.request("GET", f"/storage/{row}", 404, token=login["token"])
+    print("Authenticated upgrade and rollback preserve ownership and private pending uploads")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -141,7 +188,11 @@ def main():
                 db.execute("INSERT INTO files (path,filename) VALUES (?,?)", (legacy, "legacy"))
         with running_app(args.binary, work, database, secrets.token_hex(32), verbose=True) as client:
             recipients = probe(client.request, work / "storage", None if postgres else database)
+            wait_for_mail(work, len(recipients))
+        # Validate the final count and addresses after the worker has stopped.
         check_mail(work, recipients)
+        if not postgres:
+            rollback_uploads(args.binary, work / "rollback")
         print("Reference app passed HTTP checks, mail delivery and graceful shutdown")
 
 

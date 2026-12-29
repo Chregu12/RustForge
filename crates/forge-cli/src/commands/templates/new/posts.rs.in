@@ -1,0 +1,116 @@
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{delete, get, patch, post, put},
+    Json,
+};
+use rf::data::sea_orm::DatabaseConnection;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+@SOURCE@
+
+#[derive(Deserialize)]
+pub struct ListQuery {
+    pub limit: Option<u32>,
+    pub after: Option<i64>,
+}
+
+fn title(input: Input) -> Result<String, (StatusCode, Json<Value>)> {
+    let title = input.title.trim();
+    if title.is_empty() || title.chars().count() > 255 || title.contains('\0') {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+            "message": "Invalid input",
+            "errors": {"title": ["The title must contain between 1 and 255 characters."]}
+        }))));
+    }
+    Ok(title.to_owned())
+}
+
+pub struct @CONTROLLER@;
+
+impl @CONTROLLER@ {
+    /// Add these routes only after applying the application's access policy.
+    pub fn routes() -> Vec<crate::Route> {
+        vec![
+            ("GET", "@BASE@", get(Self::index)),
+            ("POST", "@BASE@", post(Self::create)),
+            ("GET", "@BASE@/{id}", get(Self::show)),
+            ("PUT", "@BASE@/{id}", put(Self::update)),
+            ("PATCH", "@BASE@/{id}", patch(Self::update)),
+            ("DELETE", "@BASE@/{id}", delete(Self::delete)),
+        ]
+    }
+
+    pub async fn index(
+        State(db): State<DatabaseConnection>,
+        Query(query): Query<ListQuery>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let limit = query.limit.unwrap_or(25);
+        let after = query.after.unwrap_or(0);
+        if !(1..=100).contains(&limit) || after < 0 {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let mut rows = Record::page(&db, after, limit + 1)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let next = if rows.len() > limit as usize {
+            rows.pop();
+            rows.last().map(|row| row.id)
+        } else {
+            None
+        };
+        Ok(Json(json!({"data": rows, "meta": {"next_after": next}})))
+    }
+
+    pub async fn show(
+        State(db): State<DatabaseConnection>,
+        Path(id): Path<i64>,
+    ) -> Result<Json<Value>, StatusCode> {
+        let row = Record::find(&db, id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        Ok(Json(json!({"data": row})))
+    }
+
+    pub async fn create(
+        State(db): State<DatabaseConnection>,
+        Json(input): Json<Input>,
+    ) -> Result<Response, Response> {
+        let title = title(input).map_err(IntoResponse::into_response)?;
+        let row = Record::create(&db, title)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+        Ok((
+            StatusCode::CREATED,
+            [(header::LOCATION, format!("@BASE@/{}", row.id))],
+            Json(json!({"data": row})),
+        ).into_response())
+    }
+
+    pub async fn update(
+        State(db): State<DatabaseConnection>,
+        Path(id): Path<i64>,
+        Json(input): Json<Input>,
+    ) -> Result<Json<Value>, Response> {
+        let title = title(input).map_err(IntoResponse::into_response)?;
+        let row = Record::update(&db, id, title)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+            .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
+        Ok(Json(json!({"data": row})))
+    }
+
+    pub async fn delete(
+        State(db): State<DatabaseConnection>,
+        Path(id): Path<i64>,
+    ) -> Result<StatusCode, StatusCode> {
+        if Record::delete(&db, id).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(StatusCode::NOT_FOUND)
+        }
+    }
+}

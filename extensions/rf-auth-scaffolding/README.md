@@ -1,630 +1,213 @@
-# Foundry Auth Scaffolding
+# Browser authentication for Axum
 
-Complete authentication system for Rust web applications. Inspired by Laravel Breeze and Jetstream, providing drop-in authentication with minimal configuration.
+`rf-auth-scaffolding` is a beta extension. It provides HTML forms, server-side
+sessions and account management backed by SQLite or PostgreSQL. The separate
+`rf-auth` crate provides the core guards and token APIs.
 
-## Features
+## Headless authentication and recent password confirmation
 
-- **User Registration & Login** - Secure password authentication with Argon2 hashing
-- **Password Reset** - Email-based password reset flow with time-limited tokens
-- **Email Verification** - Optional email verification for new accounts
-- **Two-Factor Authentication** - TOTP-based 2FA with QR codes and recovery codes
-- **Session Management** - Secure session handling with configurable lifetimes
-- **Remember Me** - Extended sessions for trusted devices
-- **Profile Management** - User profile updates and password changes
-- **Axum Integration** - Pre-built route handlers for Axum web framework
-- **Security First** - Built-in protection against common vulnerabilities
+Mount `auth_api_routes(AuthRouteOptions::default())` instead of
+`auth_routes()` when the application supplies its own UI. The same endpoints
+accept JSON and URL-encoded form submissions. Login, logout and other
+successful operations that normally redirect return 204 with their session
+cookie headers in API mode. Provide the application's reset and verification
+pages for the email links. The public application origin must still match the
+request `Origin` on mutations.
 
-## Quick Start
+For an enrolled account, a headless login without a factor returns
+`{"two_factor":true}` and sets a five-minute challenge cookie. Submit
+`code` or `recovery_code` to `POST /two-factor-challenge` with that cookie
+and the same trusted Origin. The backend issues the authenticated session
+after verification and consumes the challenge with session rotation. The
+challenge can finish on a replica that uses the same authentication database.
 
-Add to your `Cargo.toml`:
+`GET /user/sessions` lists the current account's sessions with opaque
+management IDs and expiry times. `DELETE /user/sessions/{id}` revokes a
+different session after checking `current_password` and, for enrolled
+accounts, a fresh factor `code`. Use the sign-out endpoint to end the
+current session.
 
-```toml
-[dependencies]
-foundry-auth-scaffolding = "0.1"
-```
+A signed-in client can post its password to `/user/confirm-password` and
+read `/user/confirmed-password-status`. Add
+`RequireConfirmedPassword::with_state` to a sensitive route to require recent
+confirmation on that exact session. Anonymous requests receive 401 and an
+authenticated session that requires confirmation receives 423. Login rotation,
+logout and credential revocation invalidate existing confirmations.
+`AuthService::with_password_confirmation_lifetime` changes the default
+three-hour window. Set `AuthService::with_argon2id` to configure password
+hashing. A successful login upgrades eligible older Argon2 hashes within
+the session issuance transaction.
 
-### Basic Setup
+## Mount the routes
 
-```rust
-use foundry_auth_scaffolding::{
-    AuthService, AuthConfig, RegisterData, Credentials
-};
+Use one public HTTPS origin in `AuthConfig::app_url`. The routes are mounted at
+the site root. A local HTTP origin is accepted for loopback development.
+`AuthService::connect` opens the database and creates missing `rf_browser_*`
+tables and indexes. The database user must be able to run the initialization
+SQL. Use a file URL such as `sqlite://app.db?mode=rwc` for one local instance
+or a PostgreSQL URL shared by the replicas.
 
-// 1. Configure authentication
-let config = AuthConfig {
-    session_lifetime: 7200,  // 2 hours
-    require_email_verification: false,
-    enable_two_factor: false,
-    app_name: "My App".to_string(),
-    ..Default::default()
-};
-
-// 2. Create authentication service
-let auth_service = AuthService::new(config);
-```
-
-### User Registration
-
-```rust
-use foundry_auth_scaffolding::RegisterData;
-
-let register_data = RegisterData {
-    name: "John Doe".to_string(),
-    email: "john@example.com".to_string(),
-    password: "secure_password_123".to_string(),
-    password_confirmation: "secure_password_123".to_string(),
-};
-
-// Validate and register user
-let user = auth_service.register(register_data)?;
-
-// Password is automatically hashed with Argon2
-println!("User created: {}", user.id);
-```
-
-### User Login
-
-```rust
-use foundry_auth_scaffolding::Credentials;
-
-let credentials = Credentials {
-    email: "john@example.com".to_string(),
-    password: "secure_password_123".to_string(),
-    remember: false,  // Set true for "Remember Me"
-};
-
-// Attempt authentication
-auth_service.attempt(&user, &credentials)?;
-
-// Create session
-let session = auth_service.create_session(&user, credentials.remember);
-
-println!("Session token: {}", session.token);
-println!("Expires at: {}", session.expires_at);
-```
-
-## Web Framework Integration
-
-### Axum
-
-Pre-built Axum handlers are included:
-
-```rust
-use axum::{Router, extract::State};
-use foundry_auth_scaffolding::{
-    AuthService, AuthConfig, handlers::auth_routes
+```rust,no_run
+use axum::{middleware::from_fn_with_state, routing::get, Extension, Router};
+use rf_auth_scaffolding::{
+    auth_routes, handlers::AuthState, AuthConfig, AuthService, AuthenticatedUser,
+    NotificationSink, RequireAuth,
 };
 use std::sync::Arc;
 
-#[derive(Clone)]
-struct AppState {
-    auth_service: AuthService,
-}
-
-#[tokio::main]
-async fn main() {
-    let config = AuthConfig::default();
-    let auth_service = AuthService::new(config);
-
-    let state = Arc::new(AppState { auth_service });
-
-    let app = Router::new()
-        .nest("/auth", auth_routes())
-        .with_state(state);
-
-    axum::Server::bind(&"0.0.0.0:3000".parse().unwrap())
-        .serve(app.into_make_service())
-        .await
-        .unwrap();
+async fn app(url: &str, mail: Arc<dyn NotificationSink>)
+    -> Result<Router, rf_auth_scaffolding::auth::AuthError>
+{
+    let config = AuthConfig {
+        app_url: "https://accounts.example.org".into(),
+        require_email_verification: true,
+        ..Default::default()
+    };
+    let service = AuthService::connect(config, url).await?.with_notifications(mail);
+    let state = Arc::new(AuthState { service });
+    let dashboard = Router::new()
+        .route("/dashboard", get(|Extension(user): Extension<AuthenticatedUser>| async move {
+            axum::Json(user)
+        }))
+        .route_layer(from_fn_with_state(state.clone(), RequireAuth::with_state));
+    Ok(auth_routes().with_state(state).merge(dashboard))
 }
 ```
 
-This provides the following routes:
+The password-only constructor `AuthService::new` supports direct hashing and
+in-memory model helpers. HTTP handlers require a connected service.
+`RequireAuth::with_state` inserts an `AuthenticatedUser` extension after
+checking the server-side session. `OptionalAuth::with_state` also permits
+anonymous requests. Install the same origin and CSRF controls on any other
+state-changing routes in the application.
 
-- `GET /auth/login` - Login page
-- `POST /auth/login` - Login submission
-- `GET /auth/register` - Registration page
-- `POST /auth/register` - Registration submission
-- `POST /auth/logout` - Logout
-- `GET /auth/password/forgot` - Forgot password page
-- `POST /auth/password/forgot` - Forgot password submission
-- `GET /auth/password/reset` - Reset password page
-- `POST /auth/password/reset` - Reset password submission
-- `GET /auth/email/verify/:token` - Email verification
+## Client behavior
 
-## Email Verification
+- Send URL-encoded forms and the exact public `Origin` for writes, including
+  `DELETE`. Omitted, duplicate and cross-origin values are rejected. The
+  routes ignore forwarded host headers. Request bodies are limited to 16 KiB.
+- A successful `POST /login` redirects to the application's `/dashboard`.
+  Registration uses `POST /register`. Use `POST /logout` to revoke the current
+  session. Read the current public identity with `GET /auth/user`.
+- By default sessions last two hours. The `remember=true` form option makes
+  the cookie persistent for 30 days. HTTPS uses `__Host-rf_auth`, `Secure`,
+  `Path=/`, `HttpOnly` and `SameSite=Lax`. Session identifiers rotate on login.
+- Attach a `NotificationSink` before enabling email verification or resets.
+  The `email` feature supplies `email::EmailService` for authenticated implicit
+  TLS SMTP. A custom sink can enqueue delivery. Keep tokens out of logs,
+  analytics and error reports, including proxy logs for verification URLs.
+- `POST /password/forgot` and `POST /email/resend` accept an email address.
+  Links open a confirmation form. A GET leaves the challenge active. The
+  corresponding POST consumes it once. Password resets revoke sessions.
+- The shared store allows five attempts in a 60-second window for each action
+  and identity. Successful authentication clears its failed attempts.
+  Keep an additional per-source limit at the ingress for distributed traffic
+  and requests using many different addresses. The service runs at most four
+  password tasks concurrently per instance.
+- Call `AuthService::prune_expired().await` periodically. Reads reject expired
+  sessions and challenges even before cleanup. Synchronize replica clocks.
 
-### Enable Email Verification
+## Require verification again
 
-```rust
-let config = AuthConfig {
-    require_email_verification: true,
-    email_verification_lifetime: 86400,  // 24 hours
-    ..Default::default()
-};
+After authorizing an account-management action, call
+`AuthService::mark_email_as_unverified(account_id).await?` on the connected
+service. The method returns whether the account exists. It clears verification
+and discards previous confirmation links and pending address changes for the
+account. Use the existing resend flow to issue a new verification link.
+Sessions remain assigned to the same account. With
+`require_email_verification` enabled, the session cannot access protected
+routes until the address is verified again.
+
+## Delivering public reset and verification requests
+
+With a configured sink, both public request endpoints return 202 once the
+database has accepted the request. Unknown and already verified addresses
+follow the same queue path. SMTP errors never change this response. A worker
+checks the account and its generation before minting a link. Jobs contain a
+bucket digest, the optional account reference and delivery metadata. They
+never store the plaintext link. A newer request supersedes any waiting job
+for the same address and purpose.
+
+Each service tries up to four immediate deliveries concurrently. In production,
+also schedule **`service.dispatch_pending_notifications(50).await`** every
+few seconds on a worker with the same store, settings and sink. The worker
+recovers backlog after saturation, restart or transport failure. Use
+`.with_external_notice_worker()` on the HTTP service to do all such delivery
+in workers. Set transport timeouts below the 60-second claim period.
+Workers attempt a job at most five times before link expiry. A failed send
+invalidates its own link. A crash after delivery can cause a second message
+with a new link. Only the latest link works. Record worker errors, monitor
+`failed_notification_count().await` and run `prune_expired()` periodically.
+The initial registration message and an authenticated change of address go
+directly through the configured sink.
+
+## Profile changes
+
+All four operations require a valid session, `current_password` and, for
+enrolled users, a fresh authenticator or recovery `code`.
+
+| HTTP operation | Additional form fields | Result |
+| --- | --- | --- |
+| `POST /user/profile-information` | `name`, `email` | 204 for a name change. A new address receives a confirmation link and returns 202. Verification switches the address and revokes existing sessions. Submitting the current address cancels a pending change. |
+| `POST /user/password` | `password`, `password_confirmation` | Revokes sessions and reset links, then redirects to login. |
+| `POST /user/logout-other-sessions` | None | Preserves the requesting session and revokes all others. |
+| `DELETE /user` | None | Deletes the account and its browser credentials, then expires the cookie. |
+
+## Authenticator enrollment
+
+Enable the `two-factor` feature and set `config.enable_two_factor = true`.
+Call `AuthService::connect_with_two_factor(config, database_url, keys)` with
+a dedicated `KeyRing::new(active_key, &previous_keys)`. Use a generated
+32-byte base64 key from a secret manager, shared across replicas. The
+`rf_encryption::Encryptor::generate_key()` helper produces the supported
+format. Enrollment requires HTTPS. Existing enrollments remain protected if
+a replica lacks the feature or key.
+
+1. With an authenticated session, submit `password` to
+   `POST /user/two-factor-authentication`. Display the returned SVG or Base32
+   secret privately. Pending enrollment expires in ten minutes.
+2. Send the six-digit `code` to `POST /user/confirmed-two-factor-authentication`.
+   Store the eight recovery codes shown once. Confirmation revokes prior sessions.
+3. Include `code` with the email and password on subsequent logins. Codes
+   have a 30-second time step and one interval of clock tolerance. The
+   database arbitrates replay across replicas. Each recovery code works once.
+4. Send a fresh `password` and `code` to `POST /user/two-factor-recovery-codes`
+   to replace codes, or `DELETE /user/two-factor-authentication` to disable
+   the factor. Either operation revokes the other credentials for that session.
+
+The database holds encrypted authenticator secrets and digests of recovery
+codes, session tokens and email challenges. Successful TOTP use re-encrypts
+the secret with the active key. Retain previous keys until every enrollment
+has been migrated, including dormant accounts. Losing a key can prevent login.
+Applications supply their own enrollment UI and recovery support.
+
+## Existing repositories
+
+The separate `repositories` module expects an application-owned PostgreSQL
+schema. It uses `users`, `sessions`, `password_resets` and `email_verifications`.
+It does not populate the browser tables. A unique email constraint and unique
+token columns holding at least 64 characters are required. Invalidate old
+plaintext tokens during upgrade. Lookups by user, email or UUID now return
+an empty token. Use `consume_reset` and `consume_verification` for single-use
+redemption. The matching in-memory managers expose `consume`.
+
+Run `cargo test --locked -p rf-auth-scaffolding` for local tests. With
+`RF_BROWSER_AUTH_TEST_PG_URL` set to a fresh PostgreSQL fixture on
+`127.0.0.1`, run `cargo test --locked -p rf-auth-scaffolding --lib -- --include-ignored`.
+The tests use a local notification sink.
+
+
+## TLS transport
+
+The built-in email service uses implicit TLS 1.3 with pure ML-KEM768
+on SMTP port 465. To use a different implicit-TLS port or a private CA,
+configure `with_smtp_port` and `with_smtp_private_roots`.
+
+For the independent relay check, configure a loopback
+`RF_AUTH_TEST_SMTP_ADDR`, its PEM trust root in `RF_AUTH_TEST_SMTP_CA`,
+and `RF_AUTH_TEST_SMTP_ACCEPTED=true` only for the pure ML-KEM relay.
+
+```sh
+cargo test --locked -p rf-auth-scaffolding --features email \
+  --test pq_smtp -- --ignored
 ```
-
-### Generate Verification Token
-
-```rust
-use foundry_auth_scaffolding::models::EmailVerification;
-
-let token = auth_service.generate_token();
-let verification = EmailVerification::new(
-    user.id,
-    token.clone(),
-    config.email_verification_lifetime
-);
-
-// Store verification in database
-// Send email with verification link
-let verification_url = format!(
-    "{}/auth/email/verify/{}",
-    config.app_url,
-    token
-);
-```
-
-### Verify Email
-
-```rust
-// Look up verification by token
-let verification = db.find_verification(&token).await?;
-
-// Validate token hasn't expired
-if verification.is_expired() {
-    return Err(AuthError::TokenExpired);
-}
-
-// Mark user email as verified
-user.mark_email_as_verified();
-db.update_user(&user).await?;
-
-// Delete verification token
-db.delete_verification(&verification.id).await?;
-```
-
-## Password Reset
-
-### Request Password Reset
-
-```rust
-use foundry_auth_scaffolding::models::PasswordReset;
-
-// User requests password reset
-let email = "john@example.com";
-
-// Generate reset token
-let token = auth_service.generate_token();
-let reset = PasswordReset::new(
-    email.to_string(),
-    token.clone(),
-    config.password_reset_lifetime  // 1 hour
-);
-
-// Store reset token in database
-db.store_password_reset(&reset).await?;
-
-// Send password reset email
-let reset_url = format!(
-    "{}/auth/password/reset?token={}&email={}",
-    config.app_url,
-    token,
-    urlencoding::encode(email)
-);
-```
-
-### Reset Password
-
-```rust
-// Validate reset token
-let reset = db.find_password_reset(&token).await?;
-
-if reset.is_expired() {
-    return Err(AuthError::TokenExpired);
-}
-
-// Validate email matches
-if reset.email != user.email {
-    return Err(AuthError::InvalidToken);
-}
-
-// Hash new password
-let new_password_hash = auth_service.hash_password(&new_password)?;
-
-// Update user password
-user.password_hash = new_password_hash;
-db.update_user(&user).await?;
-
-// Delete reset token
-db.delete_password_reset(&reset.id).await?;
-```
-
-## Two-Factor Authentication
-
-### Enable 2FA
-
-```rust
-use foundry_auth_scaffolding::two_factor::TwoFactorService;
-
-let two_factor = TwoFactorService::new(config.app_name.clone());
-
-// Generate TOTP secret
-let secret = two_factor.generate_secret();
-
-// Generate recovery codes
-let recovery_codes = two_factor.generate_recovery_codes(10);
-
-// Generate QR code for authenticator app
-let qr_code_svg = two_factor.generate_qr_code(&user.email, &secret)?;
-
-// Display QR code and recovery codes to user
-// User scans QR code with authenticator app (Google Authenticator, Authy, etc.)
-
-// After user confirms setup, enable 2FA
-user.enable_two_factor(secret, recovery_codes);
-db.update_user(&user).await?;
-```
-
-### Verify 2FA Code
-
-```rust
-// During login, after password verification
-if user.has_two_factor() {
-    // Prompt user for 2FA code
-    let code = "123456";  // From user input
-
-    // Verify TOTP code
-    if two_factor.verify_code(&user.two_factor_secret.unwrap(), code)? {
-        // 2FA successful
-        let session = auth_service.create_session(&user, remember);
-        Ok(session)
-    } else {
-        Err(AuthError::InvalidTwoFactorCode)
-    }
-}
-```
-
-### Recovery Codes
-
-```rust
-// User lost access to authenticator app
-let recovery_code = "1234-5678";  // From user input
-
-// Verify and use recovery code
-if let Some(mut codes) = user.two_factor_recovery_codes.clone() {
-    if two_factor.use_recovery_code(&mut codes, recovery_code) {
-        // Recovery code valid, update user
-        user.two_factor_recovery_codes = Some(codes);
-        db.update_user(&user).await?;
-
-        // Allow login
-        let session = auth_service.create_session(&user, false);
-        Ok(session)
-    } else {
-        Err(AuthError::InvalidRecoveryCode)
-    }
-}
-```
-
-### Disable 2FA
-
-```rust
-// Verify password first
-auth_service.verify_password(&password, &user.password_hash)?;
-
-// Disable 2FA
-user.disable_two_factor();
-db.update_user(&user).await?;
-```
-
-## Session Management
-
-### Session Configuration
-
-```rust
-let config = AuthConfig {
-    session_lifetime: 7200,        // 2 hours (normal)
-    remember_lifetime: 2592000,    // 30 days (remember me)
-    ..Default::default()
-};
-```
-
-### Create Session
-
-```rust
-let session = auth_service.create_session(&user, remember);
-
-// Store session in database
-db.store_session(&session).await?;
-
-// Set session cookie
-let cookie = Cookie::build("session_token", session.token.clone())
-    .path("/")
-    .http_only(true)
-    .secure(true)  // HTTPS only
-    .same_site(SameSite::Lax)
-    .finish();
-```
-
-### Validate Session
-
-```rust
-// Get session token from cookie
-let token = cookie.value();
-
-// Look up session
-let session = db.find_session_by_token(token).await?;
-
-// Check if expired
-if session.is_expired() {
-    return Err(AuthError::SessionExpired);
-}
-
-// Update last activity
-session.touch();
-db.update_session(&session).await?;
-
-// Get user
-let user = db.find_user(session.user_id).await?;
-```
-
-### Logout
-
-```rust
-// Invalidate session
-db.delete_session(&session.id).await?;
-
-// Clear session cookie
-let cookie = Cookie::build("session_token", "")
-    .path("/")
-    .max_age(Duration::seconds(0))
-    .finish();
-```
-
-### Logout All Devices
-
-```rust
-// Delete all sessions for user
-db.delete_all_user_sessions(user.id).await?;
-```
-
-## Middleware
-
-### Require Authentication
-
-```rust
-use foundry_auth_scaffolding::middleware::RequireAuth;
-use axum::{Router, routing::get};
-
-let protected_routes = Router::new()
-    .route("/dashboard", get(dashboard))
-    .route("/profile", get(profile))
-    .layer(RequireAuth::new(db.clone()));
-```
-
-### Optional Authentication
-
-```rust
-use foundry_auth_scaffolding::middleware::OptionalAuth;
-
-let mixed_routes = Router::new()
-    .route("/home", get(home))  // Works for both authenticated and guest users
-    .layer(OptionalAuth::new(db.clone()));
-```
-
-## Password Requirements
-
-The default password validation requires:
-- Minimum 8 characters
-- Password confirmation must match
-
-### Custom Password Validation
-
-```rust
-impl RegisterData {
-    pub fn validate_custom(&self) -> Result<(), AuthError> {
-        if self.password != self.password_confirmation {
-            return Err(AuthError::PasswordMismatch);
-        }
-
-        if self.password.len() < 12 {
-            return Err(AuthError::PasswordTooShort);
-        }
-
-        if !self.password.chars().any(|c| c.is_numeric()) {
-            return Err(AuthError::PasswordNeedsNumber);
-        }
-
-        if !self.password.chars().any(|c| c.is_uppercase()) {
-            return Err(AuthError::PasswordNeedsUppercase);
-        }
-
-        if !self.password.chars().any(|c| "!@#$%^&*".contains(c)) {
-            return Err(AuthError::PasswordNeedsSpecialChar);
-        }
-
-        Ok(())
-    }
-}
-```
-
-## Database Integration
-
-### User Model
-
-```rust
-use sqlx::FromRow;
-use foundry_auth_scaffolding::models::User;
-
-// Implement database operations
-impl User {
-    async fn find_by_email(
-        pool: &PgPool,
-        email: &str
-    ) -> Result<Option<Self>, sqlx::Error> {
-        sqlx::query_as::<_, User>(
-            "SELECT * FROM users WHERE email = $1"
-        )
-        .bind(email)
-        .fetch_optional(pool)
-        .await
-    }
-
-    async fn create(
-        pool: &PgPool,
-        user: &User
-    ) -> Result<User, sqlx::Error> {
-        sqlx::query_as::<_, User>(
-            "INSERT INTO users (id, name, email, password_hash, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING *"
-        )
-        .bind(user.id)
-        .bind(&user.name)
-        .bind(&user.email)
-        .bind(&user.password_hash)
-        .bind(user.created_at)
-        .bind(user.updated_at)
-        .fetch_one(pool)
-        .await
-    }
-}
-```
-
-### Session Model
-
-```rust
-impl Session {
-    async fn find_by_token(
-        pool: &PgPool,
-        token: &str
-    ) -> Result<Option<Self>, sqlx::Error> {
-        sqlx::query_as::<_, Session>(
-            "SELECT * FROM sessions WHERE token = $1"
-        )
-        .bind(token)
-        .fetch_optional(pool)
-        .await
-    }
-
-    async fn delete_expired(pool: &PgPool) -> Result<u64, sqlx::Error> {
-        let result = sqlx::query(
-            "DELETE FROM sessions WHERE expires_at < NOW()"
-        )
-        .execute(pool)
-        .await?;
-
-        Ok(result.rows_affected())
-    }
-}
-```
-
-## Email Integration
-
-Enable the `email` feature to use email functionality:
-
-```toml
-[dependencies]
-foundry-auth-scaffolding = { version = "0.1", features = ["email"] }
-```
-
-### Send Email
-
-```rust
-#[cfg(feature = "email")]
-use foundry_auth_scaffolding::email::EmailService;
-
-let email_service = EmailService::new(
-    "smtp.example.com".to_string(),
-    587,
-    "noreply@example.com".to_string(),
-    "smtp_password".to_string(),
-);
-
-// Send verification email
-email_service.send_verification_email(
-    &user.email,
-    &user.name,
-    &verification_url
-).await?;
-
-// Send password reset email
-email_service.send_password_reset_email(
-    &user.email,
-    &user.name,
-    &reset_url
-).await?;
-```
-
-## Testing
-
-```rust
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use foundry_auth_scaffolding::{AuthService, AuthConfig, RegisterData};
-
-    #[test]
-    fn test_user_registration() {
-        let config = AuthConfig::default();
-        let service = AuthService::new(config);
-
-        let data = RegisterData {
-            name: "Test User".to_string(),
-            email: "test@example.com".to_string(),
-            password: "password123".to_string(),
-            password_confirmation: "password123".to_string(),
-        };
-
-        let user = service.register(data).unwrap();
-        assert_eq!(user.email, "test@example.com");
-        assert!(!user.has_verified_email());
-    }
-
-    #[test]
-    fn test_password_verification() {
-        let config = AuthConfig::default();
-        let service = AuthService::new(config);
-
-        let password = "my_secure_password";
-        let hash = service.hash_password(password).unwrap();
-
-        assert!(service.verify_password(password, &hash).unwrap());
-        assert!(!service.verify_password("wrong", &hash).unwrap());
-    }
-}
-```
-
-## Security Best Practices
-
-Review the [security guide](../../docs/security/README.md) and check the following areas in your application.
-- Password hashing with Argon2
-- Session security
-- CSRF protection
-- Rate limiting
-- Two-factor authentication
-- Secure token generation
-
-## Examples
-
-Follow the [request handlers](src/handlers.rs), [email verification](src/email_verification.rs),
-[password handling](src/password.rs), [two-factor authentication](src/two_factor.rs)
-and [session management](src/session.rs) in this extension.
-
-## Production Deployment
-
-- [ ] Enable HTTPS for all authentication endpoints
-- [ ] Use environment variables for sensitive configuration
-- [ ] Implement rate limiting on login/register endpoints
-- [ ] Enable email verification for production
-- [ ] Configure session cleanup job
-- [ ] Set up monitoring for failed login attempts
-- [ ] Implement account lockout after multiple failed attempts
-- [ ] Use secure, httpOnly cookies for sessions
-- [ ] Configure CSRF protection
-- [ ] Set appropriate session lifetimes
-
-## License
-
-MIT OR Apache-2.0

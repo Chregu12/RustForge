@@ -132,7 +132,7 @@ pub enum MailDriver {
 /// |--------|-------------|---------------------|
 /// | `SmtpEnvConfig` (this) | `MailConfig::smtp()` | `host`, `port` only |
 /// | `SmtpConfig` (backends) | `Mail::smtp()` / `SmtpMailer::new()` | `username`, `password`, `from_address` |
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SmtpEnvConfig {
     /// SMTP server host
     pub host: String,
@@ -158,13 +158,28 @@ pub struct SmtpEnvConfig {
     pub starttls: bool,
 }
 
+impl std::fmt::Debug for SmtpEnvConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SmtpEnvConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("encryption", &self.encryption)
+            .field("timeout", &self.timeout)
+            .field("starttls", &self.starttls)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Deprecated alias for [`SmtpEnvConfig`].
 ///
 /// Use `SmtpEnvConfig` for application-level SMTP connection settings (loaded
 /// from env vars / config files). For the backend-facing config used with
 /// [`crate::facade::Mail::smtp`] and [`crate::SmtpMailer`], use
 /// [`crate::SmtpConfig`] instead.
-#[deprecated(since = "1.0.0-rc.2", note = "Use SmtpEnvConfig for application-level SMTP config or SmtpConfig (from rf_mail::backends) for Mail::smtp() / SmtpMailer::new()")]
+#[deprecated(
+    since = "1.0.0-rc.2",
+    note = "Use SmtpEnvConfig for application-level SMTP config or SmtpConfig (from rf_mail::backends) for Mail::smtp() / SmtpMailer::new()"
+)]
 pub type SmtpMailConfig = SmtpEnvConfig;
 
 impl SmtpEnvConfig {
@@ -367,8 +382,8 @@ mod tests {
     fn test_smtp_mail_config_deprecated_alias_resolves() {
         // `SmtpMailConfig` is a deprecated type alias for `SmtpEnvConfig`.
         // Creating one and calling its constructor proves the alias is live.
-        let via_alias: SmtpMailConfig = SmtpEnvConfig::new("mail.example.com", 465)
-            .with_encryption(Encryption::Tls);
+        let via_alias: SmtpMailConfig =
+            SmtpEnvConfig::new("mail.example.com", 465).with_encryption(Encryption::Tls);
         assert_eq!(via_alias.host, "mail.example.com");
         assert_eq!(via_alias.port, 465);
         assert_eq!(via_alias.encryption, Encryption::Tls);

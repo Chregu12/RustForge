@@ -1,0 +1,36 @@
+use rf::background::queue::{async_trait::async_trait, Job, QueueError, QueueResult};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct @TYPE@ {
+    pub report_id: u64,
+}
+
+#[async_trait]
+impl Job for @TYPE@ {
+    fn job_type(&self) -> &'static str {
+        stringify!(@TYPE@)
+    }
+
+    fn queue(&self) -> &str {
+        @QUEUE@
+    }
+
+    async fn handle(&self) -> QueueResult<()> {
+        let id = self.report_id;
+        // Use a stable business identifier so a retry safely replaces the same file.
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            use std::io::Write;
+            let dir = "storage/jobs/@TYPE@";
+            crate::settings::ensure_directory(dir)?;
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            writeln!(file, "@TYPE@ {id}")?;
+            file.as_file().sync_all()?;
+            file.persist(format!("{dir}/{id}.txt"))?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| QueueError::WorkerError(e.to_string()))?
+        .map_err(|e| QueueError::JobFailed(e.to_string()))
+    }
+}

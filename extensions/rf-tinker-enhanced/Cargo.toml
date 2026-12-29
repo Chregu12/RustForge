@@ -17,7 +17,6 @@ tokio.workspace = true
 tracing.workspace = true
 rf-plugins = { path = "../rf-plugins" }
 dirs = "5.0"
-syntect = "5.2"
 colored = "2.1"
 
 [dev-dependencies]

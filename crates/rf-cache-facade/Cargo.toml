@@ -8,5 +8,9 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 rf-cache = { path = "../rf-cache" }
 
+[features]
+redis-backend = ["rf-cache/redis-backend"]
+redis-tls = ["redis-backend", "rf-cache/redis-tls"]
+
 [package.metadata.rustforge]
 tier = "stub"

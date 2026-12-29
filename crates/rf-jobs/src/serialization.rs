@@ -55,7 +55,12 @@ pub(crate) fn retry_at(now: Timestamp, base_seconds: u64, attempt: u32) -> Times
     2_u64
         .checked_pow(attempt)
         .and_then(|factor| base_seconds.checked_mul(factor))
-        .and_then(|seconds| now.checked_add(Duration::from_secs(seconds)).ok())
+        .and_then(|seconds| {
+            i64::try_from(seconds)
+                .ok()
+                .map(jiff::SignedDuration::from_secs)
+        })
+        .and_then(|delay| now.checked_add(delay).ok())
         .unwrap_or(Timestamp::MAX)
 }
 
@@ -96,7 +101,8 @@ impl SerializedJob {
         let now = Timestamp::now();
         let available_at = now
             .checked_add(delay)
-            .map_err(|e| JobError::Custom(format!("Invalid delay duration: {}", e)))?;
+            .ok()
+            .ok_or_else(|| JobError::Custom("Invalid delay duration".into()))?;
 
         Ok(Self {
             id: uuid::Uuid::new_v4(),

@@ -42,10 +42,11 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use syn::{
+    bracketed,
     parse::{Parse, ParseStream},
     parse_macro_input,
+    punctuated::Punctuated,
     Ident, ItemFn, LitStr, Token,
-    punctuated::Punctuated, bracketed,
 };
 
 /// Parsed exception handler definition
@@ -137,9 +138,13 @@ pub fn exception_handler_impl(input: TokenStream) -> TokenStream {
     let dont_report_check = if def.dont_report.is_empty() {
         quote! { false }
     } else {
-        let checks: Vec<TokenStream2> = def.dont_report.iter().map(|ex| {
-            quote! { error.is::<#ex>() }
-        }).collect();
+        let checks: Vec<TokenStream2> = def
+            .dont_report
+            .iter()
+            .map(|ex| {
+                quote! { error.is::<#ex>() }
+            })
+            .collect();
         quote! { #(#checks)||* }
     };
 
@@ -336,7 +341,12 @@ pub fn abort_if_impl(input: TokenStream) -> TokenStream {
             } else {
                 None
             };
-            Ok(AbortIfArgs { condition, _comma, code, message })
+            Ok(AbortIfArgs {
+                condition,
+                _comma,
+                code,
+                message,
+            })
         }
     }
 
@@ -381,7 +391,12 @@ pub fn abort_unless_impl(input: TokenStream) -> TokenStream {
             } else {
                 None
             };
-            Ok(AbortUnlessArgs { condition, _comma, code, message })
+            Ok(AbortUnlessArgs {
+                condition,
+                _comma,
+                code,
+                message,
+            })
         }
     }
 

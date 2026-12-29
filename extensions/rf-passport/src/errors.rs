@@ -1,7 +1,7 @@
 //! Error types for OAuth2 operations
 
 use axum::{
-    http::StatusCode,
+    http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -38,6 +38,15 @@ pub enum PassportError {
     /// Access denied
     #[error("access_denied: {0}")]
     AccessDenied(String),
+
+    #[error("Device authorization is pending")]
+    DevicePending,
+    #[error("Device polling is too frequent")]
+    DeviceSlowDown,
+    #[error("Device authorization has expired")]
+    DeviceExpired,
+    #[error("Device authorization was denied")]
+    DeviceDenied,
 
     /// Token expired
     #[error("Token has expired")]
@@ -101,6 +110,10 @@ impl PassportError {
     /// Convert error to OAuth2 error type string
     pub fn error_type(&self) -> String {
         match self {
+            Self::DevicePending => "authorization_pending".into(),
+            Self::DeviceSlowDown => "slow_down".into(),
+            Self::DeviceExpired => "expired_token".into(),
+            Self::DeviceDenied => "access_denied".into(),
             Self::InvalidRequest(_) => "invalid_request".to_string(),
             Self::InvalidClient(_) => "invalid_client".to_string(),
             Self::InvalidGrant(_) => "invalid_grant".to_string(),
@@ -125,7 +138,11 @@ impl PassportError {
     /// Get HTTP status code for error
     pub fn status_code(&self) -> StatusCode {
         match self {
-            Self::InvalidRequest(_)
+            Self::DevicePending
+            | Self::DeviceSlowDown
+            | Self::DeviceExpired
+            | Self::DeviceDenied
+            | Self::InvalidRequest(_)
             | Self::InvalidGrant(_)
             | Self::UnsupportedGrantType(_)
             | Self::InvalidScope(_)
@@ -154,7 +171,21 @@ impl PassportError {
     pub fn to_oauth2_response(&self) -> OAuth2ErrorResponse {
         OAuth2ErrorResponse {
             error: self.error_type(),
-            error_description: self.to_string(),
+            error_description: match self {
+                Self::DatabaseError(_) | Self::InternalError(_) | Self::ConfigurationError(_) => {
+                    "OAuth operation failed".to_owned()
+                }
+                Self::InvalidClient(_) | Self::ClientNotFound => {
+                    "Invalid client credentials".to_owned()
+                }
+                Self::InvalidRequest(_) => "Invalid OAuth request".to_owned(),
+                Self::InvalidGrant(_) | Self::PkceVerificationFailed(_) => {
+                    "Invalid authorization grant".to_owned()
+                }
+                Self::UnsupportedGrantType(_) => "Unsupported grant type".to_owned(),
+                Self::InvalidScope(_) => "Invalid scope".to_owned(),
+                _ => self.to_string(),
+            },
             error_uri: None,
         }
     }
@@ -165,7 +196,14 @@ impl IntoResponse for PassportError {
     fn into_response(self) -> Response {
         let status = self.status_code();
         let body = Json(self.to_oauth2_response());
-        (status, body).into_response()
+        let mut response = (status, crate::oauth::no_store(), body).into_response();
+        if matches!(self, Self::InvalidClient(_) | Self::ClientNotFound) {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static(r#"Basic realm="oauth""#),
+            );
+        }
+        response
     }
 }
 

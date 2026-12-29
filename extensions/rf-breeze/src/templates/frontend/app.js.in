@@ -1,0 +1,10 @@
+import 'vite/modulepreload-polyfill';
+import './app.css';
+
+const forms = document.querySelectorAll('.breeze-page form');
+for (const form of forms) {
+  form.addEventListener('submit', () => form.setAttribute('aria-busy', 'true'));
+}
+window.addEventListener('pageshow', () => {
+  for (const form of forms) form.removeAttribute('aria-busy');
+});

@@ -5,6 +5,9 @@ edition = "2021"
 description = "Laravel-style global helper functions for RustForge framework"
 license = "MIT"
 
+[features]
+localization = ["dep:rf-i18n"]
+
 [dependencies]
 # Web framework
 axum = "0.8"
@@ -32,8 +35,11 @@ once_cell = "1.19"
 parking_lot = "0.12"
 
 # Internal dependencies
+rf-web = { path = "../rf-web", default-features = false }
+rf-routing = { path = "../rf-routing" }
+url = "2"
 rf-response = { path = "../rf-response" }
-rf-web = { path = "../rf-web" }
+rf-i18n = { path = "../rf-i18n", optional = true, default-features = false }
 
 [dev-dependencies]
 tokio = { version = "1.0", features = ["full", "test-util"] }

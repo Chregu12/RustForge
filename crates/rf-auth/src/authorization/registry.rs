@@ -65,6 +65,15 @@ impl PolicyRegistry {
             .insert(type_id, Arc::new(Arc::new(policy) as Arc<dyn Policy<U, R>>));
     }
 
+    /// Clone the registered policy without holding the registry lock across an await.
+    /// A policy for a different principal type cannot authorize this request.
+    pub fn resolve<U: 'static, R: 'static>(&self) -> Option<Arc<dyn Policy<U, R>>> {
+        self.policies
+            .get(&TypeId::of::<R>())?
+            .downcast_ref::<Arc<dyn Policy<U, R>>>()
+            .cloned()
+    }
+
     /// Check if a user can perform an action on a resource
     ///
     /// # Arguments

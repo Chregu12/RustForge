@@ -99,9 +99,7 @@ impl MessageBuilder {
 
     /// Build the message (validates before returning)
     pub fn build(self) -> Result<Message, MailError> {
-        self.message
-            .validate()
-            .map_err(MailError::InvalidMessage)?;
+        self.message.validate().map_err(MailError::InvalidMessage)?;
 
         Ok(self.message)
     }

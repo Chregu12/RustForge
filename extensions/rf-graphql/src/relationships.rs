@@ -3,9 +3,9 @@
 //! Provides traits and utilities for handling relationships between GraphQL objects.
 
 use async_graphql::{Context, Result};
-use futures::future::BoxFuture;
 
 /// Trait for models with relationships
+#[async_trait::async_trait]
 pub trait HasRelationships: Send + Sync {
     /// The ID type for this model
     type Id: Send + Sync;
@@ -15,23 +15,17 @@ pub trait HasRelationships: Send + Sync {
 }
 
 /// Trait for "has many" relationships
+#[async_trait::async_trait]
 pub trait HasMany<Related>: HasRelationships
 where
     Related: Send + Sync,
 {
     /// Load related items
-    fn load_many<'model, 'ctx, 'schema, 'call>(
-        &'model self,
-        ctx: &'ctx Context<'schema>,
-    ) -> BoxFuture<'call, Result<Vec<Related>>>
-    where
-        'model: 'call,
-        'ctx: 'call,
-        'schema: 'call,
-        Self: 'call;
+    async fn load_many(&self, ctx: &Context<'_>) -> Result<Vec<Related>>;
 }
 
 /// Trait for "belongs to" relationships
+#[async_trait::async_trait]
 pub trait BelongsTo<Related>: HasRelationships
 where
     Related: Send + Sync,
@@ -40,49 +34,27 @@ where
     fn foreign_key(&self) -> Option<i64>;
 
     /// Load the related item
-    fn load_one<'model, 'ctx, 'schema, 'call>(
-        &'model self,
-        ctx: &'ctx Context<'schema>,
-    ) -> BoxFuture<'call, Result<Option<Related>>>
-    where
-        'model: 'call,
-        'ctx: 'call,
-        'schema: 'call,
-        Self: 'call;
+    async fn load_one(&self, ctx: &Context<'_>) -> Result<Option<Related>>;
 }
 
 /// Trait for "has one" relationships
+#[async_trait::async_trait]
 pub trait HasOne<Related>: HasRelationships
 where
     Related: Send + Sync,
 {
     /// Load the related item
-    fn load_one<'model, 'ctx, 'schema, 'call>(
-        &'model self,
-        ctx: &'ctx Context<'schema>,
-    ) -> BoxFuture<'call, Result<Option<Related>>>
-    where
-        'model: 'call,
-        'ctx: 'call,
-        'schema: 'call,
-        Self: 'call;
+    async fn load_one(&self, ctx: &Context<'_>) -> Result<Option<Related>>;
 }
 
 /// Trait for "many to many" relationships
+#[async_trait::async_trait]
 pub trait BelongsToMany<Related>: HasRelationships
 where
     Related: Send + Sync,
 {
     /// Load related items through a pivot table
-    fn load_many<'model, 'ctx, 'schema, 'call>(
-        &'model self,
-        ctx: &'ctx Context<'schema>,
-    ) -> BoxFuture<'call, Result<Vec<Related>>>
-    where
-        'model: 'call,
-        'ctx: 'call,
-        'schema: 'call,
-        Self: 'call;
+    async fn load_many(&self, ctx: &Context<'_>) -> Result<Vec<Related>>;
 }
 
 // Note: Helper functions for DataLoader removed due to Rust trait limitations
@@ -97,7 +69,7 @@ mod tests {
     use super::*;
     use async_graphql::*;
 
-    #[derive(Clone, SimpleObject)]
+    #[derive(Clone)]
     struct User {
         id: i64,
         name: String,
@@ -111,7 +83,7 @@ mod tests {
         }
     }
 
-    #[derive(Clone, SimpleObject)]
+    #[derive(Clone)]
     struct Post {
         id: i64,
         title: String,
@@ -167,37 +139,38 @@ mod tests {
         async fn posts(&self, ctx: &Context<'_>, user_id: i64) -> Result<Vec<Post>> {
             User {
                 id: user_id,
-                name: String::new(),
+                name: format!("User {user_id}"),
             }
             .load_many(ctx)
             .await
         }
+    }
 
-        async fn author(&self, ctx: &Context<'_>, user_id: i64) -> Result<Option<User>> {
-            let post = Post {
-                id: 1,
-                title: "Post 1".to_string(),
-                user_id,
-            };
-            post.load_one(ctx).await
+    #[Object]
+    impl Post {
+        async fn title(&self) -> &str {
+            &self.title
+        }
+
+        async fn author(&self, ctx: &Context<'_>) -> Result<Option<String>> {
+            Ok(self.load_one(ctx).await?.map(|user| user.name))
         }
     }
 
     #[tokio::test]
-    async fn test_load_relationships() {
-        let schema = Schema::new(QueryRoot, EmptyMutation, EmptySubscription);
-        let response = schema
-            .execute("{ posts(userId: 7) { id title userId } author(userId: 7) { id name } }")
+    async fn nested_query_resolves_has_many_and_belongs_to() {
+        let schema = Schema::build(QueryRoot, EmptyMutation, EmptySubscription).finish();
+        let result = schema
+            .execute("{ posts(userId: 42) { title author } }")
             .await;
-        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(
-            response.data.into_json().unwrap(),
-            serde_json::json!({
+            result.data,
+            value!({
                 "posts": [
-                    {"id": 1, "title": "Post 1", "userId": 7},
-                    {"id": 2, "title": "Post 2", "userId": 7}
-                ],
-                "author": {"id": 7, "name": "User 7"}
+                    {"title": "Post 1", "author": "User 42"},
+                    {"title": "Post 2", "author": "User 42"}
+                ]
             })
         );
     }

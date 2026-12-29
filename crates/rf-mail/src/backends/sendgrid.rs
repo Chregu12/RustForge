@@ -110,7 +110,13 @@ pub struct SendGridMailer {
 impl SendGridMailer {
     /// Create a new SendGrid mailer
     pub fn new(config: SendGridConfig) -> Self {
-        let client = reqwest::Client::new();
+        let client = rf_tls::http_client_builder()
+            .expect("initialize mail HTTPS policy")
+            .https_only(true)
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("initialize mail HTTPS transport");
         Self { config, client }
     }
 
@@ -285,21 +291,9 @@ impl SendGridMailer {
             .json(&body)
             .send()
             .await
-            .map_err(|e| MailError::SendFailed(e.to_string()))?;
+            .map_err(|_| MailError::SendFailed("SendGrid request failed".into()))?;
 
-        let status = response.status();
-
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Failed to read error response".to_string());
-
-            return Err(MailError::SendFailed(format!(
-                "SendGrid API error ({}): {}",
-                status, error_text
-            )));
-        }
+        super::check_api_status("SendGrid", response.status())?;
 
         // SendGrid returns 202 Accepted with X-Message-Id header
         tracing::info!("Email sent via SendGrid successfully");

@@ -25,7 +25,7 @@ use crate::error::AppError;
 /// Extension trait turning "value might be absent" into an `AppError::NotFound`
 /// (`404`) so it can be propagated with `?`.
 ///
-/// See the [module docs](self) for the motivation.
+/// See the module documentation for the motivation.
 pub trait OrNotFound<T> {
     /// Map an absent value to a `404` with a generic `"Resource"` label.
     ///

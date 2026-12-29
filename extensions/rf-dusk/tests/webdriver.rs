@@ -74,7 +74,7 @@ async fn handle(
             if body["url"] == "https://application.example/broken" =>
         {
             status = StatusCode::INTERNAL_SERVER_ERROR;
-            json!({"error": "unknown error", "message": "navigation rejected", "stacktrace": ""})
+            json!({"error": "unknown error", "message": "navigation rejected with confidential relay detail", "stacktrace": ""})
         }
         (
             Method::POST,
@@ -95,7 +95,7 @@ async fn handle(
             Some("#checkbox") => json!({"element-6066-11e4-a52e-4f735466cecf": "checkbox"}),
             _ => json!({"element-6066-11e4-a52e-4f735466cecf": "element"}),
         },
-        (Method::GET, "/session/dusk/element/checkbox/property/checked") => json!(state.checked),
+        (Method::GET, "/session/dusk/element/checkbox/selected") => json!(state.checked),
         (Method::POST, "/session/dusk/element/checkbox/click") => {
             state.checked = !state.checked;
             Value::Null
@@ -107,6 +107,7 @@ async fn handle(
             | "/session/dusk/element/element/value",
         ) => Value::Null,
         (Method::GET, "/session/dusk/element/element/property/value") => json!("hello"),
+        (Method::GET, "/session/dusk/element/element/text") => json!("Summary"),
         (Method::GET, "/session/dusk/element/element/displayed") => json!(true),
         (Method::POST, "/session/dusk/execute/sync") => json!({"script_result": 42}),
         (Method::GET, "/session/dusk/screenshot") => json!("AQID"),
@@ -124,7 +125,7 @@ async fn handle(
     (status, Json(json!({"value": value})))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preserves_browser_selection_and_headless_capabilities() {
     let server = MockDriver::start().await;
     for (kind, name, options, headless_arg, headless) in [
@@ -182,7 +183,7 @@ async fn preserves_browser_selection_and_headless_capabilities() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sends_navigation_interaction_and_assertion_commands_over_webdriver() {
     let server = MockDriver::start().await;
     let screens = tempfile::tempdir().unwrap();
@@ -223,10 +224,10 @@ async fn sends_navigation_interaction_and_assertion_commands_over_webdriver() {
 
     browser.assert_not_present("#missing").await.unwrap();
     assert!(
-        matches!(browser.click("#missing").await, Err(DuskError::ElementNotFound(selector)) if selector == "#missing")
+        matches!(browser.click("#missing").await, Err(DuskError::ElementNotFound(selector)) if selector == "Requested element")
     );
     assert!(
-        matches!(browser.visit("/broken").await, Err(DuskError::BrowserError(message)) if message.contains("navigation rejected"))
+        matches!(browser.visit("/broken").await, Err(DuskError::BrowserError(message)) if message == "WebDriver command failed")
     );
     browser.quit().await.unwrap();
     browser.quit().await.unwrap();
@@ -236,6 +237,14 @@ async fn sends_navigation_interaction_and_assertion_commands_over_webdriver() {
 
     let state = server.state.lock().unwrap();
     let commands = &state.commands;
+    assert!(commands
+        .iter()
+        .any(|command| command.path == "/session/dusk/element"
+            && command.body["value"] == "#missing"));
+    assert!(commands
+        .iter()
+        .any(|command| command.path == "/session/dusk/url"
+            && command.body["url"] == "https://application.example/broken"));
     assert!(commands.iter().any(|command| command.method == Method::POST
         && command.path == "/session/dusk/url"
         && command.body["url"] == "https://application.example/report"));

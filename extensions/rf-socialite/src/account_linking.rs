@@ -3,14 +3,16 @@
 //! This module provides utilities for linking OAuth social accounts
 //! to user accounts in your application.
 
-use jiff::Timestamp;
+use crate::{SocialiteError, TokenResponse, User};
+use async_trait::async_trait;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// Social account representation
 ///
 /// This structure represents a linked social account in your database.
 /// You should create a corresponding database table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SocialAccount {
     /// Primary key
     pub id: i64,
@@ -88,12 +90,41 @@ impl SocialAccount {
     /// Check if token needs refresh (expires in less than 5 minutes)
     pub fn needs_refresh(&self) -> bool {
         if let Some(expires_at) = self.expires_at {
-            let threshold = Timestamp::now() + jiff::SignedDuration::from_mins(5);
+            let threshold = Timestamp::now() + SignedDuration::from_secs(5 * 60);
             threshold > expires_at
         } else {
             false
         }
     }
+}
+
+impl std::fmt::Debug for SocialAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocialAccount")
+            .field("id", &self.id)
+            .field("user_id", &self.user_id)
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Application-owned persistence for verified social identities.
+///
+/// Implement `insert_if_absent` using a unique constraint on
+/// `(provider, provider_user_id)` and an atomic insert-or-return-existing
+/// operation. An existing row's owner and token values must be preserved.
+#[async_trait]
+pub trait SocialAccountStore: Send + Sync {
+    async fn find(
+        &self,
+        provider: &str,
+        provider_user_id: &str,
+    ) -> Result<Option<SocialAccount>, SocialiteError>;
+
+    async fn insert_if_absent(
+        &self,
+        account: SocialAccount,
+    ) -> Result<SocialAccount, SocialiteError>;
 }
 
 /// Database migration SQL for social_accounts table
@@ -121,7 +152,7 @@ CREATE INDEX idx_social_accounts_provider ON social_accounts(provider);
 /// Account linking strategy
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkingStrategy {
-    /// Automatically link to existing user by email
+    /// Legacy application policy flag. The linking helpers never infer an owner by email.
     AutoLinkByEmail,
 
     /// Always create a new user
@@ -148,6 +179,77 @@ impl AccountLinker {
         self.strategy
     }
 
+    /// Look up the exact provider identity returned by a verified OAuth callback.
+    pub async fn find_linked(
+        &self,
+        store: &(impl SocialAccountStore + ?Sized),
+        user: &User,
+    ) -> Result<Option<SocialAccount>, SocialiteError> {
+        validate_identity(user)?;
+        let account = store.find(&user.provider, &user.id).await?;
+        if account.as_ref().is_some_and(|account| {
+            account.user_id <= 0
+                || account.provider != user.provider
+                || account.provider_user_id != user.id
+        }) {
+            return Err(SocialiteError::OAuthError(
+                "Invalid stored social identity".into(),
+            ));
+        }
+        Ok(account)
+    }
+
+    /// Reserve this provider identity for the supplied, authenticated local user.
+    ///
+    /// Use only a `User` returned by a verified callback. An existing binding to
+    /// the same local user is returned unchanged; another owner's binding is rejected.
+    pub async fn link_account(
+        &self,
+        store: &(impl SocialAccountStore + ?Sized),
+        local_user: i64,
+        user: &User,
+    ) -> Result<SocialAccount, SocialiteError> {
+        self.link_with_token(store, local_user, user, None).await
+    }
+
+    pub(crate) async fn link_with_token(
+        &self,
+        store: &(impl SocialAccountStore + ?Sized),
+        local_user: i64,
+        user: &User,
+        token: Option<TokenResponse>,
+    ) -> Result<SocialAccount, SocialiteError> {
+        validate_identity(user)?;
+        if local_user <= 0 || user.token.is_empty() {
+            return Err(SocialiteError::OAuthError("Invalid account link".into()));
+        }
+        let mut account = SocialAccount::new(local_user, &user.provider, &user.id, &user.token);
+        if let Some(token) = token {
+            account.refresh_token = token.refresh_token;
+            if let Some(seconds) = token.expires_in {
+                account.expires_at = Some(
+                    i64::try_from(seconds)
+                        .ok()
+                        .map(SignedDuration::from_secs)
+                        .and_then(|duration| Timestamp::now().checked_add(duration).ok())
+                        .ok_or_else(|| {
+                            SocialiteError::OAuthError("Invalid token expiration".into())
+                        })?,
+                );
+            }
+        }
+        let result = store.insert_if_absent(account).await?;
+        if result.user_id != local_user
+            || result.provider != user.provider
+            || result.provider_user_id != user.id
+        {
+            return Err(SocialiteError::OAuthError(
+                "Social identity is already linked to another account".into(),
+            ));
+        }
+        Ok(result)
+    }
+
     /// Should auto-link by email?
     pub fn should_auto_link(&self) -> bool {
         self.strategy == LinkingStrategy::AutoLinkByEmail
@@ -166,8 +268,17 @@ impl AccountLinker {
 
 impl Default for AccountLinker {
     fn default() -> Self {
-        Self::new(LinkingStrategy::AutoLinkByEmail)
+        Self::new(LinkingStrategy::AskUser)
     }
+}
+
+fn validate_identity(user: &User) -> Result<(), SocialiteError> {
+    if user.id.trim().is_empty() || user.provider.trim().is_empty() {
+        return Err(SocialiteError::OAuthError(
+            "Missing provider identity".into(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -192,21 +303,21 @@ mod tests {
 
     #[test]
     fn test_is_expired() {
-        let past = Timestamp::now() - jiff::SignedDuration::from_hours(1);
+        let past = Timestamp::now() - SignedDuration::from_secs(60 * 60);
         let account = SocialAccount::new(1, "github", "123", "token").with_expires_at(past);
         assert!(account.is_expired());
     }
 
     #[test]
     fn test_needs_refresh() {
-        let soon = Timestamp::now() + jiff::SignedDuration::from_mins(3);
+        let soon = Timestamp::now() + SignedDuration::from_secs(3 * 60);
         let account = SocialAccount::new(1, "github", "123", "token").with_expires_at(soon);
         assert!(account.needs_refresh());
     }
 
     #[test]
     fn test_not_expired() {
-        let future = Timestamp::now() + jiff::SignedDuration::from_hours(1);
+        let future = Timestamp::now() + SignedDuration::from_secs(60 * 60);
         let account = SocialAccount::new(1, "github", "123", "token").with_expires_at(future);
         assert!(!account.is_expired());
     }
@@ -222,6 +333,6 @@ mod tests {
     #[test]
     fn test_default_linker() {
         let linker = AccountLinker::default();
-        assert_eq!(linker.strategy(), LinkingStrategy::AutoLinkByEmail);
+        assert_eq!(linker.strategy(), LinkingStrategy::AskUser);
     }
 }

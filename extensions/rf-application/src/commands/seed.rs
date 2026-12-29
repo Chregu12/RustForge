@@ -36,7 +36,7 @@ impl FoundryCommand for SeedCommand {
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
         let format = ctx.format.clone();
-        let args_snapshot = ctx.args.clone();
+        let args_snapshot = rf_plugins::audit_arguments(&ctx.args);
         let options = ctx.options;
 
         let run = ctx.seeds.run(&ctx.config, options.dry_run).await?;

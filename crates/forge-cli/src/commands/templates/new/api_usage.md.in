@@ -1,0 +1,27 @@
+## Posts API
+
+Apply the migration first. Readiness checks the posts table. Local development
+on loopback without `JWT_SECRET` permits anonymous access. Always set
+`APP_ENV=production` behind a reverse proxy, including a loopback proxy.
+Production and non-loopback listeners require `JWT_SECRET`. Provision
+32 random bytes encoded as 64 hexadecimal characters through a secret manager.
+Keep that string private and use HTTPS.
+
+Setting the key enables authentication even on loopback. Supply
+`Authorization: Bearer <token>` from a trusted issuer using
+`rf::services::auth::JwtManager`, the same hexadecimal string and short-lived
+`Claims`. All accounts with a positive user ID can read the shared collection.
+Only the `editor` role can write. No login or token issuance endpoint ships
+with this sample. Add an ownership policy before storing private posts.
+
+| Request | Result |
+| --- | --- |
+| `POST /api/posts` with `{"title":"First post"}` | Returns 201 and the resource location |
+| `GET /api/posts?limit=10` | Returns a page in ID order. Use `meta.next_after` as the next `after` parameter until it is null. |
+| `GET /api/posts/1` | Returns a post or 404 |
+| `PUT /api/posts/1` or `PATCH /api/posts/1` | Accepts the same JSON as creation and returns the saved post |
+| `DELETE /api/posts/1` | Returns 204 or 404 |
+
+The title accepts 1 to 255 characters after trimming. Page size defaults
+to 25 and must be between 1 and 100. `forge db seed` inserts a welcome post
+if it is missing.

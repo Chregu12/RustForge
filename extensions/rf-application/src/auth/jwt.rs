@@ -93,12 +93,31 @@ impl fmt::Display for TokenType {
 }
 
 /// JWT token pair (access + refresh)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TokenPair {
     pub access_token: String,
     pub refresh_token: String,
     pub token_type: String,
     pub expires_in: i64,
+}
+
+impl std::fmt::Debug for TokenPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenPair")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize)]
+struct SignedClaims<'a> {
+    #[serde(flatten)]
+    claims: Claims,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    iss: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aud: Option<&'a str>,
 }
 
 /// JWT configuration
@@ -119,8 +138,7 @@ pub struct JwtConfig {
 impl Default for JwtConfig {
     fn default() -> Self {
         Self {
-            secret: std::env::var("JWT_SECRET")
-                .unwrap_or_else(|_| "your-secret-key-change-in-production".to_string()),
+            secret: std::env::var("JWT_SECRET").unwrap_or_default(),
             access_token_ttl: SignedDuration::from_mins(15),
             refresh_token_ttl: SignedDuration::from_hours(168),
             issuer: None,
@@ -171,6 +189,12 @@ pub struct JwtService {
     decoding_key: DecodingKey,
 }
 
+impl Default for JwtService {
+    fn default() -> Self {
+        Self::new(JwtConfig::default())
+    }
+}
+
 impl JwtService {
     /// Create a new JWT service with the given configuration
     pub fn new(config: JwtConfig) -> Self {
@@ -184,9 +208,33 @@ impl JwtService {
         }
     }
 
-    /// Create a new JWT service with default configuration
-    pub fn default() -> Self {
-        Self::new(JwtConfig::default())
+    /// Validate configuration during application startup. Existing callers of
+    /// `new` and `default` also fail closed on signing and verification.
+    pub fn try_new(config: JwtConfig) -> Result<Self, AuthError> {
+        let service = Self::new(config);
+        service.ensure_configured()?;
+        Ok(service)
+    }
+
+    fn ensure_configured(&self) -> Result<(), AuthError> {
+        let secret = self.config.secret.trim();
+        if secret.len() < 32 || secret == "your-secret-key-change-in-production" {
+            return Err(AuthError::Internal(
+                "JWT_SECRET requires at least 32 bytes of random key material".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn sign(&self, claims: Claims) -> Result<String, AuthError> {
+        self.ensure_configured()?;
+        let signed = SignedClaims {
+            claims,
+            iss: self.config.issuer.as_deref(),
+            aud: self.config.audience.as_deref(),
+        };
+        encode(&Header::default(), &signed, &self.encoding_key)
+            .map_err(|e| AuthError::Internal(format!("Failed to encode token: {e}")))
     }
 
     /// Generate a token pair (access + refresh) for a user
@@ -203,7 +251,7 @@ impl JwtService {
             access_token,
             refresh_token,
             token_type: "Bearer".to_string(),
-            expires_in: self.config.access_token_ttl.as_secs(),
+            expires_in: self.access_token_ttl_seconds(),
         })
     }
 
@@ -222,8 +270,7 @@ impl JwtService {
             self.config.access_token_ttl,
         );
 
-        encode(&Header::default(), &claims, &self.encoding_key)
-            .map_err(|e| AuthError::Internal(format!("Failed to encode token: {}", e)))
+        self.sign(claims)
     }
 
     /// Generate a refresh token
@@ -241,30 +288,35 @@ impl JwtService {
             self.config.refresh_token_ttl,
         );
 
-        encode(&Header::default(), &claims, &self.encoding_key)
-            .map_err(|e| AuthError::Internal(format!("Failed to encode token: {}", e)))
+        self.sign(claims)
     }
 
     /// Validate and decode a token
     pub fn validate_token(&self, token: &str) -> Result<Claims, AuthError> {
+        self.ensure_configured()?;
         let mut validation = Validation::default();
+        validation.leeway = 0;
 
         // Set issuer and audience if configured
         if let Some(ref issuer) = self.config.issuer {
             validation.set_issuer(&[issuer]);
+            validation.required_spec_claims.insert("iss".into());
         }
         if let Some(ref audience) = self.config.audience {
             validation.set_audience(&[audience]);
+            validation.required_spec_claims.insert("aud".into());
         }
 
         let token_data = decode::<Claims>(token, &self.decoding_key, &validation).map_err(|e| {
             match e.kind() {
                 jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::SessionExpired,
-                jsonwebtoken::errors::ErrorKind::InvalidToken => AuthError::InvalidCredentials,
-                _ => AuthError::Internal(format!("Token validation failed: {}", e)),
+                _ => AuthError::InvalidCredentials,
             }
         })?;
 
+        if token_data.claims.is_expired() {
+            return Err(AuthError::SessionExpired);
+        }
         Ok(token_data.claims)
     }
 
@@ -312,9 +364,78 @@ impl JwtService {
 mod tests {
     use super::*;
 
+    const TEST_KEY: &str = "local-test-fixture-key-of-32-bytes-new";
+
+    #[test]
+    fn missing_short_and_example_keys_are_rejected_at_all_entry_points() {
+        for value in [
+            "",
+            "test-secret",
+            "your-secret-key-change-in-production",
+            &" ".repeat(64),
+        ] {
+            let config = JwtConfig::new(value);
+            assert!(JwtService::try_new(config.clone()).is_err());
+            let invalid = JwtService::new(config);
+            assert!(invalid
+                .generate_token_pair(1, "a@example.org".into(), "A".into())
+                .is_err());
+            assert!(invalid.validate_access_token("not-a-token").is_err());
+        }
+    }
+
+    #[test]
+    fn configured_issuer_and_audience_must_be_present_and_match() {
+        let config = JwtConfig::new(TEST_KEY)
+            .with_issuer("issuer")
+            .with_audience("example");
+        let service = JwtService::try_new(config.clone()).unwrap();
+        let pair = service
+            .generate_token_pair(7, "a@example.org".into(), "A".into())
+            .unwrap();
+        assert_eq!(
+            service
+                .validate_access_token(&pair.access_token)
+                .unwrap()
+                .sub,
+            "7"
+        );
+        assert!(service.validate_refresh_token(&pair.refresh_token).is_ok());
+        let debug = format!("{pair:?}");
+        assert!(!debug.contains(&pair.access_token) && !debug.contains(&pair.refresh_token));
+        for other in [
+            config.clone().with_issuer("other"),
+            config.with_audience("other"),
+            JwtConfig::new(TEST_KEY),
+        ] {
+            let other_service = JwtService::new(other);
+            let token = other_service
+                .generate_access_token(7, "a@example.org".into(), "A".into())
+                .unwrap();
+            assert!(matches!(
+                service.validate_access_token(&token),
+                Err(AuthError::InvalidCredentials)
+            ));
+        }
+    }
+
+    #[test]
+    fn an_expired_token_has_no_default_grace_period() {
+        let service = JwtService::new(
+            JwtConfig::new(TEST_KEY).with_access_ttl(SignedDuration::from_secs(-1)),
+        );
+        let token = service
+            .generate_access_token(1, "a@example.org".into(), "A".into())
+            .unwrap();
+        assert!(matches!(
+            service.validate_access_token(&token),
+            Err(AuthError::SessionExpired)
+        ));
+    }
+
     #[test]
     fn test_generate_and_validate_access_token() {
-        let service = JwtService::new(JwtConfig::new("test-secret"));
+        let service = JwtService::new(JwtConfig::new(TEST_KEY));
 
         let token = service
             .generate_access_token(1, "test@example.com".to_string(), "Test User".to_string())
@@ -333,7 +454,7 @@ mod tests {
 
     #[test]
     fn test_generate_token_pair() {
-        let service = JwtService::new(JwtConfig::new("test-secret"));
+        let service = JwtService::new(JwtConfig::new(TEST_KEY));
 
         let pair = service
             .generate_token_pair(1, "test@example.com".to_string(), "Test User".to_string())
@@ -361,7 +482,7 @@ mod tests {
 
     #[test]
     fn test_refresh_access_token() {
-        let service = JwtService::new(JwtConfig::new("test-secret"));
+        let service = JwtService::new(JwtConfig::new(TEST_KEY));
 
         let refresh_token = service
             .generate_refresh_token(1, "test@example.com".to_string(), "Test User".to_string())
@@ -381,7 +502,7 @@ mod tests {
 
     #[test]
     fn test_invalid_token() {
-        let service = JwtService::new(JwtConfig::new("test-secret"));
+        let service = JwtService::new(JwtConfig::new(TEST_KEY));
 
         let result = service.validate_token("invalid-token");
         assert!(result.is_err());
@@ -389,7 +510,7 @@ mod tests {
 
     #[test]
     fn test_wrong_token_type() {
-        let service = JwtService::new(JwtConfig::new("test-secret"));
+        let service = JwtService::new(JwtConfig::new(TEST_KEY));
 
         let access_token = service
             .generate_access_token(1, "test@example.com".to_string(), "Test User".to_string())

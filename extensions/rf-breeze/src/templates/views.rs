@@ -1,7 +1,9 @@
 //! View templates for authentication pages
 
-/// Login view template
-pub const LOGIN_VIEW: &str = r#"@extends('layouts.app')
+macro_rules! login_view {
+    ($link:literal) => {
+        concat!(
+            r#"@extends('layouts.app')
 
 @section('title', 'Login')
 
@@ -15,7 +17,6 @@ pub const LOGIN_VIEW: &str = r#"@extends('layouts.app')
         </div>
         <form class="mt-8 space-y-6" action="/login" method="POST">
             @csrf
-            <input type="hidden" name="remember" value="true">
             <div class="rounded-md shadow-sm -space-y-px">
                 <div>
                     <label for="email" class="sr-only">Email address</label>
@@ -45,19 +46,16 @@ pub const LOGIN_VIEW: &str = r#"@extends('layouts.app')
 
             <div class="flex items-center justify-between">
                 <div class="flex items-center">
-                    <input id="remember-me" name="remember-me" type="checkbox"
+                    <input id="remember-me" name="remember" value="true" type="checkbox"
                            class="h-4 w-4 text-indigo-600 focus:ring-indigo-500 border-gray-300 rounded">
                     <label for="remember-me" class="ml-2 block text-sm text-gray-900">
                         Remember me
                     </label>
                 </div>
 
-                <div class="text-sm">
-                    <a href="/forgot-password" class="font-medium text-indigo-600 hover:text-indigo-500">
-                        Forgot your password?
-                    </a>
-                </div>
-            </div>
+"#,
+            $link,
+            r#"            </div>
 
             <div>
                 <button type="submit"
@@ -75,7 +73,21 @@ pub const LOGIN_VIEW: &str = r#"@extends('layouts.app')
     </div>
 </div>
 @endsection
-"#;
+"#
+        )
+    };
+}
+
+/// Login view template
+pub const LOGIN_VIEW: &str = login_view!(
+    r#"                <div class="text-sm">
+                    <a href="/password/forgot" class="font-medium text-indigo-600 hover:text-indigo-500">
+                        Forgot your password?
+                    </a>
+                </div>
+"#
+);
+pub(crate) const LOGIN_WITHOUT_RESET: &str = login_view!("");
 
 /// Register view template
 pub const REGISTER_VIEW: &str = r#"@extends('layouts.app')
@@ -165,7 +177,7 @@ pub const FORGOT_PASSWORD_VIEW: &str = r#"@extends('layouts.app')
                 Enter your email address and we'll send you a password reset link.
             </p>
         </div>
-        <form class="mt-8 space-y-6" action="/forgot-password" method="POST">
+        <form class="mt-8 space-y-6" action="/password/forgot" method="POST">
             @csrf
             <div class="rounded-md shadow-sm">
                 <div>
@@ -231,7 +243,7 @@ pub const RESET_PASSWORD_VIEW: &str = r#"@extends('layouts.app')
                 Reset your password
             </h2>
         </div>
-        <form class="mt-8 space-y-6" action="/reset-password" method="POST">
+        <form class="mt-8 space-y-6" action="/password/reset" method="POST">
             @csrf
             <input type="hidden" name="token" value="{{ $token }}">
             <div class="rounded-md shadow-sm -space-y-px">
@@ -301,15 +313,17 @@ pub const VERIFY_EMAIL_VIEW: &str = r#"@extends('layouts.app')
             <div class="flex">
                 <div class="ml-3">
                     <h3 class="text-sm font-medium text-green-800">
-                        A fresh verification link has been sent to your email address.
+                        If your account needs verification, check your email for a link.
                     </h3>
                 </div>
             </div>
         </div>
         @endif
 
-        <form class="mt-8" action="/email/verification-notification" method="POST">
+        <form class="mt-8" action="/email/resend" method="POST">
             @csrf
+            <label for="verify-email">Email address</label>
+            <input id="verify-email" type="email" name="email" autocomplete="email" required>
             <button type="submit"
                     class="group relative w-full flex justify-center py-2 px-4 border border-transparent text-sm font-medium rounded-md text-white bg-indigo-600 hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500">
                 Resend Verification Email
@@ -317,9 +331,10 @@ pub const VERIFY_EMAIL_VIEW: &str = r#"@extends('layouts.app')
         </form>
 
         <div class="text-center">
-            <a href="/logout" class="font-medium text-indigo-600 hover:text-indigo-500">
-                Logout
-            </a>
+            <form action="/logout" method="post">
+                @csrf
+                <button type="submit">Sign out</button>
+            </form>
         </div>
     </div>
 </div>
@@ -376,7 +391,6 @@ pub const LAYOUT_APP: &str = r#"<!DOCTYPE html>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>@yield('title') - {{ $app_name }}</title>
-    <script src="https://cdn.tailwindcss.com"></script>
 </head>
 <body>
     @yield('content')

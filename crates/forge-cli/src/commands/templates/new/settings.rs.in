@@ -1,0 +1,86 @@
+use anyhow::{ensure, Context, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
+
+pub const SETTINGS_CACHE: &str = "bootstrap/cache/config.json";
+pub const ROUTE_CACHE: &str = "bootstrap/cache/routes.json";
+
+pub fn production() -> Result<bool> {
+    match std::env::var("APP_ENV") {
+        Ok(value) => Ok(value.trim().eq_ignore_ascii_case("production")),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(_) => anyhow::bail!("APP_ENV must be valid UTF-8"),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub host: String,
+    pub port: u16,
+}
+
+pub fn ensure_directory(relative: &str) -> Result<()> {
+    let mut directory = PathBuf::new();
+    for part in Path::new(relative).components() {
+        ensure!(
+            matches!(part, Component::Normal(_)),
+            "invalid application directory"
+        );
+        directory.push(part);
+        match fs::create_dir(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+        let metadata = fs::symlink_metadata(&directory)?;
+        ensure!(
+            metadata.is_dir() && !metadata.is_symlink(),
+            "expected a real directory at {}",
+            directory.display()
+        );
+    }
+    Ok(())
+}
+
+pub fn read<T: DeserializeOwned>(path: &str) -> Result<Option<T>> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    // Do not echo input or unknown fields, which may contain private data.
+    serde_json::from_slice(&data)
+        .map(Some)
+        .map_err(|e| anyhow::anyhow!("Invalid {path} at line {}, column {}", e.line(), e.column()))
+}
+
+pub fn source() -> Result<Settings> {
+    let settings: Settings = read("config/app.json")?.context("missing config/app.json")?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+pub fn load() -> Result<Settings> {
+    match read::<Settings>(SETTINGS_CACHE)? {
+        Some(settings) => {
+            settings.validate()?;
+            Ok(settings)
+        }
+        None => source(),
+    }
+}
+
+impl Settings {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.host.is_empty() && !self.host.contains(char::is_whitespace),
+            "host must be a nonempty host name or IP address"
+        );
+        Ok(())
+    }
+}

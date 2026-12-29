@@ -312,6 +312,12 @@ impl Rule for MinArraySizeRule {
         }
     }
 
+    fn message_parameters(&self, _: &Value) -> serde_json::Map<String, Value> {
+        [("min".into(), serde_json::Value::from(self.min))]
+            .into_iter()
+            .collect()
+    }
+
     fn message(&self) -> String {
         format!("This field must contain at least {} items", self.min)
     }
@@ -360,6 +366,12 @@ impl Rule for MaxArraySizeRule {
                 arr.len()
             ))
         }
+    }
+
+    fn message_parameters(&self, _: &Value) -> serde_json::Map<String, Value> {
+        [("max".into(), serde_json::Value::from(self.max))]
+            .into_iter()
+            .collect()
     }
 
     fn message(&self) -> String {
@@ -487,5 +499,117 @@ mod tests {
             .validate(&json!([1, 2, 3, 4, 5, 6]), &HashMap::new())
             .await
             .is_err());
+    }
+}
+
+/// How to compare values matched by a wildcard distinct rule.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum DistinctComparison {
+    /// Treat numeric strings and JSON numbers of equal value as equivalent.
+    #[default]
+    NumericEquivalent,
+    Strict,
+    IgnoreCase,
+}
+
+/// Validate that the current input differs from every peer matched by a
+/// fixed wildcard pattern. Use a bounded candidate count for per-item checks.
+#[derive(Clone, Debug)]
+pub struct DistinctFieldRule {
+    pattern: String,
+    mode: DistinctComparison,
+    max_candidates: usize,
+}
+
+impl DistinctFieldRule {
+    pub fn new(pattern: impl Into<String>) -> Self {
+        Self {
+            pattern: pattern.into(),
+            mode: DistinctComparison::default(),
+            max_candidates: 512,
+        }
+    }
+
+    pub fn comparison(mut self, mode: DistinctComparison) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn max_candidates(mut self, maximum: usize) -> Self {
+        self.max_candidates = maximum;
+        self
+    }
+
+    fn equal(&self, left: &Value, right: &Value) -> bool {
+        if left == right {
+            return true;
+        }
+        match self.mode {
+            DistinctComparison::Strict => false,
+            DistinctComparison::IgnoreCase => left
+                .as_str()
+                .zip(right.as_str())
+                .is_some_and(|(left, right)| left.to_lowercase() == right.to_lowercase()),
+            DistinctComparison::NumericEquivalent => super::measure::decimal(left)
+                .zip(super::measure::decimal(right))
+                .is_some_and(|(left, right)| left == right),
+        }
+    }
+}
+
+#[async_trait]
+impl Rule for DistinctFieldRule {
+    fn name(&self) -> &str {
+        "distinct"
+    }
+
+    async fn validate(&self, value: &Value, data: &HashMap<String, Value>) -> RuleResult {
+        self.validate_field("", Some(value), data).await
+    }
+
+    async fn validate_field(
+        &self,
+        subject: &str,
+        value: Option<&Value>,
+        data: &HashMap<String, Value>,
+    ) -> RuleResult {
+        let Some(value) = value else {
+            return Ok(());
+        };
+        let current: Vec<_> = subject.split('.').collect();
+        let mut count = 0;
+        let mut duplicate = false;
+        use std::ops::ControlFlow;
+        let _ = crate::field_path::visit_nested_fields_until(
+            data,
+            &self.pattern,
+            &[],
+            |path, value_at_path| {
+                count += 1;
+                if count > self.max_candidates {
+                    return ControlFlow::Break(());
+                }
+                let this_field = path.len() == current.len()
+                    && path.iter().zip(&current).all(|(left, right)| left == right);
+                duplicate =
+                    !this_field && value_at_path.is_some_and(|peer| self.equal(value, peer));
+                if duplicate {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+        );
+        if count > self.max_candidates {
+            return Err("Too many fields for a distinct comparison".to_owned());
+        }
+        if duplicate {
+            return Err(self.message());
+        }
+        Ok(())
+    }
+
+    fn message(&self) -> String {
+        "This field duplicates another value".to_owned()
     }
 }

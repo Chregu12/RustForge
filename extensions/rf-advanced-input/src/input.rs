@@ -81,7 +81,10 @@ impl Input {
     /// let result = input.validate(&rules);
     /// assert!(result.is_ok());
     /// ```
-    pub fn validate(&self, rules: &[(&str, Vec<ValidationRule>)]) -> ValidationResult<ValidatedInput> {
+    pub fn validate(
+        &self,
+        rules: &[(&str, Vec<ValidationRule>)],
+    ) -> ValidationResult<ValidatedInput> {
         let mut errors: HashMap<String, Vec<String>> = HashMap::new();
 
         for (field, field_rules) in rules {
@@ -96,18 +99,20 @@ impl Input {
                         ValidationRule::MinLength(min) => {
                             if let Some(arr) = self.get_array(field) {
                                 if arr.len() < *min {
-                                    errors.entry(field.to_string()).or_default().push(
-                                        format!("Must have at least {} item(s)", min),
-                                    );
+                                    errors
+                                        .entry(field.to_string())
+                                        .or_default()
+                                        .push(format!("Must have at least {} item(s)", min));
                                 }
                             }
                         }
                         ValidationRule::MaxLength(max) => {
                             if let Some(arr) = self.get_array(field) {
                                 if arr.len() > *max {
-                                    errors.entry(field.to_string()).or_default().push(
-                                        format!("Must have at most {} item(s)", max),
-                                    );
+                                    errors
+                                        .entry(field.to_string())
+                                        .or_default()
+                                        .push(format!("Must have at most {} item(s)", max));
                                 }
                             }
                         }
@@ -131,9 +136,11 @@ impl Input {
                             if let Some(arr) = self.get_array(field) {
                                 for (i, item) in arr.iter().enumerate() {
                                     if let Err(e) = rule.validate(field, Some(item)) {
-                                        errors.entry(field.to_string()).or_default().push(
-                                            format!("Item {}: {}", i, e.field_errors(field).join(", ")),
-                                        );
+                                        errors.entry(field.to_string()).or_default().push(format!(
+                                            "Item {}: {}",
+                                            i,
+                                            e.field_errors(field).join(", ")
+                                        ));
                                     }
                                 }
                             }
@@ -238,8 +245,14 @@ mod tests {
         input.set("age", "25");
 
         let rules = vec![
-            ("email", vec![ValidationRule::Required, ValidationRule::Email]),
-            ("age", vec![ValidationRule::Required, ValidationRule::Numeric]),
+            (
+                "email",
+                vec![ValidationRule::Required, ValidationRule::Email],
+            ),
+            (
+                "age",
+                vec![ValidationRule::Required, ValidationRule::Numeric],
+            ),
         ];
 
         let result = input.validate(&rules);
@@ -262,7 +275,10 @@ mod tests {
         let mut input = Input::new();
         input.set_array("tags", vec!["rust"]);
 
-        let rules = vec![("tags", vec![ValidationRule::Array, ValidationRule::MinLength(2)])];
+        let rules = vec![(
+            "tags",
+            vec![ValidationRule::Array, ValidationRule::MinLength(2)],
+        )];
 
         let result = input.validate(&rules);
         assert!(result.is_err());
@@ -273,7 +289,10 @@ mod tests {
         let mut input = Input::new();
         input.set_array("tags", vec!["rust", "web", "cli", "framework"]);
 
-        let rules = vec![("tags", vec![ValidationRule::Array, ValidationRule::MaxLength(3)])];
+        let rules = vec![(
+            "tags",
+            vec![ValidationRule::Array, ValidationRule::MaxLength(3)],
+        )];
 
         let result = input.validate(&rules);
         assert!(result.is_err());

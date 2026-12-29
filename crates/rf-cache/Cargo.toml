@@ -6,6 +6,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+time = { workspace = true, optional = true }
+rf-tls = { path = "../rf-tls", optional = true }
 rf-async-bridge = { path = "../rf-async-bridge" }
 async-trait = { workspace = true }
 once_cell = { workspace = true }
@@ -16,26 +18,29 @@ thiserror = { workspace = true }
 redis = { workspace = true, optional = true }
 deadpool-redis = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
+crc16 = { version = "0.4", optional = true }
 
 # Memcached support
-memcache = { version = "0.17", optional = true }
+memcache = { version = "0.17", default-features = false, optional = true }
 
 # Database support
 sea-orm = { workspace = true, optional = true, features = ["sqlx-sqlite"] }
-time = { workspace = true, optional = true }
 
 # File cache support
 md5 = { version = "0.7", optional = true }
+tempfile = { version = "3.12", optional = true }
 
 # For probabilistic operations
 rand = { version = "0.8", optional = true }
 
 [features]
+redis-cluster = ["redis-backend", "rf-tls/redis-cluster", "dep:crc16"]
 default = []
-redis-backend = ["redis", "deadpool-redis", "futures"]
-memcached = ["dep:memcache"]
+redis-backend = ["redis", "deadpool-redis", "futures", "rand", "rf-tls/redis"]
+redis-tls = ["redis-backend"]
+memcached = ["dep:memcache", "dep:rf-tls"]
 database = ["sea-orm", "time", "rand"]
-file = ["md5"]
+file = ["md5", "dep:tempfile"]
 all-backends = ["redis-backend", "memcached", "database", "file"]
 
 [dev-dependencies]

@@ -1,11 +1,15 @@
 //! Email verification token generation and validation
 
 use crate::error::{AuthError, AuthResult};
+use crate::mail_token;
 use async_trait::async_trait;
 use jiff::Timestamp;
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::time::Duration;
+
+use super::VERIFY_PATH;
+
+const AUDIENCE: &str = "rustforge:email-verification";
 
 /// Claims for email verification tokens
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,6 +34,8 @@ pub struct VerificationClaims {
 /// - Tokens are signed with a secret key
 /// - Tokens expire after configured duration (default: 24h)
 /// - Token contains user_id and email for verification
+/// - Tokens carry the email verification audience. Reissue links created by
+///   earlier versions that did not bind tokens to their purpose.
 #[derive(Clone)]
 pub struct EmailVerification {
     secret: String,
@@ -84,23 +90,14 @@ impl EmailVerification {
     /// Returns `AuthError::TokenGeneration` if token generation fails
     pub fn generate_token(&self, user_id: i64, email: &str) -> AuthResult<String> {
         let now = Timestamp::now();
-        let exp = now
-            + jiff::SignedDuration::try_from(self.ttl)
-                .map_err(|e| AuthError::TokenGeneration(format!("Invalid TTL duration: {}", e)))?;
-
         let claims = VerificationClaims {
             sub: user_id,
             email: email.to_string(),
-            exp: exp.as_second() as usize,
+            exp: self.expiration(now)?,
             iat: now.as_second() as usize,
         };
 
-        encode(
-            &Header::new(Algorithm::HS256),
-            &claims,
-            &EncodingKey::from_secret(self.secret.as_bytes()),
-        )
-        .map_err(|e| AuthError::TokenGeneration(e.to_string()))
+        self.sign(&claims, AUDIENCE)
     }
 
     /// Verify token and return claims
@@ -119,24 +116,47 @@ impl EmailVerification {
     /// - Token is malformed
     /// - Token signature is invalid
     /// - Token is expired
-    /// - Token was signed with different secret
+    /// - Token was signed with a different secret or has an invalid audience
     pub fn verify_token(&self, token: &str) -> AuthResult<VerificationClaims> {
-        let validation = Validation::new(Algorithm::HS256);
-
-        decode::<VerificationClaims>(
-            token,
-            &DecodingKey::from_secret(self.secret.as_bytes()),
-            &validation,
-        )
-        .map(|data| data.claims)
-        .map_err(|e| AuthError::InvalidToken(e.to_string()))
+        self.verify_signed(token, AUDIENCE, |claims: &VerificationClaims| claims.exp)
     }
 
-    /// Generate verification URL
+    pub(super) fn expiration(&self, now: Timestamp) -> AuthResult<usize> {
+        let ttl = jiff::SignedDuration::try_from(self.ttl)
+            .map_err(|e| AuthError::TokenGeneration(format!("Invalid TTL duration: {e}")))?;
+        let exp = now.checked_add(ttl).map_err(|_| {
+            AuthError::TokenGeneration("TTL exceeds the supported timestamp range".to_owned())
+        })?;
+        usize::try_from(exp.as_second())
+            .map_err(|e| AuthError::TokenGeneration(format!("Invalid expiry timestamp: {e}")))
+    }
+
+    pub(super) fn sign<T: Serialize>(
+        &self,
+        claims: &T,
+        audience: &'static str,
+    ) -> AuthResult<String> {
+        mail_token::issue(claims, audience, self.secret.as_bytes())
+            .map_err(|e| AuthError::TokenGeneration(e.to_string()))
+    }
+
+    pub(super) fn verify_signed<T: DeserializeOwned>(
+        &self,
+        token: &str,
+        audience: &str,
+        expiration: impl FnOnce(&T) -> usize,
+    ) -> AuthResult<T> {
+        mail_token::verify(token, audience, self.secret.as_bytes(), expiration)
+            .map_err(|e| AuthError::InvalidToken(e.to_string()))
+    }
+
+    /// Generate a verification URL for an application-owned `/verify-email` page.
+    /// The bundled router serves the verification link sent by
+    /// [`Verifiable::send_verification_email`] at `/email/verify`.
     ///
     /// # Arguments
     ///
-    /// * `base_url` - Base URL of your application (e.g., "https://example.com")
+    /// * `base_url` - Base URL of your application (e.g., `https://example.com`)
     /// * `user_id` - User's unique identifier
     /// * `email` - Email address to verify
     ///
@@ -154,14 +174,36 @@ impl EmailVerification {
     /// assert!(url.starts_with("https://example.com/verify-email?token="));
     /// ```
     pub fn generate_url(&self, base_url: &str, user_id: i64, email: &str) -> AuthResult<String> {
+        self.generate_url_for_path(base_url, "/verify-email", user_id, email)
+    }
+
+    pub(super) fn generate_router_url(
+        &self,
+        base_url: &str,
+        user_id: i64,
+        email: &str,
+    ) -> AuthResult<String> {
+        self.generate_url_for_path(base_url, VERIFY_PATH, user_id, email)
+    }
+
+    fn generate_url_for_path(
+        &self,
+        base_url: &str,
+        path: &str,
+        user_id: i64,
+        email: &str,
+    ) -> AuthResult<String> {
         let token = self.generate_token(user_id, email)?;
-        Ok(format!("{}/verify-email?token={}", base_url, token))
+        Ok(format!(
+            "{}{path}?token={token}",
+            base_url.trim_end_matches('/')
+        ))
     }
 
     /// Check if token is expired (without full validation)
     pub fn is_expired(&self, claims: &VerificationClaims) -> bool {
         let now = Timestamp::now().as_second() as usize;
-        claims.exp < now
+        claims.exp <= now
     }
 
     /// Get remaining time until token expiration
@@ -262,7 +304,7 @@ pub trait Verifiable: Send + Sync {
         verification: &EmailVerification,
         base_url: &str,
     ) -> AuthResult<()> {
-        let url = verification.generate_url(
+        let url = verification.generate_router_url(
             base_url,
             self.verification_user_id(),
             self.verification_email(),
@@ -273,7 +315,7 @@ pub trait Verifiable: Send + Sync {
             .from(rf_mail::Address::new("noreply@example.com"))
             .to(rf_mail::Address::new(self.verification_email()))
             .subject("Verify Your Email Address")
-            .markdown(&format!(
+            .markdown(format!(
                 r#"
 # Verify Your Email Address
 
@@ -283,8 +325,6 @@ Thank you for signing up! Please click the button below to verify your email add
 Verify Email
 @endbutton
 
-This link will expire in 24 hours.
-
 If you did not create an account, please ignore this email.
 "#,
                 url
@@ -292,20 +332,8 @@ If you did not create an account, please ignore this email.
             .build()
             .map_err(|e| AuthError::EmailSendFailed(e.to_string()))?;
 
-        // Convert to Message and send
-        let message = match mail.body {
-            rf_mail::MailBody::Html(html) => rf_mail::MessageBuilder::new()
-                .from(mail.from.clone())
-                .to_many(mail.to.clone())
-                .subject(mail.subject.clone())
-                .html(html)
-                .build()
-                .map_err(|e| AuthError::EmailSendFailed(e.to_string()))?,
-            _ => return Err(AuthError::EmailSendFailed("Expected HTML body".to_string())),
-        };
-
         mailer
-            .send(message.into())
+            .send(mail)
             .await
             .map_err(|e| AuthError::EmailSendFailed(e.to_string()))?;
 
@@ -374,7 +402,6 @@ If you did not create an account, please ignore this email.
 mod tests {
     use super::*;
     use jiff::Timestamp;
-    use std::time::Duration;
 
     const TEST_SECRET: &str = "test-secret-key-must-be-32-chars-long";
 
@@ -411,17 +438,20 @@ mod tests {
 
     #[test]
     fn test_expired_token() {
-        let verification = EmailVerification::new(TEST_SECRET.to_string(), Duration::from_secs(1));
+        let verification = EmailVerification::with_default_ttl(TEST_SECRET.to_owned());
+        let now = Timestamp::now().as_second() as usize;
+        let claims = VerificationClaims {
+            sub: 123,
+            email: "test@example.com".to_owned(),
+            exp: now - 1,
+            iat: now - 180,
+        };
+        let token = mail_token::issue(&claims, AUDIENCE, TEST_SECRET.as_bytes()).unwrap();
 
-        let token = verification
-            .generate_token(123, "test@example.com")
-            .unwrap();
-
-        // Wait for token to expire
-        std::thread::sleep(Duration::from_secs(2));
-
-        // JWT expiration has leeway, tested manually
-        let _result = verification.verify_token(&token);
+        assert!(matches!(
+            verification.verify_token(&token),
+            Err(AuthError::InvalidToken(_))
+        ));
     }
 
     #[test]

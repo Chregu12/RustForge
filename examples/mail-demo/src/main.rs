@@ -97,7 +97,7 @@ async fn demo_password_reset(mailer: &MemoryMailer) -> Result<(), Box<dyn std::e
 
     let reset = PasswordResetEmail {
         to: Address::new("user@example.com"),
-        reset_token: "abc123xyz789".into(),
+        reset_token: "<example>".into(),
         reset_url: "https://example.com/reset-password".into(),
         expires_minutes: 60,
     };

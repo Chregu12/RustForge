@@ -57,9 +57,7 @@ impl FoundryCommand for AppDownCommand {
                 "--retry" => {
                     if i + 1 < args.len() {
                         retry_after = Some(args[i + 1].parse::<u64>().map_err(|_| {
-                            rf_plugins::CommandError::Message(
-                                "Invalid retry value".to_string(),
-                            )
+                            rf_plugins::CommandError::Message("Invalid retry value".to_string())
                         })?);
                         i += 2;
                     } else {
@@ -98,10 +96,9 @@ impl FoundryCommand for AppDownCommand {
 
         if let Some(retry) = retry_after {
             mode.enable_with_retry(retry)
-                .map_err(|e| rf_plugins::CommandError::Other(e))?;
+                .map_err(rf_plugins::CommandError::Other)?;
         } else {
-            mode.enable()
-                .map_err(|e| rf_plugins::CommandError::Other(e))?;
+            mode.enable().map_err(rf_plugins::CommandError::Other)?;
         }
 
         Ok(
@@ -153,8 +150,7 @@ impl FoundryCommand for AppUpCommand {
             ));
         }
 
-        mode.disable()
-            .map_err(|e| rf_plugins::CommandError::Other(e))?;
+        mode.disable().map_err(rf_plugins::CommandError::Other)?;
 
         Ok(CommandResult::success("Application is now live"))
     }

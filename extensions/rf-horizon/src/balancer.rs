@@ -6,20 +6,16 @@ use std::collections::HashMap;
 /// Queue balancing strategy
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum BalanceStrategy {
     /// No balancing - fixed worker allocation
     #[serde(rename = "false")]
     Fixed,
     /// Simple round-robin balancing
+    #[default]
     Simple,
     /// Auto-balance based on queue size and metrics
     Auto,
-}
-
-impl Default for BalanceStrategy {
-    fn default() -> Self {
-        Self::Simple
-    }
 }
 
 /// Queue information for balancing
@@ -85,8 +81,8 @@ pub struct QueueBalancer {
     pub strategy: BalanceStrategy,
     pub min_workers: u32,
     pub max_workers: u32,
-    pub balance_cooldown: u32,      // Seconds between rebalances
-    pub balance_max_shift: u32,     // Max workers to move in one rebalance
+    pub balance_cooldown: u32,  // Seconds between rebalances
+    pub balance_max_shift: u32, // Max workers to move in one rebalance
 }
 
 impl QueueBalancer {
@@ -155,7 +151,9 @@ impl QueueBalancer {
         queues
             .iter()
             .map(|q| {
-                let workers = workers_per_queue.min(self.max_workers).max(self.min_workers);
+                let workers = workers_per_queue
+                    .min(self.max_workers)
+                    .max(self.min_workers);
                 (q.name.clone(), workers)
             })
             .collect()
@@ -211,12 +209,7 @@ impl QueueBalancer {
     }
 
     /// Adjust worker allocation to match total
-    fn adjust_allocation(
-        &self,
-        allocation: &mut HashMap<String, u32>,
-        target: u32,
-        current: u32,
-    ) {
+    fn adjust_allocation(&self, allocation: &mut HashMap<String, u32>, target: u32, current: u32) {
         if current == target {
             return;
         }

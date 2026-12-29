@@ -1,0 +1,67 @@
+use axum::{middleware, routing::get, Router};
+use rf_auth_scaffolding::{
+    auth::{AuthError, AuthResult},
+    handlers::AuthState,
+    AuthConfig, AuthService, NotificationSink, RequireAuth,
+};
+use std::sync::Arc;
+
+use crate::controllers::dashboard;
+
+/// Connect the generated starter to durable accounts and sessions.
+pub async fn connect(
+    config: AuthConfig,
+    database_url: &str,
+    notifications: Option<Arc<dyn NotificationSink>>,
+) -> AuthResult<Router> {
+    Ok(auth_routes(
+        connect_state(config, database_url, notifications).await?,
+    ))
+}
+
+/// Build shared state for browser and optional JSON routes.
+pub async fn connect_state(
+    mut config: AuthConfig,
+    database_url: &str,
+    notifications: Option<Arc<dyn NotificationSink>>,
+) -> AuthResult<Arc<AuthState>> {
+    if (PASSWORD_RESET || EMAIL_VERIFICATION) && notifications.is_none() {
+        return Err(AuthError::InvalidConfiguration);
+    }
+    config.require_email_verification = EMAIL_VERIFICATION;
+    let mut service = AuthService::connect(config, database_url).await?;
+    if let Some(sink) = notifications {
+        service = service.with_notifications(sink);
+    }
+    Ok(Arc::new(AuthState { service }))
+}
+
+/// Mount at the origin configured on the connected AuthService.
+/// For TOTP, construct state using AuthService::connect_with_two_factor.
+pub fn auth_routes(state: Arc<AuthState>) -> Router {
+    let pages = Router::new()
+        .route("/dashboard", get(dashboard::show_dashboard))
+        .route("/profile", get(dashboard::show_profile))
+        .layer(middleware::map_response(dashboard::private_response));
+    auth_routes_with_pages(state, pages)
+}
+
+/// Mount alternate dashboard or profile pages under the generated session
+/// and email-verification middleware.
+pub fn auth_routes_with_pages(state: Arc<AuthState>, mut protected: Router) -> Router {
+    if EMAIL_VERIFICATION {
+        protected = protected.route_layer(middleware::from_fn(
+            crate::middleware::verified::verified_middleware,
+        ));
+    }
+    let protected = protected.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        RequireAuth::with_state,
+    ));
+    rf_auth_scaffolding::auth_routes_with_options(rf_auth_scaffolding::AuthRouteOptions {
+        password_reset: PASSWORD_RESET,
+        email_resend: EMAIL_VERIFICATION,
+    })
+    .with_state(state)
+    .merge(protected)
+}

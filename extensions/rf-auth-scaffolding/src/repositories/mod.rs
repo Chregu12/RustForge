@@ -14,3 +14,6 @@ pub use session_repository::{
     EmailVerificationRepository, PasswordResetRepository, PostgresEmailVerificationRepository,
     PostgresPasswordResetRepository, PostgresSessionRepository, SessionRepository,
 };
+
+#[cfg(test)]
+mod tests;

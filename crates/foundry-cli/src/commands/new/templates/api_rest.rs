@@ -58,7 +58,7 @@ impl ApiRestTemplate {
             "tokio = { version = \"1\", features = [\"full\"] }".to_string(),
             "serde = { version = \"1\", features = [\"derive\"] }".to_string(),
             "serde_json = \"1\"".to_string(),
-            "tower = \"0.4\"".to_string(),
+            "tower = \"0.5\"".to_string(),
             "tower-http = { version = \"0.5\", features = [\"cors\", \"trace\"] }".to_string(),
             "tracing = \"0.1\"".to_string(),
             "tracing-subscriber = { version = \"0.3\", features = [\"env-filter\"] }".to_string(),
@@ -86,8 +86,8 @@ impl ApiRestTemplate {
 
         let mut dev_dependencies = vec![];
         if self.config.has_tests() {
-            dev_dependencies.push("rstest = \"0.18\"".to_string());
-            dev_dependencies.push("tokio-test = \"0.4\"".to_string());
+            dev_dependencies
+                .push("tower = { version = \"0.5\", features = [\"util\"] }".to_string());
         }
 
         let content = format!(
@@ -120,20 +120,20 @@ edition = "2021"
         if let Some(db) = &self.config.database {
             content.push_str("# Database Configuration\n");
             content.push_str(&format!("DATABASE_URL={}\n", db.connection_url()));
-            content.push_str("\n");
+            content.push('\n');
         }
 
         if self.config.has_auth() {
             content.push_str("# Authentication\n");
-            content.push_str("JWT_SECRET=your-secret-key-change-in-production\n");
+            content.push_str("# Set a private random value, for example with openssl rand -hex 32.\nJWT_SECRET=\n");
             content.push_str("JWT_EXPIRATION=86400\n");
-            content.push_str("\n");
+            content.push('\n');
         }
 
         if self.config.has_redis() {
             content.push_str("# Redis Configuration\n");
             content.push_str("REDIS_URL=redis://localhost:6379\n");
-            content.push_str("\n");
+            content.push('\n');
         }
 
         fs::write(path.join(".env"), content.clone())?;
@@ -244,7 +244,7 @@ async fn main() -> color_eyre::Result<()> {{
     // Build application
     let app = Router::new()
         .route("/", get(|| async {{ "Welcome to {}!" }}))
-        .route("/health", get(routes::health::health_check))
+        .merge(routes::health::routes())
         {}
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
@@ -409,8 +409,12 @@ impl IntoResponse for AppError {{
     }
 
     fn generate_health_route(&self, path: &Path) -> Result<()> {
-        let content = r#"use axum::Json;
+        let content = r#"use axum::{routing::get, Json, Router};
 use serde_json::{json, Value};
+
+pub fn routes() -> Router {
+    Router::new().route("/health", get(health_check))
+}
 
 pub async fn health_check() -> Json<Value> {
     Json(json!({
@@ -598,21 +602,33 @@ CREATE TRIGGER update_users_updated_at
     }
 
     fn generate_tests(&self, path: &Path) -> Result<()> {
-        let content = r#"#[cfg(test)]
-mod tests {
-    use super::*;
+        let content = r#"#[path = "../src/routes/health.rs"]
+mod health;
 
-    #[tokio::test]
-    async fn test_health_check() {
-        // TODO: Implement integration tests
-        assert!(true);
-    }
+use axum::{body::{to_bytes, Body}, http::{Request, StatusCode}};
+use tower::ServiceExt;
 
-    #[tokio::test]
-    async fn test_api_endpoints() {
-        // TODO: Test API endpoints
-        assert!(true);
-    }
+#[tokio::test]
+async fn health_endpoint_returns_healthy_json() {
+    let response = health::routes()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["status"], "healthy");
+    payload["timestamp"].as_str().unwrap().parse::<jiff::Timestamp>().unwrap();
+}
+
+#[tokio::test]
+async fn health_endpoint_accepts_only_reads() {
+    let response = health::routes()
+        .oneshot(Request::post("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 }
 "#;
 
@@ -625,19 +641,25 @@ mod tests {
 mod tests {
     use super::*;
     use crate::commands::new::config::{Feature, TemplateType};
-    use std::path::PathBuf;
-
     #[test]
-    fn test_api_template_creation() {
+    fn api_template_tests_exercise_the_mounted_health_router() {
+        let directory = tempfile::tempdir().unwrap();
         let config = ProjectConfig {
             name: "test_app".to_string(),
-            path: PathBuf::from("/tmp/test_app"),
+            path: directory.path().into(),
             template: TemplateType::ApiRest,
             features: vec![Feature::Database, Feature::Tests],
             database: Some(crate::commands::new::config::DatabaseConfig::default()),
         };
 
-        let template = ApiRestTemplate::new(config);
-        assert!(std::mem::size_of_val(&template) > 0);
+        ApiRestTemplate::new(config)
+            .generate(directory.path())
+            .unwrap();
+        let main = fs::read_to_string(directory.path().join("src/main.rs")).unwrap();
+        let tests = fs::read_to_string(directory.path().join("tests/integration_test.rs")).unwrap();
+        assert!(main.contains("routes::health::routes()"));
+        assert!(tests.contains("health::routes()"));
+        assert!(tests.contains("StatusCode::METHOD_NOT_ALLOWED"));
+        assert!(tests.contains("payload[\"status\"]"));
     }
 }

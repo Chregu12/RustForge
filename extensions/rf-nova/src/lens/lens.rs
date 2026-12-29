@@ -107,7 +107,11 @@ pub enum JoinType {
 }
 
 impl LensJoin {
-    pub fn inner(table: impl Into<String>, first: impl Into<String>, second: impl Into<String>) -> Self {
+    pub fn inner(
+        table: impl Into<String>,
+        first: impl Into<String>,
+        second: impl Into<String>,
+    ) -> Self {
         Self {
             table: table.into(),
             first: first.into(),
@@ -117,7 +121,11 @@ impl LensJoin {
         }
     }
 
-    pub fn left(table: impl Into<String>, first: impl Into<String>, second: impl Into<String>) -> Self {
+    pub fn left(
+        table: impl Into<String>,
+        first: impl Into<String>,
+        second: impl Into<String>,
+    ) -> Self {
         Self {
             table: table.into(),
             first: first.into(),
@@ -190,7 +198,7 @@ pub enum OrderDirection {
     Desc,
 }
 
-/// Example lens implementations
+// Example lens implementations
 
 /// Most recent lens - shows recently created items
 pub struct MostRecentLens {
@@ -271,22 +279,20 @@ macro_rules! lens {
     (
         name: $name:expr,
         query: |$q:ident| $body:expr
-    ) => {
-        {
-            struct CustomLens;
+    ) => {{
+        struct CustomLens;
 
-            impl $crate::lens::Lens for CustomLens {
-                fn name(&self) -> &str {
-                    $name
-                }
-
-                fn query(&self) -> $crate::lens::LensQuery {
-                    let $q = $crate::lens::LensQuery::new();
-                    $body
-                }
+        impl $crate::lens::Lens for CustomLens {
+            fn name(&self) -> &str {
+                $name
             }
 
-            Box::new(CustomLens) as Box<dyn $crate::lens::Lens>
+            fn query(&self) -> $crate::lens::LensQuery {
+                let $q = $crate::lens::LensQuery::new();
+                $body
+            }
         }
-    };
+
+        Box::new(CustomLens) as Box<dyn $crate::lens::Lens>
+    }};
 }

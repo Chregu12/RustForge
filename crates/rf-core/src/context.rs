@@ -4,6 +4,23 @@
 
 use uuid::Uuid;
 
+tokio::task_local! {
+    static TRACE_ID: Option<Uuid>;
+}
+
+/// The current request or job's correlation ID, for diagnostics only.
+/// It is never proof of identity or authorization.
+pub fn current_trace_id() -> Option<Uuid> {
+    TRACE_ID.try_with(|id| *id).ok().flatten()
+}
+
+/// Poll a future with a correlation ID. A nested scope restores the prior
+/// value on completion or cancellation. Passing `None` masks any outer ID.
+/// A separately spawned task needs its own explicit scope.
+pub async fn scope_trace_id<F: std::future::Future>(id: Option<Uuid>, future: F) -> F::Output {
+    TRACE_ID.scope(id, future).await
+}
+
 /// Application environment
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Environment {
@@ -42,7 +59,7 @@ impl Environment {
 ///
 /// let ctx = RequestContext::new("/api/users/123", "GET");
 /// println!("Trace ID: {}", ctx.trace_id());
-/// assert!(!ctx.is_production());
+/// assert_eq!(ctx.path(), "/api/users/123");
 /// ```
 #[derive(Clone, Debug)]
 pub struct RequestContext {
@@ -131,6 +148,14 @@ impl RequestContext {
         self.environment == Environment::Production
     }
 
+    #[cfg(feature = "axum")]
+    pub(crate) fn suppress_debug(mut self) -> Self {
+        if self.is_development() {
+            self.environment = Environment::Production;
+        }
+        self
+    }
+
     /// Create a context with a specific environment (useful for testing)
     pub fn with_environment(
         path: impl Into<String>,
@@ -179,7 +204,7 @@ mod tests {
 
     #[test]
     fn test_environment_detection_all() {
-        for (value, expected) in [
+        for (name, expected) in [
             (Some("production"), Environment::Production),
             (Some("prod"), Environment::Production),
             (Some("staging"), Environment::Staging),
@@ -187,11 +212,15 @@ mod tests {
             (Some("development"), Environment::Development),
             (None, Environment::Development),
         ] {
-            assert_eq!(Environment::from_app_env(value), expected);
+            let environment = Environment::from_app_env(name);
+            assert_eq!(environment, expected);
+            let ctx = RequestContext {
+                environment,
+                ..RequestContext::new("/test", "GET")
+            };
+            assert_eq!(ctx.is_development(), expected == Environment::Development);
+            assert_eq!(ctx.is_staging(), expected == Environment::Staging);
+            assert_eq!(ctx.is_production(), expected == Environment::Production);
         }
-        let ctx = RequestContext::with_environment("/test", "GET", Environment::from_app_env(None));
-        assert!(ctx.is_development());
-        assert!(!ctx.is_production());
-        assert!(!ctx.is_staging());
     }
 }

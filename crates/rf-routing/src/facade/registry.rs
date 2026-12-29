@@ -19,13 +19,14 @@ use std::sync::Arc;
 type LayerFn = Box<dyn Fn(MethodRouter) -> MethodRouter + Send + Sync>;
 pub(super) type RouteLayers = Arc<RwLock<Vec<LayerFn>>>;
 
-struct HandlerEntry {
+#[derive(Clone)]
+pub(super) struct HandlerEntry {
     router: MethodRouter,
     layers: RouteLayers,
 }
 
 impl HandlerEntry {
-    fn build(&self) -> MethodRouter {
+    pub(super) fn build(&self) -> MethodRouter {
         // The first declared middleware is outermost, so it runs first.
         self.layers
             .read()
@@ -47,7 +48,8 @@ pub struct RouteInfo {
 /// Global router registry that maintains all routes in the application.
 pub struct GlobalRouter {
     /// All registered routes (metadata: methods, uri, name, middleware).
-    routes: RwLock<Vec<RouteInfo>>,
+    pub(super) routes: RwLock<Vec<RouteInfo>>,
+    pub(super) bindings: RwLock<super::dispatch::Bindings>,
     /// Named route registry
     named_routes: RwLock<RouteRegistry>,
     /// Route groups
@@ -61,7 +63,7 @@ pub struct GlobalRouter {
     /// [`build_router`](Self::build_router) merges each path's per-method routers
     /// (which are, by construction, non-overlapping) into a router that actually
     /// serves traffic.
-    handlers: RwLock<HashMap<String, HashMap<Method, HandlerEntry>>>,
+    pub(super) handlers: RwLock<HashMap<String, HashMap<Method, HandlerEntry>>>,
 }
 
 impl std::fmt::Debug for GlobalRouter {
@@ -78,6 +80,7 @@ impl GlobalRouter {
     pub fn new() -> Self {
         Self {
             routes: RwLock::new(Vec::new()),
+            bindings: RwLock::default(),
             named_routes: RwLock::new(RouteRegistry::new()),
             groups: RwLock::new(Vec::new()),
             middleware: RwLock::new(HashMap::new()),
@@ -101,11 +104,13 @@ impl GlobalRouter {
         router: MethodRouter,
         layers: RouteLayers,
     ) {
-        self.handlers
-            .write()
+        let mut handlers = self.handlers.write();
+        let previous = handlers
             .entry(path)
             .or_default()
             .insert(method, HandlerEntry { router, layers });
+        drop(handlers);
+        drop(previous);
     }
 
     /// Register a `GET` handler that will actually serve `path`.
@@ -180,18 +185,22 @@ impl GlobalRouter {
 
     /// Register a new route.
     pub fn register_route(&self, route: RfRoute) {
+        self.index_route(route, false);
+    }
+
+    pub(super) fn index_route(&self, route: RfRoute, registered: bool) {
         let mut routes = self.routes.write();
 
-        // Register named route if it has a name
+        let mut index = self.named_routes.write();
         if let Some(name) = &route.name {
             let named_route = NamedRoute::new(name, &route.uri);
-            self.named_routes.write().register(named_route);
+            index.register(named_route);
+        }
+        if let Some(handler) = route.metadata("handler") {
+            index.register_action(handler, &route.uri);
         }
 
-        routes.push(RouteInfo {
-            route,
-            registered: false,
-        });
+        routes.push(RouteInfo { route, registered });
     }
 
     /// Get all registered routes.
@@ -219,7 +228,29 @@ impl GlobalRouter {
             .map(|(k, v)| (k.clone(), crate::ParamValue::String(v.clone())))
             .collect();
 
-        self.named_routes.read().url(name, &params_converted)
+        self.named_routes
+            .read()
+            .get(name)?
+            .resolve(&params_converted, &HashMap::new())
+    }
+
+    /// Snapshot this registry's named routes for public URL generation.
+    pub fn named_route_snapshot(&self) -> RouteRegistry {
+        self.named_routes.read().clone()
+    }
+
+    /// Resolve the route associated with an action, including unnamed routes.
+    pub fn action(&self, handler: &str, params: &HashMap<String, String>) -> Option<String> {
+        self.named_routes.read().action(handler, params)
+    }
+
+    /// Configure signed and absolute route generation against the current registrations.
+    pub fn url_generator(
+        &self,
+        origin: impl Into<String>,
+        signing_key: impl Into<String>,
+    ) -> crate::UrlGenerator {
+        crate::UrlGenerator::from_registry(origin, signing_key, self.named_routes.read().clone())
     }
 
     /// Register a route group.
@@ -228,6 +259,11 @@ impl GlobalRouter {
         if !groups.contains(&group) {
             groups.push(group);
         }
+    }
+
+    /// List the path prefixes declared by groups.
+    pub fn registered_groups(&self) -> Vec<String> {
+        self.groups.read().clone()
     }
 
     /// Register middleware for a group.
@@ -246,11 +282,22 @@ impl GlobalRouter {
 
     /// Clear all routes (useful for testing).
     pub fn clear(&self) {
-        self.routes.write().clear();
-        *self.named_routes.write() = RouteRegistry::new();
-        self.groups.write().clear();
-        self.middleware.write().clear();
-        self.handlers.write().clear();
+        // Use the same lock order as try_build_router and drop user callbacks
+        // outside the locks. A callback may own another registry guard.
+        let old = {
+            let mut routes = self.routes.write();
+            let mut bindings = self.bindings.write();
+            let mut handlers = self.handlers.write();
+            routes.clear();
+            *self.named_routes.write() = RouteRegistry::new();
+            self.groups.write().clear();
+            self.middleware.write().clear();
+            (
+                std::mem::take(&mut *bindings),
+                std::mem::take(&mut *handlers),
+            )
+        };
+        drop(old);
     }
 
     /// Build an Axum [`Router`] that actually serves every registered handler.
@@ -271,40 +318,26 @@ impl GlobalRouter {
     /// envelope the framework uses everywhere else, instead of raw axum's
     /// empty-body / no-content-type defaults:
     ///
-    /// * an **unmatched path** yields a JSON `404` ([`not_found_fallback`]);
+    /// * an **unmatched path** yields a JSON `404` (`not_found_fallback`);
     /// * a **wrong HTTP method** on a known path yields a JSON `405`
-    ///   ([`method_not_allowed_fallback`]).
+    ///   (`method_not_allowed_fallback`).
     ///
     /// Both are *defaults*: an application can still call `.fallback(...)` on the
     /// returned [`Router`] to install its own 404 handler (it replaces the
     /// default), so apps that already register a fallback are unaffected.
+    ///
+    /// Panics if the route declarations cannot be resolved. Call
+    /// [`Self::try_build_router`] for a recoverable startup error.
     pub fn build_router(&self) -> Router {
-        let mut router = Router::new();
-        for (path, methods) in self.handlers.read().iter() {
-            // Merge this path's per-method routers. They are non-overlapping by
-            // construction (one entry per HTTP method), so `merge` never panics.
-            let mut method_router = MethodRouter::new();
-            for mr in methods.values() {
-                method_router = method_router.merge(mr.build());
-            }
-            // Framework DEFAULT: a request whose method is not registered on this
-            // matched path falls through to a JSON 405 envelope instead of axum's
-            // empty-body 405.
-            let method_router = method_router
-                .fallback(method_not_allowed_fallback)
-                .route_layer(axum::middleware::from_fn(rf_request::capture_path_params));
-            router = router.route(path, method_router);
-        }
-        // Framework DEFAULT: unmatched paths get a JSON 404 envelope. Overridable
-        // by an app calling `.fallback(...)` on the returned router (last wins).
-        router.fallback(not_found_fallback)
+        self.try_build_router()
+            .unwrap_or_else(|error| panic!("Invalid route registry: {error}"))
     }
 }
 
 /// Framework default fallback for unmatched paths: a JSON `404` carrying the
 /// framework's `{"error","message"}` error envelope with
 /// `content-type: application/json`.
-async fn not_found_fallback() -> AxumResponse {
+pub(super) async fn not_found_fallback() -> AxumResponse {
     (
         StatusCode::NOT_FOUND,
         axum::Json(serde_json::json!({
@@ -318,7 +351,7 @@ async fn not_found_fallback() -> AxumResponse {
 /// Framework default fallback for a wrong HTTP method on a matched path: a JSON
 /// `405` carrying the framework's `{"error","message"}` error envelope with
 /// `content-type: application/json`.
-async fn method_not_allowed_fallback() -> AxumResponse {
+pub(super) async fn method_not_allowed_fallback() -> AxumResponse {
     (
         StatusCode::METHOD_NOT_ALLOWED,
         axum::Json(serde_json::json!({
@@ -409,6 +442,15 @@ where
     T: 'static,
 {
     global_router().add_delete(path, handler);
+}
+
+/// Unit tests that mutate the process-global router must own it through the last assertion.
+#[cfg(test)]
+pub(super) fn test_registry() -> parking_lot::MutexGuard<'static, ()> {
+    static TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let guard = TESTS.lock();
+    global_router().clear();
+    guard
 }
 
 #[cfg(test)]

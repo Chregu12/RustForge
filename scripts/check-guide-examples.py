@@ -10,6 +10,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPCookieProcessor, Request, urlopen
 from reference_app import databases
 
@@ -21,9 +22,20 @@ def rust(source, heading):
     return source[start:].split("```rust\n", 1)[1].split("```", 1)[0]
 
 
+def test_address():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()
+
+
+def built_binary(env, name):
+    suffix = ".exe" if os.name == "nt" else ""
+    return Path(env["CARGO_TARGET_DIR"]) / "debug" / (name + suffix)
+
+
 @contextmanager
 def serve(project, binary, address, database=None):
-    env = dict(os.environ, APP_ENV="testing", SESSION_SECURE="false")
+    env = dict(os.environ, APP_ENV="testing", SESSION_SECURE="false", PORT=str(address[1]))
     env.pop("DATABASE_URL", None)
     if database:
         env["DATABASE_URL"] = database
@@ -60,24 +72,36 @@ def blog_requests(base, create=True):
             created = json.load(response)
             if response.status != 201 or created != expected:
                 raise AssertionError(created)
+        invalid = Request(base + "/posts", data=json.dumps({"title": "No body"}).encode(),
+                          headers={"Content-Type": "application/json"})
+        expect_status(invalid, 422)
+    with urlopen(base + "/posts", timeout=5) as response:
+        if response.status != 200 or json.load(response) != [expected]:
+            raise AssertionError("The generated blog did not list the created post")
     with urlopen(base + "/posts/1", timeout=5) as response:
         if response.status != 200 or json.load(response) != expected:
             raise AssertionError("The generated blog did not return the created post")
+    expect_status(base + "/posts/404", 404)
+
+
+def expect_status(request, status):
+    try:
+        with urlopen(request, timeout=5) as response:
+            actual = response.status
+    except HTTPError as error:
+        with error:
+            actual = error.code
+    if actual != status:
+        raise AssertionError(f"Expected HTTP {status}, got {actual}")
 
 
 def postgres_project(project, env, pg_bin):
     subprocess.run(["cargo", "run", "--locked", "-p", "forge-cli", "--",
-                    "new", str(project), "--minimal", "--postgres"], check=True, cwd=ROOT, env=env)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        address = sock.getsockname()
-    entry = project / "src/main.rs"
-    source = entry.read_text(encoding="utf-8")
-    if source.count("127.0.0.1:3000") != 1:
-        raise ValueError("Expected one loopback address in the generated PostgreSQL app")
-    entry.write_text(source.replace("127.0.0.1:3000", f"{address[0]}:{address[1]}"), encoding="utf-8")
+                    "new", str(project), "--minimal", "--postgres", "--framework-path", str(ROOT)],
+                   check=True, cwd=ROOT, env=env)
+    address = test_address()
     subprocess.run(["cargo", "build"], cwd=project, env=env, check=True)
-    binary = Path(env["CARGO_TARGET_DIR"]) / "debug" / project.name
+    binary = built_binary(env, project.name)
     invalid = dict(os.environ, DATABASE_URL="postgres://user:canary@localhost:invalid/blog")
     result = subprocess.run([binary], cwd=project, env=invalid, capture_output=True, timeout=10)
     if (not result.returncode or b"DATABASE_URL" not in result.stderr
@@ -93,35 +117,30 @@ def postgres_project(project, env, pg_bin):
 
 def http_examples(project, env, guides):
     """Exercise the first complete program in each guide on a private port."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        address = sock.getsockname()
+    address = test_address()
     programs = {name: rust(source, "") for name, source in guides.items()}
-    entry = project / "src/main.rs"
-    programs[project.name] = entry.read_text(encoding="utf-8")
     for name, program in programs.items():
         if program.count("127.0.0.1:3000") != 1:
             raise ValueError(f"Expected one loopback address in {name}")
         program = program.replace("127.0.0.1:3000", f"{address[0]}:{address[1]}")
-        path = entry if name == project.name else project / f"src/bin/{name}.rs"
+        path = project / f"src/bin/{name}.rs"
         path.write_text(program, encoding="utf-8")
     template = guides["page"].split("```html\n", 1)[1].split("```", 1)[0]
     views = project / "resources/views"
     views.mkdir(parents=True, exist_ok=True)
     (views / "about.blade.html").write_text(template, encoding="utf-8")
-    targets = [arg for name in programs for arg in ("--bin", name)]
+    targets = [arg for name in [project.name, *programs] for arg in ("--bin", name)]
     subprocess.run(["cargo", "build", "--locked", *targets],
                    cwd=project, env=env, check=True)
-    binary = Path(env["CARGO_TARGET_DIR"]) / "debug"
-    with serve(project, binary / project.name, address) as base:
+    with serve(project, built_binary(env, project.name), address) as base:
         blog_requests(base)
-    with serve(project, binary / "page", address) as base:
+    with serve(project, built_binary(env, "page"), address) as base:
         with urlopen(base + "/about", timeout=5) as response:
             page = response.read().decode()
         if "<title>About</title>" not in page or "Rust &amp; Web" not in page or "@head" in page:
             raise AssertionError(page)
     javascript = guides["registration"].split("```javascript\n", 1)[1].split("```", 1)[0]
-    with serve(project, binary / "registration", address) as base:
+    with serve(project, built_binary(env, "registration"), address) as base:
         # Node needs a base URL for the browser's relative fetch calls.
         script = """
 import assert from 'node:assert/strict';
@@ -136,7 +155,7 @@ assert.deepEqual(await response.json(), {email: 'chris@example.org', name: 'Chri
 """
         subprocess.run(["node", "--input-type=module", "-e", script, base],
                        cwd=project, check=True, timeout=20)
-    with serve(project, binary / "settings", address) as base:
+    with serve(project, built_binary(env, "settings"), address) as base:
         first, second = (build_opener(HTTPCookieProcessor(CookieJar())) for _ in range(2))
         for client, payload, language, message in (
             (first, b"", "de", "Saved"), (second, None, None, None), (first, None, "de", None)
@@ -153,22 +172,21 @@ def main():
     parser.add_argument("--http", action="store_true", help="run the web examples (requires Node 20+)")
     parser.add_argument("--postgres-bin", type=Path, help="test the generated PostgreSQL app with disposable server tools")
     args = parser.parse_args()
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
     syntax = (ROOT / "docs/wiki/Laravel-Syntax.md").read_text(encoding="utf-8")
     features = (ROOT / "docs/wiki/Features.md").read_text(encoding="utf-8")
     migration = (ROOT / "docs/wiki/Migration-Guide.md").read_text(encoding="utf-8")
     comparison = (ROOT / "docs/LARAVEL_SYNTAX_AUDIT.md").read_text(encoding="utf-8")
     start = (ROOT / "docs/GETTING_STARTED.md").read_text(encoding="utf-8")
     drivers = (ROOT / "docs/PRODUCTION_BACKENDS.md").read_text(encoding="utf-8")
+    facades = (ROOT / "docs/FACADE_EXAMPLES.md").read_text(encoding="utf-8")
     storage = (ROOT / "crates/rf-storage/README.md").read_text(encoding="utf-8")
     guides = {key: (ROOT / "docs" / filename).read_text(encoding="utf-8")
               for key, filename in (("page", "HEAD.md"), ("registration", "PRECOGNITION.md"),
                                     ("settings", "SESSIONS.md"))}
-    blog = rust(readme, "## The complete application")
-    route = rust(readme, "### Protect a route")
     # Separate modules isolate imports that would normally live in different files.
-    groups = "use super::Posts;\n" + rust(syntax, "### Protecting routes")
+    groups = rust(syntax, "") + "\n" + rust(syntax, "### Protecting routes")
     samples = {
+        "auth": rust(facades, "## Protect a route"),
         "comparison": rust(comparison, "## One endpoint, two languages"),
         "groups": groups,
         "date": rust(syntax, "## Dates and time zones"),
@@ -178,21 +196,22 @@ def main():
         "manual_validation": rust(syntax, "### Manual validation"),
         "validated_model": rust(start, "### Validated DTOs"),
         "json_values": "use super::*;\n" + rust(syntax, "With `serde_json::json!`"),
-        "transactional": rust(drivers, "### Transactional queue"),
+        "transactional": rust(drivers, "## Transactional queue"),
         "batch_reads": rust(syntax, "### Read rows in batches"),
         "jobs": rust(syntax, "## Queue and background jobs"),
         "migration": rust(syntax, "## Migrations and test data"),
         "redis": rust(syntax, "## Cache facade"),
-        "cache": rust(drivers, "## Cache migration"),
-        "queue": rust(drivers, "### Database queue"),
-        "sqs": rust(drivers, "### Amazon SQS"),
+        "cache": rust(drivers, "## Named cache stores"),
+        "redis_queue": rust(drivers, "## Durable job delivery"),
+        "queue": rust(facades, "## Database queue"),
+        "sqs": rust(facades, "## Amazon SQS"),
         "mail": rust(syntax, "## Mail facade"),
         "relay": rust(drivers, "## Mail delivery"),
-        "save": rust(readme, "### Save a file"),
+        "save": rust(facades, "## Save a file"),
         "photo": rust(features, "## File storage"),
         "public_files": rust(migration, "#### Storage"),
         "storage": rust(syntax, "## Storage facade"),
-        "disk_driver": "use rf::services::storage as rf_storage;\n" + rust(storage, "## Use the crate directly"),
+        "disk_driver": "use rf::services::storage as rf_storage;\n" + rust(storage, "## Usage"),
         "s3": rust(drivers, "## Storage"),
     }
     for name, text in guides.items():
@@ -203,9 +222,9 @@ def main():
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(Path(env.get("CARGO_TARGET_DIR", ROOT / "target")).resolve())
         subprocess.run(["cargo", "run", "--locked", "-p", "forge-cli", "--",
-                        "new", str(project), "--minimal"], check=True, cwd=ROOT, env=env)
-        if (project / "src/main.rs").read_text(encoding="utf-8").strip() != blog.strip():
-            raise RuntimeError("forge new --minimal produced a different app than the README")
+                        "new", str(project), "--minimal", "--framework-path", str(ROOT)],
+                       check=True, cwd=ROOT, env=env)
+        blog = (project / "src/main.rs").read_text(encoding="utf-8")
         check = ["cargo", "check", "--manifest-path", str(project / "Cargo.toml")]
         # Run outside the checkout so the generator cannot accidentally rely
         # on the framework workspace's .cargo/config.toml.
@@ -214,14 +233,14 @@ def main():
         with (project / "Cargo.toml").open("a", encoding="utf-8") as manifest:
             manifest.write("""
 [features]
-backends = ["rf/redis-cache", "rf/database-queue", "rf/sqs-queue"]
+backends = ["rf/cache-redis", "rf/queue-redis", "rf/queue-database", "rf/queue-sqs", "rf/storage-s3"]
 
 [[bin]]
 name = "drivers"
 path = "src/bin/drivers.rs"
 required-features = ["backends"]
 """)
-        examples = "#![allow(dead_code)]\n" + blog + "\n" + route
+        examples = "#![allow(dead_code)]\n" + blog
         for name, code in samples.items():
             examples += f"\nmod {name} {{\n{code}\n}}\n"
         (project / "src/bin/drivers.rs").write_text(examples, encoding="utf-8")

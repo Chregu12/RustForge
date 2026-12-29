@@ -157,7 +157,7 @@
 //! ```
 
 use crate::error::{DbError, DbResult};
-use sea_orm::{ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult, QueryResult, Statement};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -176,16 +176,22 @@ impl TryFrom<DbBackend> for DatabaseType {
     type Error = DbError;
 
     fn try_from(backend: DbBackend) -> Result<Self, Self::Error> {
-        match backend {
-            DbBackend::Sqlite => Ok(Self::SQLite),
-            DbBackend::Postgres => Ok(Self::PostgreSQL),
-            DbBackend::MySql => Ok(Self::MySQL),
-            _ => Err(DbError::InvalidConfig("Unsupported schema database backend".into())),
-        }
+        Self::from_backend(backend)
     }
 }
 
 impl DatabaseType {
+    fn from_backend(backend: DbBackend) -> DbResult<Self> {
+        match backend {
+            DbBackend::Sqlite => Ok(Self::SQLite),
+            DbBackend::Postgres => Ok(Self::PostgreSQL),
+            DbBackend::MySql => Ok(Self::MySQL),
+            _ => Err(DbError::InvalidConfig(
+                "Unsupported schema database backend".into(),
+            )),
+        }
+    }
+
     /// Detect database type from connection URL
     pub fn from_url(url: &str) -> Self {
         if url.starts_with("sqlite") {
@@ -204,41 +210,6 @@ impl DatabaseType {
 /// Global database connection for schema operations (for static API)
 static DB_CONNECTION: RwLock<Option<Arc<DatabaseConnection>>> = RwLock::const_new(None);
 
-// SeaORM 2's generic statement methods make ConnectionTrait unavailable
-// as a trait object. Migrations only need raw statements on the pool or
-// the transaction selected by the migrator.
-#[async_trait::async_trait]
-pub(crate) trait SchemaConnection: Send + Sync {
-    fn backend(&self) -> DbBackend;
-    async fn execute_sql(&self, sql: &str) -> Result<ExecResult, DbErr>;
-    async fn execute_statement(&self, statement: Statement) -> Result<ExecResult, DbErr>;
-    async fn query_one_statement(&self, statement: Statement) -> Result<Option<QueryResult>, DbErr>;
-    async fn query_all_statement(&self, statement: Statement) -> Result<Vec<QueryResult>, DbErr>;
-}
-
-#[async_trait::async_trait]
-impl<C: ConnectionTrait + Send> SchemaConnection for C {
-    fn backend(&self) -> DbBackend {
-        self.get_database_backend()
-    }
-
-    async fn execute_sql(&self, sql: &str) -> Result<ExecResult, DbErr> {
-        self.execute_unprepared(sql).await
-    }
-
-    async fn execute_statement(&self, statement: Statement) -> Result<ExecResult, DbErr> {
-        self.execute_raw(statement).await
-    }
-
-    async fn query_one_statement(&self, statement: Statement) -> Result<Option<QueryResult>, DbErr> {
-        self.query_one_raw(statement).await
-    }
-
-    async fn query_all_statement(&self, statement: Statement) -> Result<Vec<QueryResult>, DbErr> {
-        self.query_all_raw(statement).await
-    }
-}
-
 /// Schema builder for creating and modifying database tables
 ///
 /// Provides a Laravel-inspired fluent API for database schema management.
@@ -248,7 +219,7 @@ impl<C: ConnectionTrait + Send> SchemaConnection for C {
 /// ```rust,no_run
 /// use rf_orm::schema_builder::{Schema, Blueprint};
 /// use std::sync::Arc;
-/// use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend};
+/// use sea_orm::DatabaseConnection;
 ///
 /// # async fn example(db_connection: Arc<DatabaseConnection>) -> Result<(), Box<dyn std::error::Error>> {
 /// // Option 1: Static API (requires set_connection)
@@ -266,7 +237,7 @@ impl<C: ConnectionTrait + Send> SchemaConnection for C {
 /// # }
 /// ```
 pub struct Schema {
-    db: Option<Arc<dyn SchemaConnection>>,
+    db: Option<Arc<DatabaseConnection>>,
 }
 
 impl Schema {
@@ -296,12 +267,6 @@ impl Schema {
         }
     }
 
-    pub(crate) fn for_transaction(transaction: Arc<DatabaseTransaction>) -> Self {
-        Self {
-            db: Some(transaction),
-        }
-    }
-
     /// Set the database connection for schema operations (static API)
     ///
     /// This must be called before using static schema operations.
@@ -324,20 +289,18 @@ impl Schema {
     }
 
     /// Get the database connection (instance or global)
-    async fn get_connection(&self) -> DbResult<Arc<dyn SchemaConnection>> {
+    async fn get_connection(&self) -> DbResult<Arc<DatabaseConnection>> {
         if let Some(ref db) = self.db {
             return Ok(db.clone());
         }
 
         let conn = DB_CONNECTION.read().await;
-        conn.as_ref()
-            .map(|db| Arc::clone(db) as Arc<dyn SchemaConnection>)
-            .ok_or_else(|| {
-                DbError::InvalidConfig(
+        conn.as_ref().map(Arc::clone).ok_or_else(|| {
+            DbError::InvalidConfig(
                 "No database connection set. Call Schema::set_connection() or use Schema::new()."
                     .to_string(),
             )
-            })
+        })
     }
 
     /// Create a new table
@@ -368,19 +331,22 @@ impl Schema {
         F: FnOnce(&mut Blueprint),
     {
         let conn = self.get_connection().await?;
+        Self::create_on(conn.as_ref(), table_name, callback).await
+    }
+
+    pub(crate) async fn create_on<F>(
+        conn: &impl ConnectionTrait,
+        table_name: &str,
+        callback: F,
+    ) -> DbResult<()>
+    where
+        F: FnOnce(&mut Blueprint),
+    {
         let mut blueprint = Blueprint::new(table_name.to_string());
         callback(&mut blueprint);
-
-        let sql = blueprint.to_create_sql(conn.backend().try_into()?)?;
-
-        conn.execute_sql(&sql)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                query: sql.clone(),
-                source: e,
-            })?;
-
-        Ok(())
+        let sql =
+            blueprint.to_create_sql(DatabaseType::from_backend(conn.get_database_backend())?)?;
+        Self::execute_on(conn, sql).await
     }
 
     /// Modify an existing table
@@ -408,41 +374,23 @@ impl Schema {
         F: FnOnce(&mut Blueprint),
     {
         let conn = self.get_connection().await?;
+        Self::table_on(conn.as_ref(), table_name, callback).await
+    }
+
+    pub(crate) async fn table_on<F>(
+        conn: &impl ConnectionTrait,
+        table_name: &str,
+        callback: F,
+    ) -> DbResult<()>
+    where
+        F: FnOnce(&mut Blueprint),
+    {
         let mut blueprint = Blueprint::new(table_name.to_string());
         blueprint.is_create = false;
         callback(&mut blueprint);
-
-        let sql = blueprint.to_alter_sql(conn.backend().try_into()?)?;
-
-        conn.execute_sql(&sql)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                query: sql.clone(),
-                source: e,
-            })?;
-
-        Ok(())
-    }
-
-    /// Reverse a column addition using the same unquoted identifiers as ADD COLUMN.
-    pub(crate) async fn drop_column(&self, table: &str, column: &str) -> DbResult<()> {
-        for identifier in [table, column] {
-            if identifier.is_empty()
-                || !identifier
-                    .chars()
-                    .all(|ch| ch.is_alphanumeric() || ch == '_')
-            {
-                return Err(DbError::InvalidConfig(
-                    "Expected a single identifier".into(),
-                ));
-            }
-        }
-        let conn = self.get_connection().await?;
-        let query = format!("ALTER TABLE {table} DROP COLUMN {column}");
-        conn.execute_sql(&query)
-            .await
-            .map_err(|source| DbError::QueryFailed { query, source })?;
-        Ok(())
+        let sql =
+            blueprint.to_alter_sql(DatabaseType::from_backend(conn.get_database_backend())?)?;
+        Self::execute_on(conn, sql).await
     }
 
     /// Drop a table
@@ -463,16 +411,7 @@ impl Schema {
     /// ```
     pub async fn drop(&self, table_name: &str) -> DbResult<()> {
         let conn = self.get_connection().await?;
-        let sql = format!("DROP TABLE {}", table_name);
-
-        conn.execute_sql(&sql)
-            .await
-            .map_err(|e| DbError::QueryFailed {
-                query: sql.clone(),
-                source: e,
-            })?;
-
-        Ok(())
+        Self::drop_on(conn.as_ref(), table_name, false).await
     }
 
     /// Drop a table if it exists
@@ -493,15 +432,37 @@ impl Schema {
     /// ```
     pub async fn drop_if_exists(&self, table_name: &str) -> DbResult<()> {
         let conn = self.get_connection().await?;
-        let sql = format!("DROP TABLE IF EXISTS {}", table_name);
+        Self::drop_on(conn.as_ref(), table_name, true).await
+    }
 
-        conn.execute_sql(&sql)
+    pub(crate) async fn drop_on(
+        conn: &impl ConnectionTrait,
+        table_name: &str,
+        if_exists: bool,
+    ) -> DbResult<()> {
+        let condition = if if_exists { "IF EXISTS " } else { "" };
+        Self::execute_on(conn, format!("DROP TABLE {condition}{table_name}")).await
+    }
+
+    pub(crate) async fn drop_column_on(
+        conn: &impl ConnectionTrait,
+        table: &str,
+        column: &str,
+    ) -> DbResult<()> {
+        if [table, column].iter().any(|name| {
+            name.is_empty() || !name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+        }) {
+            return Err(DbError::InvalidConfig(
+                "Expected a single identifier".into(),
+            ));
+        }
+        Self::execute_on(conn, format!("ALTER TABLE {table} DROP COLUMN {column}")).await
+    }
+
+    async fn execute_on(conn: &impl ConnectionTrait, sql: String) -> DbResult<()> {
+        conn.execute_unprepared(&sql)
             .await
-            .map_err(|e| DbError::QueryFailed {
-                query: sql.clone(),
-                source: e,
-            })?;
-
+            .map_err(|source| DbError::QueryFailed { query: sql, source })?;
         Ok(())
     }
 }
@@ -1277,9 +1238,12 @@ impl Column {
 
     /// Generate SQL for this column
     fn to_sql(&self, db_type: DatabaseType) -> String {
-        let column_type_sql = match (self.primary_key && self.auto_increment, db_type) {
-            (true, DatabaseType::SQLite) => "INTEGER".to_string(),
-            (true, DatabaseType::PostgreSQL) => "BIGSERIAL".to_string(),
+        let column_type_sql = match (db_type, self.primary_key && self.auto_increment) {
+            (DatabaseType::SQLite, true) => "INTEGER".to_owned(),
+            (DatabaseType::PostgreSQL, true) if self.column_type == ColumnType::Integer => {
+                "SERIAL".to_owned()
+            }
+            (DatabaseType::PostgreSQL, true) => "BIGSERIAL".to_owned(),
             _ => self.column_type.to_sql(db_type),
         };
 
@@ -1370,6 +1334,7 @@ impl ColumnType {
             (ColumnType::JsonB, DatabaseType::PostgreSQL) => "JSONB".to_string(),
             (ColumnType::JsonB, _) => "TEXT".to_string(), // Fallback
             (ColumnType::Date, _) => "DATE".to_string(),
+            (ColumnType::DateTime, DatabaseType::PostgreSQL) => "TIMESTAMP".to_string(),
             (ColumnType::DateTime, _) => "DATETIME".to_string(),
             (ColumnType::Timestamp, DatabaseType::PostgreSQL) => "TIMESTAMP".to_string(),
             (ColumnType::Timestamp, _) => "DATETIME".to_string(),

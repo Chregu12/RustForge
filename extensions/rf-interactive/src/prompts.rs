@@ -9,7 +9,7 @@ use rustyline::Helper;
 use rustyline::{CompletionType, Config, Editor};
 
 /// Options for configuring prompts
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PromptOptions {
     /// Whether the prompt allows empty input
     pub allow_empty: bool,
@@ -17,16 +17,6 @@ pub struct PromptOptions {
     pub default: Option<String>,
     /// Validation function
     pub validator: Option<fn(&str) -> bool>,
-}
-
-impl Default for PromptOptions {
-    fn default() -> Self {
-        Self {
-            allow_empty: false,
-            default: None,
-            validator: None,
-        }
-    }
 }
 
 /// Represents a selectable option in choice/multi-select prompts
@@ -290,12 +280,8 @@ pub fn autocomplete(
         suggestions: suggestions.to_vec(),
     };
 
-    let mut rl = Editor::with_config(config).map_err(|e| {
-        PromptError::IoError(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            e.to_string(),
-        ))
-    })?;
+    let mut rl = Editor::with_config(config)
+        .map_err(|e| PromptError::IoError(std::io::Error::other(e.to_string())))?;
 
     rl.set_helper(Some(helper));
 
@@ -319,10 +305,7 @@ pub fn autocomplete(
             }
         }
         Err(ReadlineError::Interrupted) | Err(ReadlineError::Eof) => Err(PromptError::Cancelled),
-        Err(err) => Err(PromptError::IoError(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            err.to_string(),
-        ))),
+        Err(err) => Err(PromptError::IoError(std::io::Error::other(err.to_string()))),
     }
 }
 

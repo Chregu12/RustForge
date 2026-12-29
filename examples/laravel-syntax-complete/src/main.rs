@@ -7,13 +7,13 @@
 //!
 //! Run with: cargo run --bin blog
 
-use rf_global_helpers::{Hash, csrf_token, __};
+use rf_global_helpers::{csrf_token, Hash, __};
 use serde::Serialize;
 
-mod models;
 mod database;
+mod models;
 
-use models::{User, Post};
+use models::{Post, User};
 
 #[tokio::main]
 async fn main() {
@@ -73,8 +73,16 @@ struct Response;
 
 #[allow(dead_code)]
 impl Response {
-    fn view(_name: &str) -> Self { Self }
-    fn json<T: Serialize>(_data: T) -> Self { Self }
-    fn forbidden(_msg: &str) -> Self { Self }
-    fn status(self, _code: u16) -> Self { self }
+    fn view(_name: &str) -> Self {
+        Self
+    }
+    fn json<T: Serialize>(_data: T) -> Self {
+        Self
+    }
+    fn forbidden(_msg: &str) -> Self {
+        Self
+    }
+    fn status(self, _code: u16) -> Self {
+        self
+    }
 }

@@ -1,13 +1,38 @@
 # Installation
 
-Use Rust 1.96.0, the toolchain pinned by [`rust-toolchain.toml`](../../rust-toolchain.toml).
+RustForge is a **git monorepo** — it is not published to crates.io.
+You consume it as a git dependency (pinned to a release tag) or as a path
+dependency when working inside the repository itself.
+
+---
+
+## Prerequisites
+
+### Rust toolchain
+
+| Requirement | Value |
+|---|---|
+| Minimum Supported Rust Version (MSRV) | **1.96.0** |
+| Tested / pinned toolchain (CI and local dev) | **1.96.0** |
+
+The workspace ships a `rust-toolchain.toml` that pins the toolchain to 1.96.0.
+Cargo uses your application's toolchain for git and path dependencies. Use
+Rust 1.96.0 or newer when consuming the current checkout.
+
+Install or update Rust via [rustup](https://rustup.rs/):
 
 ```sh
-rustup toolchain install 1.96.0
-git clone https://github.com/Chregu12/RustForge.git RustForge
+# Install rustup (if you don't have it)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# Check your version
+rustc --version   # must be >= 1.96.0
+
+# Update to the latest stable if needed
+rustup update stable
 ```
 
-The current [workspace version](../../Cargo.toml) is `1.0.0-rc.3` and has no release tag yet. These guides use the workspace checkout. The older `v1.0.0-rc.2` tag predates the controller and server APIs shown here.
+These guides use the [workspace version](../../Cargo.toml), `1.0.0-rc.3`. See [Git dependencies](../RELEASING.md#git-dependencies) to pin a published revision.
 
 ## Run the example
 
@@ -28,8 +53,8 @@ Open [the post list](http://127.0.0.1:3000/posts) or use the
 when you stop the process. The [reference application](../../examples/reference-app/README.md)
 shows persistent SQLite and PostgreSQL.
 
-The generator copies the [README application](../../README.md#the-complete-application)
-into `src/main.rs`. It writes a local toolchain pin and seeds Cargo's first
+The generator uses the [blog example](../../examples/blog-slice/src/main.rs)
+to build `src/main.rs`. It writes a local toolchain pin and seeds Cargo's first
 dependency resolution with the checkout's lockfile. Cargo updates that copy
 on the first run. Subsequent builds can use `cargo build --locked`.
 
@@ -53,7 +78,7 @@ Before `cargo run`, supply `DATABASE_URL` through the environment. Use a
 does not copy connection credentials. Startup creates the `posts` table if
 missing, so the database role needs permission to create it. Posts persist
 after a restart. The starter listens on loopback and accepts anonymous
-writes. Add [authentication](../../README.md#protect-a-route) and
+writes. Add [authentication](../FACADE_EXAMPLES.md#protect-a-route) and
 [migrations](Laravel-Syntax.md#migrations-and-test-data) before exposing it.
 
 The generated manifest uses `default-features = false` on `rf`. This selects
@@ -62,13 +87,9 @@ for the SQLite and S3 options.
 
 ## Add RF to an existing project
 
-For an application next to a directory named `RustForge`, add this entry
-to the `[dependencies]` table in `Cargo.toml`. Adjust the relative path if
-your checkout has a different name.
-
-```toml
-rf = { path = "../RustForge/crates/rf" }
-```
+Use the [complete dependency and driver patch example](../BUILD_AN_API.md#create-an-application)
+in the consuming workspace's `Cargo.toml`. For Git dependencies, pin the
+[framework and database patches](../RELEASING.md#git-dependencies) together.
 
 Import `use rf::prelude::*;` in your application. The prelude supplies
 the names that `Model!` and `validate!` use.

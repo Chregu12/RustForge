@@ -421,7 +421,7 @@ mod tests {
         assert_eq!(int_val.as_f64().unwrap(), 100.0);
 
         let bool_val = AttributeValue::Boolean(true);
-        assert_eq!(bool_val.as_bool().unwrap(), true);
+        assert!(bool_val.as_bool().unwrap());
 
         let null_val = AttributeValue::Null;
         assert!(null_val.is_null());

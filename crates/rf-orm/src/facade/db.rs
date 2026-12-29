@@ -1,12 +1,59 @@
 //! DB facade providing Laravel-style static database API
 
 use crate::facade::db_manager::{
-    begin_on_thread, global_begin_transaction, global_commit, global_connection_name, global_delete, global_insert,
-    global_refresh, global_rollback, global_select, global_statement, global_update,
-    try_global_set_connection,
+    global_begin_transaction, global_commit, global_connection_name, global_delete, global_insert,
+    global_refresh, global_rollback, global_select, global_set_connection, global_statement,
+    global_update,
 };
 use crate::facade::query_builder::QueryBuilder;
 use serde_json::Value;
+
+/// The last phase reached by a failed scoped transaction. Only a failed
+/// start guarantees that the application closure never ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionPhase {
+    Start,
+    Work,
+    Savepoint,
+    Commit,
+    Rollback,
+}
+
+/// Display and Debug deliberately omit database diagnostics and user input.
+pub struct TransactionFailure {
+    phase: TransactionPhase,
+    detail: String,
+}
+
+impl TransactionFailure {
+    pub(super) fn at(phase: TransactionPhase) -> impl FnOnce(String) -> Self {
+        move |detail| Self { phase, detail }
+    }
+
+    pub fn phase(&self) -> TransactionPhase {
+        self.phase
+    }
+
+    /// Original diagnostic for callers that handle sensitive data. Never
+    /// forward this string to an HTTP response, metric or unfiltered log.
+    pub fn into_detail(self) -> String {
+        self.detail
+    }
+}
+
+impl std::fmt::Display for TransactionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "transaction failed in phase {:?}", self.phase)
+    }
+}
+
+impl std::fmt::Debug for TransactionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for TransactionFailure {}
 
 /// The DB facade providing a static-like API for database operations.
 ///
@@ -57,6 +104,14 @@ impl DB {
     /// ```
     pub fn select(query: &str, bindings: &[Value]) -> Result<Vec<Value>, String> {
         global_select(query, bindings)
+    }
+
+    /// Read from the primary even when a named connection has a replica.
+    pub fn select_from_write_connection(
+        query: &str,
+        bindings: &[Value],
+    ) -> Result<Vec<Value>, String> {
+        super::db_manager::select_on(query, bindings, true)
     }
 
     /// Execute an insert query
@@ -177,66 +232,81 @@ impl DB {
         global_refresh()
     }
 
-    /// Commit a synchronous group of facade calls together. An error rolls back
-    /// the changes. A panic rolls back during unwinding and continues to propagate.
-    /// Transactions cannot be nested. Leave commit and rollback to this method.
+    /// Run a transaction scoped to this future. All DB facade calls polled
+    /// inside it share the same connection, even across yields. A separately
+    /// spawned task uses its own connection. Use [DB::savepoint] for a nested
+    /// unit of work on this connection.
     ///
-    /// ```no_run
+    /// Return `Ok` to commit or `Err` to roll back. Dropping the future
+    /// before completion also triggers rollback.
+    ///
+    /// ```rust,no_run
     /// use rf_orm::DB;
-    /// # fn example() -> Result<(), String> {
-    /// let id = DB::transaction(|| {
-    ///     let id = DB::insert("INSERT INTO posts (title) VALUES (?)", &["Hello".into()])?;
-    ///     DB::insert("INSERT INTO audit (post_id) VALUES (?)", &[id.into()])?;
-    ///     Ok(id)
-    /// })?;
-    /// # Ok(())
+    /// # async fn example() -> Result<(), String> {
+    /// DB::transaction(|| async {
+    ///     DB::table("users").where_eq("id", 3).increment("visits", 1).await?;
+    ///     Ok(())
+    /// }).await
     /// # }
     /// ```
-    pub fn transaction<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        Self::run_transaction(false, work)
+    pub async fn transaction<T, F>(work: impl FnOnce() -> F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
+        Self::transaction_detailed(work)
+            .await
+            .map_err(TransactionFailure::into_detail)
     }
 
-    /// Reserve SQLite's writer before reading data or schema in this transaction.
+    /// Same transaction and cancellation behavior as [DB::transaction],
+    /// with an explicit failure phase. A lost commit acknowledgement may
+    /// represent a committed change. Do not automatically replay the closure.
+    pub async fn transaction_detailed<T, F>(
+        work: impl FnOnce() -> F,
+    ) -> Result<T, TransactionFailure>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
+        super::db_manager::transaction(work).await
+    }
+
+    /// Run one nested unit inside [DB::transaction] on SQLite, PostgreSQL or
+    /// MySQL. Returning an error rolls back just that unit. A successful unit
+    /// remains subject to the outer commit or rollback. Savepoints can nest.
     ///
-    /// Use for startup migrations and read-modify-write operations. Waiting for a
-    /// concurrent writer at BEGIN avoids upgrading a stale SQLite read snapshot.
-    /// PostgreSQL uses a normal transaction and still needs application-specific
-    /// locking for read-modify-write operations. The closure runs once.
-    pub fn write_transaction<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-        Self::run_transaction(true, work)
+    /// Await each unit before using the transaction from a sibling future.
+    /// Dropping an unfinished unit in its parent rolls it back. If cleanup
+    /// fails or the unit escapes, the parent cannot commit. Avoid statements
+    /// that implicitly commit, such as many MySQL schema changes.
+    pub async fn savepoint<T, F>(work: impl FnOnce() -> F) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<T, String>>,
+    {
+        super::db_manager::savepoint::run(work).await
     }
 
-    fn run_transaction<T>(
-        reserve_writer: bool,
-        work: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
-        struct RollbackOnUnwind;
-        impl Drop for RollbackOnUnwind {
-            fn drop(&mut self) {
-                if std::thread::panicking() {
-                    let _ = global_rollback();
-                }
-            }
-        }
-
-        begin_on_thread(reserve_writer)?;
-        let _guard = RollbackOnUnwind;
-        match work() {
-            Ok(value) => {
-                global_commit()?;
-                Ok(value)
-            }
-            Err(error) => {
-                global_rollback()
-                    .map_err(|rollback| format!("{error} (rollback failed: {rollback})"))?;
-                Err(error)
-            }
-        }
+    /// Current facade transaction depth. Zero outside a transaction, one in
+    /// the outer transaction, plus one for each enclosing savepoint.
+    pub fn transaction_level() -> usize {
+        super::db_manager::savepoint::level()
     }
 
-    /// Begin a transaction scoped to the current OS thread.
-    /// Keep all calls on that thread through commit or rollback. Do not hold
-    /// this transaction across an `.await` or yield to another task.
+    /// Run a synchronous callback once the outer facade transaction commits.
+    /// Without a transaction the callback runs immediately. Callbacks run
+    /// in registration order, after the connection is released and sticky
+    /// reads are updated. A failed commit, rollback or dropped scope discards
+    /// its pending callbacks, including those from nested savepoints.
+    ///
+    /// The callback runs on the caller's thread. A panic propagates after
+    /// the remaining callbacks run and cannot undo a committed write.
+    /// Use a transactional outbox for delivery across process failures.
+    pub fn after_commit(callback: impl FnOnce() + Send + 'static) -> Result<(), String> {
+        super::db_manager::after_commit(callback)
+    }
+
+    /// Begin a manual transaction on this thread. Keep the entire operation
+    /// synchronous and always end it with `commit` or `rollback`. Spawned
+    /// Tokio tasks must use [DB::transaction] instead.
     ///
     /// # Examples
     ///
@@ -254,6 +324,26 @@ impl DB {
         global_begin_transaction()
     }
 
+    /// Reserve SQLite's writer before running synchronous read-modify-write work.
+    /// Other drivers open their normal transaction.
+    pub fn write_transaction<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        super::db_manager::begin_manual(true)?;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(Ok(value)) => {
+                Self::commit()?;
+                Ok(value)
+            }
+            Ok(Err(error)) => {
+                Self::rollback()?;
+                Err(error)
+            }
+            Err(panic) => {
+                let _ = Self::rollback();
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
     /// Commit the current transaction
     pub fn commit() -> Result<(), String> {
         global_commit()
@@ -264,17 +354,40 @@ impl DB {
         global_rollback()
     }
 
-    /// Switch the process-wide database at startup. Pass a SQLite file path,
-    /// `"default"` / `":memory:"` for fresh in-memory SQLite, or a Postgres URL.
-    /// Returns an error if setup fails and keeps the previous target and pool.
-    /// Propagate this error before accepting traffic to avoid using the wrong DB.
+    /// Set the database connection to use. On failure the previous connection
+    /// remains active and the error is returned to the caller.
     pub fn connection(name: &str) -> Result<(), String> {
-        try_global_set_connection(name.to_string())
+        global_set_connection(name.to_string())
     }
 
     /// Get the current connection name. It can contain credentials. Do not log it.
     pub fn connection_name() -> String {
         global_connection_name()
+    }
+
+    /// The active driver, including the driver pinned to a scoped transaction.
+    /// This identifier contains no connection details or credentials.
+    pub fn driver_name() -> &'static str {
+        use super::db_manager::{dialect, Dialect};
+        #[cfg(not(feature = "sqlite"))]
+        if Self::connection_name().is_empty() {
+            return "unconfigured";
+        }
+        match dialect() {
+            Dialect::Sqlite => "sqlite",
+            Dialect::Postgres => "pgsql",
+            #[cfg(feature = "mysql")]
+            Dialect::MySql => "mysql",
+            #[cfg(feature = "sqlserver")]
+            Dialect::SqlServer => "sqlserver",
+        }
+    }
+
+    /// Atomically drop ordinary SQL Server tables inside the confirmed
+    /// database and schema. The server rejects cross-schema dependencies.
+    #[cfg(feature = "sqlserver")]
+    pub fn wipe_sqlserver_schema(database: &str, schema: &str) -> Result<(), String> {
+        super::db_manager::wipe_sqlserver_schema(database, schema)
     }
 }
 
@@ -318,7 +431,12 @@ mod tests {
 
         let deleted = DB::delete("DELETE FROM facade_users WHERE id = ?", &[json!(1)]).unwrap();
         assert_eq!(deleted, 1);
-        assert_eq!(DB::select("SELECT id FROM facade_users", &[]).unwrap().len(), 0);
+        assert_eq!(
+            DB::select("SELECT id FROM facade_users", &[])
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -328,9 +446,7 @@ mod tests {
 
     #[test]
     fn test_db_table_builder_is_pure() {
-        let builder = DB::table("users")
-            .r#where("active", json!(true))
-            .limit(10);
+        let builder = DB::table("users").r#where("active", json!(true)).limit(10);
 
         assert_eq!(builder.table_name(), "users");
         assert_eq!(builder.limit_val(), Some(10));

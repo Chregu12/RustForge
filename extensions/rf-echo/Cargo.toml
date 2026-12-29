@@ -8,6 +8,7 @@ description = "Real-time broadcasting client for RustForge - Laravel Echo inspir
 keywords = ["websocket", "broadcasting", "pusher", "realtime", "events"]
 
 [dependencies]
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -19,7 +20,9 @@ uuid.workspace = true
 dashmap.workspace = true
 
 # WebSocket client
-tokio-tungstenite.workspace = true
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+
+
 
 # HTTP for Pusher REST API
 reqwest.workspace = true
@@ -29,10 +32,18 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 
+rf-broadcast = { path = "../../crates/rf-broadcast", optional = true }
+
 # URL encoding
 urlencoding = "2.1"
 
+[features]
+default = []
+encrypted-channels = ["dep:rf-broadcast", "rf-broadcast/encrypted-channels"]
+
 [dev-dependencies]
+axum.workspace = true
+rf-broadcast = { path = "../../crates/rf-broadcast", features = ["pusher"] }
 tokio = { workspace = true, features = ["test-util", "macros"] }
 
 [package.metadata.rustforge]

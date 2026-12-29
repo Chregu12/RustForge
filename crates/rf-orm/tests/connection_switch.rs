@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 //! This integration binary owns its global DB. No shared test process uses it.
 use rf_orm::{facade::DBManager, DB};
 use serde_json::json;

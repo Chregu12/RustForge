@@ -1,248 +1,272 @@
-//! Installer for Breeze scaffolding
-//!
-//! Handles file generation and installation of authentication components.
+//! Install generated auth modules and optional Blade assets.
 
-use crate::templates::{controllers::*, middleware::*, routes::*, views::*};
-use crate::{BreezeResult, InstallOptions};
-use std::path::{Path, PathBuf};
-use tokio::fs;
+use crate::templates::*;
+use crate::{BreezeError, BreezeResult, ClientFrontend, InstallOptions};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+use tokio::{fs, io::AsyncWriteExt};
 
-/// Breeze installer
 pub struct BreezeInstaller {
     base_path: PathBuf,
 }
 
 impl BreezeInstaller {
-    /// Create a new installer
     pub fn new<P: AsRef<Path>>(base_path: P) -> BreezeResult<Self> {
         Ok(Self {
             base_path: base_path.as_ref().to_path_buf(),
         })
     }
 
-    /// Install all authentication components
     pub async fn install_all(&self, options: &InstallOptions) -> BreezeResult<()> {
-        // Create directory structure
-        self.create_directories(options).await?;
-
-        // Install views
         self.install_views(options).await?;
-
-        // Install controllers
         self.install_controllers(options).await?;
-
-        // Install routes
         self.install_routes(options).await?;
-
-        // Install middleware
-        self.install_middleware(options).await?;
-
-        Ok(())
+        self.install_middleware(options).await
     }
 
-    /// Create directory structure
-    async fn create_directories(&self, options: &InstallOptions) -> BreezeResult<()> {
-        let base = self.get_output_dir(options);
-
-        // Create views directories
-        fs::create_dir_all(base.join("resources/views/auth")).await?;
-        fs::create_dir_all(base.join("resources/views/layouts")).await?;
-
-        // Create controllers directory
-        fs::create_dir_all(base.join("src/controllers/auth")).await?;
-
-        // Create routes directory
-        fs::create_dir_all(base.join("src/routes")).await?;
-
-        // Create middleware directory
-        fs::create_dir_all(base.join("src/middleware")).await?;
-
-        Ok(())
+    /// Install the optional Vite source, npm lock and production mount module.
+    pub async fn install_frontend(&self, options: &InstallOptions) -> BreezeResult<()> {
+        self.install_files(
+            options,
+            &[
+                (
+                    "package.json",
+                    include_str!("templates/frontend/package.json.in"),
+                ),
+                (
+                    "package-lock.json",
+                    include_str!("templates/frontend/package-lock.json.in"),
+                ),
+                (
+                    "vite.config.mjs",
+                    include_str!("templates/frontend/vite.config.mjs.in"),
+                ),
+                (
+                    "resources/breeze/app.js",
+                    include_str!("templates/frontend/app.js.in"),
+                ),
+                (
+                    "resources/breeze/app.css",
+                    include_str!("templates/frontend/app.css.in"),
+                ),
+                (
+                    "src/breeze_frontend.rs",
+                    include_str!("templates/frontend/breeze_frontend.rs.in"),
+                ),
+            ],
+        )
+        .await
     }
 
-    /// Install view templates
-    pub async fn install_views(&self, options: &InstallOptions) -> BreezeResult<()> {
-        let views_dir = self.get_output_dir(options).join("resources/views");
-
-        // Install layout
-        self.write_file(&views_dir.join("layouts/app.blade.html"), LAYOUT_APP)
-            .await?;
-
-        // Install auth views
-        self.write_file(&views_dir.join("auth/login.blade.html"), LOGIN_VIEW)
-            .await?;
-        self.write_file(&views_dir.join("auth/register.blade.html"), REGISTER_VIEW)
-            .await?;
-
-        if options.with_password_reset {
-            self.write_file(
-                &views_dir.join("auth/forgot-password.blade.html"),
-                FORGOT_PASSWORD_VIEW,
-            )
-            .await?;
-            self.write_file(
-                &views_dir.join("auth/reset-password.blade.html"),
-                RESET_PASSWORD_VIEW,
-            )
-            .await?;
-        }
-
-        if options.with_email_verification {
-            self.write_file(
-                &views_dir.join("auth/verify-email.blade.html"),
-                VERIFY_EMAIL_VIEW,
-            )
-            .await?;
-        }
-
-        // Install dashboard view
-        self.write_file(&views_dir.join("dashboard.blade.html"), DASHBOARD_VIEW)
-            .await?;
-
-        Ok(())
-    }
-
-    /// Install controller templates
-    pub async fn install_controllers(&self, options: &InstallOptions) -> BreezeResult<()> {
-        let controllers_dir = self.get_output_dir(options).join("src/controllers/auth");
-
-        // Install base controllers
-        self.write_file(&controllers_dir.join("login.rs"), LOGIN_CONTROLLER)
-            .await?;
-        self.write_file(&controllers_dir.join("register.rs"), REGISTER_CONTROLLER)
-            .await?;
-
-        if options.with_password_reset {
-            self.write_file(
-                &controllers_dir.join("password_reset.rs"),
-                PASSWORD_RESET_CONTROLLER,
-            )
-            .await?;
-        }
-
-        if options.with_email_verification {
-            self.write_file(
-                &controllers_dir.join("email_verification.rs"),
-                EMAIL_VERIFICATION_CONTROLLER,
-            )
-            .await?;
-        }
-
-        // Install dashboard controller
-        let dashboard_dir = self.get_output_dir(options).join("src/controllers");
-        self.write_file(&dashboard_dir.join("dashboard.rs"), DASHBOARD_CONTROLLER)
-            .await?;
-
-        // Create mod.rs for auth controllers
-        self.create_auth_mod_file(&controllers_dir, options).await?;
-
-        Ok(())
-    }
-
-    /// Install route templates
-    pub async fn install_routes(&self, options: &InstallOptions) -> BreezeResult<()> {
-        let routes_dir = self.get_output_dir(options).join("src/routes");
-
-        // Choose appropriate route template
-        let routes_content = if options.with_email_verification {
-            AUTH_ROUTES_FULL
-        } else if options.with_password_reset {
-            AUTH_ROUTES_WITH_PASSWORD_RESET
-        } else {
-            AUTH_ROUTES
+    pub async fn install_client_frontend(
+        &self,
+        options: &InstallOptions,
+        frontend: ClientFrontend,
+    ) -> BreezeResult<()> {
+        let (entry, package, lock, vite, client, component, ssr) = match frontend {
+            ClientFrontend::React => (
+                "resources/breeze/app.jsx",
+                include_str!("templates/react/package.json.in"),
+                include_str!("templates/react/package-lock.json.in"),
+                include_str!("templates/react/vite.config.mjs.in"),
+                include_str!("templates/react/app.jsx.in"),
+                Some((
+                    "resources/breeze/AccountPage.jsx",
+                    include_str!("templates/react/AccountPage.jsx.in"),
+                )),
+                include_str!("templates/react/ssr.js.in"),
+            ),
+            ClientFrontend::Vue => (
+                "resources/breeze/app.js",
+                include_str!("templates/vue/package.json.in"),
+                include_str!("templates/vue/package-lock.json.in"),
+                include_str!("templates/vue/vite.config.mjs.in"),
+                include_str!("templates/vue/app.js.in"),
+                Some((
+                    "resources/breeze/AccountPage.vue",
+                    include_str!("templates/vue/AccountPage.vue.in"),
+                )),
+                include_str!("templates/vue/ssr.js.in"),
+            ),
+            ClientFrontend::Svelte => (
+                "resources/breeze/app.js",
+                include_str!("templates/svelte/package.json.in"),
+                include_str!("templates/svelte/package-lock.json.in"),
+                include_str!("templates/svelte/vite.config.mjs.in"),
+                include_str!("templates/svelte/app.js.in"),
+                Some((
+                    "resources/breeze/AccountPage.svelte",
+                    include_str!("templates/svelte/AccountPage.svelte.in"),
+                )),
+                include_str!("templates/svelte/ssr.js.in"),
+            ),
         };
-
-        self.write_file(&routes_dir.join("auth.rs"), routes_content)
-            .await?;
-
-        // Install API routes if requested
-        if options.with_api {
-            self.write_file(&routes_dir.join("api.rs"), API_AUTH_ROUTES)
-                .await?;
-        }
-
-        Ok(())
+        let mount =
+            include_str!("templates/frontend/breeze_client.rs.in").replace("__ENTRY__", entry);
+        let mut files = vec![
+            ("package.json", package),
+            ("package-lock.json", lock),
+            ("vite.config.mjs", vite),
+            (entry, client),
+            (
+                "resources/breeze/app.css",
+                include_str!("templates/frontend/app.css.in"),
+            ),
+            (
+                "resources/breeze/profile.js",
+                include_str!("templates/frontend/profile.js.in"),
+            ),
+            ("src/breeze_client.rs", mount.as_str()),
+            ("resources/breeze/ssr.js", ssr),
+            (
+                "resources/breeze/ssr-server.mjs",
+                include_str!("templates/frontend/ssr-server.mjs.in"),
+            ),
+        ];
+        files.extend(component);
+        self.install_files(options, &files).await
     }
 
-    /// Install middleware templates
-    pub async fn install_middleware(&self, options: &InstallOptions) -> BreezeResult<()> {
-        let middleware_dir = self.get_output_dir(options).join("src/middleware");
-
-        // Install base middleware
-        self.write_file(&middleware_dir.join("auth.rs"), AUTH_MIDDLEWARE)
-            .await?;
-        self.write_file(&middleware_dir.join("guest.rs"), GUEST_MIDDLEWARE)
-            .await?;
-
-        if options.with_email_verification {
-            self.write_file(&middleware_dir.join("verified.rs"), VERIFIED_MIDDLEWARE)
-                .await?;
-        }
-
-        // Install role middleware
-        self.write_file(&middleware_dir.join("role.rs"), ROLE_MIDDLEWARE)
-            .await?;
-
-        // Create mod.rs for middleware
-        self.create_middleware_mod_file(&middleware_dir, options)
-            .await?;
-
-        Ok(())
-    }
-
-    /// Create mod.rs for auth controllers
-    async fn create_auth_mod_file(
-        &self,
-        controllers_dir: &Path,
-        options: &InstallOptions,
-    ) -> BreezeResult<()> {
-        let mut content = String::from("pub mod login;\npub mod register;\n");
-
+    pub async fn install_views(&self, options: &InstallOptions) -> BreezeResult<()> {
+        let mut files = vec![
+            ("resources/views/layouts/app.blade.html", LAYOUT_APP),
+            (
+                "resources/views/auth/login.blade.html",
+                if options.with_password_reset {
+                    LOGIN_VIEW
+                } else {
+                    LOGIN_WITHOUT_RESET
+                },
+            ),
+            ("resources/views/auth/register.blade.html", REGISTER_VIEW),
+            ("resources/views/dashboard.blade.html", DASHBOARD_VIEW),
+        ];
         if options.with_password_reset {
-            content.push_str("pub mod password_reset;\n");
+            files.extend([
+                (
+                    "resources/views/auth/forgot-password.blade.html",
+                    FORGOT_PASSWORD_VIEW,
+                ),
+                (
+                    "resources/views/auth/reset-password.blade.html",
+                    RESET_PASSWORD_VIEW,
+                ),
+            ]);
         }
-
         if options.with_email_verification {
-            content.push_str("pub mod email_verification;\n");
+            files.push((
+                "resources/views/auth/verify-email.blade.html",
+                VERIFY_EMAIL_VIEW,
+            ));
         }
-
-        self.write_file(&controllers_dir.join("mod.rs"), &content)
-            .await
+        self.install_files(options, &files).await
     }
 
-    /// Create mod.rs for middleware
-    async fn create_middleware_mod_file(
+    pub async fn install_controllers(&self, options: &InstallOptions) -> BreezeResult<()> {
+        let mut modules = String::from("pub mod login;\npub mod register;\n");
+        let mut files = vec![
+            ("src/controllers/auth/login.rs", LOGIN_CONTROLLER),
+            ("src/controllers/auth/register.rs", REGISTER_CONTROLLER),
+            ("src/controllers/dashboard.rs", DASHBOARD_CONTROLLER),
+        ];
+        if options.with_password_reset {
+            files.push((
+                "src/controllers/auth/password_reset.rs",
+                PASSWORD_RESET_CONTROLLER,
+            ));
+            modules.push_str("pub mod password_reset;\n");
+        }
+        if options.with_email_verification {
+            files.push((
+                "src/controllers/auth/email_verification.rs",
+                EMAIL_VERIFICATION_CONTROLLER,
+            ));
+            modules.push_str("pub mod email_verification;\n");
+        }
+        files.push(("src/controllers/auth/mod.rs", &modules));
+        self.install_files(options, &files).await
+    }
+
+    pub async fn install_routes(&self, options: &InstallOptions) -> BreezeResult<()> {
+        let routes = match (options.with_password_reset, options.with_email_verification) {
+            (false, false) => AUTH_ROUTES,
+            (true, false) => AUTH_ROUTES_WITH_PASSWORD_RESET,
+            (false, true) => AUTH_ROUTES_WITH_EMAIL_VERIFICATION,
+            (true, true) => AUTH_ROUTES_FULL,
+        };
+        let mut files = vec![("src/routes/auth.rs", routes)];
+        if options.with_api {
+            files.push(("src/routes/api.rs", API_AUTH_ROUTES));
+        }
+        self.install_files(options, &files).await
+    }
+
+    pub async fn install_middleware(&self, options: &InstallOptions) -> BreezeResult<()> {
+        self.install_files(
+            options,
+            &[
+                ("src/middleware/auth.rs", AUTH_MIDDLEWARE),
+                ("src/middleware/guest.rs", GUEST_MIDDLEWARE),
+                ("src/middleware/role.rs", ROLE_MIDDLEWARE),
+                ("src/middleware/verified.rs", VERIFIED_MIDDLEWARE),
+                (
+                    "src/middleware/mod.rs",
+                    "pub mod auth;\npub mod guest;\npub mod role;\npub mod verified;\n",
+                ),
+            ],
+        )
+        .await
+    }
+
+    async fn install_files(
         &self,
-        middleware_dir: &Path,
         options: &InstallOptions,
+        files: &[(&str, &str)],
     ) -> BreezeResult<()> {
-        let mut content = String::from("pub mod auth;\npub mod guest;\npub mod role;\n");
-
-        if options.with_email_verification {
-            content.push_str("pub mod verified;\n");
+        let base = options.output_dir.as_deref().unwrap_or(&self.base_path);
+        fs::create_dir_all(base).await?;
+        for (relative, content) in files {
+            let relative = Path::new(relative);
+            let mut folder = base.to_path_buf();
+            for component in relative.parent().unwrap().components() {
+                folder.push(component);
+                match fs::create_dir(&folder).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        if !fs::symlink_metadata(&folder).await?.is_dir() {
+                            return Err(BreezeError::InvalidPath(folder.display().to_string()));
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            let path = base.join(relative);
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .await
+            {
+                Ok(mut file) => {
+                    file.write_all(content.as_bytes()).await?;
+                    file.flush().await?;
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    if !fs::symlink_metadata(&path).await?.is_file()
+                        || fs::read(&path).await? != content.as_bytes()
+                    {
+                        return Err(BreezeError::InstallationError(format!(
+                            "Existing file preserved: {}",
+                            path.display()
+                        )));
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
-
-        self.write_file(&middleware_dir.join("mod.rs"), &content)
-            .await
-    }
-
-    /// Write content to file
-    async fn write_file(&self, path: &Path, content: &str) -> BreezeResult<()> {
-        // Create parent directory if it doesn't exist
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-
-        fs::write(path, content).await?;
         Ok(())
-    }
-
-    /// Get output directory
-    fn get_output_dir(&self, options: &InstallOptions) -> PathBuf {
-        options
-            .output_dir
-            .clone()
-            .unwrap_or_else(|| self.base_path.clone())
     }
 }
 
@@ -259,27 +283,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_create_directories() {
-        let temp = TempDir::new().unwrap();
-        let installer = BreezeInstaller::new(temp.path()).unwrap();
-        let options = InstallOptions::default();
-
-        installer.create_directories(&options).await.unwrap();
-
-        assert!(temp.path().join("resources/views/auth").exists());
-        assert!(temp.path().join("resources/views/layouts").exists());
-        assert!(temp.path().join("src/controllers/auth").exists());
-        assert!(temp.path().join("src/routes").exists());
-        assert!(temp.path().join("src/middleware").exists());
-    }
-
-    #[tokio::test]
     async fn test_install_views() {
         let temp = TempDir::new().unwrap();
         let installer = BreezeInstaller::new(temp.path()).unwrap();
         let options = InstallOptions::default();
 
-        installer.create_directories(&options).await.unwrap();
         installer.install_views(&options).await.unwrap();
 
         assert!(temp
@@ -306,7 +314,6 @@ mod tests {
         let installer = BreezeInstaller::new(temp.path()).unwrap();
         let options = InstallOptions::default();
 
-        installer.create_directories(&options).await.unwrap();
         installer.install_controllers(&options).await.unwrap();
 
         assert!(temp.path().join("src/controllers/auth/login.rs").exists());
@@ -324,7 +331,6 @@ mod tests {
         let installer = BreezeInstaller::new(temp.path()).unwrap();
         let options = InstallOptions::default();
 
-        installer.create_directories(&options).await.unwrap();
         installer.install_routes(&options).await.unwrap();
 
         assert!(temp.path().join("src/routes/auth.rs").exists());
@@ -336,7 +342,6 @@ mod tests {
         let installer = BreezeInstaller::new(temp.path()).unwrap();
         let options = InstallOptions::default();
 
-        installer.create_directories(&options).await.unwrap();
         installer.install_middleware(&options).await.unwrap();
 
         assert!(temp.path().join("src/middleware/auth.rs").exists());
@@ -428,5 +433,37 @@ mod tests {
         installer.install_all(&options).await.unwrap();
 
         assert!(temp.path().join("src/routes/api.rs").exists());
+    }
+    #[tokio::test]
+    async fn existing_files_are_preserved_and_identical_reinstalls_work() {
+        let temp = TempDir::new().unwrap();
+        let installer = BreezeInstaller::new(temp.path()).unwrap();
+        let options = InstallOptions::default();
+        installer.install_all(&options).await.unwrap();
+        installer.install_all(&options).await.unwrap();
+
+        let route = temp.path().join("src/routes/auth.rs");
+        fs::write(&route, "// application-owned auth route")
+            .await
+            .unwrap();
+        assert!(installer.install_routes(&options).await.is_err());
+        assert_eq!(
+            fs::read_to_string(route).await.unwrap(),
+            "// application-owned auth route"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn generated_subdirectories_cannot_follow_symlinks_outside_the_project() {
+        let temp = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), temp.path().join("src")).unwrap();
+        let installer = BreezeInstaller::new(temp.path()).unwrap();
+        assert!(installer
+            .install_routes(&InstallOptions::default())
+            .await
+            .is_err());
+        assert!(!outside.path().join("routes").exists());
     }
 }

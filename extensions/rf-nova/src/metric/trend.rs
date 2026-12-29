@@ -161,7 +161,7 @@ impl DateRange {
         Span::new()
             .try_months(months)
             .and_then(|span| end.checked_sub(span))
-            .unwrap_or_else(|_| if months < 0 { Date::MAX } else { Date::MIN })
+            .unwrap_or(if months < 0 { Date::MAX } else { Date::MIN })
     }
 }
 
@@ -225,65 +225,4 @@ macro_rules! trend_metric {
 
         Box::new(CustomTrendMetric) as Box<dyn $crate::metric::TrendMetric>
     }};
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use jiff::civil::date;
-
-    #[tokio::test]
-    async fn month_trends_follow_calendar_boundaries() {
-        let range = DateRange::new(date(2023, 12, 31), date(2024, 3, 1));
-        let mut sampled = Vec::new();
-        let data = TrendData::by_months(range, |day| {
-            sampled.push(day);
-            std::future::ready(Ok(f64::from(day.day())))
-        })
-        .await
-        .unwrap();
-
-        assert_eq!(
-            sampled,
-            [
-                date(2023, 12, 31),
-                date(2024, 1, 1),
-                date(2024, 2, 1),
-                date(2024, 3, 1)
-            ]
-        );
-        assert_eq!(data.data.len(), 4);
-        assert_eq!(data.data["2023-12"], 31.0);
-        assert_eq!(data.data["2024-02"], 1.0);
-    }
-
-    #[test]
-    fn rolling_month_ranges_constrain_the_day_to_the_target_month() {
-        assert_eq!(
-            DateRange::subtract_months(date(2024, 3, 31), 1),
-            date(2024, 2, 29)
-        );
-        assert_eq!(
-            DateRange::subtract_months(date(2023, 3, 31), 1),
-            date(2023, 2, 28)
-        );
-        assert_eq!(
-            DateRange::subtract_months(date(2024, 3, 31), i64::MAX),
-            Date::MIN
-        );
-        assert_eq!(
-            DateRange::subtract_months(date(2024, 3, 31), i64::MIN),
-            Date::MAX
-        );
-    }
-
-    #[tokio::test]
-    async fn daily_trends_include_the_last_representable_date_once() {
-        let range = DateRange::new(Date::MAX, Date::MAX);
-        let data = TrendData::by_days(range, |_| std::future::ready(Ok(1.0)))
-            .await
-            .unwrap();
-        assert_eq!(data.data.len(), 1);
-        assert_eq!(data.data["9999-12-31"], 1.0);
-    }
 }

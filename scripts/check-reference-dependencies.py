@@ -12,7 +12,8 @@ PROFILES = {
     "postgres-local": (["--no-default-features"], False, False),
     "sqlite-local": (["--no-default-features", "--features", "sqlite"], True, False),
     "postgres-s3": (["--no-default-features", "--features", "s3"], False, True),
-    "default": ([], True, True),
+    "default": ([], True, False),
+    "sqlite-s3": (["--features", "s3"], True, True),
 }
 
 

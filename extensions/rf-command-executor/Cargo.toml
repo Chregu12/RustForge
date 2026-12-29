@@ -19,6 +19,7 @@ rf-domain = { path = "../rf-domain" }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+rf-application = { path = "../rf-application" }
 
 [package.metadata.rustforge]
 tier = "beta"

@@ -9,7 +9,6 @@ use crate::{
 };
 use sea_orm::DatabaseConnection;
 use serde::{Deserialize, Serialize};
-use time::OffsetDateTime;
 
 /// Implicit grant authorization request
 #[derive(Debug, Deserialize)]
@@ -79,7 +78,7 @@ impl<'a> ImplicitGrant<'a> {
 
         // Create access token
         let token_repo = TokenRepository::new(self.db);
-        let access_expires_at = OffsetDateTime::now_utc() + self.config.access_token_duration();
+        let access_expires_at = crate::credential::expires_at(self.config.access_token_lifetime)?;
 
         let access_token = token_repo
             .create_access_token(Some(user_id), client.id, scopes, access_expires_at, None)

@@ -385,10 +385,7 @@ mod tests {
     }
 
     fn get_request() -> Request<Body> {
-        Request::builder()
-            .uri("/test")
-            .body(Body::empty())
-            .unwrap()
+        Request::builder().uri("/test").body(Body::empty()).unwrap()
     }
 
     // ------------------------------------------------------------------
@@ -517,8 +514,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_csp_with_policy() {
-        let config =
-            SecurityHeadersConfig::new().content_security_policy("default-src 'self'");
+        let config = SecurityHeadersConfig::new().content_security_policy("default-src 'self'");
         let app = build_app(config).await;
         let resp = app.oneshot(get_request()).await.unwrap();
         assert_eq!(

@@ -84,17 +84,17 @@ pub trait SoftDeleteEntity: EntityTrait {
 
     /// Get only non-deleted records (default behavior)
     fn without_trashed() -> sea_orm::Select<Self> {
-        Self::find().filter(Self::deleted_at_column().is_null())
+        crate::scopes::scoped_select::<Self>().filter(Self::deleted_at_column().is_null())
     }
 
     /// Get all records including soft-deleted ones
     fn with_trashed() -> sea_orm::Select<Self> {
-        Self::find()
+        crate::scopes::scoped_select::<Self>()
     }
 
     /// Get only soft-deleted records
     fn only_trashed() -> sea_orm::Select<Self> {
-        Self::find().filter(Self::deleted_at_column().is_not_null())
+        crate::scopes::scoped_select::<Self>().filter(Self::deleted_at_column().is_not_null())
     }
 }
 
@@ -177,7 +177,7 @@ impl<E: EntityTrait> SoftDeleteScope<E> {
     /// Create a new soft delete scope
     pub fn new() -> Self {
         Self {
-            query: E::find(),
+            query: crate::scopes::scoped_select::<E>(),
             include_trashed: false,
             only_trashed: false,
         }
@@ -282,7 +282,6 @@ macro_rules! impl_soft_delete_entity {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use sea_orm::{entity::prelude::*, ActiveValue, Set};
 
     // Test entity for soft deletes

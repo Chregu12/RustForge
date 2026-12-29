@@ -1,21 +1,23 @@
-#![allow(dead_code)] // fields/methods retained for planned functionality, not read internally yet
-//! HTTP routes for Horizon dashboard
+//! Request-gated HTTP routes for the legacy Horizon dashboard.
 
-use crate::{metrics::JobHistoryEntry, Horizon};
+use crate::{metrics::JobHistoryEntry, telemetry, Horizon, LegacyGate};
 use axum::{
-    extract::{ws::WebSocketUpgrade, Path, Query, State},
+    extract::{
+        rejection::{JsonRejection, QueryRejection},
+        Path, Query, State,
+    },
     http::StatusCode,
     response::{Html, IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{get, post},
     Json, Router,
 };
-use rf_jobs::{FailedJob, JobPayload, QueueManager};
+use rf_jobs::{FailedJob, JobPayload, QueueError, QueueManager};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
-/// Shared application state
+/// Shared application state.
 #[derive(Clone)]
 pub struct AppState {
     pub horizon: Horizon,
@@ -23,7 +25,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Create new application state
+    /// Create application state.
     pub fn new(horizon: Horizon, queue_manager: QueueManager) -> Self {
         Self {
             horizon,
@@ -32,76 +34,421 @@ impl AppState {
     }
 }
 
-/// Build the Horizon routes with enhanced Laravel Horizon features
+/// Build legacy routes with access denied. Use [`routes_with_gate`] to authorize requests.
 pub fn routes(state: AppState) -> Router {
-    Router::new()
-        // Dashboard views
-        .route("/horizon", get(dashboard_handler))
-        .route("/horizon/jobs", get(jobs_list_handler))
-        .route("/horizon/jobs/{id}", get(job_detail_handler))
-        .route("/horizon/failed", get(failed_jobs_handler))
-
-        // WebSocket for real-time updates
-        .route("/horizon/ws", get(ws_handler))
-
-        // API endpoints - Stats & Metrics
-        .route("/horizon/api/stats", get(stats_api_handler))
-        .route("/horizon/api/workload", get(workload_handler))
-        .route("/horizon/api/metrics", get(metrics_api_handler))
-        .route("/horizon/api/metrics/{queue}", get(queue_metrics_handler))
-
-        // Jobs endpoints
-        .route("/horizon/api/jobs", get(jobs_api_handler))
-        .route("/horizon/api/jobs/recent", get(recent_jobs_handler))
-        .route("/horizon/api/jobs/pending", get(pending_jobs_handler))
-        .route("/horizon/api/jobs/completed", get(completed_jobs_handler))
-        .route("/horizon/api/jobs/{id}", get(job_detail_api_handler))
-        .route("/horizon/api/jobs/{id}/retry", post(retry_job_handler))
-        .route("/horizon/api/jobs/{id}", delete(delete_job_handler))
-
-        // Jobs by tag
-        .route("/horizon/api/jobs/tag/{tag}", get(jobs_by_tag_handler))
-
-        // Failed jobs endpoints
-        .route("/horizon/api/failed", get(failed_jobs_api_handler))
-        .route("/horizon/api/failed/{id}", get(failed_job_details_handler))
-        .route("/horizon/api/failed/{id}/retry", post(retry_failed_job_handler))
-        .route("/horizon/api/failed/{id}", delete(forget_failed_handler))
-        .route("/horizon/api/failed/retry-all", post(retry_all_failed_handler))
-        .route("/horizon/api/failed", delete(flush_failed_handler))
-        .route("/horizon/api/failed/batch-retry", post(batch_retry_handler))
-        .route("/horizon/api/failed/batch-delete", delete(batch_delete_handler))
-
-        // Workers & Supervisors
-        .route("/horizon/api/workers", get(workers_api_handler))
-        .route("/horizon/api/masters", get(masters_handler))
-        .route("/horizon/api/supervisors", get(supervisors_handler))
-        .route("/horizon/api/supervisors/{name}", get(supervisor_handler))
-
-        // Monitoring endpoints
-        .route("/horizon/api/monitoring", get(monitoring_handler))
-
-        .with_state(Arc::new(state))
+    routes_with_gate(state, LegacyGate::new(|_| false))
 }
 
-/// Dashboard home page
-async fn dashboard_handler() -> impl IntoResponse {
+/// Build legacy routes with an explicit application authorization gate.
+pub fn routes_with_gate(state: AppState, gate: LegacyGate) -> Router {
+    if !state.horizon.config.enable_dashboard {
+        return Router::new();
+    }
+
+    let runtime = crate::runtime_history::controls(state.horizon.clone(), gate.clone());
+    let router = Router::new()
+        .route("/horizon", get(dashboard_handler))
+        .route("/horizon/jobs", get(ready_jobs_handler))
+        .route("/horizon/jobs/{id}", get(job_detail_page))
+        .route("/horizon/failed", get(failed_jobs_handler))
+        .route("/horizon/ws", get(crate::websocket::authorized_ws_handler))
+        .route("/horizon/api/stats", get(stats_handler))
+        .route("/horizon/api/workload", get(stats_handler))
+        .route("/horizon/api/metrics", get(telemetry::metrics))
+        .route("/horizon/api/metrics/{queue}", get(queue_metrics_handler))
+        .route("/horizon/api/jobs", get(ready_jobs_api))
+        .route("/horizon/api/jobs/recent", get(telemetry::recent_jobs))
+        .route("/horizon/api/jobs/pending", get(ready_jobs_api))
+        .route(
+            "/horizon/api/jobs/completed",
+            get(telemetry::completed_jobs),
+        )
+        .route(
+            "/horizon/api/jobs/{id}",
+            get(telemetry::job_details).delete(unsupported),
+        )
+        .route("/horizon/api/jobs/{id}/retry", post(retry_failed))
+        .route("/horizon/api/jobs/tag/{tag}", get(unsupported))
+        .route(
+            "/horizon/api/failed",
+            get(failed_jobs_api).delete(flush_failed),
+        )
+        .route(
+            "/horizon/api/failed/{id}",
+            get(failed_job_details).delete(forget_failed),
+        )
+        .route("/horizon/api/failed/{id}/retry", post(retry_failed))
+        .route("/horizon/api/failed/retry-all", post(unsupported))
+        .route("/horizon/api/failed/batch-retry", post(batch_retry))
+        .route(
+            "/horizon/api/failed/batch-delete",
+            axum::routing::delete(batch_delete),
+        )
+        .route("/horizon/api/workers", get(telemetry::workers))
+        .route("/horizon/api/masters", get(unsupported))
+        .route("/horizon/api/supervisors", get(telemetry::supervisors))
+        .route(
+            "/horizon/api/supervisors/{name}",
+            get(telemetry::supervisor),
+        )
+        .route("/horizon/api/monitoring", get(telemetry::monitoring))
+        .with_state(Arc::new(state));
+
+    gate.protect(router).merge(runtime)
+}
+
+async fn dashboard_handler() -> Html<&'static str> {
     Html(include_str!("../views/dashboard.html"))
 }
 
-/// Jobs list page
-async fn jobs_list_handler() -> impl IntoResponse {
+async fn job_detail_page() -> Html<&'static str> {
+    Html(include_str!("../views/job_detail.html"))
+}
+
+async fn failed_jobs_handler() -> Html<&'static str> {
+    Html(include_str!("../views/failed_jobs.html"))
+}
+
+async fn ready_jobs_handler() -> Html<&'static str> {
     Html(include_str!("../views/jobs_list.html"))
 }
 
-/// Job detail page
-async fn job_detail_handler(Path(id): Path<String>) -> impl IntoResponse {
-    Html(include_str!("../views/job_detail.html").replace("{{job_id}}", &id))
+async fn unsupported() -> RouteError {
+    RouteError::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "This operation is unavailable on the legacy Horizon dashboard",
+    )
 }
 
-/// Failed jobs page
-async fn failed_jobs_handler() -> impl IntoResponse {
-    Html(include_str!("../views/failed_jobs.html"))
+pub(crate) type RouteResult<T> = Result<T, RouteError>;
+
+pub(crate) struct RouteError {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl RouteError {
+    pub(crate) fn new(status: StatusCode, message: &'static str) -> Self {
+        Self { status, message }
+    }
+}
+
+impl IntoResponse for RouteError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+fn queue_status(error: &QueueError) -> StatusCode {
+    match error {
+        QueueError::JobNotFound(_) | QueueError::QueueNotFound(_) => StatusCode::NOT_FOUND,
+        QueueError::ConnectionError(_) => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+pub(crate) fn queue_error(error: QueueError) -> RouteError {
+    let status = queue_status(&error);
+    let message = match status {
+        StatusCode::NOT_FOUND => "Horizon resource not found",
+        StatusCode::SERVICE_UNAVAILABLE => "Queue backend unavailable",
+        _ => "Horizon queue operation failed",
+    };
+    RouteError::new(status, message)
+}
+
+fn parse_job_id(id: &str) -> RouteResult<Uuid> {
+    Uuid::parse_str(id)
+        .map_err(|_| RouteError::new(StatusCode::BAD_REQUEST, "Invalid job identifier"))
+}
+
+/// Ready-list depth for one configured rf-jobs queue.
+#[derive(Serialize)]
+struct ReadyQueue {
+    name: String,
+    size: u64,
+}
+
+/// A snapshot containing only counts the legacy backend can measure.
+#[derive(Serialize)]
+pub(crate) struct QueueSnapshot {
+    jobs_pending: u64,
+    queues: Vec<ReadyQueue>,
+}
+
+pub(crate) async fn queue_snapshot(state: &AppState) -> Result<QueueSnapshot, QueueError> {
+    let names: BTreeSet<_> = state.horizon.config.monitored_queues.iter().collect();
+    let mut snapshot = QueueSnapshot {
+        jobs_pending: 0,
+        queues: Vec::with_capacity(names.len()),
+    };
+    for name in names {
+        let size = state.queue_manager.size(name).await?;
+        snapshot.jobs_pending = snapshot.jobs_pending.saturating_add(size);
+        snapshot.queues.push(ReadyQueue {
+            name: name.clone(),
+            size,
+        });
+    }
+    Ok(snapshot)
+}
+
+async fn stats_handler(State(state): State<Arc<AppState>>) -> RouteResult<Json<QueueSnapshot>> {
+    queue_snapshot(&state).await.map(Json).map_err(queue_error)
+}
+
+async fn queue_metrics_handler(
+    State(state): State<Arc<AppState>>,
+    Path(name): Path<String>,
+) -> RouteResult<Json<ReadyQueue>> {
+    if !state.horizon.config.monitored_queues.contains(&name) {
+        return Err(RouteError::new(
+            StatusCode::NOT_FOUND,
+            "Queue is not monitored",
+        ));
+    }
+    let size = state.queue_manager.size(&name).await.map_err(queue_error)?;
+    Ok(Json(ReadyQueue { name, size }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FailedPageQuery {
+    #[serde(default = "default_page")]
+    page: usize,
+    #[serde(default = "default_per_page")]
+    per_page: usize,
+}
+
+struct PageBounds {
+    number: usize,
+    size: usize,
+    offset: usize,
+}
+
+impl PageBounds {
+    fn new(number: usize, size: usize) -> RouteResult<Self> {
+        if number == 0 || !(1..=100).contains(&size) {
+            return Err(RouteError::new(
+                StatusCode::BAD_REQUEST,
+                "Use page >= 1 and per_page between 1 and 100",
+            ));
+        }
+        let offset = (number - 1)
+            .checked_mul(size)
+            .filter(|offset| {
+                offset
+                    .checked_add(size - 1)
+                    .is_some_and(|end| i64::try_from(end).is_ok())
+            })
+            .ok_or_else(|| {
+                RouteError::new(StatusCode::BAD_REQUEST, "Page offset is out of range")
+            })?;
+        Ok(Self {
+            number,
+            size,
+            offset,
+        })
+    }
+
+    fn response<T>(&self, total: u64, jobs: Vec<T>) -> Json<JobsPage<T>> {
+        Json(JobsPage {
+            jobs,
+            total,
+            page: self.number,
+            per_page: self.size,
+            total_pages: total.div_ceil(self.size as u64),
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct JobsPage<T> {
+    jobs: Vec<T>,
+    total: u64,
+    page: usize,
+    per_page: usize,
+    total_pages: u64,
+}
+
+fn invalid_query(err: QueryRejection) -> RouteError {
+    RouteError::new(err.status(), "Invalid job list query")
+}
+
+async fn ready_jobs_api(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<JobsQuery>, QueryRejection>,
+) -> RouteResult<Json<JobsPage<JobInfo>>> {
+    let Query(query) = query.map_err(invalid_query)?;
+    let bounds = PageBounds::new(query.page, query.per_page)?;
+    if query.search.is_some()
+        || query
+            .status
+            .as_deref()
+            .is_some_and(|status| !matches!(status, "ready" | "pending"))
+    {
+        return Err(RouteError::new(
+            StatusCode::BAD_REQUEST,
+            "This view lists ready jobs without search",
+        ));
+    }
+    let monitored = &state.horizon.config.monitored_queues;
+    let queue = match query.queue.as_ref() {
+        Some(queue) if monitored.contains(queue) => queue,
+        Some(_) => {
+            return Err(RouteError::new(
+                StatusCode::NOT_FOUND,
+                "Queue is not monitored",
+            ))
+        }
+        None => monitored.first().ok_or_else(|| {
+            RouteError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "No ready queue is configured",
+            )
+        })?,
+    };
+    let (total, jobs) = state
+        .queue_manager
+        .ready_page(queue, bounds.offset, bounds.size)
+        .await
+        .map_err(queue_error)?;
+    let jobs = jobs
+        .iter()
+        .map(|job| JobInfo {
+            status: "ready".into(),
+            ..JobInfo::from(job)
+        })
+        .collect();
+    Ok(bounds.response(total, jobs))
+}
+
+async fn failed_jobs_api(
+    State(state): State<Arc<AppState>>,
+    query: Result<Query<FailedPageQuery>, QueryRejection>,
+) -> RouteResult<Json<JobsPage<FailedJobInfo>>> {
+    let Query(query) = query.map_err(invalid_query)?;
+    let bounds = PageBounds::new(query.page, query.per_page)?;
+    let (total, jobs) = state
+        .queue_manager
+        .failed_page(bounds.offset, bounds.size)
+        .await
+        .map_err(queue_error)?;
+    let jobs = jobs.iter().map(FailedJobInfo::from).collect();
+    Ok(bounds.response(total, jobs))
+}
+
+async fn failed_job_details(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> RouteResult<Json<FailedJobInfo>> {
+    let id = parse_job_id(&id)?;
+    let failed = state
+        .queue_manager
+        .failed_jobs()
+        .await
+        .map_err(queue_error)?;
+    failed
+        .iter()
+        .find(|job| job.payload.id == id)
+        .map(|job| Json(FailedJobInfo::from(job)))
+        .ok_or_else(|| queue_error(QueueError::JobNotFound(id)))
+}
+
+async fn retry_failed(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> RouteResult<Json<Value>> {
+    let id = parse_job_id(&id)?;
+    state
+        .queue_manager
+        .retry_failed(id)
+        .await
+        .map_err(queue_error)?;
+    Ok(Json(json!({ "success": true })))
+}
+
+async fn flush_failed(State(state): State<Arc<AppState>>) -> RouteResult<StatusCode> {
+    state
+        .queue_manager
+        .clear_failed()
+        .await
+        .map_err(queue_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn forget_failed(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> RouteResult<StatusCode> {
+    let id = parse_job_id(&id)?;
+    state
+        .queue_manager
+        .forget_failed(id)
+        .await
+        .map_err(queue_error)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn batch_retry(
+    State(state): State<Arc<AppState>>,
+    request: Result<Json<BatchRetryRequest>, JsonRejection>,
+) -> RouteResult<Response> {
+    let Json(request) =
+        request.map_err(|err| RouteError::new(err.status(), "Invalid batch request"))?;
+    Ok(failed_batch(&state, request.job_ids, FailedOperation::Retry).await)
+}
+
+async fn batch_delete(
+    State(state): State<Arc<AppState>>,
+    request: Result<Json<BatchDeleteRequest>, JsonRejection>,
+) -> RouteResult<Response> {
+    let Json(request) =
+        request.map_err(|err| RouteError::new(err.status(), "Invalid batch request"))?;
+    Ok(failed_batch(&state, request.job_ids, FailedOperation::Forget).await)
+}
+
+#[derive(Clone, Copy)]
+enum FailedOperation {
+    Retry,
+    Forget,
+}
+
+async fn failed_batch(state: &AppState, ids: Vec<Uuid>, operation: FailedOperation) -> Response {
+    // Each operation looks up an ID in the backend's failed-job list.
+    if ids.is_empty() || ids.len() > 100 {
+        return RouteError::new(StatusCode::BAD_REQUEST, "Provide 1 to 100 failed job IDs")
+            .into_response();
+    }
+
+    let mut applied = 0;
+    let mut errors = 0;
+    let mut status = StatusCode::OK;
+    for id in ids {
+        let result = match operation {
+            FailedOperation::Retry => state.queue_manager.retry_failed(id).await,
+            FailedOperation::Forget => state.queue_manager.forget_failed(id).await,
+        };
+        match result {
+            Ok(()) => applied += 1,
+            Err(error) => {
+                errors += 1;
+                let failure = queue_status(&error);
+                if failure.as_u16() > status.as_u16() {
+                    status = failure;
+                }
+            }
+        }
+    }
+    let count = match operation {
+        FailedOperation::Retry => "retried",
+        FailedOperation::Forget => "deleted",
+    };
+    (
+        status,
+        Json(json!({ "success": errors == 0, (count): applied, "errors": errors })),
+    )
+        .into_response()
 }
 
 /// Query parameters for jobs list
@@ -146,48 +493,6 @@ pub struct QueueStat {
     pub throughput: f64,
 }
 
-/// Get dashboard statistics
-async fn stats_api_handler(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<StatsResponse>, AppError> {
-    let horizon_state = state.horizon.state().await;
-
-    // Calculate statistics from metrics
-    let mut total_jobs = 0u64;
-    let mut jobs_pending = 0u64;
-    let mut jobs_completed = 0u64;
-    let mut jobs_failed = 0u64;
-    let mut jobs_per_minute = 0.0;
-    let mut queues = Vec::new();
-
-    for (queue_name, metrics) in &horizon_state.metrics {
-        total_jobs += metrics.jobs_processed + metrics.jobs_failed;
-        jobs_pending += metrics.jobs_pending;
-        jobs_completed += metrics.jobs_processed;
-        jobs_failed += metrics.jobs_failed;
-        jobs_per_minute += metrics.throughput_per_minute;
-
-        // Get queue size from Redis
-        let size = state.queue_manager.size(queue_name).await.unwrap_or(0);
-
-        queues.push(QueueStat {
-            name: queue_name.clone(),
-            size,
-            throughput: metrics.throughput_per_minute,
-        });
-    }
-
-    Ok(Json(StatsResponse {
-        total_jobs,
-        jobs_pending,
-        jobs_processing: 0, // TODO: Track from workers
-        jobs_completed,
-        jobs_failed,
-        jobs_per_minute,
-        queues,
-    }))
-}
-
 /// Jobs list response
 #[derive(Debug, Serialize)]
 pub struct JobsResponse {
@@ -229,37 +534,6 @@ impl From<&JobPayload> for JobInfo {
     }
 }
 
-/// Get jobs list
-async fn jobs_api_handler(
-    State(_state): State<Arc<AppState>>,
-    Query(query): Query<JobsQuery>,
-) -> Result<Json<JobsResponse>, AppError> {
-    // For now, we'll return an empty list
-    // In a real implementation, we'd query Redis for pending jobs
-
-    let jobs = Vec::new(); // TODO: Implement job listing from Redis
-    let total = jobs.len();
-    let per_page = query.per_page.max(1);
-    let total_pages = (total + per_page - 1) / per_page;
-
-    Ok(Json(JobsResponse {
-        jobs,
-        total,
-        page: query.page,
-        per_page: query.per_page,
-        total_pages,
-    }))
-}
-
-/// Get job details
-async fn job_detail_api_handler(
-    State(_state): State<Arc<AppState>>,
-    Path(_id): Path<Uuid>,
-) -> Result<Json<JobDetailResponse>, AppError> {
-    // TODO: Implement job detail retrieval from Redis
-    Err(AppError::NotFound("Job not found".to_string()))
-}
-
 #[derive(Debug, Serialize)]
 pub struct JobDetailResponse {
     pub id: String,
@@ -274,35 +548,6 @@ pub struct JobDetailResponse {
     pub history: Vec<JobHistoryEntry>,
 }
 
-/// Retry a failed job
-async fn retry_job_handler(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    state
-        .queue_manager
-        .retry_failed(id)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    Ok(Json(json!({
-        "success": true,
-        "message": "Job queued for retry"
-    })))
-}
-
-/// Delete a job
-async fn delete_job_handler(
-    State(_state): State<Arc<AppState>>,
-    Path(_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement job deletion
-    Ok(Json(json!({
-        "success": true,
-        "message": "Job deleted"
-    })))
-}
-
 /// Failed jobs response
 #[derive(Debug, Serialize)]
 pub struct FailedJobsResponse {
@@ -315,8 +560,10 @@ pub struct FailedJobInfo {
     pub id: String,
     pub queue: String,
     pub job_type: String,
+    #[serde(skip_serializing)]
     pub error: String,
     pub failed_at: String,
+    #[serde(skip_serializing)]
     pub payload: serde_json::Value,
 }
 
@@ -326,56 +573,11 @@ impl From<&FailedJob> for FailedJobInfo {
             id: failed.payload.id.to_string(),
             queue: failed.payload.queue.clone(),
             job_type: failed.payload.job_type.clone(),
-            error: failed.error.clone(),
+            error: "Job failed".into(),
             failed_at: failed.failed_at.to_string(),
-            payload: failed.payload.data.clone(),
+            payload: serde_json::Value::Null,
         }
     }
-}
-
-/// Get failed jobs
-async fn failed_jobs_api_handler(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<FailedJobsResponse>, AppError> {
-    let failed_jobs = state
-        .queue_manager
-        .failed_jobs()
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    let jobs: Vec<FailedJobInfo> = failed_jobs.iter().map(|f| f.into()).collect();
-    let total = jobs.len();
-
-    Ok(Json(FailedJobsResponse { jobs, total }))
-}
-
-/// Retry a specific failed job
-async fn retry_failed_job_handler(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    state
-        .queue_manager
-        .retry_failed(id)
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-
-    Ok(Json(json!({
-        "success": true,
-        "message": "Job queued for retry"
-    })))
-}
-
-/// Delete a specific failed job
-async fn delete_failed_job_handler(
-    State(_state): State<Arc<AppState>>,
-    Path(_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement single failed job deletion
-    Ok(Json(json!({
-        "success": true,
-        "message": "Failed job deleted"
-    })))
 }
 
 /// Batch retry request
@@ -384,226 +586,10 @@ pub struct BatchRetryRequest {
     pub job_ids: Vec<Uuid>,
 }
 
-/// Batch retry failed jobs
-async fn batch_retry_handler(
-    State(state): State<Arc<AppState>>,
-    Json(request): Json<BatchRetryRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let mut success_count = 0;
-    let mut error_count = 0;
-
-    for job_id in request.job_ids {
-        match state.queue_manager.retry_failed(job_id).await {
-            Ok(_) => success_count += 1,
-            Err(_) => error_count += 1,
-        }
-    }
-
-    Ok(Json(json!({
-        "success": true,
-        "retried": success_count,
-        "errors": error_count
-    })))
-}
-
 /// Batch delete request
 #[derive(Debug, Deserialize)]
 pub struct BatchDeleteRequest {
     pub job_ids: Vec<Uuid>,
-}
-
-/// Batch delete failed jobs
-async fn batch_delete_handler(
-    State(_state): State<Arc<AppState>>,
-    Json(request): Json<BatchDeleteRequest>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement batch deletion
-    Ok(Json(json!({
-        "success": true,
-        "deleted": request.job_ids.len()
-    })))
-}
-
-/// Get metrics
-async fn metrics_api_handler(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let horizon_state = state.horizon.state().await;
-    Ok(Json(json!({
-        "metrics": horizon_state.metrics
-    })))
-}
-
-/// Get workers
-async fn workers_api_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement worker status tracking
-    Ok(Json(json!({
-        "workers": []
-    })))
-}
-
-// ========== Enhanced Handler Functions ==========
-
-/// WebSocket handler for real-time updates
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> Response {
-    crate::websocket::ws_handler(ws, State(state)).await
-}
-
-/// Get workload statistics
-async fn workload_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement workload calculation
-    Ok(Json(json!({
-        "queues": [],
-        "total_load": 0
-    })))
-}
-
-/// Get metrics for a specific queue
-async fn queue_metrics_handler(
-    State(state): State<Arc<AppState>>,
-    Path(queue): Path<String>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    let horizon_state = state.horizon.state().await;
-
-    if let Some(metrics) = horizon_state.metrics.get(&queue) {
-        Ok(Json(json!(metrics)))
-    } else {
-        Err(AppError::NotFound(format!("Queue {} not found", queue)))
-    }
-}
-
-/// Get recent jobs
-async fn recent_jobs_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement recent jobs retrieval
-    Ok(Json(json!({
-        "jobs": [],
-        "total": 0
-    })))
-}
-
-/// Get pending jobs
-async fn pending_jobs_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement pending jobs retrieval
-    Ok(Json(json!({
-        "jobs": [],
-        "total": 0
-    })))
-}
-
-/// Get completed jobs
-async fn completed_jobs_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement completed jobs retrieval
-    Ok(Json(json!({
-        "jobs": [],
-        "total": 0
-    })))
-}
-
-/// Get jobs by tag
-async fn jobs_by_tag_handler(
-    State(_state): State<Arc<AppState>>,
-    Path(tag): Path<String>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement jobs by tag retrieval
-    Ok(Json(json!({
-        "tag": tag,
-        "jobs": [],
-        "total": 0
-    })))
-}
-
-/// Get failed job details
-async fn failed_job_details_handler(
-    State(_state): State<Arc<AppState>>,
-    Path(_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement failed job details retrieval
-    Err(AppError::NotFound("Failed job not found".to_string()))
-}
-
-/// Retry all failed jobs
-async fn retry_all_failed_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement retry all failed jobs
-    Ok(Json(json!({
-        "success": true,
-        "retried": 0
-    })))
-}
-
-/// Flush all failed jobs
-async fn flush_failed_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement flush failed jobs
-    Ok(Json(json!({
-        "success": true,
-        "deleted": 0
-    })))
-}
-
-/// Forget (delete) a failed job
-async fn forget_failed_handler(
-    State(_state): State<Arc<AppState>>,
-    Path(_id): Path<Uuid>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement forget failed job
-    Ok(Json(json!({
-        "success": true,
-        "message": "Failed job deleted"
-    })))
-}
-
-/// Get masters (supervisors) information
-async fn masters_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement masters retrieval
-    Ok(Json(json!({
-        "masters": []
-    })))
-}
-
-/// Get all supervisors
-async fn supervisors_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement supervisors retrieval
-    Ok(Json(json!({
-        "supervisors": []
-    })))
-}
-
-/// Get specific supervisor
-async fn supervisor_handler(
-    State(_state): State<Arc<AppState>>,
-    Path(name): Path<String>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement supervisor retrieval
-    Err(AppError::NotFound(format!("Supervisor {} not found", name)))
-}
-
-/// Get monitoring information
-async fn monitoring_handler(
-    State(_state): State<Arc<AppState>>,
-) -> Result<Json<serde_json::Value>, AppError> {
-    // TODO: Implement monitoring data
-    Ok(Json(json!({
-        "workers": [],
-        "queues": [],
-        "stats": {}
-    })))
 }
 
 /// Application error types
@@ -622,7 +608,10 @@ impl IntoResponse for AppError {
         let (status, error_message) = match self {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
-            AppError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+            AppError::Internal(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Horizon request failed".into(),
+            ),
         };
 
         let body = Json(json!({

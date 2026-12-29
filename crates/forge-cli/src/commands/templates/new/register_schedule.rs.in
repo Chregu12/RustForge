@@ -1,0 +1,6 @@
+use rf_scheduler::{Scheduler, SchedulerResult};
+
+/// Register the application's tasks. This function also runs for schedule:list.
+pub async fn register(_scheduler: &Scheduler) -> SchedulerResult<()> {
+    Ok(())
+}

@@ -122,17 +122,27 @@ async fn work_once_executes_job_body_and_completes() {
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
     let worker = Worker::new(Arc::clone(&queue)).register::<OkJob>();
 
-    OkJob { label: "test".into(), prio: 0 }
-        .dispatch(&queue)
-        .await
-        .unwrap();
+    OkJob {
+        label: "test".into(),
+        prio: 0,
+    }
+    .dispatch(&queue)
+    .await
+    .unwrap();
     assert_eq!(queue.size("default").await.unwrap(), 1, "pre-condition");
 
     let processed = worker.work_once().await.unwrap();
-    assert!(processed, "work_once must return true when a job was processed");
+    assert!(
+        processed,
+        "work_once must return true when a job was processed"
+    );
 
     // Queue is drained (job was completed, not stuck in-flight or re-queued).
-    assert_eq!(queue.size("default").await.unwrap(), 0, "queue empty after successful execution");
+    assert_eq!(
+        queue.size("default").await.unwrap(),
+        0,
+        "queue empty after successful execution"
+    );
 
     // Not in dead-letter (job completed successfully).
     assert!(
@@ -153,7 +163,10 @@ async fn priority_ordering_highest_wins() {
     // Insert in order: priority 0 ("low"), then 10 ("high"), then 5 ("mid").
     // Expected dequeue order by priority: high(10), mid(5), low(0).
     for (label, prio) in [("low", 0i32), ("high", 10), ("mid", 5)] {
-        let job = OkJob { label: label.into(), prio };
+        let job = OkJob {
+            label: label.into(),
+            prio,
+        };
         let meta = JobMetadata::new(&job).unwrap();
         queue.push(meta).await.unwrap();
     }
@@ -170,7 +183,10 @@ async fn priority_ordering_highest_wins() {
     assert_eq!(third.priority, 0, "lowest priority last");
     queue.complete(&third.id).await.unwrap();
 
-    assert!(queue.reserve("default").await.unwrap().is_none(), "queue now empty");
+    assert!(
+        queue.reserve("default").await.unwrap().is_none(),
+        "queue now empty"
+    );
 }
 
 /// FIFO tiebreaker: among jobs with equal priority, insertion order is preserved.
@@ -179,13 +195,20 @@ async fn fifo_tiebreak_within_same_priority() {
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
 
     for label in ["alpha", "beta", "gamma"] {
-        let job = OkJob { label: label.into(), prio: 0 };
+        let job = OkJob {
+            label: label.into(),
+            prio: 0,
+        };
         let meta = JobMetadata::new(&job).unwrap();
         queue.push(meta).await.unwrap();
     }
 
     let first = queue.reserve("default").await.unwrap().unwrap();
-    assert_eq!(decode::<OkJob>(&first).label, "alpha", "FIFO: first inserted, first out");
+    assert_eq!(
+        decode::<OkJob>(&first).label,
+        "alpha",
+        "FIFO: first inserted, first out"
+    );
     queue.complete(&first.id).await.unwrap();
 
     let second = queue.reserve("default").await.unwrap().unwrap();
@@ -205,16 +228,27 @@ async fn priority_and_fifo_mixed_tiers() {
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
 
     for (label, prio) in [("first-10", 10i32), ("second-10", 10), ("only-5", 5)] {
-        let job = OkJob { label: label.into(), prio };
+        let job = OkJob {
+            label: label.into(),
+            prio,
+        };
         queue.push(JobMetadata::new(&job).unwrap()).await.unwrap();
     }
 
     let a = queue.reserve("default").await.unwrap().unwrap();
-    assert_eq!(decode::<OkJob>(&a).label, "first-10", "first high-priority inserted");
+    assert_eq!(
+        decode::<OkJob>(&a).label,
+        "first-10",
+        "first high-priority inserted"
+    );
     queue.complete(&a.id).await.unwrap();
 
     let b = queue.reserve("default").await.unwrap().unwrap();
-    assert_eq!(decode::<OkJob>(&b).label, "second-10", "second high-priority inserted");
+    assert_eq!(
+        decode::<OkJob>(&b).label,
+        "second-10",
+        "second high-priority inserted"
+    );
     queue.complete(&b.id).await.unwrap();
 
     let c = queue.reserve("default").await.unwrap().unwrap();
@@ -233,15 +267,22 @@ async fn retry_exhausts_then_dead_letters() {
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
     let worker = Worker::new(Arc::clone(&queue)).register::<AlwaysFailJob>();
 
-    let job = AlwaysFailJob { msg: "intentional failure".into() };
+    let job = AlwaysFailJob {
+        msg: "intentional failure".into(),
+    };
     job.dispatch(&queue).await.unwrap();
-    assert_eq!(queue.size("default").await.unwrap(), 1, "pre-condition: one job enqueued");
+    assert_eq!(
+        queue.size("default").await.unwrap(),
+        1,
+        "pre-condition: one job enqueued"
+    );
 
     // Attempt 1 (attempts becomes 1; 1 < 2 → retry → re-enqueued).
     let did_process = worker.work_once().await.unwrap();
     assert!(did_process, "first work_once processed a job");
     assert_eq!(
-        queue.size("default").await.unwrap(), 1,
+        queue.size("default").await.unwrap(),
+        1,
         "job must be re-enqueued after first failure"
     );
     assert!(
@@ -253,7 +294,8 @@ async fn retry_exhausts_then_dead_letters() {
     let did_process = worker.work_once().await.unwrap();
     assert!(did_process, "second work_once processed a job");
     assert_eq!(
-        queue.size("default").await.unwrap(), 0,
+        queue.size("default").await.unwrap(),
+        0,
         "queue empty after dead-lettering"
     );
 
@@ -296,8 +338,12 @@ async fn zero_retries_dead_letters_immediately() {
         async fn handle(&self) -> Result<(), QueueError> {
             Err(QueueError::JobFailed("zero-retry fail".into()))
         }
-        fn job_type(&self) -> &'static str { "zero_retry_job" }
-        fn max_retries(&self) -> u32 { 0 }
+        fn job_type(&self) -> &'static str {
+            "zero_retry_job"
+        }
+        fn max_retries(&self) -> u32 {
+            0
+        }
     }
 
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
@@ -337,16 +383,25 @@ async fn panic_in_job_is_isolated_worker_survives() {
         .register::<OkJob>();
 
     // Enqueue panic job first, good job second (same priority → FIFO).
-    PanicJob { panic_msg: "deliberate test panic".into() }
-        .dispatch(&queue)
-        .await
-        .unwrap();
-    OkJob { label: "after-panic".into(), prio: 0 }
-        .dispatch(&queue)
-        .await
-        .unwrap();
+    PanicJob {
+        panic_msg: "deliberate test panic".into(),
+    }
+    .dispatch(&queue)
+    .await
+    .unwrap();
+    OkJob {
+        label: "after-panic".into(),
+        prio: 0,
+    }
+    .dispatch(&queue)
+    .await
+    .unwrap();
 
-    assert_eq!(queue.size("default").await.unwrap(), 2, "pre-condition: 2 jobs");
+    assert_eq!(
+        queue.size("default").await.unwrap(),
+        2,
+        "pre-condition: 2 jobs"
+    );
 
     // --- First work_once: PanicJob runs and panics -------------------------
     let result = worker.work_once().await;
@@ -355,12 +410,16 @@ async fn panic_in_job_is_isolated_worker_survives() {
         "work_once must not propagate the job panic; got: {:?}",
         result.err()
     );
-    assert!(result.unwrap(), "work_once returns true (a job was processed)");
+    assert!(
+        result.unwrap(),
+        "work_once returns true (a job was processed)"
+    );
 
     // Panic job should be in dead-letter; OkJob still waiting.
     let failed_after_panic = queue.failed().await.unwrap();
     assert_eq!(
-        failed_after_panic.len(), 1,
+        failed_after_panic.len(),
+        1,
         "panicking job must be dead-lettered, not silently dropped"
     );
     let dead = &failed_after_panic[0];
@@ -375,7 +434,8 @@ async fn panic_in_job_is_isolated_worker_survives() {
 
     // Good job is still in the queue (panic recovery did not consume it).
     assert_eq!(
-        queue.size("default").await.unwrap(), 1,
+        queue.size("default").await.unwrap(),
+        1,
         "OkJob must still be in the queue after recovering from the panic"
     );
 
@@ -389,7 +449,8 @@ async fn panic_in_job_is_isolated_worker_survives() {
     // Queue fully drained; dead-letter still has exactly one entry (PanicJob).
     assert_eq!(queue.size("default").await.unwrap(), 0, "queue drained");
     assert_eq!(
-        queue.failed().await.unwrap().len(), 1,
+        queue.failed().await.unwrap().len(),
+        1,
         "only the panic job in dead-letter; OkJob completed successfully"
     );
 }
@@ -411,8 +472,12 @@ async fn payload_round_trips_through_queue() {
 
     #[async_trait]
     impl Job for RichPayload {
-        async fn handle(&self) -> Result<(), QueueError> { Ok(()) }
-        fn job_type(&self) -> &'static str { "rich_payload_job" }
+        async fn handle(&self) -> Result<(), QueueError> {
+            Ok(())
+        }
+        fn job_type(&self) -> &'static str {
+            "rich_payload_job"
+        }
     }
 
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
@@ -422,7 +487,11 @@ async fn payload_round_trips_through_queue() {
         count: u64::MAX,
         signed: i64::MIN,
         flag: true,
-        nested: vec!["a".into(), "b with spaces".into(), "c\nwith\nnewlines".into()],
+        nested: vec![
+            "a".into(),
+            "b with spaces".into(),
+            "c\nwith\nnewlines".into(),
+        ],
     };
 
     let meta = JobMetadata::new(&original).unwrap();
@@ -438,16 +507,36 @@ async fn payload_round_trips_through_queue() {
         .expect("must have the job we just pushed");
 
     // Job identity round-tripped.
-    assert_eq!(reserved.id, dispatched_id, "job ID survived queue round-trip");
+    assert_eq!(
+        reserved.id, dispatched_id,
+        "job ID survived queue round-trip"
+    );
     assert_eq!(reserved.job_type, "rich_payload_job");
 
     // Full payload equality after deserialization.
     let restored: RichPayload = reserved.deserialize().unwrap();
-    assert_eq!(restored, original, "payload must be bit-for-bit identical after round-trip");
-    assert_eq!(restored.count, u64::MAX, "u64::MAX survives JSON round-trip");
-    assert_eq!(restored.signed, i64::MIN, "i64::MIN survives JSON round-trip");
-    assert!(restored.text.contains('\u{1F30D}'), "unicode (🌍) survives round-trip");
-    assert!(restored.text.contains('\x00'), "null byte survives round-trip");
+    assert_eq!(
+        restored, original,
+        "payload must be bit-for-bit identical after round-trip"
+    );
+    assert_eq!(
+        restored.count,
+        u64::MAX,
+        "u64::MAX survives JSON round-trip"
+    );
+    assert_eq!(
+        restored.signed,
+        i64::MIN,
+        "i64::MIN survives JSON round-trip"
+    );
+    assert!(
+        restored.text.contains('\u{1F30D}'),
+        "unicode (🌍) survives round-trip"
+    );
+    assert!(
+        restored.text.contains('\x00'),
+        "null byte survives round-trip"
+    );
     assert_eq!(restored.nested.len(), 3, "vec length preserved");
 }
 
@@ -455,7 +544,10 @@ async fn payload_round_trips_through_queue() {
 /// all metadata fields identical (covers `to_bytes`/`from_bytes` on the envelope).
 #[tokio::test]
 async fn job_metadata_envelope_round_trips() {
-    let job = OkJob { label: "meta-rt".into(), prio: 7 };
+    let job = OkJob {
+        label: "meta-rt".into(),
+        prio: 7,
+    };
     let meta = JobMetadata::new(&job).unwrap();
     let id = meta.id.clone();
 
@@ -465,10 +557,16 @@ async fn job_metadata_envelope_round_trips() {
     let restored = JobMetadata::from_bytes(&bytes).unwrap();
     assert_eq!(restored.id, id);
     assert_eq!(restored.job_type, "ok_job");
-    assert_eq!(restored.priority, 7, "priority survives envelope round-trip");
+    assert_eq!(
+        restored.priority, 7,
+        "priority survives envelope round-trip"
+    );
     assert_eq!(restored.max_retries, 3, "default max_retries in envelope");
     assert_eq!(restored.attempts, 0, "attempts start at 0");
-    assert!(restored.execute_at.is_none(), "no delay -> execute_at is None");
+    assert!(
+        restored.execute_at.is_none(),
+        "no delay -> execute_at is None"
+    );
 }
 
 /// `Queue::reserve` on an unknown / non-existent queue name returns `Ok(None)`
@@ -477,7 +575,10 @@ async fn job_metadata_envelope_round_trips() {
 async fn reserve_from_nonexistent_queue_returns_none() {
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
     let result = queue.reserve("definitely-does-not-exist").await;
-    assert!(result.is_ok(), "reserving from a nonexistent queue must not error");
+    assert!(
+        result.is_ok(),
+        "reserving from a nonexistent queue must not error"
+    );
     assert!(result.unwrap().is_none(), "must return None, not an error");
 }
 
@@ -486,24 +587,46 @@ async fn reserve_from_nonexistent_queue_returns_none() {
 #[tokio::test]
 async fn named_queue_dispatch_is_isolated() {
     #[derive(Serialize, Deserialize, Clone)]
-    struct EmailJob { to: String }
+    struct EmailJob {
+        to: String,
+    }
 
     #[async_trait]
     impl Job for EmailJob {
-        async fn handle(&self) -> Result<(), QueueError> { Ok(()) }
-        fn job_type(&self) -> &'static str { "email_job" }
-        fn queue(&self) -> &str { "emails" }
+        async fn handle(&self) -> Result<(), QueueError> {
+            Ok(())
+        }
+        fn job_type(&self) -> &'static str {
+            "email_job"
+        }
+        fn queue(&self) -> &str {
+            "emails"
+        }
     }
 
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
 
-    let meta = JobMetadata::new(&EmailJob { to: "user@example.com".into() }).unwrap();
+    let meta = JobMetadata::new(&EmailJob {
+        to: "user@example.com".into(),
+    })
+    .unwrap();
     // Note: meta.queue will be "emails" (from Job::queue())
-    assert_eq!(meta.queue, "emails", "metadata picks up the custom queue name");
+    assert_eq!(
+        meta.queue, "emails",
+        "metadata picks up the custom queue name"
+    );
     queue.push(meta).await.unwrap();
 
-    assert_eq!(queue.size("emails").await.unwrap(), 1, "job in emails queue");
-    assert_eq!(queue.size("default").await.unwrap(), 0, "default queue not affected");
+    assert_eq!(
+        queue.size("emails").await.unwrap(),
+        1,
+        "job in emails queue"
+    );
+    assert_eq!(
+        queue.size("default").await.unwrap(),
+        0,
+        "default queue not affected"
+    );
 
     // reserve from default returns nothing; emails queue has the job.
     assert!(queue.reserve("default").await.unwrap().is_none());
@@ -517,12 +640,18 @@ async fn clear_removes_all_jobs_in_named_queue() {
     let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
 
     for i in 0..5u32 {
-        let job = OkJob { label: format!("job-{i}"), prio: 0 };
+        let job = OkJob {
+            label: format!("job-{i}"),
+            prio: 0,
+        };
         queue.push(JobMetadata::new(&job).unwrap()).await.unwrap();
     }
 
     // Also add a job to a different queue to confirm isolation.
-    let other_job = OkJob { label: "other".into(), prio: 0 };
+    let other_job = OkJob {
+        label: "other".into(),
+        prio: 0,
+    };
     let mut other_meta = JobMetadata::new(&other_job).unwrap();
     other_meta.queue = "other".into();
     queue.push(other_meta).await.unwrap();
@@ -532,8 +661,16 @@ async fn clear_removes_all_jobs_in_named_queue() {
 
     queue.clear("default").await.unwrap();
 
-    assert_eq!(queue.size("default").await.unwrap(), 0, "default queue cleared");
-    assert_eq!(queue.size("other").await.unwrap(), 1, "other queue untouched");
+    assert_eq!(
+        queue.size("default").await.unwrap(),
+        0,
+        "default queue cleared"
+    );
+    assert_eq!(
+        queue.size("other").await.unwrap(),
+        1,
+        "other queue untouched"
+    );
 }
 
 /// `Queue::failed()` initially returns an empty list; entries only appear after
@@ -547,7 +684,10 @@ async fn failed_list_is_empty_initially_and_grows_on_fail() {
     assert!(queue.failed().await.unwrap().is_empty());
 
     // Directly call fail() (simulating the dead-letter path).
-    let job = OkJob { label: "doomed".into(), prio: 0 };
+    let job = OkJob {
+        label: "doomed".into(),
+        prio: 0,
+    };
     let meta = JobMetadata::new(&job).unwrap();
     let id = meta.id.clone();
     // Push and immediately reserve (so in-flight is populated) then fail.
@@ -557,7 +697,10 @@ async fn failed_list_is_empty_initially_and_grows_on_fail() {
 
     let failed = queue.failed().await.unwrap();
     assert_eq!(failed.len(), 1, "one failed job after explicit fail()");
-    assert_eq!(failed[0].id, id, "failed record preserves the original job id");
+    assert_eq!(
+        failed[0].id, id,
+        "failed record preserves the original job id"
+    );
     assert_eq!(
         failed[0].last_error.as_deref(),
         Some("simulated failure"),

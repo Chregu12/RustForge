@@ -6,7 +6,7 @@ edition = "2021"
 
 [dependencies]
 axum = { version = "0.8", features = ["multipart"] }
-tokio = { version = "1.0", features = ["fs", "io-util"] }
+tokio = { version = "1.0", features = ["rt"] }
 bytes = "1.5"
 mime = "0.3"
 mime_guess = "2.0"
@@ -14,12 +14,18 @@ thiserror = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 image = { version = "0.25", optional = true }
 tempfile = "3.10"
+rf-storage = { path = "../../crates/rf-storage", default-features = false, optional = true }
 
 [features]
 default = []
 image-processing = ["image"]
+storage-images = ["image-processing", "dep:rf-storage"]
+s3-images = ["storage-images", "rf-storage/s3"]
 
 [dev-dependencies]
+serde_json.workspace = true
+futures = "0.3"
+tower.workspace = true
 tokio = { version = "1.0", features = ["full", "test-util"] }
 
 [package.metadata.rustforge]

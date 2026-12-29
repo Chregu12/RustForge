@@ -549,7 +549,7 @@ mod tests {
         let stats = PoolStats {
             total_connections: 20,
             active_connections: 15,
-            ..PoolStats::default()
+            ..Default::default()
         };
 
         assert_eq!(stats.utilization_rate(), 0.75);
@@ -564,7 +564,7 @@ mod tests {
             acquire_timeouts: 10,
             connections_created: 100,
             connection_errors: 0,
-            ..PoolStats::default()
+            ..Default::default()
         };
 
         assert!(stats.is_healthy());
@@ -579,7 +579,7 @@ mod tests {
         let stats = PoolStats {
             acquire_attempts: 100,
             acquire_timeouts: 5,
-            ..PoolStats::default()
+            ..Default::default()
         };
 
         assert_eq!(stats.timeout_rate(), 0.05);

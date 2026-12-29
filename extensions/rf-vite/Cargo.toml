@@ -12,6 +12,7 @@ categories = ["web-programming", "development-tools"]
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = "0.10"
 
 # Async
 tokio = { workspace = true, features = ["fs", "process", "io-util"] }

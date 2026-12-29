@@ -2,6 +2,8 @@
 
 use crate::{SparkError, SparkResult};
 
+pub(crate) const STRIPE_BASE: &str = "https://api.stripe.com/";
+
 /// Pass this to `customer::apply_coupon`. Other operations accept the inner
 /// SDK client through deref coercion.
 #[derive(Clone)]
@@ -22,10 +24,15 @@ impl StripeClient {
     /// Use the same secret for the SDK and customer-level coupons.
     pub fn new(secret: impl Into<String>) -> Self {
         let secret = secret.into();
+        rf_tls::install_default_provider().expect("Stripe transport initialization failed");
+        Self::from_sdk(stripe::Client::new(&secret), secret, STRIPE_BASE)
+    }
+
+    pub(crate) fn from_sdk(inner: stripe::Client, secret: String, base: &str) -> Self {
         Self {
-            inner: stripe::Client::new(&secret),
+            inner,
             secret,
-            base: "https://api.stripe.com/".to_owned(),
+            base: format!("{}/", base.trim_end_matches('/')),
         }
     }
 
@@ -36,25 +43,23 @@ impl StripeClient {
 
     // The generated UpdateCustomer no longer exposes the coupon field.
     // https://docs.stripe.com/api/customers/update?api-version=2024-06-20
-    pub(crate) async fn apply_coupon(&self, customer: &str, coupon: &str) -> SparkResult<()> {
-        let id: stripe_core::CustomerId = crate::parse_id(customer)?;
-        if coupon.trim().is_empty()
-            || !id
-                .as_str()
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+    pub async fn apply_coupon(&self, customer: &str, coupon: &str) -> SparkResult<()> {
+        let id = crate::validate_stripe_id(customer, &["cus_"])?;
+        if coupon.trim().is_empty() {
             return Err(SparkError::InvalidRequest(
                 "Invalid customer or coupon".into(),
             ));
         }
-        let client = reqwest::Client::builder()
+        let endpoint = reqwest::Url::parse(&format!("{}v1/customers/{id}", self.base))
+            .map_err(|_| SparkError::ConfigError("Invalid Stripe billing endpoint".into()))?;
+        let client = rf_tls::http_client_builder_for(&endpoint)
+            .map_err(|_| SparkError::ConfigError("Cannot initialize coupon TLS".into()))?
             .redirect(reqwest::redirect::Policy::none())
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|_| SparkError::StripeError("Cannot initialize coupon client".into()))?;
         let response = client
-            .post(format!("{}v1/customers/{id}", self.base))
+            .post(endpoint)
             .bearer_auth(&self.secret)
             .header("Stripe-Version", "2024-06-20")
             .form(&[("coupon", coupon)])
@@ -111,17 +116,19 @@ mod tests {
         let base = format!("http://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let secret = "sk_test_local_fixture";
-        Spark {
-            config: SparkConfig::default(),
-            stripe: StripeClient {
-                inner: stripe::ClientBuilder::new(secret)
-                    .url(&base)
-                    .build()
-                    .unwrap(),
-                secret: secret.into(),
-                base,
+        rf_tls::install_default_provider().unwrap();
+        let sdk = stripe::ClientBuilder::new(secret)
+            .url(&base)
+            .build()
+            .unwrap();
+        Spark::with_sdk(
+            SparkConfig {
+                stripe_key: secret.into(),
+                ..SparkConfig::default()
             },
-        }
+            sdk,
+            &base,
+        )
     }
 
     #[tokio::test]
@@ -226,6 +233,12 @@ mod tests {
                     "items": {"object": "list", "data": [], "has_more": false, "url": "/v1/subscription_items"},
                     "start_date": 123, "status": "trialing"
                 });
+                // Provider responses can include an unrelated account. Its
+                // timestamp must never affect or appear in this account's result.
+                let mut unrelated = subscription.clone();
+                unrelated["customer"] = json!("cus_other");
+                unrelated["created"] = json!(i64::MAX);
+                subscription["customer"] = json!(query["customer"]);
                 match query["customer"].as_str() {
                     "cus_created" => subscription["created"] = json!(i64::MAX),
                     "cus_trial" => subscription["trial_end"] = json!(i64::MAX),
@@ -233,15 +246,16 @@ mod tests {
                     _ => {}
                 }
                 Json(json!({
-                    "object": "list", "data": [subscription], "has_more": false,
+                    "object": "list", "data": [unrelated, subscription], "has_more": false,
                     "url": "/v1/subscriptions"
                 }))
             }),
         );
         let spark = mock_spark(routes).await;
-        let found = crate::subscription::list_subscriptions(spark.stripe().sdk(), "cus_valid")
+        let found = crate::subscription::list_subscriptions(spark.stripe(), "cus_valid")
             .await
             .unwrap();
+        assert_eq!(found.len(), 1);
         assert_eq!(found[0].created_at.as_second(), 123);
         assert!(found[0].trial_ends_at.is_none());
         assert!(found[0].ends_at.is_none());
@@ -251,7 +265,7 @@ mod tests {
             ("cus_trial", "subscription trial end"),
             ("cus_ended", "subscription end"),
         ] {
-            let error = crate::subscription::list_subscriptions(spark.stripe().sdk(), customer_id)
+            let error = crate::subscription::list_subscriptions(spark.stripe(), customer_id)
                 .await
                 .unwrap_err();
             assert!(matches!(error, SparkError::StripeError(message) if message.contains(field)));

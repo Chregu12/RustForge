@@ -3,22 +3,23 @@
 // Proves ViewEngine flash does not bleed across concurrent clients.
 
 use axum::{
-    Router,
     body::Body,
     extract::{Query, State},
-    http::{Request, header},
+    http::{header, Request},
     middleware,
     response::Html,
     routing::{get, post},
+    Router,
 };
-use rf_views::{Context, ViewEngine, helpers::redirect_with_success};
+use rf_views::{helpers::redirect_with_success, Context, ViewEngine};
 use rf_web::session_scope;
 use serde::Deserialize;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tower::ServiceExt; // oneshot
 
-const TEMPLATE: &str = r#"{% set msg = flash(key="success") %}{% if msg %}{{ msg }}{% else %}NO_FLASH{% endif %}"#;
+const TEMPLATE: &str =
+    r#"{% set msg = flash(key="success") %}{% if msg %}{{ msg }}{% else %}NO_FLASH{% endif %}"#;
 
 fn create_engine(tmp: &TempDir) -> Arc<ViewEngine> {
     let views = tmp.path().join("views");
@@ -79,7 +80,9 @@ async fn call(
         })
         .expect("server must set an rf_session cookie");
 
-    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
     (String::from_utf8_lossy(&bytes).to_string(), set_cookie)
 }
 
@@ -91,27 +94,42 @@ async fn test_flash_no_bleed() {
     // 1. Client A flashes "FLASH_A", reads its own page.
     let (_, cookie_a) = call("POST", "/action?msg=FLASH_A", None, engine.clone()).await;
     let (page_a, _) = call("GET", "/page", Some(&cookie_a), engine.clone()).await;
-    assert_eq!(page_a, "FLASH_A", "client A must see its own flash; got: {page_a:?}");
+    assert_eq!(
+        page_a, "FLASH_A",
+        "client A must see its own flash; got: {page_a:?}"
+    );
 
     // 2. Client B flashes "FLASH_B", reads its own page.
     let (_, cookie_b) = call("POST", "/action?msg=FLASH_B", None, engine.clone()).await;
     let (page_b, _) = call("GET", "/page", Some(&cookie_b), engine.clone()).await;
-    assert_eq!(page_b, "FLASH_B", "client B must see its own flash; got: {page_b:?}");
+    assert_eq!(
+        page_b, "FLASH_B",
+        "client B must see its own flash; got: {page_b:?}"
+    );
 
     // 3. No bleed: A and B each set a flash on the SAME engine instance.
     let (_, cookie_a2) = call("POST", "/action?msg=ONLY_A", None, engine.clone()).await;
     let (_, cookie_b2) = call("POST", "/action?msg=ONLY_B", None, engine.clone()).await;
 
     let (a_reads, _) = call("GET", "/page", Some(&cookie_a2), engine.clone()).await;
-    assert_eq!(a_reads, "ONLY_A", "BLEED: client A saw {a_reads:?} instead of \"ONLY_A\"");
+    assert_eq!(
+        a_reads, "ONLY_A",
+        "BLEED: client A saw {a_reads:?} instead of \"ONLY_A\""
+    );
 
     let (b_reads, _) = call("GET", "/page", Some(&cookie_b2), engine.clone()).await;
-    assert_eq!(b_reads, "ONLY_B", "BLEED: client B saw {b_reads:?} instead of \"ONLY_B\"");
+    assert_eq!(
+        b_reads, "ONLY_B",
+        "BLEED: client B saw {b_reads:?} instead of \"ONLY_B\""
+    );
 
     // 4. Flash has a one-request lifetime.
     let (_, cookie_c) = call("POST", "/action?msg=ONCE", None, engine.clone()).await;
     let (first, _) = call("GET", "/page", Some(&cookie_c), engine.clone()).await;
     assert_eq!(first, "ONCE", "flash must be readable on the next request");
     let (second, _) = call("GET", "/page", Some(&cookie_c), engine.clone()).await;
-    assert_eq!(second, "NO_FLASH", "flash must be cleared after one request; got: {second:?}");
+    assert_eq!(
+        second, "NO_FLASH",
+        "flash must be cleared after one request; got: {second:?}"
+    );
 }

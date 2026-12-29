@@ -5,7 +5,7 @@ use std::fmt;
 /// Cross-platform signal types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Signal {
-    /// Termination signal (SIGTERM on Unix, Ctrl+C on Windows)
+    /// Termination signal (SIGTERM on Unix, Ctrl+Break on Windows)
     SIGTERM,
     /// Interrupt signal (SIGINT / Ctrl+C)
     SIGINT,
@@ -38,7 +38,8 @@ impl Signal {
         {
             // On Windows, we only support SIGTERM and SIGINT
             match self {
-                Signal::SIGTERM | Signal::SIGINT => signal_hook::consts::SIGTERM,
+                Signal::SIGTERM => signal_hook::consts::SIGTERM,
+                Signal::SIGINT => signal_hook::consts::SIGINT,
                 _ => {
                     tracing::warn!("Signal {:?} not supported on Windows, using SIGTERM", self);
                     signal_hook::consts::SIGTERM
@@ -138,6 +139,7 @@ mod tests {
     fn test_limited_signals_on_windows() {
         assert!(Signal::SIGTERM.is_supported());
         assert!(Signal::SIGINT.is_supported());
+        assert_ne!(Signal::SIGTERM.as_raw(), Signal::SIGINT.as_raw());
         assert!(!Signal::SIGHUP.is_supported());
         assert!(!Signal::SIGQUIT.is_supported());
     }

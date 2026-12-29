@@ -1,4 +1,5 @@
 use rf::prelude::*;
+use rf_queue::{JobHandler, QueueError};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -38,6 +39,32 @@ async fn implicit_and_explicit_dispatch_use_the_same_worker() {
     assert!(worker.work_once().await.unwrap());
     assert!(!worker.work_once().await.unwrap());
     assert_eq!(COUNT.load(Ordering::SeqCst), 5);
+
+    let named: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
+    Jobs::register_connection("fixture-workers", named.clone()).unwrap();
+    Jobs::route_to::<Count>("routed", "fixture-workers").unwrap();
+    Jobs::dispatch(Count(7)).await.unwrap();
+    Jobs::dispatch_on(Count(8), "fixture-workers", "explicit")
+        .await
+        .unwrap();
+    QueueJobs::dispatch(Count(9)).unwrap();
+    assert_eq!(
+        Jobs::connection("fixture-workers")
+            .unwrap()
+            .pending_size("routed")
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(named.pending_size("explicit").await.unwrap(), 1);
+
+    let fake = Jobs::fake();
+    fake.scope(async {
+        Jobs::dispatch(Count(1000)).await.unwrap();
+    })
+    .await;
+    assert_eq!(fake.pushed::<Count>().len(), 1);
+    assert_eq!(named.pending_size("routed").await.unwrap(), 2);
 }
 
 #[cfg(feature = "redis-cache")]

@@ -16,9 +16,9 @@ from reference_app import check_mail, databases, private_redis, running_app, wai
 
 
 def jobs(database, pg_bin, *, retry=False):
-    sql = "SELECT COUNT(*) FROM rf_queue_jobs WHERE queue_name = 'reference-welcome'"
+    sql = "SELECT COUNT(*) FROM jobs WHERE queue = 'reference-welcome'"
     if retry:
-        sql += " AND last_error IS NOT NULL AND attempts > 0 AND receipt IS NULL AND failed_at IS NULL"
+        sql += " AND attempts > 0 AND reserved_at IS NULL"
     if pg_bin:
         url = urlsplit(database)
         env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}

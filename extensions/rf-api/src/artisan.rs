@@ -191,6 +191,10 @@ impl CommandChain {
     }
 
     /// Add a command to the chain
+    #[expect(
+        clippy::should_implement_trait,
+        reason = "This is the existing command chain builder, paired with add_with_args"
+    )]
     pub fn add(mut self, command: impl Into<String>) -> Self {
         self.commands.push((command.into(), Vec::new()));
         self
@@ -253,57 +257,81 @@ impl CommandChain {
 mod tests {
     use super::*;
 
-    use rf_plugins::{ArtifactPort, CommandError, MigrationPort, MigrationRun, SeedPort, SeedRun};
-    use serde_json::Value;
-
-    // Listing commands should never invoke a write, migration or seed service.
-    struct ReadOnly;
-
-    impl ArtifactPort for ReadOnly {
-        fn write_file(&self, _: &str, _: &str, _: bool) -> Result<(), CommandError> {
-            panic!("unexpected artifact write");
+    // This fixture must never touch storage or the database for a list command.
+    struct NoWrites;
+    impl rf_plugins::ArtifactPort for NoWrites {
+        fn write_file(&self, _: &str, _: &str, _: bool) -> Result<(), rf_plugins::CommandError> {
+            panic!("unexpected artifact write")
         }
     }
 
     #[async_trait::async_trait]
-    impl MigrationPort for ReadOnly {
-        async fn apply(&self, _: &Value, _: bool) -> Result<MigrationRun, CommandError> {
-            panic!("unexpected migration");
+    impl rf_plugins::MigrationPort for NoWrites {
+        async fn apply(
+            &self,
+            _: &serde_json::Value,
+            _: bool,
+        ) -> Result<rf_plugins::MigrationRun, rf_plugins::CommandError> {
+            panic!("unexpected migration")
         }
 
-        async fn rollback(&self, _: &Value, _: bool) -> Result<MigrationRun, CommandError> {
-            panic!("unexpected rollback");
+        async fn rollback(
+            &self,
+            _: &serde_json::Value,
+            _: bool,
+        ) -> Result<rf_plugins::MigrationRun, rf_plugins::CommandError> {
+            panic!("unexpected rollback")
         }
     }
 
     #[async_trait::async_trait]
-    impl SeedPort for ReadOnly {
-        async fn run(&self, _: &Value, _: bool) -> Result<SeedRun, CommandError> {
-            panic!("unexpected seeding");
+    impl rf_plugins::SeedPort for NoWrites {
+        async fn run(
+            &self,
+            _: &serde_json::Value,
+            _: bool,
+        ) -> Result<rf_plugins::SeedRun, rf_plugins::CommandError> {
+            panic!("unexpected seeding")
         }
     }
 
     #[tokio::test]
     async fn test_command_builder_creation() {
+        let ports = Arc::new(NoWrites);
         let app = rf_application::FoundryApp::bootstrap(
             serde_json::json!({}),
-            Arc::new(ReadOnly),
-            Arc::new(ReadOnly),
-            Arc::new(ReadOnly),
+            ports.clone(),
+            ports.clone(),
+            ports,
         )
         .unwrap();
         let artisan = Artisan::new(FoundryInvoker::new(app));
-        let builder = artisan.call("list").with_arg("commands").dry_run(true);
-        assert!(builder.dry_run && !builder.force);
-        assert_eq!(builder.args, ["commands"]);
-        assert!(artisan.output().is_empty());
-        let result = builder.dispatch().await.unwrap();
-        let data = result.data.unwrap();
-        let commands = data["commands"].as_array().unwrap();
-        assert!(commands.iter().any(|cmd| cmd["name"] == "list"));
-        assert_eq!(data["total"], commands.len());
+        let result = artisan
+            .call("list")
+            .with_format(ResponseFormat::Json)
+            .dispatch()
+            .await
+            .unwrap();
+        let data = result.data.expect("list returns a command catalog");
+        assert!(data["total"].as_u64().unwrap() > 0);
+        assert!(data["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == "list"));
         assert_eq!(artisan.output_string(), result.message.unwrap());
         artisan.clear_output();
         assert!(artisan.output().is_empty());
+        let (index, _, successes) = artisan
+            .chain()
+            .add("list")
+            .add("missing:command")
+            .add("list")
+            .dispatch()
+            .await
+            .unwrap_err();
+        assert_eq!(index, 1);
+        assert_eq!(successes.len(), 1);
+        assert_eq!(artisan.output().len(), 1);
     }
 }

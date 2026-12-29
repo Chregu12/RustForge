@@ -3,12 +3,22 @@
 pub mod db;
 pub mod db_manager;
 pub mod model;
+#[cfg(feature = "mysql")]
+mod mysql;
+mod named;
+mod postgres_sql;
 pub mod query_builder;
+#[cfg(feature = "sqlserver")]
+mod sqlserver;
+#[cfg(feature = "sqlserver")]
+mod sqlserver_sql;
+mod temporal;
 
-pub use db::DB;
+pub use db::{TransactionFailure, TransactionPhase, DB};
 pub use db_manager::{DBManager, GLOBAL_DB};
 pub use model::Model;
-pub use query_builder::{escape_like, LazyCollection, PaginatedResult, QueryBuilder};
+pub use named::ReplicaFallback;
+pub use query_builder::{escape_like, Creation, LazyCollection, PaginatedResult, QueryBuilder};
 
 use serde::Serialize;
 use serde_json::Value;

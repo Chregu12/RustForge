@@ -7,12 +7,29 @@ description = "Laravel-style global helper functions for RustForge"
 license = "MIT"
 
 [dependencies]
+rf-global-helpers = { path = "../../crates/rf-global-helpers" }
+rf-collections = { path = "../../crates/rf-collections" }
+rf-encryption = { path = "../rf-encryption" }
+pluralizer = "0.5"
+tokio = { version = "1", features = ["time", "sync"] }
+base64 = "0.22"
+regex = "1"
+num2words = "1"
+num-format = "0.4"
+ammonia = "4"
+sha2 = "0.10"
+ulid = "1"
+unicode-segmentation = "1"
+uuid = { version = "1", features = ["v4","v7"] }
+pulldown-cmark = { version = "0.9", default-features = false }
 # String manipulation
 heck = "0.5"
 deunicode = "1.6"
 
 # Random
 rand = "0.8"
+fake = "2.9"
+cookie = "0.18"
 
 # URL generation
 url = "2.5"
@@ -34,6 +51,7 @@ thiserror = "1.0"
 anyhow = "1.0"
 
 [dev-dependencies]
+tempfile = "3"
 tokio = { version = "1.35", features = ["full"] }
 
 [package.metadata.rustforge]

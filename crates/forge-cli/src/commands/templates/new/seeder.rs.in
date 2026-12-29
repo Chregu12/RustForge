@@ -1,0 +1,10 @@
+use rf::data::sea_orm::DatabaseTransaction;
+
+pub struct @SEEDER@;
+
+impl @SEEDER@ {
+    pub async fn run(_db: &DatabaseTransaction) -> anyhow::Result<()> {
+        // Use the supplied transaction for every write, including calls to other seeders.
+        anyhow::bail!("Implement @SEEDER@ before running it")
+    }
+}

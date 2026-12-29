@@ -84,8 +84,14 @@
 //! }
 //! ```
 
+use super::basic::{count_relationship, single_primary_key, RelationshipQueryOptions};
 use async_trait::async_trait;
-use sea_orm::{ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, Statement};
+use sea_orm::{
+    sea_query::{Condition, DynIden, Expr, ExprTrait, IntoTableRef, Query, TableRef},
+    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, EntityTrait, IdenStatic, QuerySelect,
+    Select, TransactionTrait,
+};
+use std::collections::HashSet;
 
 /// Result type for MorphToMany operations
 pub type MorphToManyResult<T> = Result<T, DbErr>;
@@ -324,45 +330,9 @@ pub async fn morph_to_many<T>(
 where
     T: EntityTrait,
 {
-    let target_entity = T::default();
-    let target_table = target_entity.table_name();
-    let target_table_str = target_table.to_string();
-    let related_key = format!("{}_id", target_table_str.trim_end_matches('s'));
-    let morph_type_col = format!("{}_type", morph_name);
-    let morph_id_col = format!("{}_id", morph_name);
-
-    // Build SQL query:
-    // SELECT target.*
-    // FROM target
-    // INNER JOIN pivot ON target.id = pivot.{related}_id
-    // WHERE pivot.{morph}_type = ? AND pivot.{morph}_id = ?
-    let sql = format!(
-        "SELECT {}.*
-         FROM {}
-         INNER JOIN {} ON {}.id = {}.{}
-         WHERE {}.{} = ? AND {}.{} = ?",
-        target_table,
-        target_table,
-        pivot_table,
-        target_table,
-        pivot_table,
-        related_key,
-        pivot_table,
-        morph_type_col,
-        pivot_table,
-        morph_id_col
-    );
-
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![
-            sea_orm::Value::String(Some(morph_type.to_string())),
-            sea_orm::Value::BigInt(Some(morph_id)),
-        ],
-    );
-
-    T::find().from_raw_sql(stmt).all(db).await
+    MorphToManyBuilder::<T>::new(db.clone(), morph_type, morph_id, pivot_table, morph_name)
+        .get()
+        .await
 }
 
 /// Attach a related model through a polymorphic pivot table
@@ -404,44 +374,10 @@ pub async fn attach_morph(
     related_key: &str,
     related_id: i64,
 ) -> MorphToManyResult<()> {
-    let morph_type_col = format!("{}_type", morph_name);
-    let morph_id_col = format!("{}_id", morph_name);
-
-    // Check if already attached
-    let exists = check_morph_exists(
-        db,
-        pivot_table,
-        morph_type,
-        morph_id,
-        morph_name,
-        related_key,
-        related_id,
-    )
-    .await?;
-
-    if exists {
-        return Ok(());
+    let pivot = MorphPivot::new(pivot_table, morph_name, morph_type, morph_id, related_key);
+    if !pivot.contains(db, related_id).await? {
+        pivot.insert(db, related_id).await?;
     }
-
-    // INSERT INTO pivot (related_id, morph_type, morph_id, created_at)
-    // VALUES (?, ?, ?, NOW())
-    let sql = format!(
-        "INSERT INTO {} ({}, {}, {}, created_at)
-         VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-        pivot_table, related_key, morph_type_col, morph_id_col
-    );
-
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![
-            sea_orm::Value::BigInt(Some(related_id)),
-            sea_orm::Value::String(Some(morph_type.to_string())),
-            sea_orm::Value::BigInt(Some(morph_id)),
-        ],
-    );
-
-    db.execute_raw(stmt).await?;
     Ok(())
 }
 
@@ -474,32 +410,12 @@ pub async fn detach_morph(
     related_key: &str,
     related_id: i64,
 ) -> MorphToManyResult<()> {
-    let morph_type_col = format!("{}_type", morph_name);
-    let morph_id_col = format!("{}_id", morph_name);
-
-    // DELETE FROM pivot
-    // WHERE morph_type = ? AND morph_id = ? AND related_id = ?
-    let sql = format!(
-        "DELETE FROM {}
-         WHERE {} = ? AND {} = ? AND {} = ?",
-        pivot_table, morph_type_col, morph_id_col, related_key
-    );
-
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![
-            sea_orm::Value::String(Some(morph_type.to_string())),
-            sea_orm::Value::BigInt(Some(morph_id)),
-            sea_orm::Value::BigInt(Some(related_id)),
-        ],
-    );
-
-    db.execute_raw(stmt).await?;
+    let pivot = MorphPivot::new(pivot_table, morph_name, morph_type, morph_id, related_key);
+    pivot.delete(db, related_id).await?;
     Ok(())
 }
 
-/// Sync related models (detach all current and attach new ones)
+/// Atomically replace related IDs while preserving retained pivot rows.
 ///
 /// # Example
 ///
@@ -529,42 +445,19 @@ pub async fn sync_morph(
     related_key: &str,
     related_ids: &[i64],
 ) -> MorphToManyResult<()> {
-    let morph_type_col = format!("{}_type", morph_name);
-    let morph_id_col = format!("{}_id", morph_name);
-
-    // First, detach all current relations
-    let sql = format!(
-        "DELETE FROM {}
-         WHERE {} = ? AND {} = ?",
-        pivot_table, morph_type_col, morph_id_col
-    );
-
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![
-            sea_orm::Value::String(Some(morph_type.to_string())),
-            sea_orm::Value::BigInt(Some(morph_id)),
-        ],
-    );
-
-    db.execute_raw(stmt).await?;
-
-    // Then, attach all new relations
-    for &related_id in related_ids {
-        attach_morph(
-            db,
-            morph_type,
-            morph_id,
-            pivot_table,
-            morph_name,
-            related_key,
-            related_id,
-        )
-        .await?;
+    let pivot = MorphPivot::new(pivot_table, morph_name, morph_type, morph_id, related_key);
+    let transaction = db.begin().await?;
+    let requested: HashSet<_> = related_ids.iter().copied().collect();
+    let mut existing = pivot.related_ids(&transaction).await?;
+    for id in existing.difference(&requested) {
+        pivot.delete(&transaction, *id).await?;
     }
-
-    Ok(())
+    for &id in related_ids {
+        if existing.insert(id) {
+            pivot.insert(&transaction, id).await?;
+        }
+    }
+    transaction.commit().await
 }
 
 /// Toggle a related model (attach if not exists, detach if exists)
@@ -604,80 +497,125 @@ pub async fn toggle_morph(
     related_key: &str,
     related_id: i64,
 ) -> MorphToManyResult<bool> {
-    let exists = check_morph_exists(
-        db,
-        pivot_table,
-        morph_type,
-        morph_id,
-        morph_name,
-        related_key,
-        related_id,
-    )
-    .await?;
-
-    if exists {
-        detach_morph(
-            db,
-            morph_type,
-            morph_id,
-            pivot_table,
-            morph_name,
-            related_key,
-            related_id,
-        )
-        .await?;
-        Ok(false)
-    } else {
-        attach_morph(
-            db,
-            morph_type,
-            morph_id,
-            pivot_table,
-            morph_name,
-            related_key,
-            related_id,
-        )
-        .await?;
-        Ok(true)
+    let pivot = MorphPivot::new(pivot_table, morph_name, morph_type, morph_id, related_key);
+    let transaction = db.begin().await?;
+    let attached = pivot.delete(&transaction, related_id).await? == 0;
+    if attached {
+        pivot.insert(&transaction, related_id).await?;
     }
+    transaction.commit().await?;
+    Ok(attached)
 }
 
-/// Check if a morph relation exists in the pivot table
-async fn check_morph_exists(
-    db: &DatabaseConnection,
-    pivot_table: &str,
-    morph_type: &str,
-    morph_id: i64,
-    morph_name: &str,
-    related_key: &str,
-    related_id: i64,
-) -> MorphToManyResult<bool> {
-    let morph_type_col = format!("{}_type", morph_name);
-    let morph_id_col = format!("{}_id", morph_name);
+struct MorphPivot<'a> {
+    table: TableRef,
+    table_name: DynIden,
+    type_column: DynIden,
+    id_column: DynIden,
+    parent_type: &'a str,
+    parent_id: i64,
+    related_key: DynIden,
+}
 
-    let sql = format!(
-        "SELECT COUNT(*) as count FROM {}
-         WHERE {} = ? AND {} = ? AND {} = ?",
-        pivot_table, morph_type_col, morph_id_col, related_key
-    );
+impl<'a> MorphPivot<'a> {
+    fn new(
+        table: &str,
+        name: &str,
+        parent_type: &'a str,
+        parent_id: i64,
+        related_key: &str,
+    ) -> Self {
+        let (table, table_name) = match table.rsplit_once('.') {
+            Some((schema, name)) => (
+                (schema.to_owned(), name.to_owned()).into_table_ref(),
+                name.to_owned(),
+            ),
+            None => (table.to_owned().into_table_ref(), table.to_owned()),
+        };
+        Self {
+            table,
+            table_name: table_name.into(),
+            type_column: format!("{name}_type").into(),
+            id_column: format!("{name}_id").into(),
+            parent_type,
+            parent_id,
+            related_key: related_key.to_owned().into(),
+        }
+    }
 
-    let stmt = Statement::from_sql_and_values(
-        db.get_database_backend(),
-        &sql,
-        vec![
-            sea_orm::Value::String(Some(morph_type.to_string())),
-            sea_orm::Value::BigInt(Some(morph_id)),
-            sea_orm::Value::BigInt(Some(related_id)),
-        ],
-    );
+    fn parent_condition(&self) -> Condition {
+        Condition::all()
+            .add(
+                Expr::col((self.table_name.clone(), self.type_column.clone())).eq(self.parent_type),
+            )
+            .add(Expr::col((self.table_name.clone(), self.id_column.clone())).eq(self.parent_id))
+    }
 
-    let result = db.query_one_raw(stmt).await?;
+    async fn related_ids(&self, db: &impl ConnectionTrait) -> MorphToManyResult<HashSet<i64>> {
+        let integer_type = match db.get_database_backend() {
+            DbBackend::MySql => "SIGNED",
+            _ => "BIGINT",
+        };
+        let query = Query::select()
+            .expr_as(
+                Expr::col(self.related_key.clone()).cast_as(integer_type),
+                "related_id",
+            )
+            .from(self.table.clone())
+            .cond_where(self.parent_condition())
+            .to_owned();
+        db.query_all(&query)
+            .await?
+            .into_iter()
+            .map(|row| row.try_get::<i64>("", "related_id"))
+            .collect()
+    }
 
-    if let Some(row) = result {
-        let count: i64 = row.try_get("", "count").unwrap_or(0);
-        Ok(count > 0)
-    } else {
-        Ok(false)
+    async fn contains(
+        &self,
+        db: &impl ConnectionTrait,
+        related_id: i64,
+    ) -> MorphToManyResult<bool> {
+        let query = Query::select()
+            .expr(Expr::val(1))
+            .from(self.table.clone())
+            .cond_where(self.parent_condition())
+            .and_where(Expr::col(self.related_key.clone()).eq(related_id))
+            .limit(1)
+            .to_owned();
+        Ok(db.query_one(&query).await?.is_some())
+    }
+
+    async fn insert(&self, db: &impl ConnectionTrait, related_id: i64) -> MorphToManyResult<()> {
+        let query = Query::insert()
+            .into_table(self.table.clone())
+            .columns([
+                self.related_key.clone(),
+                self.type_column.clone(),
+                self.id_column.clone(),
+                "created_at".into(),
+            ])
+            .values([
+                Expr::val(related_id),
+                Expr::val(self.parent_type),
+                Expr::val(self.parent_id),
+                Expr::cust("CURRENT_TIMESTAMP"),
+            ])
+            .map_err(|error| DbErr::Custom(error.to_string()))?
+            .to_owned();
+        db.execute(&query).await?;
+        Ok(())
+    }
+
+    async fn delete(&self, db: &impl ConnectionTrait, related_id: i64) -> MorphToManyResult<u64> {
+        let query = Query::delete()
+            .from_table(self.table.clone())
+            .cond_where(self.parent_condition())
+            .and_where(Expr::col(self.related_key.clone()).eq(related_id))
+            .to_owned();
+        db.execute(&query)
+            .await
+            .map(|result| result.rows_affected())
     }
 }
 
@@ -724,10 +662,7 @@ where
     morph_id: i64,
     pivot_table: String,
     morph_name: String,
-    where_clauses: Vec<String>,
-    order_by: Option<(String, String)>,
-    limit_value: Option<u64>,
-    offset_value: Option<u64>,
+    options: RelationshipQueryOptions,
     _phantom: std::marker::PhantomData<T>,
 }
 
@@ -749,124 +684,192 @@ where
             morph_id,
             pivot_table: pivot_table.to_string(),
             morph_name: morph_name.to_string(),
-            where_clauses: Vec::new(),
-            order_by: None,
-            limit_value: None,
-            offset_value: None,
+            options: RelationshipQueryOptions::default(),
             _phantom: std::marker::PhantomData,
         }
     }
 
-    /// Add a raw WHERE clause
+    /// Add a trusted SQL predicate inside the current relationship scope.
     pub fn where_raw(mut self, clause: &str) -> Self {
-        self.where_clauses.push(clause.to_string());
+        self.options.where_clauses.push(clause.to_string());
         self
     }
 
-    /// Add an ORDER BY clause
+    /// Order by a column name with an ascending or descending direction.
     pub fn order_by(mut self, column: &str, direction: &str) -> Self {
-        self.order_by = Some((column.to_string(), direction.to_string()));
+        self.options.order_by = Some((column.to_string(), direction.to_string()));
         self
     }
 
     /// Add a LIMIT clause
     pub fn limit(mut self, limit: u64) -> Self {
-        self.limit_value = Some(limit);
+        self.options.limit = Some(limit);
         self
     }
 
     /// Add an OFFSET clause
     pub fn offset(mut self, offset: u64) -> Self {
-        self.offset_value = Some(offset);
+        self.options.offset = Some(offset);
         self
     }
 
     /// Execute the query and return all results
     pub async fn get(self) -> MorphToManyResult<Vec<T::Model>> {
-        let target_entity = T::default();
-        let target_table = target_entity.table_name();
-        let target_table_str = target_table.to_string();
-        let related_key = format!("{}_id", target_table_str.trim_end_matches('s'));
-        let morph_type_col = format!("{}_type", self.morph_name);
-        let morph_id_col = format!("{}_id", self.morph_name);
+        self.select()?.all(&self.db).await
+    }
 
-        let mut sql = format!(
-            "SELECT {}.*
-             FROM {}
-             INNER JOIN {} ON {}.id = {}.{}
-             WHERE {}.{} = ? AND {}.{} = ?",
-            target_table,
-            target_table,
-            self.pivot_table,
-            target_table,
-            self.pivot_table,
-            related_key,
-            self.pivot_table,
-            morph_type_col,
-            self.pivot_table,
-            morph_id_col
+    fn select(&self) -> MorphToManyResult<Select<T>> {
+        let entity = T::default();
+        let table = entity.table_name();
+        let related_key = format!("{}_id", table.trim_end_matches('s'));
+        let pivot = MorphPivot::new(
+            &self.pivot_table,
+            &self.morph_name,
+            &self.morph_type,
+            self.morph_id,
+            &related_key,
         );
-
-        // Add WHERE clauses
-        for clause in &self.where_clauses {
-            sql.push_str(&format!(" AND {}", clause));
-        }
-
-        // Add ORDER BY
-        if let Some((column, direction)) = &self.order_by {
-            sql.push_str(&format!(
-                " ORDER BY {} {}",
-                column,
-                direction.to_uppercase()
-            ));
-        }
-
-        // Add LIMIT
-        if let Some(limit) = self.limit_value {
-            sql.push_str(&format!(" LIMIT {}", limit));
-        }
-
-        // Add OFFSET
-        if let Some(offset) = self.offset_value {
-            sql.push_str(&format!(" OFFSET {}", offset));
-        }
-
-        let stmt = Statement::from_sql_and_values(
-            self.db.get_database_backend(),
-            &sql,
-            vec![
-                sea_orm::Value::String(Some(self.morph_type.clone())),
-                sea_orm::Value::BigInt(Some(self.morph_id)),
-            ],
-        );
-
-        T::find().from_raw_sql(stmt).all(&self.db).await
+        let primary_key = single_primary_key::<T>()?;
+        let mut select = T::find();
+        let query = QuerySelect::query(&mut select);
+        query
+            .inner_join(
+                pivot.table.clone(),
+                Expr::col((table, primary_key.as_str()))
+                    .equals((pivot.table_name.clone(), pivot.related_key.clone())),
+            )
+            .cond_where(pivot.parent_condition());
+        self.options.apply(query, self.db.get_database_backend())?;
+        Ok(select)
     }
 
     /// Execute the query and return the first result
-    pub async fn first(mut self) -> MorphToManyResult<Option<T::Model>> {
-        self.limit_value = Some(1);
-        let mut results = self.get().await?;
-        Ok(results.pop())
+    pub async fn first(self) -> MorphToManyResult<Option<T::Model>> {
+        if self.options.limit == Some(0) {
+            return Ok(None);
+        }
+        self.select()?.one(&self.db).await
     }
 
     /// Count the number of results
     pub async fn count(self) -> MorphToManyResult<u64> {
-        let results = self.get().await?;
-        Ok(results.len() as u64)
+        count_relationship(self.select()?, &self.db).await
     }
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_morph_to_many_builder() {
-        // Verify builder can be created
-        // Would need actual entities for full test
+    use sea_orm::Statement;
+
+    use super::{
+        super::basic::test_fixture::{database, tag},
+        *,
+    };
+
+    fn builder(db: &DatabaseConnection) -> MorphToManyBuilder<tag::Entity> {
+        MorphToManyBuilder::new(db.clone(), "Post", 1, "taggables", "taggable")
     }
 
-    #[test]
-    fn test_builder_chaining() {
-        // Verify all methods return Self for chaining
+    async fn related_ids(db: &DatabaseConnection, kind: &str, id: i64) -> Vec<i32> {
+        let mut keys: Vec<_> = morph_to_many::<tag::Entity>(db, kind, id, "taggables", "taggable")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tag| tag.tag_key)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    fn qualified_table(db: &DatabaseConnection) -> &'static str {
+        match db.get_database_backend() {
+            sea_orm::DbBackend::Postgres => "pg_temp.taggables",
+            _ => "temp.taggables",
+        }
+    }
+
+    #[tokio::test]
+    async fn builder_filters_and_paginates_within_the_polymorphic_parent() {
+        let db = database().await;
+        let visible = builder(&db).where_raw("tags.active = TRUE OR tags.name = 'beta'");
+        assert_eq!(visible.count().await.unwrap(), 3);
+        let qualified = MorphToManyBuilder::<tag::Entity>::new(
+            db.clone(),
+            "Post",
+            1,
+            qualified_table(&db),
+            "taggable",
+        );
+        assert_eq!(qualified.count().await.unwrap(), 3);
+        let tags = builder(&db)
+            .order_by("tags.name", "desc")
+            .offset(1)
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(
+            tags.iter().map(|tag| tag.tag_key).collect::<Vec<_>>(),
+            [20, 11]
+        );
+        let first = builder(&db)
+            .order_by("tags.name", "asc")
+            .offset(1)
+            .first()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.tag_key, 20);
+        assert!(builder(&db).limit(0).first().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn mutations_are_scoped_and_failed_sync_keeps_the_original_pivot_rows() {
+        let db = database().await;
+        let attach = || attach_morph(&db, "Post", 1, "taggables", "taggable", "tag_id", 40);
+        assert_eq!(related_ids(&db, "Post", 1).await, [11, 20, 31]);
+        attach().await.unwrap();
+        attach().await.unwrap();
+        assert_eq!(related_ids(&db, "Post", 1).await, [11, 20, 31, 40]);
+        assert!(
+            !toggle_morph(&db, "Post", 1, "taggables", "taggable", "tag_id", 40)
+                .await
+                .unwrap()
+        );
+        assert!(
+            toggle_morph(&db, "Post", 1, "taggables", "taggable", "tag_id", 40)
+                .await
+                .unwrap()
+        );
+        detach_morph(&db, "Post", 1, "taggables", "taggable", "tag_id", 40)
+            .await
+            .unwrap();
+
+        let sync = |ids| {
+            sync_morph(
+                &db,
+                "Post",
+                1,
+                qualified_table(&db),
+                "taggable",
+                "tag_id",
+                ids,
+            )
+        };
+        assert!(sync(&[40, 999]).await.is_err());
+        assert_eq!(related_ids(&db, "Post", 1).await, [11, 20, 31]);
+        sync(&[11, 40, 40]).await.unwrap();
+        assert_eq!(related_ids(&db, "Post", 1).await, [11, 40]);
+        assert_eq!(related_ids(&db, "Post", 2).await, [40]);
+        assert_eq!(related_ids(&db, "Video", 1).await, [40]);
+        let retained = db.query_one_raw(Statement::from_string(
+            db.get_database_backend(),
+            "SELECT created_at FROM taggables WHERE taggable_type = 'Post' AND taggable_id = 1 AND tag_id = 11",
+        )).await.unwrap().unwrap();
+        assert_eq!(
+            retained.try_get::<String>("", "created_at").unwrap(),
+            "initial"
+        );
+        sync(&[]).await.unwrap();
+        assert!(related_ids(&db, "Post", 1).await.is_empty());
     }
 }

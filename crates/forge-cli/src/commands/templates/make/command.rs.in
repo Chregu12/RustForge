@@ -1,0 +1,25 @@
+use crate::commands::{Handler, Registration};
+use clap::Parser;
+
+/// Write a message a specified number of times.
+#[derive(Parser)]
+#[command(name = "@SIGNATURE@")]
+pub struct @CLASS@ {
+    /// Message to print
+    message: String,
+    #[arg(short, long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=1000))]
+    times: u16,
+}
+
+inventory::submit! { Registration::new::<@CLASS@>() }
+
+impl Handler for @CLASS@ {
+    async fn handle(self) -> anyhow::Result<u8> {
+        use std::io::Write;
+        let mut output = std::io::stdout().lock();
+        for _ in 0..self.times {
+            writeln!(output, "{}", self.message)?;
+        }
+        Ok(0)
+    }
+}

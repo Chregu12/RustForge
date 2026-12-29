@@ -2,8 +2,19 @@
 
 #[cfg(feature = "s3")]
 use crate::storage_manager::ObjectDisk;
-use crate::storage_manager::{StorageDisk, GLOBAL_STORAGE};
-use std::path::Path;
+use crate::storage_manager::StorageDisk;
+use crate::{fake::ACTIVE_FAKE, StorageFake, StorageManagerFacade, GLOBAL_STORAGE};
+use std::{fmt::Write, io, path::PathBuf, sync::RwLock};
+
+const PUBLIC_MOUNT: &str = "/storage";
+
+fn with_manager<T>(run: impl FnOnce(&RwLock<StorageManagerFacade>) -> T) -> T {
+    if let Ok(fake) = ACTIVE_FAKE.try_with(Clone::clone) {
+        run(fake.manager())
+    } else {
+        run(&GLOBAL_STORAGE)
+    }
+}
 
 /// The StorageFacade providing a static-like API for file storage.
 ///
@@ -35,16 +46,20 @@ use std::path::Path;
 pub struct StorageFacade;
 
 impl StorageFacade {
+    /// Create a private on-disk fake. Activate it with [`StorageFake::scope`]
+    /// or [`StorageFake::scope_sync`].
+    pub fn fake() -> io::Result<StorageFake> {
+        StorageFake::new()
+    }
+
     /// Put a file
     pub fn put(path: &str, contents: Vec<u8>) -> Result<(), String> {
-        let mut manager = GLOBAL_STORAGE.write().unwrap();
-        manager.put(path, contents)
+        with_manager(|manager| manager.write().unwrap().put(path, contents))
     }
 
     /// Get a file's contents
     pub fn get(path: &str) -> Result<Vec<u8>, String> {
-        let manager = GLOBAL_STORAGE.read().unwrap();
-        manager.get(path)
+        with_manager(|manager| manager.read().unwrap().get(path))
     }
 
     /// Get a file's contents as a string
@@ -55,91 +70,95 @@ impl StorageFacade {
 
     /// Check if a file exists
     pub fn exists(path: &str) -> bool {
-        let manager = GLOBAL_STORAGE.read().unwrap();
-        manager.exists(path)
-    }
-
-    /// Build a relative URL for a public file served under `/storage/`.
-    /// This does not expose the file, check existence or authorize a request.
-    /// Private downloads should use the application's authenticated route.
-    pub fn url(path: &str) -> Result<String, String> {
-        let key = crate::storage_manager::object_key(path)?;
-        Ok(crate::storage_manager::encoded_url("/storage", key))
+        with_manager(|manager| manager.read().unwrap().exists(path))
     }
 
     /// Delete a file
     pub fn delete(path: &str) -> Result<(), String> {
-        let mut manager = GLOBAL_STORAGE.write().unwrap();
-        manager.delete(path)
+        with_manager(|manager| manager.write().unwrap().delete(path))
     }
 
     /// Get the size of a file
     pub fn size(path: &str) -> Result<u64, String> {
-        let manager = GLOBAL_STORAGE.read().unwrap();
-        manager.size(path)
+        with_manager(|manager| manager.read().unwrap().size(path))
     }
 
     /// List all files
     pub fn files() -> Vec<String> {
-        let manager = GLOBAL_STORAGE.read().unwrap();
-        manager.files()
+        with_manager(|manager| manager.read().unwrap().files())
     }
 
     /// List all files in a directory
     pub fn files_in(directory: &str) -> Vec<String> {
-        let manager = GLOBAL_STORAGE.read().unwrap();
-        manager.files_in(directory)
+        with_manager(|manager| manager.read().unwrap().files_in(directory))
     }
 
     /// Get all directories
     pub fn directories() -> Vec<String> {
-        let manager = GLOBAL_STORAGE.read().unwrap();
-        manager.directories()
+        with_manager(|manager| manager.read().unwrap().directories())
     }
 
     /// Copy a file
     pub fn copy(from: &str, to: &str) -> Result<(), String> {
-        let mut manager = GLOBAL_STORAGE.write().unwrap();
-        manager.copy(from, to)
+        with_manager(|manager| manager.write().unwrap().copy(from, to))
     }
 
     /// Move a file
     pub fn move_file(from: &str, to: &str) -> Result<(), String> {
-        let mut manager = GLOBAL_STORAGE.write().unwrap();
-        manager.move_file(from, to)
+        with_manager(|manager| manager.write().unwrap().move_file(from, to))
     }
 
     /// Prepend content to a file
     pub fn prepend(path: &str, data: Vec<u8>) -> Result<(), String> {
-        let mut manager = GLOBAL_STORAGE.write().unwrap();
-        manager.prepend(path, data)
+        with_manager(|manager| manager.write().unwrap().prepend(path, data))
     }
 
     /// Append content to a file
     pub fn append(path: &str, data: Vec<u8>) -> Result<(), String> {
-        let mut manager = GLOBAL_STORAGE.write().unwrap();
-        manager.append(path, data)
+        with_manager(|manager| manager.write().unwrap().append(path, data))
     }
 
     /// Get the current disk name
     pub fn disk_name() -> String {
-        let manager = GLOBAL_STORAGE.read().unwrap();
-        manager.disk_name().to_string()
+        with_manager(|manager| manager.read().unwrap().disk_name().to_string())
     }
 
-    /// Get a handle to a configured local or S3 disk without changing the default.
-    ///
-    /// An unknown name returns an error from the handle's operations.
+    /// Return a handle to a named disk without changing the global default.
+    /// Fake scopes keep every alias on their private test disk.
     pub fn disk(name: &str) -> StorageDisk {
+        if let Ok(fake) = ACTIVE_FAKE.try_with(Clone::clone) {
+            return fake
+                .manager()
+                .write()
+                .unwrap()
+                .alias_default_disk_for_fake(name);
+        }
         GLOBAL_STORAGE.read().unwrap().disk(name)
     }
 
-    /// Register a named S3-compatible disk without contacting the bucket.
-    /// Available with the `s3` feature.
-    /// Call `disk(name).check_async().await` to verify HeadBucket access.
-    /// The default disk remains local. Existing handles keep their configuration.
+    /// Select a configured local disk for the static facade methods.
+    pub fn use_disk(name: &str) -> Result<(), String> {
+        with_manager(|manager| manager.write().unwrap().set_disk(name.to_owned()))
+    }
+
+    pub fn configure_local_disk(
+        name: &str,
+        root: impl AsRef<std::path::Path>,
+    ) -> Result<(), String> {
+        if ACTIVE_FAKE.try_with(|_| ()).is_ok() {
+            return Err("Cannot register a storage disk inside a fake scope".into());
+        }
+        GLOBAL_STORAGE
+            .write()
+            .unwrap()
+            .configure_local_disk(name, root)
+    }
+
     #[cfg(feature = "s3")]
     pub async fn configure_s3_disk(name: &str, config: crate::S3Config) -> Result<(), String> {
+        if ACTIVE_FAKE.try_with(|_| ()).is_ok() {
+            return Err("Cannot register a storage disk inside a fake scope".into());
+        }
         let disk = ObjectDisk::new(config).await?;
         GLOBAL_STORAGE
             .write()
@@ -147,92 +166,102 @@ impl StorageFacade {
             .register_s3(name, disk)
     }
 
-    /// Register a local disk rooted in a directory managed by this app.
-    ///
-    /// Creates the directory if needed. Configure disks at startup with the
-    /// same roots to reuse their files after a restart.
-    pub fn configure_local_disk(name: &str, root: impl AsRef<Path>) -> Result<(), String> {
-        GLOBAL_STORAGE
-            .write()
-            .unwrap()
-            .configure_local_disk(name, root)
-    }
-
     /// Get the base directory files are persisted under.
-    pub fn root() -> std::path::PathBuf {
-        let manager = GLOBAL_STORAGE.read().unwrap();
-        manager.root().to_path_buf()
+    pub fn root() -> PathBuf {
+        with_manager(|manager| manager.read().unwrap().root().to_path_buf())
     }
 
     /// Set the base directory files are persisted under.
-    pub fn set_root(root: impl Into<std::path::PathBuf>) {
-        let mut manager = GLOBAL_STORAGE.write().unwrap();
-        manager.set_root(root);
+    ///
+    /// # Panics
+    /// Panics within a fake scope, where the temporary root is fixed. Use
+    /// [`Self::try_set_root`] to handle rejection without panicking.
+    pub fn set_root(root: impl Into<PathBuf>) {
+        Self::try_set_root(root).expect("Could not set storage root");
+    }
+
+    /// Set the global storage root, or reject the change in a fake scope.
+    pub fn try_set_root(root: impl Into<PathBuf>) -> Result<(), String> {
+        if ACTIVE_FAKE.try_with(|_| ()).is_ok() {
+            return Err("Cannot set the storage root inside a fake scope".into());
+        }
+        GLOBAL_STORAGE.write().unwrap().set_root(root);
+        Ok(())
+    }
+
+    /// Build a root-relative URL under `/storage` from a logical file key.
+    /// Mount your own public route there to serve files. The fake instead
+    /// uses its unique test-only mount. This method does not check whether
+    /// the file exists or expose its location on disk.
+    pub fn url(key: &str) -> Result<String, String> {
+        let key = key.strip_prefix('/').unwrap_or(key);
+        let key = crate::storage_manager::object_key(key)?;
+        let mut url = ACTIVE_FAKE
+            .try_with(|fake| fake.public_mount().to_owned())
+            .unwrap_or_else(|_| PUBLIC_MOUNT.to_owned());
+        url.push('/');
+        for byte in key.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+                url.push(char::from(byte));
+            } else {
+                write!(url, "%{byte:02X}").expect("writing to String cannot fail");
+            }
+        }
+        Ok(url)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Once;
-
-    // The facade is backed by a process-global manager. Point it at a single,
-    // deterministic temp directory so tests persist to a scratch location
-    // (never the repo) without racing on distinct file names.
-    static INIT: Once = Once::new();
-
-    fn setup() {
-        INIT.call_once(|| {
-            let dir = std::env::temp_dir().join("rf_storage_facade_tests");
-            let _ = std::fs::remove_dir_all(&dir);
-            StorageFacade::set_root(&dir);
-        });
-    }
 
     #[test]
     fn test_storage_put_get() {
-        setup();
+        let fake = StorageFacade::fake().unwrap();
         let contents = b"Hello, World!".to_vec();
-        StorageFacade::put("test_facade_put.txt", contents.clone()).unwrap();
-
-        let retrieved = StorageFacade::get("test_facade_put.txt").unwrap();
-        assert_eq!(retrieved, contents);
-
-        // Proves it went to a real file on disk.
-        assert!(StorageFacade::root().join("test_facade_put.txt").is_file());
+        fake.scope_sync(|| {
+            StorageFacade::put("file.txt", contents.clone()).unwrap();
+            assert_eq!(StorageFacade::get("file.txt").unwrap(), contents);
+        });
+        assert!(fake.root().join("file.txt").is_file());
     }
 
     #[test]
     fn test_storage_exists() {
-        setup();
-        let path = "test_facade_exists.txt";
-        StorageFacade::put(path, b"test".to_vec()).unwrap();
-
-        assert!(StorageFacade::exists(path));
-        assert!(!StorageFacade::exists("nonexistent_facade.txt"));
+        StorageFacade::fake().unwrap().scope_sync(|| {
+            StorageFacade::put("file.txt", b"test".to_vec()).unwrap();
+            assert!(StorageFacade::exists("file.txt"));
+            assert!(!StorageFacade::exists("missing.txt"));
+        });
     }
 
     #[test]
     fn test_storage_delete() {
-        setup();
-        let path = "test_facade_delete.txt";
-        StorageFacade::put(path, b"test".to_vec()).unwrap();
-        assert!(StorageFacade::exists(path));
-
-        StorageFacade::delete(path).unwrap();
-        assert!(!StorageFacade::exists(path));
+        let fake = StorageFacade::fake().unwrap();
+        fake.scope_sync(|| {
+            StorageFacade::put("file.txt", b"test".to_vec()).unwrap();
+            StorageFacade::delete("file.txt").unwrap();
+        });
+        fake.assert_missing("file.txt");
     }
 
     #[test]
     fn named_facade_handles_are_independent_of_the_default_and_each_other() {
-        setup();
         let dir = tempfile::tempdir().unwrap();
         let uploads = dir.path().join("uploads");
         let archives = dir.path().join("archives");
         StorageFacade::configure_local_disk("test-uploads", &uploads).unwrap();
         StorageFacade::configure_local_disk("test-archives", &archives).unwrap();
 
-        let path = "facade_named_shared.txt";
+        // Keep the real default disk active while isolating the fixture per run.
+        let root = StorageFacade::root();
+        std::fs::create_dir_all(&root).unwrap();
+        let fixture = tempfile::tempdir_in(&root).unwrap();
+        let relative = format!(
+            "{}/shared.txt",
+            fixture.path().file_name().unwrap().to_str().unwrap()
+        );
+        let path = relative.as_str();
         StorageFacade::put(path, b"default".to_vec()).unwrap();
         let upload_disk = StorageFacade::disk("test-uploads");
         let archive_disk = StorageFacade::disk("test-archives");

@@ -13,7 +13,7 @@ categories = ["web-programming::http-server", "web-programming"]
 
 [dependencies]
 # Core umbrella
-rf = { path = "../../crates/rf" }
+rf = { path = "../../crates/rf", features = ["full"] }
 
 # Category-B extensions (all that were removed from rf in cycle-24)
 rf-helpers = { path = "../rf-helpers" }

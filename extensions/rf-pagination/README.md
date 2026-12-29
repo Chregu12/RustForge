@@ -1,51 +1,26 @@
 # rf-pagination
 
-rf pagination for RustForge
-
-## Overview
-
-This crate is part of the RustForge framework, providing essential functionality for building modern web applications in Rust.
-
-## Features
-
-- Type-safe and performant
-- Async/await support with Tokio
-- Seamless integration with other RustForge components
-- Production-ready implementations
-
-## Installation
-
-Add this to your `Cargo.toml`:
-
-```toml
-[dependencies]
-rf-pagination = { path = "../rf-pagination" }
-```
-
-## Usage
+Build numbered page metadata, link sets and accessible HTML navigation for
+offset and cursor pagination. The renderer includes Tailwind and Bootstrap 3, 4 and 5
+styles and supports custom labels and a named page or cursor parameter.
 
 ```rust
-use rf-pagination::*;
+use rf_pagination::{PaginationTheme, PaginationUrl, PaginationView, Paginator};
 
-// Example usage here
+let page = Paginator::new(132, 15, 2)?;
+let url = PaginationUrl::new("/products?category=books&orders=4", "products")?;
+let html = PaginationView {
+    theme: PaginationTheme::Bootstrap5,
+    ..PaginationView::default()
+}.numbered(&page, &url);
+# Ok::<(), rf_pagination::PaginationError>(())
 ```
 
-## Documentation
-
-For detailed documentation, run:
+The URL retains filters, the fragment and other paginators' parameters.
+`PaginationView::simple` renders directional links, and `cursor` uses the
+opaque tokens in a `CursorPaginatedResponse`. Escape user-provided labels and
+URLs by passing them directly to the renderer.
 
 ```bash
-cargo doc --package rf-pagination --open
+cargo test --locked -p rf-pagination --test rendered_navigation
 ```
-
-## License
-
-This project is licensed under the MIT OR Apache-2.0 license.
-
-## Contributing
-
-Contributions are welcome! Please see the main RustForge repository for guidelines.
-
-## Part of RustForge
-
-This crate is part of [RustForge](https://github.com/RustForge/RustForge), a comprehensive full-stack application framework for Rust.

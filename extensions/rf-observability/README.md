@@ -63,7 +63,7 @@ before calling `init_observability`.
 | Variable | Default | Effect |
 | --- | --- | --- |
 | `OTEL_ENABLED` | `true` | Install the OTLP exporter with the logging subscriber. |
-| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | HTTP or HTTPS address of the gRPC collector. HTTPS uses WebPKI roots. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | gRPC collector origin. Plain HTTP is limited to loopback. HTTPS defaults to WebPKI roots. |
 | `OTEL_EXPORTER_OTLP_TLS` | `false` | Require an HTTPS endpoint when true. |
 | `OTEL_TRACES_SAMPLER_ARG` | `1.0` | Ratio for root traces. Parent sampling decisions propagate to their children. |
 | `OTEL_SERVICE_NAME` | `rustforge` | Value of the resource attribute `service.name`. |
@@ -73,7 +73,8 @@ before calling `init_observability`.
 | `PROMETHEUS_ENABLED` | `true` | Initialize the default registry on startup. Accessing `METRICS` also initializes it. |
 | `PROMETHEUS_ENDPOINT` | `/metrics` | Suggested path for a separately mounted scrape handler. |
 
-For remote collectors, use HTTPS and set `OTEL_EXPORTER_OTLP_TLS=true`.
+Remote collectors require verified HTTP/2 over TLS 1.3 with pure ML-KEM-768.
+Use `init_telemetry_with_private_roots` to supply a private CA bundle.
 The default exporter timeout is ten seconds. Programmatic batching
 settings control queue capacity, delay and batch size. The first
 successful initialization owns the settings for the process lifetime.

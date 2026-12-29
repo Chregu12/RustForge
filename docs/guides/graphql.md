@@ -33,7 +33,7 @@ already in progress. Use `load_one` or `load_many` in resolvers.
 
 `NoCache` is the default. Use `HashMapCache` for request-scoped caching of
 successful lookups. See the [DataLoader tests](../../extensions/rf-graphql/src/dataloader.rs)
-and [extension README](../../extensions/rf-graphql/README.md#4-dataloader)
+and [extension README](../../extensions/rf-graphql/README.md#4-dataloader-n1-prevention)
 for the API and migration notes. The RF loader uses the standard-library
 hash map and removes the upstream LRU dependency affected by
 RUSTSEC-2026-0253. See the [dependency review](../PRODUCTION_READINESS.md#dependency-review).

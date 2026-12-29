@@ -1,15 +1,14 @@
 //! Global Passport manager for facade pattern
 
-use once_cell::sync::Lazy;
 use crate::{PassportConfig, Scope};
+use once_cell::sync::Lazy;
 use sea_orm::DatabaseConnection;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 /// Global Passport manager instance
-pub static GLOBAL_PASSPORT: Lazy<Arc<RwLock<PassportManager>>> = Lazy::new(|| {
-    Arc::new(RwLock::new(PassportManager::new()))
-});
+pub static GLOBAL_PASSPORT: Lazy<Arc<RwLock<PassportManager>>> =
+    Lazy::new(|| Arc::new(RwLock::new(PassportManager::new())));
 
 /// Passport manager that holds the global OAuth2 configuration and state
 #[derive(Debug)]

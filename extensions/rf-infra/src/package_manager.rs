@@ -248,7 +248,7 @@ impl PackageManager {
 
         // Verwende crates.io API
         let url = format!("https://crates.io/api/v1/crates?q={}", query);
-        let client = reqwest::Client::new();
+        let client = rf_tls::http_client()?;
 
         let response = client
             .get(&url)
@@ -491,11 +491,10 @@ pub struct OutdatedPackage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
 
     #[test]
     fn test_package_manager_creation() {
-        let workspace = tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
         let pm = PackageManager::new(workspace.path());
         assert_eq!(pm.workspace_path, workspace.path());
     }

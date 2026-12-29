@@ -1,0 +1,80 @@
+use app::resources::{AuthorResource, ReadingNoteCollection, ReadingNoteResource};
+use axum::{extract::State, response::Response, routing::get, Json, Router};
+use rf_api_resources::{
+    JsonApiDocument, JsonApiError, JsonApiProjection, JsonApiRequest, Relationship,
+};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+#[derive(Default)]
+struct Loads {
+    body: AtomicUsize,
+    author: AtomicUsize,
+}
+
+async fn show(
+    State(loads): State<Arc<Loads>>,
+    request: JsonApiRequest,
+) -> Result<Response, JsonApiError> {
+    let selection = request.select(&["author"])?;
+    let author = selection
+        .load_include("author", || async {
+            loads.author.fetch_add(1, Ordering::Relaxed);
+            Ok::<_, JsonApiError>(AuthorResource::new("2", |fields| {
+                fields.attribute("name", || "Fixture author")
+            }))
+        })
+        .await?;
+    let note = ReadingNoteResource::new(7, |fields| {
+        fields.attribute("title", || "Fixture note")?;
+        fields.attribute("body", || {
+            loads.body.fetch_add(1, Ordering::Relaxed);
+            "Long fixture note"
+        })?;
+        fields.optional_relationship("author", || {
+            author
+                .as_ref()
+                .map(|value| Relationship::to_one(Some(value.identifier())))
+        })
+    })
+    .with_self_link("/api/reading-notes/7");
+    let resource = selection.resource(&note)?;
+    let author = match &author {
+        Some(author) => selection.included("author", author)?,
+        None => None,
+    };
+    let document = JsonApiDocument::single(resource).with_included(author.into_iter().collect());
+    Ok(selection.respond(document))
+}
+
+async fn list(request: JsonApiRequest) -> Result<Response, JsonApiError> {
+    let selection = request.select(&[])?;
+    let notes = ReadingNoteCollection(vec![ReadingNoteResource::new(7, |fields| {
+        fields.attribute("title", || "Fixture note")
+    })]);
+    let document = notes.document(&selection)?;
+    Ok(selection.respond(document))
+}
+
+async fn counters(State(loads): State<Arc<Loads>>) -> Json<Value> {
+    Json(json!({
+        "body": loads.body.load(Ordering::Relaxed),
+        "author": loads.author.load(Ordering::Relaxed),
+    }))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let router = Router::new()
+        .route("/api/reading-notes/7", get(show))
+        .route("/api/reading-notes", get(list))
+        .route("/fixture/loads", get(counters))
+        .with_state(Arc::new(Loads::default()));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    println!("Listening on http://{}", listener.local_addr()?);
+    axum::serve(listener, router).await?;
+    Ok(())
+}

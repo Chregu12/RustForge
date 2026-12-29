@@ -17,7 +17,7 @@ impl SlackChannel {
     pub fn new() -> Self {
         Self {
             default_webhook_url: None,
-            client: reqwest::Client::new(),
+            client: webhook_client(),
         }
     }
 
@@ -25,9 +25,18 @@ impl SlackChannel {
     pub fn with_webhook(webhook_url: impl Into<String>) -> Self {
         Self {
             default_webhook_url: Some(webhook_url.into()),
-            client: reqwest::Client::new(),
+            client: webhook_client(),
         }
     }
+}
+
+fn webhook_client() -> reqwest::Client {
+    rf_tls::http_client_builder()
+        .expect("configure Slack transport")
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("initialize Slack transport")
 }
 
 impl Default for SlackChannel {
@@ -56,19 +65,31 @@ impl NotificationChannel for SlackChannel {
                 NotificationError::RoutingError("No Slack webhook URL found".to_string())
             })?;
 
-        // Send to Slack
+        let webhook_url = reqwest::Url::parse(&webhook_url)
+            .map_err(|_| NotificationError::RoutingError("Invalid Slack webhook URL".into()))?;
+        if !rf_tls::allows_http_endpoint(&webhook_url)
+            || !webhook_url.username().is_empty()
+            || webhook_url.password().is_some()
+            || webhook_url.fragment().is_some()
+        {
+            return Err(NotificationError::RoutingError(
+                "Slack webhook requires HTTPS".into(),
+            ));
+        }
         let payload = SlackPayload::from_message(slack_message);
 
-        let response = self.client.post(&webhook_url).json(&payload).send().await?;
+        let response = self
+            .client
+            .post(webhook_url)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|_| NotificationError::SendError("Slack webhook request failed".into()))?;
 
         if !response.status().is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(NotificationError::SendError(format!(
-                "Slack API error: {}",
-                error_text
+                "Slack API returned HTTP {}",
+                response.status().as_u16()
             )));
         }
 
@@ -211,5 +232,58 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].text, "Test Slack message");
         assert_eq!(sent[0].attachments.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn webhook_does_not_follow_redirects_or_expose_the_webhook_path() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            time::{timeout, Duration},
+        };
+
+        struct DefaultRoute;
+        impl Notifiable for DefaultRoute {}
+
+        let receiver = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!(
+            "http://{}/synthetic-webhook-credential",
+            source.local_addr().unwrap()
+        );
+        let destination = receiver.local_addr().unwrap();
+        let reply = tokio::spawn(async move {
+            let (mut socket, _) = source.accept().await.unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(socket.read_u8().await.unwrap());
+            }
+            assert!(headers.starts_with(b"POST /synthetic-webhook-credential HTTP/"));
+            let content_length = String::from_utf8(headers)
+                .unwrap()
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            socket
+                .read_exact(&mut vec![0; content_length])
+                .await
+                .unwrap();
+            socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{destination}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        });
+        let error = SlackChannel::with_webhook(endpoint)
+            .send(&TestNotification, &DefaultRoute)
+            .await
+            .unwrap_err()
+            .to_string();
+        reply.await.unwrap();
+        assert!(error.contains("307"));
+        assert!(!error.contains("synthetic-webhook-credential"));
+        assert!(timeout(Duration::from_millis(100), receiver.accept())
+            .await
+            .is_err());
     }
 }

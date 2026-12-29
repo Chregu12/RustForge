@@ -30,7 +30,7 @@
 //!
 //! # Run
 //!
-//! ```
+//! ```bash
 //! cargo run -p typed-service
 //! # POST /posts → create; GET /posts → list
 //! ```
@@ -90,7 +90,11 @@ impl IntoResponse for AppError {
             AppError::NotFound => StatusCode::NOT_FOUND,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(serde_json::json!({ "error": self.to_string() }))).into_response()
+        (
+            status,
+            Json(serde_json::json!({ "error": self.to_string() })),
+        )
+            .into_response()
     }
 }
 
@@ -147,8 +151,8 @@ impl PostService for DbPostService {
                 DbBackend::Sqlite,
                 "INSERT INTO posts (title, body) VALUES (?, ?)",
                 [
-                    Value::from(input.title.clone()),
-                    Value::from(input.body.clone()),
+                    Value::String(Some(input.title.clone())),
+                    Value::String(Some(input.body.clone())),
                 ],
             ))
             .await
@@ -384,7 +388,11 @@ mod tests {
             body: "DatabaseManager::connect gives an owned pool, no GLOBAL_DB needed".into(),
         };
         let created = svc.create(input.clone()).await.unwrap();
-        assert!(created.id > 0, "id from AUTOINCREMENT must be positive, got {}", created.id);
+        assert!(
+            created.id > 0,
+            "id from AUTOINCREMENT must be positive, got {}",
+            created.id
+        );
         assert_eq!(created.title, input.title);
         assert_eq!(created.body, input.body);
 

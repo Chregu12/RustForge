@@ -1,346 +1,224 @@
-use criterion::{black_box, criterion_group, criterion_main, BatchSize, BenchmarkId, Criterion};
-use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::runtime::Runtime;
+//! Cache operations on rf-cache's serialized in-process MemoryCache.
 
-// # Cache Performance Benchmarks
-//
-// Comprehensive benchmarks for cache operations:
-// - Redis operations (get, set, delete)
-// - In-memory cache operations
-// - Cache hit vs miss scenarios
-// - Concurrent cache access
-// - Tag-based invalidation
-// - Cache warming strategies
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use rf_cache::{Cache, MemoryCache};
+use std::time::{Duration, Instant};
+use tokio::{runtime::Runtime, task::JoinSet};
 
-// Mock cache implementation for benchmarking.
-// Clone is cheap + correct: the only field is an Arc, so clones share one store —
-// needed because criterion's batched FnMut closures move the cache into `async move`.
-#[derive(Clone)]
-struct MockCache {
-    data: Arc<parking_lot::RwLock<HashMap<String, Vec<u8>>>>,
+const TTL: Duration = Duration::from_secs(3600);
+
+fn keys(count: usize) -> Vec<String> {
+    (0..count).map(|index| format!("key-{index}")).collect()
 }
 
-impl MockCache {
-    fn new() -> Self {
-        Self {
-            data: Arc::new(parking_lot::RwLock::new(HashMap::new())),
-        }
-    }
-
-    async fn get(&self, key: &str) -> Option<Vec<u8>> {
-        // Simulate cache get (Redis: ~100μs, Memory: ~1μs)
-        tokio::time::sleep(tokio::time::Duration::from_micros(1)).await;
-        self.data.read().get(key).cloned()
-    }
-
-    async fn set(&self, key: String, value: Vec<u8>) {
-        // Simulate cache set (Redis: ~150μs, Memory: ~2μs)
-        tokio::time::sleep(tokio::time::Duration::from_micros(2)).await;
-        self.data.write().insert(key, value);
-    }
-
-    async fn delete(&self, key: &str) {
-        // Simulate cache delete (Redis: ~100μs, Memory: ~1μs)
-        tokio::time::sleep(tokio::time::Duration::from_micros(1)).await;
-        self.data.write().remove(key);
-    }
-
-    fn clear(&self) {
-        self.data.write().clear();
+async fn populate(cache: &MemoryCache, keys: &[String], value: &[u8]) {
+    for key in keys {
+        cache.set(key, &value, TTL).await.unwrap();
     }
 }
 
-// Benchmark: Cache get operations
-fn benchmark_cache_get(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cache/get");
-    let runtime = Runtime::new().unwrap();
+fn benchmark_get_set_delete(c: &mut Criterion, runtime: &Runtime) {
+    let cache = MemoryCache::new();
+    let payload = vec![42_u8; 100];
+    runtime
+        .block_on(cache.set("present", &payload, TTL))
+        .unwrap();
 
-    group.bench_function("hit", |b| {
-        let cache = MockCache::new();
-
-        // Pre-populate cache
-        runtime.block_on(async {
-            cache.set("key1".to_string(), vec![1, 2, 3, 4, 5]).await;
+    let mut read = c.benchmark_group("cache/get");
+    for (label, key, expected) in [("hit", "present", Some(&payload)), ("miss", "absent", None)] {
+        read.bench_function(label, |b| {
+            b.to_async(runtime).iter(|| async {
+                let value = cache.get::<Vec<u8>>(black_box(key)).await.unwrap();
+                assert_eq!(value.as_ref(), expected);
+                black_box(value);
+            });
         });
+    }
+    read.finish();
 
-        b.to_async(&runtime)
-            .iter(|| async { black_box(cache.get("key1").await) });
-    });
-
-    group.bench_function("miss", |b| {
-        let cache = MockCache::new();
-
-        b.to_async(&runtime)
-            .iter(|| async { black_box(cache.get("nonexistent").await) });
-    });
-
-    group.finish();
-}
-
-// Benchmark: Cache set operations with varying value sizes
-fn benchmark_cache_set(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cache/set");
-    let runtime = Runtime::new().unwrap();
-
-    for size in [100, 1024, 10240, 102400].iter() {
-        group.bench_with_input(BenchmarkId::new("value_size", size), size, |b, &size| {
-            let cache = MockCache::new();
-            b.to_async(&runtime).iter_batched(
-                || {
-                    let value = vec![0u8; size];
-                    (format!("key_{}", size), value)
-                },
-                |(key, value)| {
-                    let cache = cache.clone();
-                    async move {
-                        cache.set(key, value).await;
-                    }
-                },
-                BatchSize::SmallInput,
+    let mut write = c.benchmark_group("cache/set");
+    for len in [100, 1024, 10_240, 102_400] {
+        write.throughput(Throughput::Bytes(len as u64));
+        write.bench_with_input(BenchmarkId::new("value_size", len), &len, |b, &len| {
+            let value = vec![42_u8; len];
+            b.to_async(runtime).iter(|| async {
+                cache.set("value", black_box(&value), TTL).await.unwrap();
+            });
+            assert_eq!(
+                runtime.block_on(cache.get::<Vec<u8>>("value")).unwrap(),
+                Some(value)
             );
         });
     }
-
-    group.finish();
-}
-
-// Benchmark: Cache delete operations
-fn benchmark_cache_delete(c: &mut Criterion) {
-    let runtime = Runtime::new().unwrap();
+    write.finish();
 
     c.bench_function("cache/delete", |b| {
-        let cache = MockCache::new();
+        b.to_async(runtime).iter_custom(|iterations| {
+            let (cache, payload) = (&cache, &payload);
+            async move {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iterations {
+                    cache.set("delete", payload, TTL).await.unwrap();
+                    let start = Instant::now();
+                    cache.delete("delete").await.unwrap();
+                    elapsed += start.elapsed();
 
-        b.to_async(&runtime).iter_batched(
-            || {
-                // Setup: insert key before each delete
-                let key = format!("key_{}", rand::random::<u64>());
-                runtime.block_on(async {
-                    cache.set(key.clone(), vec![1, 2, 3]).await;
-                });
-                key
-            },
-            |key| {
-                let cache = cache.clone();
-                async move {
-                    cache.delete(&key).await;
+                    assert!(!cache.exists("delete").await.unwrap());
                 }
-            },
-            BatchSize::SmallInput,
-        );
+                elapsed
+            }
+        });
     });
 }
 
-// Benchmark: Concurrent cache access
-fn benchmark_concurrent_access(c: &mut Criterion) {
+fn benchmark_reads(c: &mut Criterion, runtime: &Runtime) {
     let mut group = c.benchmark_group("cache/concurrent");
-    let runtime = Runtime::new().unwrap();
 
-    for concurrency in [10, 50, 100].iter() {
-        group.bench_with_input(
-            BenchmarkId::new("readers", concurrency),
-            concurrency,
-            |b, &concurrency| {
-                let cache = Arc::new(MockCache::new());
-
-                // Pre-populate cache
-                runtime.block_on(async {
-                    for i in 0..100 {
-                        cache.set(format!("key{}", i), vec![i as u8; 100]).await;
-                    }
-                });
-
-                b.to_async(&runtime).iter(|| {
+    for readers in [10, 50, 100] {
+        group.throughput(Throughput::Elements(readers * 10));
+        group.bench_function(BenchmarkId::new("readers", readers), |b| {
+            let cache = MemoryCache::new();
+            let keys = keys(10);
+            runtime.block_on(populate(&cache, &keys, &[42; 100]));
+            b.to_async(runtime).iter(|| async {
+                let mut tasks = JoinSet::new();
+                for _ in 0..readers {
                     let cache = cache.clone();
-                    async move {
-                        let mut handles = Vec::new();
-
-                        for _ in 0..concurrency {
-                            let cache_clone = cache.clone();
-                            handles.push(tokio::spawn(async move {
-                                for i in 0..10 {
-                                    let _ = cache_clone.get(&format!("key{}", i)).await;
-                                }
-                            }));
+                    let keys = keys.clone();
+                    tasks.spawn(async move {
+                        for key in keys {
+                            let value = cache.get::<Vec<u8>>(&key).await.unwrap().unwrap();
+                            assert_eq!(value.as_slice(), [42; 100]);
+                            black_box(value);
                         }
-
-                        for handle in handles {
-                            let _ = handle.await;
-                        }
-                    }
-                });
-            },
-        );
+                    });
+                }
+                while let Some(task) = tasks.join_next().await {
+                    task.unwrap();
+                }
+            });
+        });
     }
-
     group.finish();
-}
 
-// Benchmark: Cache hit rate scenarios
-fn benchmark_hit_rate_scenarios(c: &mut Criterion) {
     let mut group = c.benchmark_group("cache/hit_rate");
-    let runtime = Runtime::new().unwrap();
-
-    // 90% hit rate
-    group.bench_function("90_percent_hit", |b| {
-        let cache = MockCache::new();
-
-        // Pre-populate 90% of keys
-        runtime.block_on(async {
-            for i in 0..90 {
-                cache.set(format!("key{}", i), vec![i as u8; 100]).await;
-            }
+    let keys = keys(100);
+    group.throughput(Throughput::Elements(keys.len() as u64));
+    for hits in [90, 50] {
+        group.bench_function(format!("{hits}_percent_hit"), |b| {
+            let cache = MemoryCache::new();
+            runtime.block_on(populate(&cache, &keys[..hits], &[42; 100]));
+            b.to_async(runtime).iter(|| async {
+                let mut found = 0;
+                for key in &keys {
+                    let value = cache.get::<Vec<u8>>(key).await.unwrap();
+                    found += usize::from(black_box(value).is_some());
+                }
+                assert_eq!(found, hits);
+            });
         });
-
-        b.to_async(&runtime).iter(|| async {
-            // Access 100 keys (90 exist, 10 don't)
-            for i in 0..100 {
-                let _ = cache.get(&format!("key{}", i)).await;
-            }
-        });
-    });
-
-    // 50% hit rate
-    group.bench_function("50_percent_hit", |b| {
-        let cache = MockCache::new();
-
-        // Pre-populate 50% of keys
-        runtime.block_on(async {
-            for i in 0..50 {
-                cache.set(format!("key{}", i), vec![i as u8; 100]).await;
-            }
-        });
-
-        b.to_async(&runtime).iter(|| async {
-            // Access 100 keys (50 exist, 50 don't)
-            for i in 0..100 {
-                let _ = cache.get(&format!("key{}", i)).await;
-            }
-        });
-    });
-
+    }
     group.finish();
 }
 
-// Benchmark: Bulk operations
-fn benchmark_bulk_operations(c: &mut Criterion) {
+fn benchmark_batches(c: &mut Criterion, runtime: &Runtime) {
     let mut group = c.benchmark_group("cache/bulk");
-    let runtime = Runtime::new().unwrap();
+    for count in [100, 1000, 10_000] {
+        let keys = keys(count);
+        let names: Vec<_> = keys.iter().map(String::as_str).collect();
+        let value = vec![42_u8; 100];
+        let items: Vec<_> = names.iter().map(|&key| (key, &value)).collect();
+        group.throughput(Throughput::Elements(count as u64));
+        group.bench_function(BenchmarkId::new("set_many", count), |b| {
+            let cache = MemoryCache::new();
+            b.to_async(runtime).iter_custom(|iterations| {
+                let (cache, items, names) = (&cache, &items, &names);
+                async move {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let start = Instant::now();
+                        cache.set_many(items, TTL).await.unwrap();
+                        elapsed += start.elapsed();
 
-    for count in [100, 1000, 10000].iter() {
-        group.bench_with_input(BenchmarkId::new("bulk_set", count), count, |b, &count| {
-            let cache = MockCache::new();
-
-            b.to_async(&runtime).iter(|| async {
-                for i in 0..count {
-                    cache.set(format!("key{}", i), vec![i as u8; 100]).await;
+                        assert!(cache.exists(names[count - 1]).await.unwrap());
+                        cache.flush().await.unwrap();
+                    }
+                    elapsed
                 }
             });
-
-            // Clear for next iteration
-            cache.clear();
         });
-
-        group.bench_with_input(BenchmarkId::new("bulk_get", count), count, |b, &count| {
-            let cache = MockCache::new();
-
-            // Pre-populate
-            runtime.block_on(async {
-                for i in 0..count {
-                    cache.set(format!("key{}", i), vec![i as u8; 100]).await;
-                }
+        group.bench_function(BenchmarkId::new("get_many", count), |b| {
+            let cache = MemoryCache::new();
+            runtime.block_on(cache.set_many(&items, TTL)).unwrap();
+            b.to_async(runtime).iter(|| async {
+                let values = cache.get_many::<Vec<u8>>(&names).await.unwrap();
+                assert_eq!(values.len(), count);
+                assert_eq!(values[names[0]], value);
+                black_box(values);
             });
+        });
+    }
+    group.finish();
 
-            b.to_async(&runtime).iter(|| async {
-                for i in 0..count {
-                    let _ = cache.get(&format!("key{}", i)).await;
+    let mut group = c.benchmark_group("cache/fill");
+    for (label, count, len) in [("small_values", 1000, 100), ("large_values", 100, 102_400)] {
+        let cache = MemoryCache::new();
+        let keys = keys(count);
+        let value = vec![42_u8; len];
+        group.throughput(Throughput::Bytes((count * len) as u64));
+        group.bench_function(label, |b| {
+            b.to_async(runtime).iter_custom(|iterations| {
+                let (cache, keys, value) = (&cache, &keys, &value);
+                async move {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let start = Instant::now();
+                        populate(cache, keys, value).await;
+                        elapsed += start.elapsed();
+
+                        assert!(cache.exists(&keys[count - 1]).await.unwrap());
+                        cache.flush().await.unwrap();
+                    }
+                    elapsed
                 }
             });
         });
     }
-
     group.finish();
 }
 
-// Benchmark: Cache memory efficiency
-fn benchmark_memory_efficiency(c: &mut Criterion) {
-    let mut group = c.benchmark_group("cache/memory");
+fn benchmark_cache(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    benchmark_get_set_delete(c, &runtime);
+    benchmark_reads(c, &runtime);
+    benchmark_batches(c, &runtime);
+    c.bench_function("cache/eviction/expire_on_read", |b| {
+        let cache = MemoryCache::new();
+        b.to_async(&runtime).iter_custom(|iterations| {
+            let cache = &cache;
+            async move {
+                let mut elapsed = Duration::ZERO;
+                for _ in 0..iterations {
+                    cache.set("expired", &42_u64, Duration::ZERO).await.unwrap();
+                    while cache.exists("expired").await.unwrap() {
+                        std::hint::spin_loop();
+                    }
+                    let start = Instant::now();
+                    let item = cache.get::<u64>("expired").await.unwrap();
+                    elapsed += start.elapsed();
 
-    group.bench_function("small_values", |b| {
-        b.iter_batched(
-            || MockCache::new(),
-            |cache| {
-                // Store 1000 small values (100 bytes each)
-                black_box({
-                    let rt = Runtime::new().unwrap();
-                    rt.block_on(async {
-                        for i in 0..1000 {
-                            cache.set(format!("key{}", i), vec![0u8; 100]).await;
-                        }
-                    });
-                    cache
-                })
-            },
-            BatchSize::SmallInput,
-        );
-    });
-
-    group.bench_function("large_values", |b| {
-        b.iter_batched(
-            || MockCache::new(),
-            |cache| {
-                // Store 100 large values (100KB each)
-                black_box({
-                    let rt = Runtime::new().unwrap();
-                    rt.block_on(async {
-                        for i in 0..100 {
-                            cache.set(format!("key{}", i), vec![0u8; 102400]).await;
-                        }
-                    });
-                    cache
-                })
-            },
-            BatchSize::SmallInput,
-        );
-    });
-
-    group.finish();
-}
-
-// Benchmark: Cache eviction strategies
-fn benchmark_eviction_strategies(c: &mut Criterion) {
-    let runtime = Runtime::new().unwrap();
-
-    c.bench_function("cache/eviction/lru", |b| {
-        let cache = MockCache::new();
-
-        // Fill cache to capacity
-        runtime.block_on(async {
-            for i in 0..1000 {
-                cache.set(format!("key{}", i), vec![i as u8; 100]).await;
-            }
-        });
-
-        b.to_async(&runtime).iter(|| async {
-            // Access pattern that triggers eviction
-            for i in 1000..1100 {
-                cache.set(format!("key{}", i), vec![i as u8; 100]).await;
+                    assert!(item.is_none());
+                    assert!(!cache.exists("expired").await.unwrap());
+                }
+                elapsed
             }
         });
     });
 }
 
-criterion_group!(
-    benches,
-    benchmark_cache_get,
-    benchmark_cache_set,
-    benchmark_cache_delete,
-    benchmark_concurrent_access,
-    benchmark_hit_rate_scenarios,
-    benchmark_bulk_operations,
-    benchmark_memory_efficiency,
-    benchmark_eviction_strategies,
-);
-
+criterion_group!(benches, benchmark_cache);
 criterion_main!(benches);

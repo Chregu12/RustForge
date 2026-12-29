@@ -72,3 +72,22 @@ impl PresenceInfo {
         }
     }
 }
+
+/// Report each user once, retaining the earliest active connection's join time.
+pub(crate) fn distinct_users(records: impl IntoIterator<Item = PresenceInfo>) -> Vec<PresenceInfo> {
+    use std::collections::{hash_map::Entry, HashMap};
+
+    let mut users = HashMap::<UserId, PresenceInfo>::new();
+    for record in records {
+        match users.entry(record.user_id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(record);
+            }
+            Entry::Occupied(mut entry) if record.joined_at < entry.get().joined_at => {
+                entry.insert(record);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
+    users.into_values().collect()
+}

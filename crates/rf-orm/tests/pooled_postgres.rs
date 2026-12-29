@@ -25,7 +25,7 @@ async fn pooled_postgres_releases_abandoned_transactions() {
     let all = format!("SELECT * FROM {table} WHERE id = ?");
     let add = format!("ALTER TABLE {table} ADD COLUMN likes INTEGER DEFAULT 0");
     let drop_column = format!("ALTER TABLE {table} DROP COLUMN likes");
-    DB::transaction(|| {
+    DB::transaction(|| async {
         DB::insert(&insert, &[42.into()])?;
         let original = DB::select(&all, &[42.into()])?;
         assert_eq!(original, vec![serde_json::json!({"id": 42})]);
@@ -36,6 +36,7 @@ async fn pooled_postgres_releases_abandoned_transactions() {
         DB::statement(&format!("DELETE FROM {table} WHERE id = 42"))?;
         Ok(())
     })
+    .await
     .unwrap();
     observer.begin_transaction().unwrap();
     observer.select(&all, &[42.into()]).unwrap();
@@ -43,10 +44,11 @@ async fn pooled_postgres_releases_abandoned_transactions() {
     observer.select(&all, &[42.into()]).unwrap();
     observer.rollback().unwrap();
 
-    let error = DB::transaction::<()>(|| {
+    let error = DB::transaction::<(), _>(|| async {
         DB::insert(&insert, &[1.into()])?;
         Err("reject write".to_owned())
-    });
+    })
+    .await;
     assert_eq!(error, Err("reject write".to_owned()));
     assert!(observer.select(&select, &[]).unwrap().is_empty());
 

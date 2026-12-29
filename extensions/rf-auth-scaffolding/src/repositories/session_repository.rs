@@ -1,13 +1,24 @@
 //! Session Repository - PostgreSQL Implementation
 //!
-//! Provides database-backed session storage
+//! These repositories expect a unique token column that can hold a 64-character
+//! SHA-256 digest. Only creation and successful token-based lookups return a
+//! bearer value. UUID, email and user lookups return an empty token.
+//! Invalidate pre-upgrade plaintext rows before enabling this version.
 
+use crate::browser::digest;
 use crate::models::{EmailVerification, PasswordReset, Session};
 use crate::repositories::user_repository::{RepositoryError, RepositoryResult};
 use async_trait::async_trait;
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+fn token_id(value: &str) -> RepositoryResult<String> {
+    if value.trim().is_empty() {
+        return Err(RepositoryError::InvalidInput("Empty bearer token"));
+    }
+    Ok(digest(value))
+}
 
 /// Session Repository Trait
 #[async_trait]
@@ -71,9 +82,7 @@ impl PostgresSessionRepository {
             user_id: row
                 .try_get("user_id")
                 .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
-            token: row
-                .try_get("token")
-                .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
+            token: String::new(),
             ip_address: row
                 .try_get("ip_address")
                 .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
@@ -102,7 +111,7 @@ impl SessionRepository for PostgresSessionRepository {
         )
         .bind(session.id)
         .bind(session.user_id)
-        .bind(&session.token)
+        .bind(token_id(&session.token)?)
         .bind(&session.ip_address)
         .bind(&session.user_agent)
         .bind(session.last_activity)
@@ -117,26 +126,30 @@ impl SessionRepository for PostgresSessionRepository {
 
     async fn find_session_by_token(&self, token: &str) -> RepositoryResult<Option<Session>> {
         let row = sqlx::query(
-            "SELECT id, user_id, token, ip_address, user_agent, last_activity, expires_at, created_at
+            "SELECT id, user_id, ip_address, user_agent, last_activity, expires_at, created_at
              FROM sessions
-             WHERE token = $1"
+             WHERE token = $1 AND expires_at > clock_timestamp()",
         )
-        .bind(token)
+        .bind(token_id(token)?)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?;
 
         match row {
-            Some(row) => Ok(Some(self.row_to_session(&row)?)),
+            Some(row) => {
+                let mut entry = self.row_to_session(&row)?;
+                entry.token = token.to_owned();
+                Ok(Some(entry))
+            }
             None => Ok(None),
         }
     }
 
     async fn find_session_by_id(&self, id: Uuid) -> RepositoryResult<Option<Session>> {
         let row = sqlx::query(
-            "SELECT id, user_id, token, ip_address, user_agent, last_activity, expires_at, created_at
+            "SELECT id, user_id, ip_address, user_agent, last_activity, expires_at, created_at
              FROM sessions
-             WHERE id = $1"
+             WHERE id = $1 AND expires_at > clock_timestamp()",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -151,10 +164,10 @@ impl SessionRepository for PostgresSessionRepository {
 
     async fn find_sessions_by_user(&self, user_id: Uuid) -> RepositoryResult<Vec<Session>> {
         let rows = sqlx::query(
-            "SELECT id, user_id, token, ip_address, user_agent, last_activity, expires_at, created_at
+            "SELECT id, user_id, ip_address, user_agent, last_activity, expires_at, created_at
              FROM sessions
-             WHERE user_id = $1
-             ORDER BY last_activity DESC"
+             WHERE user_id = $1 AND expires_at > clock_timestamp()
+             ORDER BY last_activity DESC",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -168,7 +181,7 @@ impl SessionRepository for PostgresSessionRepository {
         let result = sqlx::query(
             "UPDATE sessions
              SET ip_address = $2, user_agent = $3, last_activity = $4, expires_at = $5
-             WHERE id = $1",
+             WHERE id = $1 AND expires_at > clock_timestamp()",
         )
         .bind(session.id)
         .bind(&session.ip_address)
@@ -211,7 +224,7 @@ impl SessionRepository for PostgresSessionRepository {
     }
 
     async fn delete_expired_sessions(&self) -> RepositoryResult<usize> {
-        let result = sqlx::query("DELETE FROM sessions WHERE expires_at < $1")
+        let result = sqlx::query("DELETE FROM sessions WHERE expires_at <= $1")
             .bind(OffsetDateTime::now_utc())
             .execute(&self.pool)
             .await
@@ -233,6 +246,24 @@ impl PostgresPasswordResetRepository {
         Self { pool }
     }
 
+    /// Delete and return a single valid challenge in one database statement.
+    pub async fn consume_reset(&self, token: &str) -> RepositoryResult<Option<PasswordReset>> {
+        let row = sqlx::query(
+            "DELETE FROM password_resets WHERE token = $1 AND expires_at > clock_timestamp()
+             RETURNING id, email, expires_at, created_at",
+        )
+        .bind(token_id(token)?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?;
+        row.map(|row| {
+            let mut entry = self.row_to_password_reset(&row)?;
+            entry.token = token.to_owned();
+            Ok(entry)
+        })
+        .transpose()
+    }
+
     fn row_to_password_reset(
         &self,
         row: &sqlx::postgres::PgRow,
@@ -244,9 +275,7 @@ impl PostgresPasswordResetRepository {
             email: row
                 .try_get("email")
                 .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
-            token: row
-                .try_get("token")
-                .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
+            token: String::new(),
             expires_at: row
                 .try_get("expires_at")
                 .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
@@ -266,7 +295,7 @@ impl PasswordResetRepository for PostgresPasswordResetRepository {
         )
         .bind(reset.id)
         .bind(&reset.email)
-        .bind(&reset.token)
+        .bind(token_id(&reset.token)?)
         .bind(reset.expires_at)
         .bind(reset.created_at)
         .execute(&self.pool)
@@ -280,26 +309,30 @@ impl PasswordResetRepository for PostgresPasswordResetRepository {
 
     async fn find_reset_by_token(&self, token: &str) -> RepositoryResult<Option<PasswordReset>> {
         let row = sqlx::query(
-            "SELECT id, email, token, expires_at, created_at
+            "SELECT id, email, expires_at, created_at
              FROM password_resets
-             WHERE token = $1",
+             WHERE token = $1 AND expires_at > clock_timestamp()",
         )
-        .bind(token)
+        .bind(token_id(token)?)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?;
 
         match row {
-            Some(row) => Ok(Some(self.row_to_password_reset(&row)?)),
+            Some(row) => {
+                let mut entry = self.row_to_password_reset(&row)?;
+                entry.token = token.to_owned();
+                Ok(Some(entry))
+            }
             None => Ok(None),
         }
     }
 
     async fn find_reset_by_email(&self, email: &str) -> RepositoryResult<Option<PasswordReset>> {
         let row = sqlx::query(
-            "SELECT id, email, token, expires_at, created_at
+            "SELECT id, email, expires_at, created_at
              FROM password_resets
-             WHERE email = $1
+             WHERE email = $1 AND expires_at > clock_timestamp()
              ORDER BY created_at DESC
              LIMIT 1",
         )
@@ -339,7 +372,7 @@ impl PasswordResetRepository for PostgresPasswordResetRepository {
     }
 
     async fn delete_expired_resets(&self) -> RepositoryResult<usize> {
-        let result = sqlx::query("DELETE FROM password_resets WHERE expires_at < $1")
+        let result = sqlx::query("DELETE FROM password_resets WHERE expires_at <= $1")
             .bind(OffsetDateTime::now_utc())
             .execute(&self.pool)
             .await
@@ -361,6 +394,27 @@ impl PostgresEmailVerificationRepository {
         Self { pool }
     }
 
+    /// Delete and return a single valid challenge in one database statement.
+    pub async fn consume_verification(
+        &self,
+        token: &str,
+    ) -> RepositoryResult<Option<EmailVerification>> {
+        let row = sqlx::query(
+            "DELETE FROM email_verifications WHERE token = $1 AND expires_at > clock_timestamp()
+             RETURNING id, user_id, expires_at, created_at",
+        )
+        .bind(token_id(token)?)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?;
+        row.map(|row| {
+            let mut entry = self.row_to_email_verification(&row)?;
+            entry.token = token.to_owned();
+            Ok(entry)
+        })
+        .transpose()
+    }
+
     fn row_to_email_verification(
         &self,
         row: &sqlx::postgres::PgRow,
@@ -372,9 +426,7 @@ impl PostgresEmailVerificationRepository {
             user_id: row
                 .try_get("user_id")
                 .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
-            token: row
-                .try_get("token")
-                .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
+            token: String::new(),
             expires_at: row
                 .try_get("expires_at")
                 .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?,
@@ -397,7 +449,7 @@ impl EmailVerificationRepository for PostgresEmailVerificationRepository {
         )
         .bind(verification.id)
         .bind(verification.user_id)
-        .bind(&verification.token)
+        .bind(token_id(&verification.token)?)
         .bind(verification.expires_at)
         .bind(verification.created_at)
         .execute(&self.pool)
@@ -414,17 +466,21 @@ impl EmailVerificationRepository for PostgresEmailVerificationRepository {
         token: &str,
     ) -> RepositoryResult<Option<EmailVerification>> {
         let row = sqlx::query(
-            "SELECT id, user_id, token, expires_at, created_at
+            "SELECT id, user_id, expires_at, created_at
              FROM email_verifications
-             WHERE token = $1",
+             WHERE token = $1 AND expires_at > clock_timestamp()",
         )
-        .bind(token)
+        .bind(token_id(token)?)
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| RepositoryError::DatabaseError(e.to_string()))?;
 
         match row {
-            Some(row) => Ok(Some(self.row_to_email_verification(&row)?)),
+            Some(row) => {
+                let mut entry = self.row_to_email_verification(&row)?;
+                entry.token = token.to_owned();
+                Ok(Some(entry))
+            }
             None => Ok(None),
         }
     }
@@ -434,9 +490,9 @@ impl EmailVerificationRepository for PostgresEmailVerificationRepository {
         user_id: Uuid,
     ) -> RepositoryResult<Option<EmailVerification>> {
         let row = sqlx::query(
-            "SELECT id, user_id, token, expires_at, created_at
+            "SELECT id, user_id, expires_at, created_at
              FROM email_verifications
-             WHERE user_id = $1
+             WHERE user_id = $1 AND expires_at > clock_timestamp()
              ORDER BY created_at DESC
              LIMIT 1",
         )
@@ -482,7 +538,7 @@ impl EmailVerificationRepository for PostgresEmailVerificationRepository {
     }
 
     async fn delete_expired_verifications(&self) -> RepositoryResult<usize> {
-        let result = sqlx::query("DELETE FROM email_verifications WHERE expires_at < $1")
+        let result = sqlx::query("DELETE FROM email_verifications WHERE expires_at <= $1")
             .bind(OffsetDateTime::now_utc())
             .execute(&self.pool)
             .await
@@ -495,4 +551,11 @@ impl EmailVerificationRepository for PostgresEmailVerificationRepository {
 
         Ok(result.rows_affected() as usize)
     }
+}
+
+#[cfg(test)]
+mod tests {
+
+    // Tests would require database setup
+    // Placeholder for integration tests
 }

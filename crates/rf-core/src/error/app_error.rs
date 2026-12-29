@@ -123,17 +123,15 @@ impl AppError {
                 problem
             }
 
-            Self::ValidationFailed { errors } => {
-                ProblemDetails::new(
-                    422,
-                    "Validation Failed",
-                    "One or more fields failed validation",
-                )
-                .with_trace_id(ctx.trace_id())
-                .with_instance(ctx.path())
-                .with_type_uri("validation-failed")
-                .with_extension("errors", errors.clone())
-            }
+            Self::ValidationFailed { errors } => ProblemDetails::new(
+                422,
+                "Validation Failed",
+                "One or more fields failed validation",
+            )
+            .with_trace_id(ctx.trace_id())
+            .with_instance(ctx.path())
+            .with_type_uri("validation-failed")
+            .with_extension("errors", errors.clone()),
 
             Self::NotFound { resource } => ProblemDetails::new(404, "Not Found", resource)
                 .with_trace_id(ctx.trace_id())
@@ -174,16 +172,18 @@ impl AppError {
             .with_type_uri("rate-limit-exceeded"),
 
             Self::ServiceUnavailable { service } => {
-                ProblemDetails::new(503, "Service Unavailable", service)
+                let detail = if ctx.is_development() {
+                    service.as_str()
+                } else {
+                    "The service is temporarily unavailable."
+                };
+                ProblemDetails::new(503, "Service Unavailable", detail)
                     .with_trace_id(ctx.trace_id())
                     .with_instance(ctx.path())
                     .with_type_uri("service-unavailable")
             }
 
             Self::Internal(err) => {
-                // Log the full error for debugging
-                tracing::error!(error = ?err, "Internal server error");
-
                 let detail = if ctx.is_development() {
                     format!("{:?}", err)
                 } else {
@@ -281,8 +281,7 @@ mod tests {
         // Mirrors a handler body: a `Result<_, String>` (what create!/find!
         // return) propagates via `?` into an `AppResult<_>` with no manual map.
         fn handler() -> crate::AppResult<i32> {
-            let db_call: std::result::Result<i32, String> =
-                Err("row not inserted".to_string());
+            let db_call: std::result::Result<i32, String> = Err("row not inserted".to_string());
             let value = db_call?;
             Ok(value)
         }

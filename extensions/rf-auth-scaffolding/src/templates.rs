@@ -12,6 +12,12 @@ pub struct LoginTemplate {}
 
 impl Template for LoginTemplate {
     fn render(&self) -> String {
+        self.render_with_password_reset(true)
+    }
+}
+
+impl LoginTemplate {
+    pub fn render_with_password_reset(&self, enabled: bool) -> String {
         r#"<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -50,20 +56,24 @@ impl Template for LoginTemplate {
                     <label for="password">Password</label>
                     <input type="password" id="password" name="password" required>
                 </div>
+                <div class="form-group">
+                    <label for="code">Authenticator or recovery code (if enabled)</label>
+                    <input id="code" name="code" type="text" autocomplete="one-time-code" autocapitalize="off" maxlength="64">
+                </div>
                 <div class="checkbox-group">
                     <input type="checkbox" id="remember" name="remember" value="true">
                     <label for="remember" style="margin-bottom: 0; font-weight: normal;">Remember me</label>
                 </div>
                 <button type="submit">Login</button>
                 <div class="links">
-                    <a href="/password/forgot">Forgot password?</a> ·
+                    __PASSWORD_RESET_LINK__
                     <a href="/register">Create account</a>
                 </div>
             </form>
         </div>
     </div>
 </body>
-</html>"#.to_string()
+</html>"#.replace("__PASSWORD_RESET_LINK__", if enabled {r#"<a href="/password/forgot">Forgot password?</a> ·"#} else {""})
     }
 }
 
@@ -232,7 +242,17 @@ impl Template for ResetPasswordTemplate {
     </div>
 </body>
 </html>"#,
-            self.token, self.email
+            escape_attribute(&self.token),
+            escape_attribute(&self.email)
         )
     }
+}
+
+fn escape_attribute(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\'', "&#39;")
 }

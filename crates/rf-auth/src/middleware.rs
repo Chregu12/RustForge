@@ -2,19 +2,19 @@
 //!
 //! Provides middleware for protecting routes with JWT authentication.
 
-use crate::auth_manager::{with_auth_scope, AuthManager};
+use crate::auth_manager::{in_auth_scope, with_auth_scope, with_verified_auth_user};
 use crate::jwt::JwtManager;
 use crate::Claims;
 use axum::{
     body::HttpBody,
     extract::{Extension, Request},
-    http::{header::CONNECTION, HeaderValue, Version},
+    http::{header, HeaderMap, HeaderValue, Version},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 use futures::future::BoxFuture;
 use rf_core::error::AppError;
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 /// Establishes a fresh per-request authentication scope.
 ///
@@ -32,22 +32,60 @@ use std::sync::Arc;
 ///     .layer(middleware::from_fn(auth_scope));
 /// ```
 pub async fn auth_scope(req: Request, next: Next) -> Response {
-    with_auth_scope(next.run(req)).await
+    with_request_auth_scope(req, |req| next.run(req)).await
 }
 
-// ── Shared JWT validation + scope setup ───────────────────────────────────────
+#[derive(Clone)]
+struct AuthRequestScope;
 
-fn unauthorized(req: &Request) -> Response {
-    let mut response = AppError::Unauthorized.into_response();
-    // A guard can reject an upload before its body has arrived. In HTTP/1
-    // the server may then close the connection with unread bytes. Tell the
-    // client before it sends another request on that connection.
-    if matches!(req.version(), Version::HTTP_10 | Version::HTTP_11) && !req.body().is_end_stream() {
-        response
-            .headers_mut()
-            .insert(CONNECTION, HeaderValue::from_static("close"));
+/// Establish one task-local auth scope per HTTP request. Reuse it when the
+/// same request passes through another auth layer. An independently created
+/// request gets isolated state even when dispatched within the same task.
+pub async fn with_request_auth_scope<F, Fut, R>(mut request: Request, run: F) -> R
+where
+    F: FnOnce(Request) -> Fut,
+    Fut: Future<Output = R>,
+{
+    if request.extensions().get::<AuthRequestScope>().is_some() && in_auth_scope() {
+        return run(request).await;
     }
-    response
+
+    request.extensions_mut().insert(AuthRequestScope);
+    with_auth_scope(async move { run(request).await }).await
+}
+
+fn bearer_token(headers: &HeaderMap) -> Result<&str, AppError> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (scheme, credentials) = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .ok_or(AppError::Unauthorized)?;
+    let token = credentials.trim_matches(' ');
+    if values.next().is_some()
+        || !scheme.eq_ignore_ascii_case("Bearer")
+        || token.is_empty()
+        || token
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte == b',')
+    {
+        return Err(AppError::Unauthorized);
+    }
+    Ok(token)
+}
+
+fn bearer_unauthorized(req: &Request) -> Response {
+    let mut result = AppError::Unauthorized.into_response();
+    result
+        .headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    // An HTTP/1 client must not reuse a connection after an early body rejection.
+    if matches!(req.version(), Version::HTTP_10 | Version::HTTP_11) && !req.body().is_end_stream() {
+        result
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    result
 }
 
 /// Core JWT validation + auth-scope setup shared by [`require_auth`] and
@@ -55,46 +93,26 @@ fn unauthorized(req: &Request) -> Response {
 ///
 /// Reads the bearer token, validates it against `jwt`, inserts [`Claims`] into
 /// extensions (so `Extension<Claims>` extractors keep working), then runs the
-/// handler inside a fresh [`with_auth_scope`] with the user logged in so
+/// handler in its request scope with the verified JWT user so
 /// [`Auth`](crate::Auth) APIs (`check()` / `user()` / `id()`) resolve correctly.
 async fn jwt_require_auth_inner(jwt: Arc<JwtManager>, mut req: Request, next: Next) -> Response {
-    // Extract bearer token from header only — never touch the body, so a 401
-    // always precedes any body-extractor 422 further down the stack.
-    let token = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(|t| t.trim().to_owned());
-
-    let token = match token {
-        Some(t) if !t.is_empty() => t,
-        _ => return unauthorized(&req),
+    let Ok(token) = bearer_token(req.headers()) else {
+        return bearer_unauthorized(&req);
     };
-
-    // Validate JWT signature + expiry. Any failure → 401.
-    let claims = match jwt.validate_token(&token) {
-        Ok(c) => c,
-        Err(_) => return unauthorized(&req),
+    let Ok(claims) = jwt.validate_token(token) else {
+        return bearer_unauthorized(&req);
     };
 
     // Insert validated Claims into request extensions so that handlers using
     // `Extension<Claims>` continue to work unchanged after migration.
     req.extensions_mut().insert(claims.clone());
 
-    // Wrap in a fresh per-request auth scope so `Auth::user()` / `Auth::check()`
-    // / `Auth::id()` resolve for the authenticated user in every handler.
-    with_auth_scope(async move {
-        let user_json = serde_json::json!({
-            "id": claims.user_id,
-            "email": claims.sub,
-            "roles": claims.roles,
-        });
-        // Login cannot fail for a well-formed JSON value; ignore the Result.
-        let _ = AuthManager.login(user_json);
-        next.run(req).await
-    })
-    .await
+    let user = serde_json::json!({
+        "id": claims.user_id,
+        "email": claims.sub,
+        "roles": claims.roles,
+    });
+    with_request_auth_scope(req, |req| with_verified_auth_user(user, next.run(req))).await
 }
 
 /// Ready-made JWT bearer-auth guard: rejects unauthenticated requests with a
@@ -102,15 +120,14 @@ async fn jwt_require_auth_inner(jwt: Arc<JwtManager>, mut req: Request, next: Ne
 ///
 /// This middleware:
 ///
-/// 1. Reads the `Authorization: Bearer <jwt>` header — **headers only, never the
+/// 1. Reads one `Authorization: Bearer <jwt>` header, matching the scheme
+///    case-insensitively — **headers only, never the
 ///    body** (so auth wins over any 422 a body-validator would otherwise raise);
 /// 2. Validates the token via [`JwtManager`] read from an Axum [`Extension`] —
 ///    register it once at router build time with `.layer(Extension(jwt.clone()))`;
-/// 3. On success, opens a fresh per-request auth scope (like [`auth_scope`]) so
-///    [`Auth`](crate::Auth) reads are isolated across concurrent requests, and
-///    logs the authenticated user (id / email / roles from JWT claims) into that
-///    scope so `Auth::user()`, `Auth::check()`, and `Auth::id()` all work in
-///    downstream handlers;
+/// 3. On success, uses the request auth scope (or opens one) and exposes the
+///    JWT account to the downstream handler. On return the previous identity
+///    is restored. The guard does not write browser session data;
 /// 4. Also inserts the decoded [`Claims`] into request extensions so handlers
 ///    that extract `Extension<Claims>` keep working without changes;
 /// 5. On a missing, malformed, expired, or tampered token — or when no
@@ -140,7 +157,7 @@ pub async fn require_auth(req: Request, next: Next) -> Response {
     let jwt = req.extensions().get::<Arc<JwtManager>>().cloned();
     match jwt {
         Some(jwt) => jwt_require_auth_inner(jwt, req, next).await,
-        None => unauthorized(&req),
+        None => bearer_unauthorized(&req),
     }
 }
 
@@ -181,7 +198,7 @@ pub fn require_auth_with(
 /// validates it, and adds the claims to request extensions.
 ///
 /// **Prefer [`require_auth`] or [`require_auth_with`]** for new code — they
-/// additionally set up the per-request [`AuthManager`] scope so
+/// additionally set up the per-request [`AuthManager`](crate::AuthManager) scope so
 /// `Auth::user()` / `Auth::check()` / `Auth::id()` work in handlers.
 /// `auth_middleware` is kept for backward compatibility.
 ///
@@ -209,17 +226,7 @@ pub async fn auth_middleware(
     next: Next,
     jwt_manager: Arc<JwtManager>,
 ) -> Result<Response, AppError> {
-    // Extract Authorization header
-    let auth_header = req
-        .headers()
-        .get("Authorization")
-        .and_then(|h| h.to_str().ok())
-        .ok_or(AppError::Unauthorized)?;
-
-    // Parse Bearer token
-    let token = auth_header
-        .strip_prefix("Bearer ")
-        .ok_or(AppError::Unauthorized)?;
+    let token = bearer_token(req.headers())?;
 
     // Validate token
     let claims = jwt_manager
@@ -238,7 +245,7 @@ pub async fn auth_middleware(
 /// Use this with `axum::Extension` to provide the JWT manager to routes.
 ///
 /// **Prefer [`require_auth`]** for new code — it additionally sets up the
-/// per-request [`AuthManager`] scope so `Auth::user()` / `Auth::check()` /
+/// per-request [`AuthManager`](crate::AuthManager) scope so `Auth::user()` / `Auth::check()` /
 /// `Auth::id()` work in handlers. `auth_layer` is kept for backward
 /// compatibility.
 ///
@@ -324,10 +331,11 @@ mod tests {
                     .await
                     .unwrap();
                 assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
                 assert_eq!(
                     response
                         .headers()
-                        .get(CONNECTION)
+                        .get(header::CONNECTION)
                         .map(HeaderValue::as_bytes),
                     close.then_some(b"close".as_slice())
                 );

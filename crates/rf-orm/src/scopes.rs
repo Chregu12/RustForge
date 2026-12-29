@@ -349,19 +349,60 @@ impl<E: EntityTrait> Default for ScopeRegistry<E> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_scope_registry_creation() {
-        // Just verify the API compiles
-        // Real tests would need a database connection
-    }
+    use super::*;
+
+    use crate::test_entities::{ids, sqlite, Column, Entity, Records};
+    use sea_orm::{ColumnTrait, QueryFilter, QueryOrder};
+
+    crate::define_scopes!(Entity, {
+        "category" => |q| q.filter(Column::CategoryId.eq(1)),
+        "newest" => |q| q.order_by_desc(Column::Id),
+    });
 
     #[test]
-    fn test_scope_registry_registration() {
-        // Verify registration API
+    fn scope_registry_lifecycle() {
+        let mut registry = ScopeRegistry::<Entity>::default();
+        assert!(registry.names().is_empty());
+        registry.register("recent", |q| q.order_by_desc(Column::Id));
+        assert!(registry.has("recent"));
+        assert_eq!(registry.names(), ["recent"]);
+        assert!(registry.unregister("recent"));
+        assert!(!registry.unregister("recent"));
+        registry.register("other", |q| q);
+        registry.clear();
+        assert!(registry.names().is_empty());
     }
 
-    #[test]
-    fn test_has_scopes_trait() {
-        // Verify trait definition compiles
+    #[tokio::test]
+    async fn scopes_preserve_existing_filters_and_apply_in_order() {
+        let mut registry = ScopeRegistry::<Entity>::new();
+        registry.register("category", |q| q.filter(Column::CategoryId.eq(1)));
+        registry.register("newest", |q| q.order_by_desc(Column::Id));
+        let db = sqlite().await;
+        let rows = registry
+            .apply_many(Records::new(db.clone()), &["category", "newest"])
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(ids(&rows), [410, 11]);
+        let rows = registry
+            .apply(Records::new(db).where_gt(Column::Id, 11), "category")
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(ids(&rows), [410]);
+    }
+
+    #[tokio::test]
+    async fn static_scopes_are_resolved_by_the_entity() {
+        let db = sqlite().await;
+        assert!(Entity::scope("category").is_some());
+        assert!(Entity::scope("missing").is_none());
+        let rows = Records::new(db)
+            .apply_scopes(&["category", "newest"])
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(ids(&rows), [410, 11]);
     }
 }

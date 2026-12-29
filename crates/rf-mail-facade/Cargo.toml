@@ -8,5 +8,8 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 rf-mail = { path = "../rf-mail" }
 
+[features]
+queue = ["rf-mail/queue"]
+
 [package.metadata.rustforge]
 tier = "stub"

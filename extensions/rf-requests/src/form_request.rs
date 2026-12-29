@@ -286,7 +286,7 @@ mod tests {
     #[tokio::test]
     async fn test_form_request_rejects_invalid_input() {
         let request = TestRequest {
-            title: "".to_string(),         // violates required + min_length(3)
+            title: "".to_string(),             // violates required + min_length(3)
             email: "not-an-email".to_string(), // violates email
         };
 

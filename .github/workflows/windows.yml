@@ -1,0 +1,378 @@
+name: Windows native
+
+on:
+  push:
+    branches: [main, master, develop, "release/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: "4"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # Keep the SDK build within hosted runner memory.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # Use the Windows x64 objects shipped by aws-lc-sys if NASM is unavailable.
+  AWS_LC_SYS_PREBUILT_NASM: "1"
+
+jobs:
+  native:
+    name: Windows x64 MSVC, SQLite and PostgreSQL
+    runs-on: windows-2022
+    # A cold build on a hosted runner can outlast three hours during PostgreSQL E2E.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          toolchain: 1.96.0-x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify the release runner and its test database isolation
+        shell: pwsh
+        run: |
+          cargo e2e-check --list --postgres
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/test-release-e2e.py
+          python -B scripts/test-staging.py
+
+      - name: Install OpenSSL for Memcached TLS
+        shell: pwsh
+        run: |
+          $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
+          & (Join-Path $vcpkgRoot 'vcpkg.exe') install openssl:x64-windows-static-md --classic --clean-after-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "VCPKG_ROOT=$vcpkgRoot" >> $env:GITHUB_ENV
+
+      - name: Fetch locked cross-platform metadata for offline driver verification
+        run: cargo fetch --locked
+
+      - name: Check all workspace features, test targets and examples on MSVC
+        run: cargo check --locked --workspace --all-targets --all-features
+
+      - name: Test local storage, file paths and bridge without S3
+        run: >-
+          cargo test --locked -p rf-storage -p rf-storage-facade
+          --no-default-features --features rf-storage/plugins,rf-storage/sftp-gateway
+
+      - name: Test framework and CLI on Windows
+        run: >-
+          cargo test --release --locked --no-fail-fast -p rf -p rustforge -p rf-web -p rf-orm -p reference-app
+          -p rf-storage -p rf-mail -p rf-queue -p rf-api-resources -p rf-validation -p rf-request
+          -p rf-signal-handler -p forge-cli -p foundry-cli -p blog-slice -p rf-routing
+          -p rf-route-facade -p rf-view -p probe-sweep -p rf-macros -p rf-auth-scaffolding
+          -p rf-api -p rf-application -p rf-breeze -p rf-sanctum -p rf-providers
+          -p rf-upload -p rf-http-client -p rf-scheduler -p rf-cashier -p rf-socialite
+          -p rf-authorization -p i18n-localized-api -p rf-horizon -p rf-notifications -p rf-deploy -p rf-eloquent
+          --features rf-web/session-sqlite,rf/providers,rf/http-client,rf-sanctum/spa-session,rf-upload/image-processing,rf-authorization/axum,rf-authorization/macros,rf-notifications/queue,rf-mail/queue,rf-validation/derive,rf-queue/database
+
+      - name: Require HTTP facade, body limit and derive tests by name
+        run: >-
+          python scripts/run-backend-suite.py http-contracts --release -p rf -p rf-validation -p rf-http-client -p rf-response
+          --features rf/http-client,rf-validation/derive --test http_facade --test derive_http --test precognition_http --test body_limits --test deferred_jobs_http --test cache_memo_http --test download --test event_stream --
+
+      - name: Test child process lifecycle and bounded concurrency on Windows
+        run: cargo test --locked -p rf-core --features process --test process --test process_fake --test concurrency
+
+      - name: Test email verification and password reset over HTTP
+        run: >-
+          cargo test --locked -p rf-auth --features password-reset-sqlite,email-verification-sqlite
+          --test mail_flows_http --test persistent_password_reset_http --test persistent_email_verification_http
+
+      - name: Test pure ML-KEM on Windows including HTTP/2 and Octane reloading
+        shell: pwsh
+        run: |
+          cargo test --locked --release -p rf-tls --all-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p rf --no-default-features --features octane --test https
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p rf-orm --features sqlserver --test sqlserver_tls
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify request scopes and language negotiation in a standalone application
+        run: >-
+          cargo test --locked --release -p rf --no-default-features
+          --features helpers,localization,providers,packages,feature-flags-sqlite
+          --test helpers_http --test localization_http --test providers_http --test package_http
+          --test exception_channels_http --test feature_flags_http --test cache_memo_http
+      - name: Build the Windows executables
+        run: cargo build --locked --release -p reference-app -p forge-cli -p rf-transport
+
+      - name: Scaffold and check a standalone app with forge.exe
+        shell: pwsh
+        run: |
+          $forge = Join-Path $env:GITHUB_WORKSPACE 'target\release\forge.exe'
+          $lockfile = Join-Path $env:GITHUB_WORKSPACE 'Cargo.lock'
+          $work = Join-Path $env:RUNNER_TEMP "RustForge CLI $([guid]::NewGuid().ToString('N'))"
+          $env:CARGO_TARGET_DIR = Join-Path $env:GITHUB_WORKSPACE 'target'
+          New-Item -Path $work -ItemType Directory | Out-Null
+          Push-Location $work
+          try {
+            & (Join-Path $env:GITHUB_WORKSPACE 'install.ps1') -Name launch-smoke -Template web
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Copy-Item $lockfile 'launch-smoke\Cargo.lock'
+            cargo check --offline --manifest-path 'launch-smoke\Cargo.toml'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $forge tls:install --manifest-path 'launch-smoke\Cargo.toml' --framework-path $env:GITHUB_WORKSPACE --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Exercise the README and relocated API with SQLite and native Windows paths
+        shell: pwsh
+        run: |
+          $env:RF_FORGE_TEST_APP_TARGET = Join-Path $env:GITHUB_WORKSPACE 'target'
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($testName in @('readme_quickstart_serves_validated_posts', 'relocated_api_runs_tests_migrations_and_http', 'relocated_json_api_resource_serves_sparse_fields_and_includes', 'generated_octane_serves_reloads_watches_and_drains')) {
+            $result = cargo test --locked --release -p forge-cli --test new_project -- --ignored --exact $testName
+            if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+            $result
+            if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Missing generated application test $testName"
+            }
+          }
+
+      - name: Discover Cargo providers and boot an independent application offline
+        run: python scripts/run-backend-suite.py package-discovery --release -p forge-cli --test package_discovery -- --include-ignored
+
+      - name: Run a standalone consumer with one renamed dependency
+        run: python scripts/test-public-facades.py --offline --release rf
+
+      - name: Check isolated storage and path encoding
+        run: python scripts/run-backend-suite.py storage-fake --release -p rf-storage --no-default-features --test facade_fake
+
+      - name: Check job dispatch and transaction scopes
+        run: python scripts/run-backend-suite.py jobs-fake --release -p rf-queue --features database,after-commit --test jobs_fake --test after_commit_jobs
+
+      - name: Check event dispatch and task-local listener isolation
+        run: python scripts/run-backend-suite.py event-facade --release -p rf --no-default-features --features feature-flags-sqlite --test event_facade
+
+      - name: Resolve feature flags across isolated HTTP applications
+        run: python scripts/run-backend-suite.py feature-http --release -p rf --no-default-features --features feature-flags-sqlite --test feature_flags_http
+
+      - name: Render feature variants with Tera
+        run: python scripts/run-backend-suite.py feature-views --release -p rf-feature-flags --test view_snapshot
+
+      - name: Verify helper scopes, typed values and credential validation
+        shell: pwsh
+        run: |
+          cargo test --locked --release -p rf-helpers --test application_values
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p rf --no-default-features --features helpers,providers,localization --test application_helpers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --release -p rf-validation --all-features --test laravel_13_rules --test laravel_13_extended
+
+      - name: Test optimized API and queue worker shutdown with a supervisor pipe
+        run: python scripts/forge-starter-e2e.py --forge target/release/forge.exe --parent-pipe
+
+      - name: Test optimized API and queue worker shutdown with Ctrl+Break
+        run: python scripts/forge-starter-e2e.py --forge target/release/forge.exe
+
+      - name: Run HTTP E2E on SQLite with queue and file mail
+        run: python scripts/reference-app-e2e.py --binary target/release/reference-app.exe
+
+      - name: Run HTTP E2E on native PostgreSQL
+        shell: pwsh
+        run: |
+          $pgIsReady = Join-Path $env:PGBIN 'pg_isready.exe'
+          $versionText = & $pgIsReady --version
+          if ($LASTEXITCODE -ne 0 -or $versionText -notmatch 'PostgreSQL\)?\s+(\d+)\.') {
+            throw 'Could not identify the PostgreSQL installation on this runner'
+          }
+          $service = "postgresql-x64-$($Matches[1])"
+          Set-Service -Name $service -StartupType Manual
+          Start-Service -Name $service
+          for ($attempt = 0; $attempt -lt 30; $attempt++) {
+            & $pgIsReady --host=127.0.0.1 --port=5432 --quiet --timeout=1
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds 1
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL did not accept connections on port 5432' }
+          $database = "rustforge_$([guid]::NewGuid().ToString('N'))"
+          # The password and service are provided by the disposable Windows runner image.
+          $env:PGPASSWORD = 'root'
+          $starterDatabase = "rf_forge_test_$([guid]::NewGuid().ToString('N'))"
+          & (Join-Path $env:PGBIN 'createdb.exe') --host=127.0.0.1 --username=postgres --no-password $starterDatabase
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RF_FORGE_TEST_POSTGRES_URL = "postgres://postgres:root@127.0.0.1:5432/${starterDatabase}?sslmode=disable"
+          python scripts/forge-starter-e2e.py --forge target/release/forge.exe --postgres
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:RF_FORGE_TEST_POSTGRES_URL
+          & (Join-Path $env:PGBIN 'createdb.exe') --host=127.0.0.1 --username=postgres --no-password $database
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:SMOKE_DATABASE_URL = "postgres://postgres:root@127.0.0.1:5432/${database}?sslmode=disable"
+          $env:RF_PG_TEST_URL = $env:SMOKE_DATABASE_URL
+          $result = cargo test --locked --release -p reference-app -- --ignored --exact welcome::tests::postgres_welcome_lookup_is_bounded_during_schema_lock_required
+          $result
+          if ($LASTEXITCODE -ne 0 -or -not ($result -match 'test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Welcome worker lock timeout was not verified'
+          }
+          Remove-Item Env:RF_PG_TEST_URL
+          $env:RF_BROWSER_AUTH_TEST_PG_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_AUTH_TEST_POSTGRES_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_WEB_SESSION_TEST_POSTGRES_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_ORM_TEST_PG_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_ELOQUENT_TEST_PG_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_ORM_RELATIONSHIP_TEST_PG_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_FEATURE_FLAGS_TEST_POSTGRES_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_PASSPORT_TEST_PG_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_SOCIALITE_TEST_POSTGRES_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_NOTIFICATIONS_TEST_POSTGRES_URL = $env:SMOKE_DATABASE_URL
+          $notificationTests = [ordered]@{
+            database_delivery = 'postgres_database_delivery_and_recipient_isolation_survive_reopen_required'
+            queued_delivery = 'postgres_queued_delivery_retries_deduplicates_and_survives_worker_restart_required'
+          }
+          foreach ($entry in $notificationTests.GetEnumerator()) {
+            $result = cargo test --locked --release -p rf-notifications --features queue --test $entry.Key -- --ignored --exact $entry.Value
+            if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+            $result
+            if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Missing notification test $($entry.Value)"
+            }
+          }
+          $queueDatabase = "${database}_queue"
+          & (Join-Path $env:PGBIN 'createdb.exe') --host=127.0.0.1 --username=postgres --no-password $queueDatabase
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RF_QUEUE_TEST_POSTGRES_URL = "postgres://postgres:root@127.0.0.1:5432/${queueDatabase}?sslmode=disable"
+          & (Join-Path $env:PGBIN 'createdb.exe') --host=127.0.0.1 --username=postgres --no-password rf_queue_backoff_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RF_QUEUE_TEST_BACKOFF_POSTGRES_URL = "postgres://postgres:root@127.0.0.1:5432/rf_queue_backoff_test?sslmode=disable"
+          $queueTests = [ordered]@{
+            after_commit_jobs = 'postgres_aborted_transaction_cannot_publish_a_job'
+            database_failed_ops = 'postgres_failed_queue_operators_are_scoped_and_atomic'
+            database_reservations = 'postgres_database_leases_reject_stale_outcomes_and_reclaim_once'
+            retry_backoff = 'database::postgres_worker_respects_backoff_with_lease_reservations'
+          }
+          foreach ($entry in $queueTests.GetEnumerator()) {
+            $result = cargo test --locked --release -p rf-queue --features database,after-commit --test $entry.Key -- --ignored --exact $entry.Value
+            if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+            $result
+            if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Missing PostgreSQL queue test $($entry.Value)"
+            }
+          }
+          $result = cargo test --locked --release -p rf-socialite --features postgres --test oauth_loopback -- --ignored --exact postgres_tests::postgres_oauth_survives_worker_replacement_and_preserves_atomic_ownership
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing PostgreSQL Socialite browser and account linking test'
+          }
+          $env:RF_CASHIER_TEST_POSTGRES_URL = $env:SMOKE_DATABASE_URL
+          foreach ($testName in @(
+            'webhook::tests::postgres_signed_webhook_refreshes_once_and_reconciles_out_of_order_delivery',
+            'paddle::webhook::tests::postgres::postgres_paddle_serializes_duplicate_deliveries_and_out_of_order_snapshots'
+          )) {
+            $result = cargo test --locked --release -p rf-cashier --lib -- --ignored --exact $testName
+            if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+            $result
+            if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Missing PostgreSQL billing webhook test $testName"
+            }
+          }
+          $result = cargo test --locked --release -p rf-passport --test oauth_http -- --ignored --exact postgresql_oauth_http_workflow
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing PostgreSQL Passport test'
+          }
+          $result = cargo test --locked --release -p rf-orm --test facade_sql -- --ignored --exact postgres_facade_roundtrip
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing PostgreSQL DB facade test'
+          }
+          & (Join-Path $env:PGBIN 'createdb.exe') --host=127.0.0.1 --username=postgres --no-password rf_joined_delete_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RF_ORM_JOINED_DELETE_PG_URL = "postgres://postgres:root@127.0.0.1:5432/rf_joined_delete_test?sslmode=disable"
+          $result = cargo test --locked --release -p rf-orm --test joined_delete -- --ignored --exact postgres_scoped_joined_delete_required
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing PostgreSQL joined delete test'
+          }
+          & (Join-Path $env:PGBIN 'createdb.exe') --host=127.0.0.1 --username=postgres --no-password rf_migrations_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RF_ORM_MIGRATIONS_TEST_PG_URL = "postgres://postgres:root@127.0.0.1:5432/rf_migrations_test?sslmode=disable"
+          python scripts/run-backend-suite.py pg-migrations --release -p rf-orm --test migrations_history -- --ignored postgres_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = cargo test --locked --release -p rf-eloquent --test eager_pivot -- --ignored --exact postgres_eager_pivot_required
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing PostgreSQL eager pivot test'
+          }
+          & (Join-Path $env:PGBIN 'createdb.exe') --host=127.0.0.1 --username=postgres --no-password rf_eloquent_morph_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RF_ELOQUENT_MORPH_TEST_PG_URL = "postgres://postgres:root@127.0.0.1:5432/rf_eloquent_morph_test?sslmode=disable"
+          $result = cargo test --locked --release -p rf-eloquent --test polymorphic_pivot_mutations -- --ignored --exact postgres_polymorphic_pivot_mutations_required
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing PostgreSQL polymorphic pivot test'
+          }
+          $result = cargo test --locked --release -p rf-feature-flags --features storage-sqlite,storage-postgres --test persistent_flags_http -- --include-ignored
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 2 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing persistent feature flags HTTP tests'
+          }
+          $result = cargo test --locked --release -p rf-feature-flags --features storage-sqlite,storage-postgres --test rich_values -- --include-ignored
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 4 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing scoped feature value tests'
+          }
+          $required = @(
+            'browser_tests::login_verification_rotation_reset_and_revoke_persist_in_postgres',
+            'browser_tests::postgres_limits_are_shared_across_connections_and_expire',
+            'browser_tests::postgres_profile_changes_confirm_email_rotate_password_and_revoke_sessions',
+            'browser_tests::notice_queue::postgres_requests_survive_restart_and_retry_once_across_workers',
+            'browser_tests::factor_flow::postgres_factor_enrollment_replay_rotation_and_recovery',
+            'repositories::tests::postgres_repositories_enforce_indexes_expiry_and_single_use'
+          )
+          foreach ($testName in $required) {
+            $result = cargo test --locked --release -p rf-auth-scaffolding --lib -- --ignored --exact $testName
+            if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+            $result
+            if (-not ($result -match 'test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+              throw "Missing required test $testName"
+            }
+          }
+          $env:RF_SANCTUM_TEST_POSTGRES_URL = $env:SMOKE_DATABASE_URL
+          $result = cargo test --locked --release -p rf-sanctum --features spa-session --test spa_session_http -- --ignored --exact postgres_sanctum_session_and_bearer_http
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;')) {
+            throw 'Missing PostgreSQL Sanctum test'
+          }
+          $env:RF_BREEZE_TEST_POSTGRES_URL = $env:SMOKE_DATABASE_URL
+          $env:RF_BREEZE_GENERATED_TARGET = Join-Path $env:GITHUB_WORKSPACE 'target'
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result = cargo test --locked --release -p rf-breeze --test generated_starter -- --ignored --exact generated_starter_works_over_http --nocapture
+          if ($LASTEXITCODE -ne 0) { $result; exit $LASTEXITCODE }
+          $result
+          if (-not ($result -match '^test result: ok\. 1 passed; 0 failed; 0 ignored;') -or
+              -not ($result -match 'postgres browser workflow verified')) {
+            throw 'Missing generated Breeze HTTP tests'
+          }
+          python scripts/run-backend-suite.py pg-sessions -p rf-web --features session-postgres --test persistent_session -- --ignored postgres_
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/run-backend-suite.py pg-builder -p rf-orm --lib -- --ignored --exact query_builder::database_tests::postgres_typed_query_builder_round_trip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/run-backend-suite.py pg-relationships -p rf-orm --lib --features integration-tests -- relationships::
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/run-backend-suite.py pg-password-reset -p rf-auth --features password-reset-postgres --test postgres_password_reset_http -- --ignored
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/run-backend-suite.py pg-email-verification -p rf-auth --features email-verification-postgres --test persistent_email_verification_http -- --ignored --exact postgres_account_email_verification_http
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/reference-app-e2e.py --binary target/release/reference-app.exe

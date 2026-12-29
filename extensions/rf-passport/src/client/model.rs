@@ -114,7 +114,7 @@ impl Model {
         false
     }
 
-    /// Get redirect URIs as Vec<String>
+    /// Get redirect URIs as `Vec<String>`
     pub fn redirect_uris(&self) -> Vec<String> {
         if let Some(arr) = self.redirect.as_array() {
             arr.iter()

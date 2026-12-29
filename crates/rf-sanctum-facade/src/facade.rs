@@ -5,13 +5,13 @@
 #![allow(non_snake_case)]
 
 use crate::manager::GLOBAL_SANCTUM;
-use time::OffsetDateTime;
 use rf_sanctum::{
-    LoadFromToken, NewToken, PersonalAccessToken, SanctumError, Tokenable, TokenRepository,
-    TokenStats,
+    LoadFromToken, NewToken, PersonalAccessToken, SanctumError, TokenRepository, TokenStats,
+    Tokenable,
 };
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 /// The Sanctum facade providing a static-like API for token authentication.
 ///
@@ -101,9 +101,8 @@ impl Sanctum {
 
         if let (Some(user_id), Some(db)) = (manager.current_user_id(), manager.database()) {
             tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    T::load_from_token(user_id, &db).await.ok()
-                })
+                tokio::runtime::Handle::current()
+                    .block_on(async { T::load_from_token(user_id, &db).await.ok() })
             })
         } else {
             None
@@ -216,12 +215,13 @@ impl Sanctum {
         T: Tokenable + Send + Sync,
     {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                user.create_token(name, abilities, expires_at, &db).await
-            })
+            tokio::runtime::Handle::current()
+                .block_on(async { user.create_token(name, abilities, expires_at, &db).await })
         })
     }
 
@@ -262,12 +262,16 @@ impl Sanctum {
         T: Tokenable + Send + Sync,
     {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                user.create_token_with_device(name, abilities, expires_at, user_agent, ip_address, &db)
-                    .await
+                user.create_token_with_device(
+                    name, abilities, expires_at, user_agent, ip_address, &db,
+                )
+                .await
             })
         })
     }
@@ -286,7 +290,9 @@ impl Sanctum {
     /// ```
     pub fn revokeCurrentToken() -> Result<(), SanctumError> {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         if let Some(token) = manager.current_token() {
             let token_id = token.id;
@@ -324,12 +330,12 @@ impl Sanctum {
         T: Tokenable + Send + Sync,
     {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                user.revoke_all_tokens(&db).await
-            })
+            tokio::runtime::Handle::current().block_on(async { user.revoke_all_tokens(&db).await })
         })
     }
 
@@ -347,7 +353,9 @@ impl Sanctum {
     /// ```
     pub fn revokeToken(token_id: i64) -> Result<(), SanctumError> {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
@@ -381,12 +389,12 @@ impl Sanctum {
         T: Tokenable + Send + Sync,
     {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                user.tokens(&db).await
-            })
+            tokio::runtime::Handle::current().block_on(async { user.tokens(&db).await })
         })
     }
 
@@ -405,7 +413,9 @@ impl Sanctum {
     /// ```
     pub fn pruneExpiredTokens() -> Result<u64, SanctumError> {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
@@ -430,7 +440,9 @@ impl Sanctum {
     /// ```
     pub fn pruneTokensOlderThan(days: u32) -> Result<u64, SanctumError> {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
@@ -455,7 +467,9 @@ impl Sanctum {
     /// ```
     pub fn pruneUnusedTokens(days: u32) -> Result<u64, SanctumError> {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
@@ -489,12 +503,15 @@ impl Sanctum {
         T: Tokenable + Send + Sync,
     {
         let manager = GLOBAL_SANCTUM.read().unwrap();
-        let db = manager.database().ok_or(SanctumError::DatabaseNotConfigured)?;
+        let db = manager
+            .database()
+            .ok_or(SanctumError::DatabaseNotConfigured)?;
 
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 let repo = TokenRepository::new(&db);
-                repo.get_token_stats(T::tokenable_type(), user.tokenable_id()).await
+                repo.get_token_stats(T::tokenable_type(), user.tokenable_id())
+                    .await
             })
         })
     }
@@ -503,11 +520,7 @@ impl Sanctum {
     ///
     /// This is typically called by authentication middleware and should not be
     /// called directly in application code.
-    pub fn setCurrentContext(
-        token: PersonalAccessToken,
-        user_id: i64,
-        tokenable_type: String,
-    ) {
+    pub fn setCurrentContext(token: PersonalAccessToken, user_id: i64, tokenable_type: String) {
         let mut manager = GLOBAL_SANCTUM.write().unwrap();
         manager.set_current_token(token, user_id, tokenable_type);
     }

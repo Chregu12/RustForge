@@ -12,6 +12,7 @@ pub enum JobStatus {
     Pending,
     Processing,
     Completed,
+    Released,
     Failed,
 }
 
@@ -75,6 +76,20 @@ impl JobInfo {
         self
     }
 
+    /// Mark a job as released for another attempt.
+    pub fn released(mut self) -> Self {
+        self.status = JobStatus::Released;
+        self.completed_at = Some(Timestamp::now());
+        self.duration_ms = self.started_at.map(|started| {
+            self.completed_at
+                .unwrap()
+                .duration_since(started)
+                .as_millis()
+                .max(0) as u64
+        });
+        self
+    }
+
     /// Mark job as failed
     pub fn failed(mut self, error: impl Into<String>) -> Self {
         self.status = JobStatus::Failed;
@@ -113,7 +128,6 @@ impl JobWatcher {
             json!({
                 "job_name": info.job_name,
                 "queue": info.queue,
-                "payload": info.payload,
                 "status": info.status,
                 "started_at": info.started_at,
                 "completed_at": info.completed_at,

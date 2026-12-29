@@ -131,9 +131,11 @@ def running_app(binary, work, database, jwt_key, verbose=False, *,
                 redis_url=None, worker=True, crash=False, smtp=None, storage=None):
     port = free_port(int(os.getenv("SMOKE_PORT", "0")))
     env = dict(os.environ, RF_STORAGE_ROOT=str(work / "storage"), MAIL_MAILBOX=str(work / "mailbox"),
-               APP_ENV="production", HOST="127.0.0.1", PORT=str(port),
+               APP_ENV="development", HOST="127.0.0.1", PORT=str(port),
                DATABASE_URL=str(database), JWT_SECRET=jwt_key)
-    for name in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_CA_DER", "MAIL_FROM",
+    for name in ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_CA_DER", "SMTP_CA_FILE", "SMTP_ENCRYPTION", "MAIL_FROM",
+                 "SMTP_PASS_FILE", "JWT_SECRET_FILE", "DATABASE_URL_FILE",
+                 "RF_TLS_CERT_FILE", "RF_TLS_KEY_FILE",
                  "RF_STORAGE_DISK", "S3_BUCKET", "S3_REGION", "S3_ENDPOINT", "S3_PATH_STYLE",
                  "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"):
         env.pop(name, None)
@@ -168,9 +170,16 @@ def running_app(binary, work, database, jwt_key, verbose=False, *,
             raise RuntimeError(f"reference-app exited with {server.returncode}")
 
 
+def wait_for_mail(work, count):
+    """Keep the asynchronous worker alive until it publishes the expected mail."""
+    wait_until(lambda: len(list((work / "mailbox").glob("*.eml"))) >= count,
+               f"Timed out waiting for {count} welcome messages")
+
+
 def check_mail(work, recipients):
     messages = [path.read_bytes() for path in (work / "mailbox").glob("*.eml")]
-    assert len(messages) == len(recipients), "unexpected number of welcome messages"
+    assert len(messages) == len(recipients), (
+        f"Expected {len(recipients)} welcome messages, found {len(messages)}")
     for address in recipients:
         assert sum(address.encode() in message for message in messages) == 1
 
@@ -228,6 +237,7 @@ def databases(work, pg_bin):
     base = f"postgres://rf_test:{password}@127.0.0.1:{port}/"
     try:
         start()
-        yield base + "postgres", base + "restored", recover
+        # This disposable cluster listens exclusively on IPv4 loopback without TLS.
+        yield base + "postgres?sslmode=disable", base + "restored?sslmode=disable", recover
     finally:
         stop()

@@ -7,9 +7,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 /// Global Passport manager instance
-pub static GLOBAL_PASSPORT: Lazy<Arc<RwLock<PassportManager>>> = Lazy::new(|| {
-    Arc::new(RwLock::new(PassportManager::new()))
-});
+pub static GLOBAL_PASSPORT: Lazy<Arc<RwLock<PassportManager>>> =
+    Lazy::new(|| Arc::new(RwLock::new(PassportManager::new())));
 
 /// Passport manager that holds the global OAuth2 configuration and state
 #[derive(Debug)]

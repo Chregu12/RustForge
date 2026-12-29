@@ -62,6 +62,7 @@
 
 extern crate proc_macro;
 
+mod authorize_macro;
 mod await_transformer;
 mod blade_macro;
 mod controller_block_macro;
@@ -168,28 +169,79 @@ pub fn validate(input: TokenStream) -> TokenStream {
 
 /// Marks a struct implementation as a controller.
 ///
-/// Converts public handler methods to async and resolves the same calls as
-/// [`auto_await`]. Private methods and public `const` or `extern` methods keep
-/// their original signatures and bodies.
+/// Public methods without a route keep the automatic async and auto-await
+/// transformation. Explicit route actions use Rust async functions and typed
+/// Axum extractors. Call the generated `register_routes` once at startup, then
+/// build the router through `rf_routing::RouteFacade`. Bind named middleware
+/// on the facade registry before building the router.
 ///
 /// # Example
 ///
 /// ```ignore
-/// use rf_macros::controller;
+/// use axum::extract::Path;
+/// use rf::{controller, Route};
 ///
 /// struct UserController;
 ///
-/// #[controller]
+/// #[controller(prefix = "/users", name_prefix = "users.", routing = rf::web)]
+/// #[middleware("auth", only(show))]
 /// impl UserController {
-///     pub fn index(request: Request) -> Response {
-///         let users = User::all();
-///         Response::json(users)
+///     #[route(GET, "/{id}", name = "show")]
+///     async fn show(Path(id): Path<u64>) -> String {
+///         format!("User {id}")
 ///     }
 /// }
+///
+/// Route::registry().bind_middleware("auth", authenticate);
+/// UserController::register_routes();
+/// let app = Route::router()?;
 /// ```
+///
+/// Place the controller attribute above its middleware declarations. Use
+/// `only(action, ...)` or `except(action, ...)` for controller-level selection.
+/// Method-level middleware runs inside controller-level middleware.
+/// With an `&self` action, call `Arc::new(controller).register_routes()`.
+/// The `routing` path defaults to `::rf_routing`. Use a method-level `#[cfg]`
+/// to conditionally include an action.
 #[proc_macro_attribute]
 pub fn controller(attr: TokenStream, item: TokenStream) -> TokenStream {
     controller_macro::controller_impl(attr, item)
+}
+
+/// Require the named gate or model-policy proof on an async handler.
+///
+/// Use `#[authorize(gate = "settings", using = proof)]` with an
+/// `AuthorizedGate` argument or `#[authorize(policy = Update, using = proof)]`
+/// with an `AuthorizedModel` argument from the configured authorization layer.
+#[proc_macro_attribute]
+pub fn authorize(attr: TokenStream, item: TokenStream) -> TokenStream {
+    authorize_macro::authorize_impl(attr, item)
+}
+
+/// Associate a model with its typed policy using `#[use_policy(PolicyType)]`.
+///
+/// The model and policy must implement the `rf-authorization` policy contract.
+#[proc_macro_attribute]
+pub fn use_policy(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let policy = syn::parse_macro_input!(attr as syn::TypePath);
+    let model = syn::parse_macro_input!(item as syn::DeriveInput);
+    if matches!(&model.data, syn::Data::Union(_)) {
+        return syn::Error::new_spanned(&model.ident, "use_policy requires a struct or enum")
+            .to_compile_error()
+            .into();
+    }
+
+    let name = &model.ident;
+    let (impl_generics, type_generics, where_clause) = model.generics.split_for_impl();
+    quote::quote! {
+        #model
+        impl #impl_generics ::rf_authorization::policies::HasPolicy
+            for #name #type_generics #where_clause
+        {
+            type Policy = #policy;
+        }
+    }
+    .into()
 }
 
 /// The vision controller syntax as a function-like macro.
@@ -836,7 +888,11 @@ pub fn bcrypt(input: TokenStream) -> TokenStream {
     helpers::bcrypt_impl(input)
 }
 
-/// Redirect back to the previous URL
+/// Redirect back to the previous local page or a supplied fallback.
+///
+/// Through `rf::Application`, the macro returns a site-relative location
+/// for a local Referer or one matching the request authority. Use `.with`
+/// with an active HTTP session to flash data until the next request.
 ///
 /// # Example
 ///
@@ -877,6 +933,10 @@ pub fn view(input: TokenStream) -> TokenStream {
 /// return redirect!("/users/{}", user_id);
 /// return redirect!(route: "users.show", id = 1);
 /// ```
+///
+/// Through `rf`, formatted and named redirects resolve to local paths. A
+/// literal can also name an explicit HTTP(S) destination. Invalid destinations
+/// and unregistered named routes become HTTP errors.
 #[proc_macro]
 pub fn redirect(input: TokenStream) -> TokenStream {
     helpers::redirect_impl(input)
@@ -890,8 +950,9 @@ pub fn redirect(input: TokenStream) -> TokenStream {
 /// use rf_macros::session;
 ///
 /// let value = session!("key");
-/// session!(set: "key", value);
-/// session!(flash: "message", "Success!");
+/// session!(set: "key", value)?;
+/// session!(flash: "message", "Success!")?;
+/// let values = session!(all);
 /// ```
 #[proc_macro]
 pub fn session(input: TokenStream) -> TokenStream {
@@ -1707,7 +1768,11 @@ pub fn markdown(input: TokenStream) -> TokenStream {
 /// Send emails with Laravel-style syntax
 ///
 /// Note: Using send_mail! to avoid conflict with the #[mail] attribute macro.
-/// In Laravel-style code, you can use this for quick email sending.
+/// Build a single draft using the active mail transport. The default call
+/// returns a mail result. Add `queue` and await the future to use the
+/// background queue. Enable `rf/mail-queue` for delivery through a worker.
+/// Templates use the registered mail template engine. Each `attach` reads
+/// one authorized local path. Rendering or attachment errors prevent sending.
 ///
 /// # Example
 ///
@@ -1733,7 +1798,7 @@ pub fn markdown(input: TokenStream) -> TokenStream {
 ///     data = invoice_data,
 ///     attach = "/path/to/invoice.pdf",
 ///     queue,
-/// );
+/// ).await?;
 /// ```
 #[proc_macro]
 pub fn send_mail(input: TokenStream) -> TokenStream {
@@ -1762,39 +1827,30 @@ pub fn dispatch(input: TokenStream) -> TokenStream {
     helpers::dispatch_impl(input)
 }
 
-/// Define background jobs with Laravel-style syntax
-///
-/// # Example
+/// Define a job for the current `rf-queue` runtime.
 ///
 /// ```ignore
-/// use rf_macros::job;
+/// use rf::job;
 ///
 /// job! {
-///     SendEmail(to: String, subject: String, body: String) {
-///         Mail::to(&self.to).subject(&self.subject).body(&self.body).send().await
-///     }
-///
-///     retries = 3,
-///     timeout = 300,
-///     backoff = [60, 300, 900],
-/// }
-///
-/// job! {
-///     ProcessVideo(video_id: i64, resolution: String) {
-///         let video = Video::find(self.video_id).await?;
-///         video.process(&self.resolution).await?;
+///     IndexFile(path: String) {
+///         let bytes = std::fs::read(&self.path)?;
+///         rebuild_index(bytes).await?;
 ///         Ok(())
 ///     }
-///
-///     queue = "video-processing",
-///     retries = 5,
+///     queue = "search",
+///     retries = 3,
+///     timeout = 300,
 /// }
 ///
-/// // Then dispatch the job:
-/// SendEmail::new("user@example.com".into(), "Hello".into(), "World".into())
-///     .dispatch()
-///     .await?;
+/// let job_id = IndexFile::new("docs.json".to_owned()).dispatch().await?;
 /// ```
+///
+/// The generated job can also be registered with a worker or passed to
+/// `Jobs::enqueue`. Timeouts and retry backoffs use seconds. Use `backoff = 5`
+/// for a fixed delay or `backoff = [1, 5, 10]` to reuse the final delay after
+/// the sequence. Omitting backoff uses the queue driver's usual policy.
+///
 #[proc_macro]
 pub fn job(input: TokenStream) -> TokenStream {
     helpers::job_impl(input)
@@ -1806,7 +1862,8 @@ pub fn job(input: TokenStream) -> TokenStream {
 /// You implement only `rf_queue::JobHandler` (the one `handle` body that
 /// matters); the derive supplies `job_type()` (the struct name) and, from an
 /// optional `#[job(..)]` attribute, the `queue`/`max_retries`/`timeout`/
-/// `priority` accessors — and delegates `Job::handle` to your `JobHandler`.
+/// `priority` and `backoff` accessors plus ordered routing groups. It delegates `Job::handle`
+/// to your `JobHandler`.
 ///
 /// # Example
 ///
@@ -1832,7 +1889,10 @@ pub fn job(input: TokenStream) -> TokenStream {
 /// ```
 ///
 /// Supported `#[job(..)]` keys: `job_type` (alias `name`), `queue`, `retries`
-/// (alias `max_retries`), `timeout` (seconds), `priority`.
+/// (alias `max_retries`), `timeout` in seconds, `priority`, `groups` for
+/// `Jobs::route_group`, and `runtime` for the queue module path. The runtime
+/// defaults to `::rf_queue`. An application depending on `rf` can use
+/// `runtime = rf::background::queue`.
 #[proc_macro_derive(Job, attributes(job))]
 pub fn derive_job(input: TokenStream) -> TokenStream {
     job_derive::derive_job(input)
@@ -1962,8 +2022,9 @@ pub fn model(input: TokenStream) -> TokenStream {
 ///
 /// # Example
 ///
-/// ```ignore
+/// ```
 /// use rf_macros::request;
+/// # use rf_validation;
 ///
 /// request! {
 ///     CreateUser {

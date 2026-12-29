@@ -150,7 +150,9 @@ pub trait Model: Sized {
         Self::find(id)
             .await
             .map_err(LookupError::Query)?
-            .ok_or_else(|| LookupError::NotFound { table: Self::TABLE.into() })
+            .ok_or_else(|| LookupError::NotFound {
+                table: Self::TABLE.into(),
+            })
     }
 
     /// Create a new record
@@ -248,24 +250,37 @@ pub trait Model: Sized {
         search: S,
         create_data: C,
     ) -> Result<Value, String> {
-        let search_value = serde_json::to_value(search).map_err(|e| e.to_string())?;
-        let create_value = serde_json::to_value(create_data).map_err(|e| e.to_string())?;
+        QueryBuilder::new(Self::TABLE)
+            .first_or_create(search, create_data)
+            .await
+    }
 
-        // Build search query from search params
-        let mut builder = QueryBuilder::new(Self::TABLE);
+    /// Return the attributes and whether this call inserted the record.
+    async fn create_or_first_with_status<S: Serialize, C: Serialize>(
+        search: S,
+        create_data: C,
+    ) -> Result<crate::Creation, String> {
+        QueryBuilder::new(Self::TABLE)
+            .create_or_first_with_status(search, create_data)
+            .await
+    }
 
-        if let Some(obj) = search_value.as_object() {
-            for (key, value) in obj {
-                builder = builder.r#where(key.clone(), value.clone());
-            }
-        }
+    /// Try to create, recovering a matching record after a unique-key conflict.
+    async fn create_or_first<S: Serialize, C: Serialize>(
+        search: S,
+        create_data: C,
+    ) -> Result<Value, String> {
+        QueryBuilder::new(Self::TABLE)
+            .create_or_first(search, create_data)
+            .await
+    }
 
-        if let Some(found) = builder.first().await? {
-            return Ok(found);
-        }
-
-        // Not found, create it
-        QueryBuilder::new(Self::TABLE).create(create_value).await
+    #[allow(non_snake_case)]
+    async fn createOrFirst<S: Serialize, C: Serialize>(
+        search: S,
+        create_data: C,
+    ) -> Result<Value, String> {
+        Self::create_or_first(search, create_data).await
     }
 
     /// Update or create - update matching record or create new
@@ -289,42 +304,9 @@ pub trait Model: Sized {
         search: S,
         update_data: U,
     ) -> Result<Value, String> {
-        let search_value = serde_json::to_value(search).map_err(|e| e.to_string())?;
-        let update_value = serde_json::to_value(update_data).map_err(|e| e.to_string())?;
-
-        // Build search query from search params
-        let mut builder = QueryBuilder::new(Self::TABLE);
-
-        if let Some(obj) = search_value.as_object() {
-            for (key, value) in obj {
-                builder = builder.r#where(key.clone(), value.clone());
-            }
-        }
-
-        if let Some(found) = builder.first().await? {
-            // Found, update it
-            if let Some(id) = found.get("id") {
-                QueryBuilder::new(Self::TABLE)
-                    .r#where("id", id.clone())
-                    .update(update_value.clone())
-                    .await?;
-                // Return updated record
-                return QueryBuilder::new(Self::TABLE)
-                    .r#where("id", id.clone())
-                    .first()
-                    .await?
-                    .ok_or_else(|| "Update failed".to_string());
-            }
-        }
-
-        // Not found, create with merged data
-        let mut merged = search_value.clone();
-        if let (Some(m), Some(u)) = (merged.as_object_mut(), update_value.as_object()) {
-            for (key, value) in u {
-                m.insert(key.clone(), value.clone());
-            }
-        }
-        QueryBuilder::new(Self::TABLE).create(merged).await
+        QueryBuilder::new(Self::TABLE)
+            .update_or_create(search, update_data)
+            .await
     }
 
     // =========================================================================
@@ -333,13 +315,19 @@ pub trait Model: Sized {
 
     /// Laravel-style alias for `first_or_create`
     #[allow(non_snake_case)]
-    async fn firstOrCreate<S: Serialize, C: Serialize>(search: S, create_data: C) -> Result<Value, String> {
+    async fn firstOrCreate<S: Serialize, C: Serialize>(
+        search: S,
+        create_data: C,
+    ) -> Result<Value, String> {
         Self::first_or_create(search, create_data).await
     }
 
     /// Laravel-style alias for `update_or_create`
     #[allow(non_snake_case)]
-    async fn updateOrCreate<S: Serialize, U: Serialize>(search: S, update_data: U) -> Result<Value, String> {
+    async fn updateOrCreate<S: Serialize, U: Serialize>(
+        search: S,
+        update_data: U,
+    ) -> Result<Value, String> {
         Self::update_or_create(search, update_data).await
     }
 
@@ -461,7 +449,8 @@ mod tests {
         let result = User::create(serde_json::json!({
             "name": "Test User",
             "email": "test@example.com"
-        })).await;
+        }))
+        .await;
 
         assert!(result.is_ok());
         let user = result.unwrap();

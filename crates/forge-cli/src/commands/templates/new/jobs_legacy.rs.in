@@ -1,0 +1,7 @@
+use crate::project_commands::QueueCommands;
+
+pub async fn run(_: QueueCommands, _: Option<String>) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "Database queue operations require a current RustForge checkout. Generate the starter with --framework-path and install the queue schema."
+    )
+}

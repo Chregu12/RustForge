@@ -1,0 +1,8 @@
+import { createInertiaApp } from '@inertiajs/svelte';
+import { render } from 'svelte/server';
+import * as AccountPage from './AccountPage.svelte';
+import { serve } from './ssr-server.mjs';
+
+const pages = { Dashboard: AccountPage, Profile: AccountPage };
+const app = await createInertiaApp({ resolve: (name) => pages[name] });
+serve((page) => app(page, render));

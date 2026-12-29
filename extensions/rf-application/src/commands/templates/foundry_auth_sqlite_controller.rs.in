@@ -1,0 +1,83 @@
+use axum::{extract::State, http::StatusCode, Extension};
+use rf_api::{error::HttpError, ApiResult, AppJson, AppState, JsonResponse};
+use rf_web::SessionFacade as Session;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use super::auth_backend::{
+    auth_error, require_session_scope, session_account, AuthBackend, ACCOUNT,
+};
+use crate::app::http::requests::{login_request::LoginRequest, register_request::RegisterRequest};
+
+#[derive(Serialize)]
+pub struct AccountResponse {
+    pub user_id: i64,
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthBackend>,
+    AppJson(input): AppJson<LoginRequest>,
+) -> ApiResult<AccountResponse> {
+    require_session_scope()?;
+    state
+        .ensure_valid(
+            json!({"email": input.email, "password": input.password}),
+            LoginRequest::rules(),
+        )
+        .await?;
+    let user_id = auth.authenticate(input.email, input.password).await?;
+
+    Session::flush();
+    Session::regenerate();
+    Session::put(ACCOUNT, json!(user_id));
+
+    Ok(JsonResponse::ok(AccountResponse { user_id }))
+}
+
+pub async fn register(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthBackend>,
+    AppJson(input): AppJson<RegisterRequest>,
+) -> ApiResult<AccountResponse> {
+    require_session_scope()?;
+    state
+        .ensure_valid(
+            json!({
+                "email": input.email,
+                "password": input.password,
+                "password_confirmation": input.password_confirmation,
+                "name": input.name,
+            }),
+            RegisterRequest::rules(),
+        )
+        .await?;
+    let user_id = auth
+        .register(input.email, input.name, input.password)
+        .await?;
+    Ok(JsonResponse::created(AccountResponse { user_id }))
+}
+
+pub async fn logout() -> Result<StatusCode, HttpError> {
+    let _user = session_account()?;
+    Session::invalidate();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn current_account(
+    Extension(auth): Extension<AuthBackend>,
+) -> ApiResult<AccountResponse> {
+    let user_id = auth.authenticated_user_id().await?;
+    Ok(JsonResponse::ok(AccountResponse { user_id }))
+}
+
+pub async fn csrf_token() -> ApiResult<Value> {
+    let token = rf_web::current_csrf_token().ok_or_else(|| {
+        auth_error(
+            503,
+            "AUTH_SESSION_UNAVAILABLE",
+            "The authentication session is unavailable.",
+        )
+    })?;
+    Ok(JsonResponse::ok(json!({"csrf_token": token.token()})))
+}

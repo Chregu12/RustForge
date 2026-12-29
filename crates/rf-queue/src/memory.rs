@@ -2,7 +2,8 @@
 
 use crate::error::{QueueError, QueueResult};
 use crate::job::JobMetadata;
-use crate::queue::Queue;
+use crate::queue::{JobReservation, Queue};
+use crate::EnqueuePolicy;
 use async_trait::async_trait;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -11,24 +12,98 @@ use tokio::sync::Mutex;
 /// In-memory queue backend
 #[derive(Clone)]
 pub struct MemoryQueue {
-    queues: Arc<Mutex<HashMap<String, VecDeque<JobMetadata>>>>,
-    /// Jobs that have been reserved but not yet completed/failed/retried.
-    ///
-    /// `reserve` removes a job from its deque, so its full metadata would be
-    /// lost on failure. Tracking it here (keyed by job id) lets `fail` persist
-    /// the *real* metadata into the dead-letter map, since the [`Queue::fail`]
-    /// signature only carries the job id and error string.
-    in_flight: Arc<Mutex<HashMap<String, JobMetadata>>>,
-    failed: Arc<Mutex<HashMap<String, JobMetadata>>>,
+    state: Arc<Mutex<State>>,
+}
+
+#[derive(Default)]
+struct State {
+    queues: HashMap<String, VecDeque<JobMetadata>>,
+    in_flight: HashMap<String, JobMetadata>,
+    failed: HashMap<String, JobMetadata>,
+    owners: HashMap<(String, String), Owner>,
+}
+
+struct Owner {
+    id: String,
+    expires_at: Option<time::OffsetDateTime>,
+}
+
+impl State {
+    fn enqueue(&mut self, metadata: JobMetadata) {
+        self.queues
+            .entry(metadata.queue.clone())
+            .or_default()
+            .push_back(metadata);
+    }
+
+    fn owner_key(job: &JobMetadata, policy: &EnqueuePolicy) -> (String, String) {
+        (job.queue.clone(), policy.field(job))
+    }
+
+    fn push(&mut self, job: JobMetadata) -> String {
+        let id = job.id.clone();
+        if let Some(policy) = &job.enqueue_policy {
+            let field = Self::owner_key(&job, policy);
+            let now = time::OffsetDateTime::now_utc();
+            self.owners
+                .retain(|_, owner| owner.expires_at.is_none_or(|at| at > now));
+            let expires_at = match policy {
+                EnqueuePolicy::Unique { seconds, .. } => {
+                    if let Some(owner) = self.owners.get(&field) {
+                        return owner.id.clone();
+                    }
+                    Some(now + time::Duration::seconds(*seconds as i64))
+                }
+                EnqueuePolicy::Debounce { .. } => {
+                    if let (Some(owner), Some(pending)) =
+                        (self.owners.get(&field), self.queues.get_mut(&job.queue))
+                    {
+                        pending.retain(|candidate| candidate.id != owner.id);
+                    }
+                    None
+                }
+            };
+            self.owners.insert(
+                field,
+                Owner {
+                    id: id.clone(),
+                    expires_at,
+                },
+            );
+        }
+        self.enqueue(job);
+        id
+    }
+
+    fn remove_owner(&mut self, job: &JobMetadata) {
+        if let Some(policy) = &job.enqueue_policy {
+            let field = Self::owner_key(job, policy);
+            if self
+                .owners
+                .get(&field)
+                .is_some_and(|owner| owner.id == job.id)
+            {
+                self.owners.remove(&field);
+            }
+        }
+    }
+
+    fn may_retry(&self, job: &JobMetadata) -> bool {
+        match &job.enqueue_policy {
+            Some(policy @ EnqueuePolicy::Debounce { .. }) => self
+                .owners
+                .get(&Self::owner_key(job, policy))
+                .is_some_and(|owner| owner.id == job.id),
+            _ => true,
+        }
+    }
 }
 
 impl MemoryQueue {
     /// Create new memory queue
     pub fn new() -> Self {
         Self {
-            queues: Arc::new(Mutex::new(HashMap::new())),
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
-            failed: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::new(Mutex::new(State::default())),
         }
     }
 }
@@ -41,66 +116,59 @@ impl Default for MemoryQueue {
 
 #[async_trait]
 impl Queue for MemoryQueue {
-    async fn push(&self, metadata: JobMetadata) -> QueueResult<String> {
-        let job_id = metadata.id.clone();
-        let queue_name = metadata.queue.clone();
-
-        let mut queues = self.queues.lock().await;
-        queues
-            .entry(queue_name)
-            .or_insert_with(VecDeque::new)
-            .push_back(metadata);
-
+    async fn push(&self, mut metadata: JobMetadata) -> QueueResult<String> {
+        metadata.validate_backoff()?;
+        metadata.prepare_enqueue_policy()?;
+        let job_id = self.state.lock().await.push(metadata);
         tracing::debug!(job_id = %job_id, "Job pushed to memory queue");
         Ok(job_id)
     }
 
     async fn reserve(&self, queue: &str) -> QueueResult<Option<JobMetadata>> {
-        let reserved = {
-            let mut queues = self.queues.lock().await;
-
-            if let Some(queue_jobs) = queues.get_mut(queue) {
-                // Among the ready jobs, pick the highest priority. Using a strict
-                // `>` when comparing keeps FIFO order among equal priorities (we
-                // only ever replace the candidate for a *strictly* higher one).
-                let mut best: Option<(usize, i32)> = None;
-                for (i, job) in queue_jobs.iter().enumerate() {
-                    if job.should_execute() {
-                        let take = match best {
-                            None => true,
-                            Some((_, best_priority)) => job.priority > best_priority,
-                        };
-                        if take {
-                            best = Some((i, job.priority));
-                        }
-                    }
-                }
-
-                if let Some((pos, _)) = best {
-                    let mut metadata = queue_jobs.remove(pos).unwrap();
-                    metadata.mark_attempt();
-                    Some(metadata)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+        let mut state = self.state.lock().await;
+        let Some(queue_jobs) = state.queues.get_mut(queue) else {
+            return Ok(None);
         };
-
-        // Track the reserved job so a later `fail` can persist its real metadata.
-        if let Some(metadata) = &reserved {
-            self.in_flight
-                .lock()
-                .await
-                .insert(metadata.id.clone(), metadata.clone());
+        // Choose the first job at the highest ready priority.
+        let Some((position, _)) = queue_jobs
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, job)| job.should_execute())
+            .max_by_key(|(_, job)| job.priority)
+        else {
+            return Ok(None);
+        };
+        let mut job = queue_jobs
+            .remove(position)
+            .expect("selected queue position exists");
+        job.mark_attempt();
+        if matches!(
+            job.enqueue_policy,
+            Some(EnqueuePolicy::Unique {
+                until_processing: true,
+                ..
+            })
+        ) {
+            state.remove_owner(&job);
         }
+        state.in_flight.insert(job.id.clone(), job.clone());
+        Ok(Some(job))
+    }
 
-        Ok(reserved)
+    async fn reserve_job(&self, queue: &str) -> QueueResult<Option<JobReservation>> {
+        // The in-process driver increments the attempt during reserve.
+        Ok(self.reserve(queue).await?.map(|metadata| JobReservation {
+            attempt_number: metadata.attempts,
+            ..metadata.into()
+        }))
     }
 
     async fn complete(&self, job_id: &str) -> QueueResult<()> {
-        self.in_flight.lock().await.remove(job_id);
+        let mut state = self.state.lock().await;
+        if let Some(job) = state.in_flight.remove(job_id) {
+            state.remove_owner(&job);
+        }
         tracing::debug!(job_id = %job_id, "Job completed");
         Ok(())
     }
@@ -110,59 +178,129 @@ impl Queue for MemoryQueue {
         // its full metadata so it is observable via `failed()`. If we never saw
         // the job reserved (e.g. a direct `fail` call), persist a minimal record
         // rather than silently dropping it.
-        let mut metadata = self
+        let mut state = self.state.lock().await;
+        let mut metadata = state
             .in_flight
-            .lock()
-            .await
             .remove(job_id)
             .unwrap_or_else(|| JobMetadata {
                 id: job_id.to_string(),
+                dispatch_id: None,
                 job_type: String::new(),
                 handler_key: String::new(),
+                trace_id: None,
+                context: Default::default(),
                 data: Vec::new(),
                 queue: String::new(),
                 attempts: 0,
                 max_retries: 0,
+                max_attempts: None,
+                max_exceptions: None,
+                count_crashes_as_exceptions: false,
+                backoff_secs: Vec::new(),
+                enqueue_policy: None,
+                message_group: None,
+                deduplication_id: None,
                 priority: 0,
                 timeout_secs: 0,
+                fail_on_timeout: false,
+                delete_when_missing_models: false,
+                retry_until: None,
+                release_after: None,
                 created_at: time::OffsetDateTime::now_utc(),
                 execute_at: None,
                 last_error: None,
             });
         metadata.mark_error(error.to_string());
 
-        self.failed
-            .lock()
-            .await
-            .insert(job_id.to_string(), metadata);
+        state.remove_owner(&metadata);
+        state.failed.insert(job_id.to_string(), metadata);
 
-        tracing::warn!(job_id = %job_id, error = %error, "Job failed permanently");
+        tracing::warn!(job_id = %job_id, "Job failed permanently");
         Ok(())
     }
 
-    async fn retry(&self, metadata: JobMetadata) -> QueueResult<()> {
+    async fn retry(&self, mut metadata: JobMetadata) -> QueueResult<()> {
         if !metadata.can_retry() {
             return Err(QueueError::JobFailed("Max retries exceeded".to_string()));
         }
 
-        // No longer in flight: it goes back onto the deque for another attempt.
-        self.in_flight.lock().await.remove(&metadata.id);
-        self.push(metadata).await?;
+        metadata.apply_backoff(metadata.attempts)?;
+
+        let mut state = self.state.lock().await;
+        state.in_flight.remove(&metadata.id);
+        if state.may_retry(&metadata) {
+            state.enqueue(metadata);
+        }
         Ok(())
     }
 
     async fn failed(&self) -> QueueResult<Vec<JobMetadata>> {
-        Ok(self.failed.lock().await.values().cloned().collect())
+        Ok(self.state.lock().await.failed.values().cloned().collect())
     }
 
     async fn size(&self, queue: &str) -> QueueResult<usize> {
-        let queues = self.queues.lock().await;
-        Ok(queues.get(queue).map(|q| q.len()).unwrap_or(0))
+        let state = self.state.lock().await;
+        Ok(state.queues.get(queue).map(|q| q.len()).unwrap_or(0))
+    }
+
+    async fn pending_size(&self, queue: &str) -> QueueResult<usize> {
+        let state = self.state.lock().await;
+        let now = time::OffsetDateTime::now_utc();
+        Ok(state
+            .queues
+            .get(queue)
+            .into_iter()
+            .flatten()
+            .filter(|job| job.execute_at.is_none_or(|due| due <= now))
+            .count())
+    }
+
+    async fn delayed_size(&self, queue: &str) -> QueueResult<usize> {
+        let state = self.state.lock().await;
+        let now = time::OffsetDateTime::now_utc();
+        Ok(state
+            .queues
+            .get(queue)
+            .into_iter()
+            .flatten()
+            .filter(|job| job.execute_at.is_some_and(|due| due > now))
+            .count())
+    }
+
+    async fn reserved_size(&self, queue: &str) -> QueueResult<usize> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .in_flight
+            .values()
+            .filter(|job| job.queue == queue)
+            .count())
+    }
+
+    async fn creation_time_of_oldest_pending_job(
+        &self,
+        queue: &str,
+    ) -> QueueResult<Option<time::OffsetDateTime>> {
+        let state = self.state.lock().await;
+        let now = time::OffsetDateTime::now_utc();
+        Ok(state
+            .queues
+            .get(queue)
+            .into_iter()
+            .flatten()
+            .filter(|job| job.execute_at.is_none_or(|due| due <= now))
+            .map(|job| job.created_at)
+            .min())
     }
 
     async fn clear(&self, queue: &str) -> QueueResult<()> {
-        let mut queues = self.queues.lock().await;
-        queues.remove(queue);
+        let mut state = self.state.lock().await;
+        if let Some(removed) = state.queues.remove(queue) {
+            for job in removed {
+                state.remove_owner(&job);
+            }
+        }
         Ok(())
     }
 }

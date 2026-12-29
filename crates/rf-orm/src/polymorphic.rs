@@ -60,10 +60,10 @@
 //! ```
 
 use async_trait::async_trait;
-use sea_orm::ExprTrait;
 use sea_orm::{
-    sea_query::{Alias, Expr, Order},
-    DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    sea_query::{Alias, Expr, ExprTrait, Order},
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, PrimaryKeyToColumn, QueryFilter,
+    QueryOrder, QuerySelect, Select,
 };
 
 /// Trait for entities that can be used in polymorphic relations
@@ -306,8 +306,17 @@ where
         return Ok(None);
     }
 
+    let mut keys = <E::PrimaryKey as sea_orm::Iterable>::iter();
+    let key = keys
+        .next()
+        .ok_or_else(|| DbErr::Custom("missing polymorphic key".into()))?;
+    if keys.next().is_some() {
+        return Err(DbErr::Custom(
+            "a polymorphic ID requires one primary key column".into(),
+        ));
+    }
     E::find()
-        .filter(Expr::col(Alias::new("id")).eq(morph_id))
+        .filter(key.into_column().eq(morph_id))
         .one(db)
         .await
 }
@@ -348,13 +357,11 @@ pub async fn morph_many<E>(
 where
     E: EntityTrait,
 {
-    let type_col = format!("{}_type", relation_name);
-    let id_col = format!("{}_id", relation_name);
-
-    E::find()
-        .filter(Expr::col(Alias::new(type_col.as_str())).eq(parent_type))
-        .filter(Expr::col(Alias::new(id_col.as_str())).eq(parent_id))
-        .all(db)
+    PolymorphicQueryBuilder::new()
+        .morph_type(parent_type)
+        .morph_id(parent_id)
+        .relation_name(relation_name)
+        .get::<E>(db)
         .await
 }
 
@@ -370,8 +377,12 @@ pub async fn morph_one<E>(
 where
     E: EntityTrait,
 {
-    let results = morph_many::<E>(db, parent_type, parent_id, relation_name).await?;
-    Ok(results.into_iter().next())
+    PolymorphicQueryBuilder::new()
+        .morph_type(parent_type)
+        .morph_id(parent_id)
+        .relation_name(relation_name)
+        .first::<E>(db)
+        .await
 }
 
 /// Polymorphic relation builder for more complex queries
@@ -457,55 +468,59 @@ impl PolymorphicQueryBuilder {
     }
 
     /// Execute the query and return results
-    pub async fn get<E>(self, db: &DatabaseConnection) -> PolymorphicResult<Vec<E::Model>>
-    where
-        E: EntityTrait,
-    {
-        let morph_type = self.morph_type.as_deref().unwrap_or("");
-        let morph_id = self.morph_id.unwrap_or(0);
-        let relation_name = self.relation_name.as_deref().unwrap_or("morphable");
+    pub async fn get<E: EntityTrait>(
+        self,
+        db: &DatabaseConnection,
+    ) -> PolymorphicResult<Vec<E::Model>> {
+        self.select::<E>()?.all(db).await
+    }
 
-        let type_col = format!("{}_type", relation_name);
-        let id_col = format!("{}_id", relation_name);
-
+    fn select<E: EntityTrait>(&self) -> PolymorphicResult<Select<E>> {
+        let morph_type = self
+            .morph_type
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| DbErr::Custom("a polymorphic type is required".into()))?;
+        let morph_id = self
+            .morph_id
+            .ok_or_else(|| DbErr::Custom("a polymorphic ID is required".into()))?;
+        let relation = self.relation_name.as_deref().unwrap_or("morphable");
         let mut query = E::find()
-            .filter(Expr::col(Alias::new(type_col.as_str())).eq(morph_type))
-            .filter(Expr::col(Alias::new(id_col.as_str())).eq(morph_id));
-
-        if let Some((col, dir)) = &self.order_by {
-            let col_expr = Expr::col(Alias::new(col.as_str()));
-            if dir.to_lowercase() == "desc" {
-                query = query.order_by(col_expr, Order::Desc);
-            } else {
-                query = query.order_by(col_expr, Order::Asc);
+            .filter(Expr::col(Alias::new(format!("{relation}_type"))).eq(morph_type))
+            .filter(Expr::col(Alias::new(format!("{relation}_id"))).eq(morph_id));
+        if !self.with_trashed {
+            if let Ok(deleted_at) = "deleted_at".parse::<E::Column>() {
+                query = query.filter(deleted_at.is_null());
             }
         }
-
-        if let Some(limit) = self.limit {
-            query = query.limit(limit);
+        if let Some((col, dir)) = &self.order_by {
+            let order = if dir.eq_ignore_ascii_case("desc") {
+                Order::Desc
+            } else {
+                Order::Asc
+            };
+            query = query.order_by(Expr::col(Alias::new(col)), order);
         }
-
-        query.all(db).await
+        Ok(query.limit(self.limit))
     }
 
-    /// Execute the query and return first result
-    pub async fn first<E>(self, db: &DatabaseConnection) -> PolymorphicResult<Option<E::Model>>
-    where
-        E: EntityTrait,
-    {
-        let results = self.get::<E>(db).await?;
-        Ok(results.into_iter().next())
+    /// Execute the query and return at most one related model.
+    pub async fn first<E: EntityTrait>(
+        self,
+        db: &DatabaseConnection,
+    ) -> PolymorphicResult<Option<E::Model>> {
+        let query = self.select::<E>()?;
+        if self.limit == Some(0) {
+            return Ok(None);
+        }
+        query.one(db).await
     }
 
-    /// Count the results
-    pub async fn count<E>(self, db: &DatabaseConnection) -> PolymorphicResult<u64>
-    where
-        E: EntityTrait,
-    {
-        // Load all results then count; this avoids the PaginatorTrait bound
-        // mismatch for Select<E> while still executing only one query.
-        let results = self.get::<E>(db).await?;
-        Ok(results.len() as u64)
+    /// Count selected relations on the server without loading their data.
+    pub async fn count<E: EntityTrait>(self, db: &DatabaseConnection) -> PolymorphicResult<u64> {
+        crate::QueryBuilder::from_select(self.select::<E>()?, db.clone())
+            .count()
+            .await
     }
 }
 
@@ -593,9 +608,84 @@ mod tests {
         assert_eq!(post_type.as_post(), Some(&"test".to_string()));
     }
 
-    #[test]
-    fn test_polymorphic_api() {
-        // Verify API compiles
-        // Real tests would require database connection
+    #[tokio::test]
+    async fn polymorphic_queries_respect_type_owner_and_soft_deletion() {
+        super::verify_polymorphic(crate::test_entities::sqlite().await).await;
     }
+}
+
+#[cfg(test)]
+mod notes {
+    use sea_orm::entity::prelude::*;
+
+    #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+    #[sea_orm(table_name = "rf_probe_notes")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        pub note_key: i32,
+        pub notable_type: String,
+        pub notable_id: i32,
+        pub deleted_at: Option<String>,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+    crate::morphable!(Entity, "Note");
+}
+
+#[cfg(test)]
+pub(crate) async fn verify_polymorphic(db: std::sync::Arc<DatabaseConnection>) {
+    use notes::Entity as Note;
+    use sea_orm::ConnectionTrait;
+
+    db.execute_unprepared("CREATE TEMPORARY TABLE rf_probe_notes (
+        note_key INTEGER PRIMARY KEY, notable_type TEXT NOT NULL, notable_id INTEGER NOT NULL, deleted_at TEXT
+    )").await.unwrap();
+    db.execute_unprepared(
+        "INSERT INTO rf_probe_notes VALUES
+        (1, 'Post', 1, NULL), (2, 'Post', 1, '2025-02-03'), (3, 'Post', 2, NULL),
+        (4, 'Video', 1, NULL), (5, 'Post', 1, NULL)",
+    )
+    .await
+    .unwrap();
+    let rows = morph_many::<Note>(&db, "Post", 1, "notable").await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| matches!(row.note_key, 1 | 5)));
+    assert!(morph_one::<Note>(&db, "Post", 3, "notable")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        morph_to::<Note>(&db, "Note", 4)
+            .await
+            .unwrap()
+            .unwrap()
+            .notable_type,
+        "Video"
+    );
+    assert!(morph_to::<Note>(&db, "Other", 4).await.unwrap().is_none());
+    let query = || {
+        PolymorphicQueryBuilder::new()
+            .morph_type("Post")
+            .morph_id(1)
+            .relation_name("notable")
+    };
+    assert_eq!(
+        query()
+            .order_by("note_key", "desc")
+            .first::<Note>(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .note_key,
+        5
+    );
+    assert_eq!(query().with_trashed().count::<Note>(&db).await.unwrap(), 3);
+    assert_eq!(query().limit(1).count::<Note>(&db).await.unwrap(), 1);
+    assert!(PolymorphicQueryBuilder::new()
+        .get::<Note>(&db)
+        .await
+        .is_err());
 }

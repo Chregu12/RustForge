@@ -1,9 +1,9 @@
 //! Local filesystem storage backend
 
-use crate::{Storage, StorageError};
+use crate::{local_path, Storage, StorageError};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
-use tokio::fs;
+use tokio::{fs, io::AsyncReadExt};
 
 /// Local filesystem storage
 ///
@@ -25,6 +25,7 @@ use tokio::fs;
 pub struct LocalStorage {
     root: PathBuf,
     public_url: String,
+    pub(crate) signed_uploads: Option<crate::local_upload::LocalUploads>,
 }
 
 impl LocalStorage {
@@ -48,84 +49,154 @@ impl LocalStorage {
         Ok(Self {
             root,
             public_url: public_url.into(),
+            signed_uploads: None,
         })
     }
 
-    /// Resolve path and check for security violations
-    fn resolve_path(&self, path: &str) -> Result<PathBuf, StorageError> {
-        let normalized = path.trim_start_matches('/');
-
-        // Security: Check for path traversal patterns
-        if normalized.contains("..") {
-            return Err(StorageError::InvalidPath("Path traversal detected".into()));
+    /// Open one named disk below an application-controlled storage root.
+    /// Keep the disk itself a real directory and resolve its keys relative to
+    /// that directory so a link cannot cross into a sibling disk.
+    pub async fn disk(
+        root: impl AsRef<Path>,
+        name: &str,
+        public_url: impl Into<String>,
+    ) -> Result<Self, StorageError> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err(StorageError::InvalidPath("Invalid disk name".into()));
         }
-
-        let full_path = self.root.join(normalized);
-
-        // Canonicalize the root for comparison
-        let canonical_root = self
-            .root
-            .canonicalize()
-            .unwrap_or_else(|_| self.root.clone());
-
-        // For existing paths, canonicalize and verify
-        if let Ok(canonical_full) = full_path.canonicalize() {
-            if !canonical_full.starts_with(&canonical_root) {
-                return Err(StorageError::InvalidPath(
-                    "Path outside storage root".into(),
-                ));
+        local_path::validate_windows_name(name)?;
+        let root = root.as_ref().join(name);
+        match fs::symlink_metadata(&root).await {
+            Ok(meta) if local_path::is_link(&meta) || !meta.is_dir() => {
+                return Err(StorageError::InvalidPath("Invalid disk directory".into()));
             }
-        } else {
-            // For non-existent paths (e.g. put), canonicalize the parent directory
-            // to catch symlink-based traversal attacks
-            if let Some(parent) = full_path.parent() {
-                if let Ok(canonical_parent) = parent.canonicalize() {
-                    if !canonical_parent.starts_with(&canonical_root) {
-                        return Err(StorageError::InvalidPath(
-                            "Path outside storage root".into(),
-                        ));
-                    }
-                }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&root).await?;
             }
+            Err(err) => return Err(err.into()),
         }
+        Ok(Self {
+            root,
+            public_url: public_url.into(),
+            signed_uploads: None,
+        })
+    }
 
-        Ok(full_path)
+    pub(crate) async fn publish_if_absent(
+        &self,
+        path: &str,
+        contents: Vec<u8>,
+    ) -> Result<bool, StorageError> {
+        self.publish(path, contents, false).await
+    }
+
+    async fn publish(
+        &self,
+        path: &str,
+        contents: Vec<u8>,
+        overwrite: bool,
+    ) -> Result<bool, StorageError> {
+        let root = self.root.clone();
+        let key = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            use std::io::{ErrorKind, Write};
+            let path = local_path::resolve(&root, &key)?;
+            let parent = path
+                .parent()
+                .ok_or_else(|| StorageError::InvalidPath("Invalid storage parent".into()))?;
+            std::fs::create_dir_all(parent)?;
+            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+            staged.as_file_mut().write_all(&contents)?;
+            staged.as_file().sync_all()?;
+            if overwrite {
+                staged.persist(path).map_err(|error| error.error)?;
+                return Ok(true);
+            }
+            match staged.persist_noclobber(path) {
+                Ok(_) => Ok(true),
+                Err(error) if error.error.kind() == ErrorKind::AlreadyExists => Ok(false),
+                Err(error) => Err(error.error.into()),
+            }
+        })
+        .await
+        .map_err(|_| StorageError::Other("Local upload publication stopped".into()))?
+    }
+
+    async fn resolve_path(&self, path: &str) -> Result<PathBuf, StorageError> {
+        let root = self.root.clone();
+        let key = path.to_owned();
+        tokio::task::spawn_blocking(move || local_path::resolve(&root, &key))
+            .await
+            .map_err(|error| StorageError::Other(format!("Storage path task failed: {error}")))?
     }
 }
 
 #[async_trait]
 impl Storage for LocalStorage {
+    async fn put_if_absent(
+        &self,
+        path: &str,
+        contents: Vec<u8>,
+    ) -> Result<Option<bool>, StorageError> {
+        self.publish_if_absent(path, contents).await.map(Some)
+    }
+    async fn temporary_upload_url(
+        &self,
+        path: &str,
+        expires_in: std::time::Duration,
+        content_type: Option<&str>,
+    ) -> Result<Option<crate::TemporaryUpload>, StorageError> {
+        self.signed_uploads
+            .as_ref()
+            .map(|config| config.sign(path, expires_in, content_type))
+            .transpose()
+    }
+
     async fn put(&self, path: &str, contents: Vec<u8>) -> Result<(), StorageError> {
-        let full_path = self.resolve_path(path)?;
-
-        // Create parent directories
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
-
-        fs::write(&full_path, contents).await?;
-
-        tracing::debug!(
-            path = %path,
-            full_path = ?full_path,
-            "File written to local storage"
-        );
-
+        self.publish(path, contents, true).await?;
         Ok(())
     }
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, StorageError> {
-        let full_path = self.resolve_path(path)?;
+        let full_path = self.resolve_path(path).await?;
+        fs::read(&full_path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StorageError::FileNotFound(path.to_owned())
+            } else {
+                error.into()
+            }
+        })
+    }
 
-        if !full_path.exists() {
-            return Err(StorageError::FileNotFound(path.into()));
+    async fn get_bounded(&self, path: &str, limit: usize) -> Result<Vec<u8>, StorageError> {
+        let full_path = self.resolve_path(path).await?;
+        let file = fs::File::open(&full_path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StorageError::FileNotFound(path.to_owned())
+            } else {
+                error.into()
+            }
+        })?;
+        if file.metadata().await?.len() > limit as u64 {
+            return Err(StorageError::ReadLimit { limit });
         }
-
-        Ok(fs::read(&full_path).await?)
+        let mut contents = Vec::new();
+        file.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut contents)
+            .await?;
+        if contents.len() > limit {
+            return Err(StorageError::ReadLimit { limit });
+        }
+        Ok(contents)
     }
 
     async fn delete(&self, path: &str) -> Result<(), StorageError> {
-        let full_path = self.resolve_path(path)?;
+        let full_path = self.resolve_path(path).await?;
 
         if !full_path.exists() {
             return Err(StorageError::FileNotFound(path.into()));
@@ -139,23 +210,37 @@ impl Storage for LocalStorage {
     }
 
     async fn exists(&self, path: &str) -> Result<bool, StorageError> {
-        let full_path = self.resolve_path(path)?;
-        Ok(full_path.exists())
+        let full_path = self.resolve_path(path).await?;
+        Ok(fs::try_exists(full_path).await?)
     }
 
     async fn size(&self, path: &str) -> Result<u64, StorageError> {
-        let full_path = self.resolve_path(path)?;
+        let full_path = self.resolve_path(path).await?;
 
-        if !full_path.exists() {
-            return Err(StorageError::FileNotFound(path.into()));
-        }
-
-        let metadata = fs::metadata(&full_path).await?;
+        let metadata = fs::metadata(&full_path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StorageError::FileNotFound(path.to_owned())
+            } else {
+                error.into()
+            }
+        })?;
         Ok(metadata.len())
     }
 
+    async fn last_modified(&self, path: &str) -> Result<Option<jiff::Timestamp>, StorageError> {
+        let full_path = self.resolve_path(path).await?;
+        let metadata = fs::metadata(full_path).await.map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                StorageError::FileNotFound(path.to_owned())
+            } else {
+                error.into()
+            }
+        })?;
+        Ok(jiff::Timestamp::try_from(metadata.modified()?).ok())
+    }
+
     async fn list(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
-        let dir_path = self.resolve_path(prefix)?;
+        let dir_path = self.resolve_path(prefix).await?;
 
         if !dir_path.exists() {
             return Ok(Vec::new());
@@ -165,6 +250,13 @@ impl Storage for LocalStorage {
         let mut read_dir = fs::read_dir(&dir_path).await?;
 
         while let Some(entry) = read_dir.next_entry().await? {
+            if !entry
+                .metadata()
+                .await
+                .is_ok_and(|meta| !local_path::is_link(&meta))
+            {
+                continue;
+            }
             if let Some(name) = entry.file_name().to_str() {
                 let relative_path = format!("{}/{}", prefix.trim_end_matches('/'), name);
                 entries.push(relative_path);
@@ -196,11 +288,11 @@ mod tests {
             .unwrap();
 
         storage
-            .put("test.txt", b"Hello, World!".to_vec())
+            .put("/docs/test..draft.txt", b"Hello, World!".to_vec())
             .await
             .unwrap();
 
-        let contents = storage.get("test.txt").await.unwrap();
+        let contents = storage.get("docs/test..draft.txt").await.unwrap();
         assert_eq!(contents, b"Hello, World!");
     }
 

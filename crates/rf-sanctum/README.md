@@ -2,6 +2,24 @@
 
 Laravel Sanctum-style API token authentication for RustForge with per-token abilities.
 
+## Personal token compatibility
+
+Use `NewToken::bearer_token()` to return the Laravel-style `id|secret`
+credential to the client. The older raw `access_token` credential continues
+to work. The extractor checks the ID and digest together and validates the
+token's stored owner model before loading the account.
+`LoadFromToken::expected_tokenable_type()` defaults to `"User"`; override it
+to match tokens issued under a different model name. Set
+`SanctumConfig::with_expiration` on the router to cap all bearer token ages,
+in addition to each token's own expiry. Schedule
+`TokenRepository::prune_expired_with_config` with the same configuration
+and a retention grace to delete tokens past either deadline.
+
+The guard reads IP addresses from Axum connection information or an address
+placed in extensions by the application's trusted proxy middleware.
+Tokens issued for another model, invalidated during account lookup, or
+beyond either deadline cannot authorize the request.
+
 ## Features
 
 ### Core Features
@@ -27,7 +45,7 @@ Laravel Sanctum-style API token authentication for RustForge with per-token abil
 ```toml
 [dependencies]
 rf-sanctum = "0.1"
-sea-orm = "1.1"
+sea-orm = "2.0.4"
 ```
 
 ## Quick Start
@@ -172,29 +190,62 @@ let app = Router::new()
 
 ## SPA Authentication
 
-For single-page applications, use cookie-based CSRF protection:
+Enable `rf-sanctum/spa-session` and choose an `rf-web` session store. The
+`rf-web/session-postgres` and `rf-web/session-sqlite` features let application
+instances share a database-backed session store and preserve sessions across
+restarts.
 
-```rust
-use rf_sanctum::spa::sanctum_csrf_cookie;
+```rust,ignore
+use axum::{routing::{get, post}, Extension, Router};
+use rf_sanctum::{spa::{session_csrf_cookie, SpaSession}, SanctumGuard};
+use rf_web::{SessionConfig, SessionMiddleware};
+use std::time::Duration;
 
-let app = Router::new()
-    .route("/sanctum/csrf-cookie", get(sanctum_csrf_cookie));
+// Supply the same PostgreSQL pool and namespace to all application instances.
+let cookie = SessionConfig::new()
+    .cookie_name("__Host-rf_session")
+    .secure(true)
+    .session_cookie();
+let sessions = SessionMiddleware::postgres(
+    session_pool, "my-application", cookie, Duration::from_secs(3600),
+).await?;
+let spa = SpaSession::new("https://app.example.com")?;
+
+let browser = Router::new()
+    .route("/sanctum/csrf-cookie", get(session_csrf_cookie))
+    .route("/login", post(login_handler))
+    .route("/logout", post(logout_handler));
+let api = Router::new().route("/api/user", get(user_handler));
+let app = spa.browser_routes(browser, sessions.clone())
+    .merge(spa.protect(api, sessions))
+    .layer(Extension(account_database)); // Arc<sea_orm::DatabaseConnection>
 ```
 
-Client-side:
+After verifying credentials, call `SpaSession::login(account_id)` in the
+login handler. This discards pre-login data and rotates the cookie and CSRF
+token. Call `SpaSession::logout()` to invalidate the session. Use
+`SanctumGuard<User>` on every handler behind `SpaSession::protect`.
 
-```javascript
-// 1. Get CSRF cookie
-await fetch('/sanctum/csrf-cookie', { credentials: 'include' });
+In the browser, fetch `GET /sanctum/csrf-cookie` with credentials before login
+and again after login. For subsequent unsafe requests, send the latest
+`XSRF-TOKEN` cookie value in `X-XSRF-TOKEN`. If the SPA runs on a separate
+same-site origin, configure it explicitly with `SpaSession::allow_origin`.
+Set credentialed CORS for that origin outside the session layer, and expose
+the `X-XSRF-TOKEN` response header so the SPA can read the token across
+origins. A request with no Origin header needs same-origin Fetch Metadata.
 
-// 2. Make authenticated requests
-await fetch('/api/user', {
-    credentials: 'include',
-    headers: {
-        'X-XSRF-TOKEN': getCookie('XSRF-TOKEN'),
-    },
-});
-```
+Any Authorization header on a protected route selects token authentication.
+Invalid, expired, and revoked credentials return an authentication error.
+Token ability checks apply to personal access tokens. Use the authenticated
+account's application policies for SPA authorization.
+
+### Upgrading existing SPA routes
+
+Replace the previous `Extension<i64>` setup with the browser and protected
+routes above. The guard reads the account ID from the server-side session
+established by `SpaSession::login`. Mount `session_csrf_cookie` for the new
+token and let existing clients sign in again. The legacy double-submit
+helpers in `spa` remain available for applications that use them separately.
 
 ## Token Management
 
@@ -310,8 +361,7 @@ let config = SanctumConfig::new()
     .with_prefix("myapp_")
     .with_expiration(Duration::days(7))
     .with_prune_after_days(30)
-    .with_device_tracking(true)
-    .add_stateful_domain("app.example.com");
+    .with_device_tracking(true);
 
 // Store in request extensions for guard to use
 // parts.extensions.insert(config);

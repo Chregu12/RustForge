@@ -61,29 +61,10 @@ feature flags to review a specific binary's dependencies.
 
 ## MSRV policy
 
-### Declared MSRV
-
-Use **Rust 1.94.1 or newer**. The workspace declares this minimum in
-[Cargo.toml](../Cargo.toml). The database layer uses SeaORM 2 and SQLx 0.9
-even when SQLite is disabled. Both require at least Rust 1.94.0. The locked
-AWS SDKs require 1.94.1. Keep one supported baseline for both driver sets.
-
-### Tested toolchains
-
-Use the **Rust 1.96.0** version pinned in [rust-toolchain.toml](../rust-toolchain.toml)
-for workspace development and the Clippy gate. The [MSRV job](../.github/workflows/ci.yml)
-explicitly overrides the workspace pin. To reproduce the checks, run the following
-from the repository root.
-
-```sh
-rustup toolchain install 1.94.1 --profile minimal
-cargo +1.94.1 check --locked -p rf -p reference-app --no-default-features
-cargo +1.94.1 check --locked -p rf-core -p rf-web -p rf-validation \
-  -p rf-macros -p rf-routing -p rf-storage -p rf -p rustforge \
-  -p reference-app -p rf-swagger --features rf/sqs-queue,rf/s3-sigv4a
-```
-
-Test additional drivers and optional extensions with the deployment toolchain.
+The supported workspace toolchain is **Rust 1.96.0**, pinned in
+`rust-toolchain.toml`. The release lockfile and current database, mail, and
+storage dependencies determine this baseline. The `msrv` CI job checks both
+facades and the reference application on Rust 1.96.0 with `--locked`.
 
 ### MSRV bump policy
 
@@ -124,34 +105,41 @@ an exact git revision and test upgrades themselves.
 
 ## Downstream consumption
 
-Because RustForge is **not published to crates.io**, downstreams consume it
-via git or path dependencies.
+Use a local checkout or a pinned Git revision. RustForge distributes this
+candidate through GitHub.
 
 ### Path dependency for this checkout
 
-The new server and controller examples use local changes. Point Cargo at
-the checkout containing those changes. For a sibling directory named
-`RustForge`, use the following entry.
-
-```toml
-[dependencies]
-rf = { path = "../RustForge/crates/rf" }
-```
-
-The [minimal generator](../crates/forge-cli/src/commands/new.rs) computes
-the path for you. A build that uses this path needs the framework source
-at build time. Commit the consuming application's lockfile.
+[Forge](../crates/forge-cli/README.md) writes the dependencies and database
+driver patches for new applications. For a sibling project, copy the
+[manifest example](BUILD_AN_API.md#create-an-application) to the consuming
+workspace root and adjust the relative paths. Keep the checkout and its
+`vendor/` directory available at build time.
 
 ### Git dependencies
 
-For a published revision, select a tested tag or full commit and use the same
-revision for each RF dependency. The following example targets the older
-release candidate. It predates the APIs in the current README.
+Select a published [release](https://github.com/Chregu12/RustForge/releases).
+The manifest below targets the `v1.0.0-rc.3` tag. Before the tag is available,
+replace each `tag` with `rev` and set its value to the same full commit hash.
+Cargo applies patches at the root of the consuming workspace. Include all
+five entries there to keep database transports on the same revision as `rf`.
 
 ```toml
 [dependencies]
-rf = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2" }
+rf = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3", default-features = false, features = ["sqlite"] }
+
+[patch.crates-io]
+sqlx-core = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
+sqlx-postgres = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
+sqlx-mysql = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
+mongodb = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
+tiberius = { git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.3" }
 ```
+
+For a new project, start with a copy of the release lockfile. Run
+`cargo check`, review the resolved sources with `cargo tree`, and commit
+the application's `Cargo.lock`. Use `cargo build --locked` in CI. Cargo
+can report unused patches for drivers disabled in your feature set.
 
 ### Version scheme
 
@@ -167,15 +155,16 @@ whole checkout.
 
 Before tagging a candidate, repeat the [dependency review](PRODUCTION_READINESS.md#dependency-review)
 on the exact lockfile. Run the following commands independently with
-`cargo-audit`, `cargo-deny`, Node.js 20+, PostgreSQL server tools and a Docker engine with BuildKit.
+`cargo-audit`, `cargo-deny`, Node.js 20+, PostgreSQL server tools, Python 3.11+,
+`jq`, a Docker engine with BuildKit and Compose v2, and the OpenSSL CLI
+required by the [Linux staging guide](LINUX_STAGING.md#prepare-the-host).
 
 ```sh
 cargo audit
 cargo deny --locked check
 python3 scripts/check-reference-dependencies.py --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
 python3 scripts/check-guide-examples.py --http --postgres-bin "$(pg_config --bindir)"
-bash scripts/reference-container-smoke.sh
-bash scripts/reference-container-smoke.sh --postgres
+cargo e2e-check --postgres --compose
 ```
 
 The profile check examines the four [driver combinations](../examples/reference-app/README.md#build-profiles)

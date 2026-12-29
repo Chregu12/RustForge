@@ -7,28 +7,15 @@
 # ---------------------------------------------------------------------------
 # ADVISORIES
 # ---------------------------------------------------------------------------
-# cargo-deny 0.20 removed vulnerability/unmaintained/notice/unsound top-level
-# keys.  Vulnerabilities are now always errors unless the specific advisory ID
-# is listed in `ignore`.  Unmaintained/unsound/notice advisories are also
-# errors by default; suppress them via `ignore` entries.
+# Report all RustSec advisories. No vulnerability is exempted.
 [advisories]
 version = 2
-
-# Warn on yanked crates, do not fail the build.
-yanked = "warn"
-
+yanked = "deny"
 ignore = [
-    # -------------------------------------------------------------------
-    # UNMAINTAINED — transitive deps, no direct alternative available
-    # -------------------------------------------------------------------
-    # bincode 1.3.3 — transitive dep of several serialisation crates.
-    { id = "RUSTSEC-2025-0141", reason = "Transitive dep; bincode 1.x is frozen but widely used and builds; migration to bincode 2.x depends on upstream crates." },
-    # number_prefix 0.4.0 — pulled in by indicatif.
-    { id = "RUSTSEC-2025-0119", reason = "Transitive dep of indicatif; pure-function crate with no security surface." },
-    # paste 1.0.15 — proc-macro; pulled in by several macro crates.
-    { id = "RUSTSEC-2024-0436", reason = "Transitive proc-macro dep; paste is still in wide use and builds; no exploitable surface." },
-    # yaml-rust 0.4.5 — pulled in by config crate.
-    { id = "RUSTSEC-2024-0320", reason = "Transitive dep of the config crate; yaml-rust is read-only parsing; no network/exec surface." },
+    # These two exceptions cover maintenance notices only. cargo audit runs
+    # independently and reports both. Review the exceptions on each RC.
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4 types are public API across auth, ORM and GraphQL. Introduce replacement time types at API boundaries before dropping 0.4 compatibility. See docs/RELEASE_VERIFICATION.md." },
+    { id = "RUSTSEC-2024-0436", reason = "rav1e 0.8 still uses paste at compile time. Recheck the AVIF encoder on each image dependency update." },
 ]
 
 # ---------------------------------------------------------------------------
@@ -62,9 +49,7 @@ allow = [
                           # files must be shared but do not infect the rest.
     "LGPL-2.1-or-later",  # r-efi (UEFI interface bindings); LGPL only requires
                           # sharing modifications to the library itself.
-    "BSL-1.0",            # Business Source License — used by ryu, clipboard-win,
-                          # whoami.  Converts to Apache-2.0 after 4 years; no
-                          # restrictions on production application use.
+    "BSL-1.0",            # Boost Software License 1.0
 ]
 
 # Workspace crates that inherit "MIT OR Apache-2.0" from the workspace root but
@@ -238,9 +223,7 @@ name = "rf-upload"
 # BANS
 # ---------------------------------------------------------------------------
 [bans]
-# Warn (not fail) on duplicate dep versions — the lockfile has intentional
-# dual-version situations (e.g. reqwest 0.11 from async-stripe, rand 0.7/0.8/0.9
-# from different transitive deps).
+# Different SDKs currently require different reqwest and rand versions.
 multiple-versions = "warn"
 
 # Allow wildcards in version specifiers (common in optional deps).

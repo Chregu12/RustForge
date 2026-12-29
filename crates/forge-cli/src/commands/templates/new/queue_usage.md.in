@@ -1,0 +1,74 @@
+## Run a database job
+
+Use the same SQLite file or PostgreSQL database for the producer and worker.
+Run the installer again after recreating the schema.
+
+```text
+forge queue install
+forge queue dispatch 731 --queue exports
+forge queue work --queue exports --once
+forge queue failed --queue exports
+```
+
+The sample job writes `storage/reports/731.txt`. Use
+`forge queue listen --queue exports` to keep consuming jobs. Stop with
+Ctrl+C, Ctrl+Break on Windows or SIGTERM on Unix. Jobs may run again after
+an interrupted acknowledgement. Design handlers to tolerate replay. Inspect
+the failure and fix its cause before running
+`forge queue retry ID --queue exports`. Use a process supervisor to set
+memory limits and restart the worker after changing code.
+
+Use `forge queue flush --queue exports --hours 168` to remove failures
+older than seven days. Omitting both filters removes every failed job.
+In production, removal requires `--force`.
+
+### Named queue connections and operator controls
+
+The `database` connection uses the starter's normal `DATABASE_URL`.
+Add `config/queues.json` to select another default or add named databases and
+Redis queues. Store connection strings in environment variables.
+
+```json
+{
+  "default": "database",
+  "connections": {
+    "billing": { "driver": "database", "url_env": "BILLING_DATABASE_URL" },
+    "reports": { "driver": "redis", "url_env": "REPORTS_REDIS_URL", "prefix": "reports" }
+  }
+}
+```
+
+Supply this file to the deployed application if you use named connections,
+for example by mounting it at `/app/config/queues.json` in the generated
+image. Each named database connection should point to its own queue
+database or schema. Run `forge queue:install --connection billing` before
+using it. Enable `queue-redis` in the generated project's default Cargo
+features to use a Redis connection. Remote Redis requires a trusted
+`rediss://` endpoint supporting pure ML-KEM TLS. Explicit loopback Redis is
+available for local development. Failed-job listing, replay and flush in
+the starter console are database operations.
+
+```sh
+forge queue:pause --connection billing --queue default
+forge queue:status --connection billing --queue default
+forge queue:continue --connection billing --queue default
+forge queue:restart --connection billing
+forge queue:pause --all
+forge queue:continue --all
+forge queue:monitor --connection billing --queue default --max 100
+```
+
+Pausing prevents new reservations in the selected logical queue, connection
+or entire deployment. Existing attempts finish and acknowledge their jobs.
+Each pause scope stays in effect until resumed at the same scope. Use
+`queue:restart --all` to drain workers on every connection, or select one
+connection to restart its workers. The command increments the corresponding
+generation and workers from the previous generation exit for their
+supervisor to restart. The monitor compares depth to the threshold and passes a
+`QueueBusy` event to the application's `src/jobs/mod.rs` handler.
+
+The default control store coordinates processes sharing the same project
+directory. Across hosts, enable `queue-redis`, set
+`RF_CONTROL_REDIS_URL` and assign all cooperating processes the same
+`RF_CONTROL_NAMESPACE`. Use durable shared Redis. Workers surface control
+store failures and stop taking new work until a supervisor restarts them.

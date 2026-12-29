@@ -3,11 +3,18 @@
 use rf_macros::auto_await;
 
 struct Cache;
-impl Cache { fn get(_k: &str) -> Result<i64, String> { Ok(5) } }   // sync
-async fn afind() -> i64 { 10 }                                      // async
+impl Cache {
+    fn get(_k: &str) -> Result<i64, String> {
+        Ok(5)
+    }
+} // sync
+async fn afind() -> i64 {
+    10
+} // async
 
 #[auto_await(also("afind"))]
-fn handler() -> Result<i64, String> {            // <-- note: NO `async` keyword
+fn handler() -> Result<i64, String> {
+    // <-- note: NO `async` keyword
     let c = Cache::get("k")?;
     let a = afind();
     Ok(c + a)

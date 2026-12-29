@@ -3,12 +3,35 @@
 //! Gates provide a simple, closure-based approach to authorization.
 //! They're perfect for simple permission checks that don't need a full policy.
 
-use crate::error::{AuthorizationError, AuthorizationResult};
+use crate::{AuthorizationResult, Decision};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 /// A gate callback function that takes a user and ability name
 pub type GateCallback<U> = Arc<dyn Fn(&U, &str) -> bool + Send + Sync>;
+
+type Decide<U> = Arc<dyn Fn(&U, &str) -> Option<Decision> + Send + Sync>;
+type After<U> = Arc<dyn Fn(&U, &str, Option<Decision>) -> Option<Decision> + Send + Sync>;
+
+enum Rule<U> {
+    Boolean(GateCallback<U>),
+    Decision(Decide<U>),
+}
+
+impl<U> Clone for Rule<U> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Boolean(check) => Self::Boolean(Arc::clone(check)),
+            Self::Decision(check) => Self::Decision(Arc::clone(check)),
+        }
+    }
+}
+
+struct GateConfig<U> {
+    rules: HashMap<String, Rule<U>>,
+    before: Vec<Decide<U>>,
+    after: Vec<After<U>>,
+}
 
 /// Gate manager for simple permission checks
 ///
@@ -65,14 +88,18 @@ pub type GateCallback<U> = Arc<dyn Fn(&U, &str) -> bool + Send + Sync>;
 /// assert!(gate.authorize(&regular_user, "delete-post").is_err());
 /// ```
 pub struct Gate<U> {
-    abilities: Arc<Mutex<HashMap<String, GateCallback<U>>>>,
+    config: Arc<Mutex<GateConfig<U>>>,
 }
 
 impl<U> Gate<U> {
     /// Create a new Gate instance
     pub fn new() -> Self {
         Self {
-            abilities: Arc::new(Mutex::new(HashMap::new())),
+            config: Arc::new(Mutex::new(GateConfig {
+                rules: HashMap::new(),
+                before: Vec::new(),
+                after: Vec::new(),
+            })),
         }
     }
 
@@ -96,8 +123,37 @@ impl<U> Gate<U> {
     /// }));
     /// ```
     pub fn define(&mut self, ability: impl Into<String>, callback: GateCallback<U>) {
-        let mut abilities = self.abilities.lock().unwrap();
-        abilities.insert(ability.into(), callback);
+        self.config
+            .lock()
+            .unwrap()
+            .rules
+            .insert(ability.into(), Rule::Boolean(callback));
+    }
+
+    /// Register an ability that can return a rich outcome or defer to after hooks.
+    pub fn define_decision(
+        &mut self,
+        ability: impl Into<String>,
+        check: impl Fn(&U, &str) -> Option<Decision> + Send + Sync + 'static,
+    ) {
+        self.config
+            .lock()
+            .unwrap()
+            .rules
+            .insert(ability.into(), Rule::Decision(Arc::new(check)));
+    }
+
+    /// Register a hook that can decide a configured ability before its rule runs.
+    pub fn before(&mut self, hook: impl Fn(&U, &str) -> Option<Decision> + Send + Sync + 'static) {
+        self.config.lock().unwrap().before.push(Arc::new(hook));
+    }
+
+    /// Observe a decision and supply a fallback when it is still undecided.
+    pub fn after(
+        &mut self,
+        hook: impl Fn(&U, &str, Option<Decision>) -> Option<Decision> + Send + Sync + 'static,
+    ) {
+        self.config.lock().unwrap().after.push(Arc::new(hook));
     }
 
     /// Check if a user is allowed to perform an ability
@@ -118,13 +174,33 @@ impl<U> Gate<U> {
     /// }
     /// ```
     pub fn allows(&self, user: &U, ability: &str) -> bool {
-        let abilities = self.abilities.lock().unwrap();
+        self.inspect(user, ability).is_allowed()
+    }
 
-        if let Some(callback) = abilities.get(ability) {
-            callback(user, ability)
-        } else {
-            false // Deny by default if ability not found
+    /// Resolve a configured ability. An unregistered ability is denied.
+    pub fn inspect(&self, user: &U, ability: &str) -> Decision {
+        let Ok(config) = self.config.lock() else {
+            return Decision::Deny;
+        };
+        let Some(rule) = config.rules.get(ability).cloned() else {
+            return Decision::Deny;
+        };
+        let (before, after) = (config.before.clone(), config.after.clone());
+        drop(config);
+
+        let mut result =
+            before
+                .iter()
+                .find_map(|hook| hook(user, ability))
+                .or_else(|| match rule {
+                    Rule::Boolean(check) => Some(check(user, ability).into()),
+                    Rule::Decision(check) => check(user, ability),
+                });
+        for hook in after {
+            let fallback = hook(user, ability, result);
+            result = result.or(fallback);
         }
+        result.unwrap_or(Decision::Deny)
     }
 
     /// Check if a user is denied from performing an ability
@@ -168,40 +244,34 @@ impl<U> Gate<U> {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn authorize(&self, user: &U, ability: &str) -> AuthorizationResult<()> {
-        if self.allows(user, ability) {
-            Ok(())
-        } else {
-            Err(AuthorizationError::Forbidden(format!(
-                "User not authorized for ability: {}",
-                ability
-            )))
-        }
+        self.inspect(user, ability).authorize(ability)
     }
 
-    /// Check if an ability is defined
+    /// Check if an ability is defined.
     pub fn has(&self, ability: &str) -> bool {
-        let abilities = self.abilities.lock().unwrap();
-        abilities.contains_key(ability)
+        self.config
+            .lock()
+            .is_ok_and(|config| config.rules.contains_key(ability))
     }
 
-    /// Remove an ability
+    /// Remove an ability.
     pub fn forget(&mut self, ability: &str) {
-        let mut abilities = self.abilities.lock().unwrap();
-        abilities.remove(ability);
+        self.config.lock().unwrap().rules.remove(ability);
     }
 
-    /// Get all defined ability names
+    /// Get all defined ability names.
     pub fn all(&self) -> Vec<String> {
-        let abilities = self.abilities.lock().unwrap();
-        abilities.keys().cloned().collect()
+        self.config.lock().unwrap().rules.keys().cloned().collect()
     }
 
-    /// Define multiple abilities at once
+    /// Define multiple boolean abilities at once.
     pub fn define_many(&mut self, definitions: Vec<(&str, GateCallback<U>)>) {
-        let mut abilities = self.abilities.lock().unwrap();
-        for (name, callback) in definitions {
-            abilities.insert(name.to_string(), callback);
-        }
+        let mut config = self.config.lock().unwrap();
+        config.rules.extend(
+            definitions
+                .into_iter()
+                .map(|(name, callback)| (name.to_owned(), Rule::Boolean(callback))),
+        );
     }
 
     /// Check multiple abilities (user must have ALL)
@@ -224,7 +294,7 @@ impl<U> Default for Gate<U> {
 impl<U> Clone for Gate<U> {
     fn clone(&self) -> Self {
         Self {
-            abilities: Arc::clone(&self.abilities),
+            config: Arc::clone(&self.config),
         }
     }
 }
@@ -235,7 +305,7 @@ mod tests {
 
     #[derive(Clone)]
     struct TestUser {
-        id: i64,
+        id: u64,
         is_admin: bool,
         permissions: Vec<String>,
     }
@@ -289,12 +359,12 @@ mod tests {
         );
 
         let user_with_permission = TestUser {
-            id: 1,
+            id: 2,
             is_admin: false,
             permissions: vec!["view-dashboard".to_string()],
         };
         let user_without_permission = TestUser {
-            id: 2,
+            id: 3,
             is_admin: false,
             permissions: vec![],
         };
@@ -312,7 +382,7 @@ mod tests {
         let gate: Gate<TestUser> = Gate::new();
 
         let user = TestUser {
-            id: 1,
+            id: 2,
             is_admin: true,
             permissions: vec![],
         };
@@ -406,12 +476,12 @@ mod tests {
         );
 
         let user_with_one = TestUser {
-            id: 1,
+            id: 2,
             is_admin: false,
             permissions: vec!["read".to_string()],
         };
         let user_with_none = TestUser {
-            id: 2,
+            id: 3,
             is_admin: false,
             permissions: vec![],
         };
@@ -455,7 +525,7 @@ mod tests {
         );
 
         let user = TestUser {
-            id: 1,
+            id: 2,
             is_admin: false,
             permissions: vec!["dynamic".to_string()],
         };

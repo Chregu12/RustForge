@@ -22,7 +22,7 @@
 //! node bootstrap/ssr/ssr.js
 //! ```
 //!
-//! By default it listens on `http://127.0.0.1:13714`.
+//! By default it listens on `http://127.0.0.1:13714/render`.
 //!
 //! ## Example
 //!
@@ -55,7 +55,7 @@ use serde::{Deserialize, Serialize};
 pub struct SsrConfig {
     /// Full URL of the running Inertia SSR server.
     ///
-    /// Defaults to `http://127.0.0.1:13714`.
+    /// Defaults to `http://127.0.0.1:13714/render`.
     pub url: String,
 
     /// Request timeout in seconds. Defaults to `5`.
@@ -65,7 +65,7 @@ pub struct SsrConfig {
 impl Default for SsrConfig {
     fn default() -> Self {
         Self {
-            url: "http://127.0.0.1:13714".to_string(),
+            url: "http://127.0.0.1:13714/render".to_string(),
             timeout_secs: 5,
         }
     }
@@ -83,7 +83,7 @@ impl SsrConfig {
     /// Read `INERTIA_SSR_URL` and `INERTIA_SSR_TIMEOUT` from the environment.
     pub fn from_env() -> Self {
         let url = std::env::var("INERTIA_SSR_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:13714".to_string());
+            .unwrap_or_else(|_| "http://127.0.0.1:13714/render".to_string());
         let timeout_secs = std::env::var("INERTIA_SSR_TIMEOUT")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -112,26 +112,22 @@ pub struct SsrRendered {
 /// returning the standard client-side Inertia bootstrap HTML so the application
 /// continues to work without SSR.
 pub struct SsrClient {
-    config: SsrConfig,
     #[cfg(feature = "ssr")]
-    http: reqwest::Client,
+    transport: Result<(reqwest::Url, reqwest::Client), String>,
 }
 
 impl SsrClient {
-    /// Create a new SSR client with the given configuration.
+    /// Create an SSR client. Invalid endpoints produce a render error before any request.
     pub fn new(config: SsrConfig) -> Self {
         #[cfg(feature = "ssr")]
         {
-            let http = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(config.timeout_secs))
-                .build()
-                .expect("Failed to build reqwest client");
-            Self { config, http }
+            let transport = ssr_transport(&config);
+            Self { transport }
         }
-
         #[cfg(not(feature = "ssr"))]
         {
-            Self { config }
+            let _ = config;
+            Self {}
         }
     }
 
@@ -153,13 +149,18 @@ impl SsrClient {
     pub async fn render(&self, page: &InertiaResponse) -> crate::error::Result<SsrRendered> {
         #[cfg(feature = "ssr")]
         {
-            let response = self
-                .http
-                .post(&self.config.url)
+            let (endpoint, client) = self
+                .transport
+                .as_ref()
+                .map_err(|reason| InertiaError::Render(reason.clone()))?;
+            let response = client
+                .post(endpoint.clone())
                 .json(page)
                 .send()
                 .await
-                .map_err(|e| InertiaError::Render(format!("SSR server request failed: {e}")))?;
+                .map_err(|e| {
+                    InertiaError::Render(format!("SSR server request failed: {}", e.without_url()))
+                })?;
 
             if !response.status().is_success() {
                 return Err(InertiaError::Render(format!(
@@ -168,9 +169,22 @@ impl SsrClient {
                 )));
             }
 
-            let rendered: SsrRendered = response.json().await.map_err(|e| {
-                InertiaError::Render(format!("Failed to parse SSR server response: {e}"))
-            })?;
+            let mut response = response;
+            let mut data = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|e| {
+                InertiaError::Render(format!(
+                    "Failed to read SSR server response: {}",
+                    e.without_url()
+                ))
+            })? {
+                if chunk.len() > 2 * 1024 * 1024 - data.len() {
+                    return Err(InertiaError::Render(
+                        "SSR server response is too large".into(),
+                    ));
+                }
+                data.extend_from_slice(&chunk);
+            }
+            let rendered: SsrRendered = serde_json::from_slice(&data)?;
 
             Ok(rendered)
         }
@@ -201,6 +215,11 @@ impl SsrClient {
         let escaped_json = page_json
             .replace('&', "&amp;")
             .replace('\'', "&#x27;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let root_element_id = root_element_id
+            .replace('&', "&amp;")
+            .replace('"', "&quot;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
 
@@ -249,6 +268,28 @@ impl SsrClient {
     }
 }
 
+#[cfg(feature = "ssr")]
+fn ssr_transport(config: &SsrConfig) -> Result<(reqwest::Url, reqwest::Client), String> {
+    let url = reqwest::Url::parse(&config.url).map_err(|_| "Invalid SSR endpoint".to_owned())?;
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return Err("SSR endpoint must not contain credentials or a fragment".into());
+    }
+    let client = rf_tls::http_client_builder_for(&url)
+        .map_err(|error| format!("SSR transport configuration: {error}"))?
+        .no_proxy()
+        .resolve_to_addrs(
+            "localhost",
+            &[
+                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+            ],
+        )
+        .timeout(std::time::Duration::from_secs(config.timeout_secs))
+        .build()
+        .map_err(|_| "Could not configure SSR transport".to_owned())?;
+    Ok((url, client))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,27 +298,111 @@ mod tests {
     #[test]
     fn test_ssr_config_default() {
         let cfg = SsrConfig::default();
-        assert_eq!(cfg.url, "http://127.0.0.1:13714");
+        assert_eq!(cfg.url, "http://127.0.0.1:13714/render");
         assert_eq!(cfg.timeout_secs, 5);
+    }
+
+    #[cfg(feature = "ssr")]
+    #[test]
+    fn rejects_unsafe_ssr_destinations_before_rendering() {
+        for url in [
+            "http://renderer.example.test/render",
+            "http://0.0.0.0:13714/render",
+            "file:///private/render",
+            "https://account:secret@renderer.example.test/render",
+            "https://renderer.example.test/render#fragment",
+        ] {
+            assert!(ssr_transport(&SsrConfig::new(url)).is_err());
+        }
+        for url in [
+            "https://renderer.example.test/render",
+            "http://localhost:13714/render",
+            "http://127.0.0.1:13714/render",
+            "http://[::1]:13714/render",
+        ] {
+            assert!(ssr_transport(&SsrConfig::new(url)).is_ok());
+        }
+    }
+
+    #[cfg(feature = "ssr")]
+    #[tokio::test]
+    async fn refuses_renderer_redirect_without_posting_page_props_to_destination() {
+        use axum::{http::StatusCode, response::Redirect, routing::post, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let destination = requests.clone();
+        let app = Router::new()
+            .route("/render", post(|| async { Redirect::temporary("/other") }))
+            .route(
+                "/other",
+                post(move || async move {
+                    destination.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!("http://{}/render", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let page = InertiaResponse::new("Home/Index", Props::new(), "/", "1.0");
+        let error = SsrClient::new(SsrConfig::new(endpoint))
+            .render(&page)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("307"));
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        server.abort();
     }
 
     #[test]
     fn test_ssr_config_from_env_defaults() {
         unsafe { std::env::remove_var("INERTIA_SSR_URL") };
         let cfg = SsrConfig::from_env();
-        assert_eq!(cfg.url, "http://127.0.0.1:13714");
+        assert_eq!(cfg.url, "http://127.0.0.1:13714/render");
     }
 
+    #[cfg(not(feature = "ssr"))]
     #[tokio::test]
     async fn test_render_to_html_fallback() {
         let client = SsrClient::new(SsrConfig::default());
         let page = InertiaResponse::new("Home/Index", Props::new(), "/", "1.0");
+        let html = client
+            .render_to_html(&page, "app\" data-x=\"")
+            .await
+            .unwrap();
+        assert!(html.contains(r#"id="app&quot; data-x=&quot;" data-page="#));
+    }
 
-        // Without the `ssr` feature the fallback HTML is returned (no network call).
-        let html = client.render_to_html(&page, "app").await;
+    #[cfg(feature = "ssr")]
+    #[tokio::test]
+    async fn local_renderer_returns_html_and_escapes_root_id() {
+        use axum::{routing::post, Json, Router};
 
-        // With feature disabled → Err; without SSR feature → Ok (fallback HTML).
-        // Either way must not panic.
-        let _ = html;
+        let app = Router::new().route(
+            "/render",
+            post(|| async { Json(serde_json::json!({"head": [], "body": "<p>SSR fixture</p>"})) }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let endpoint = format!(
+            "http://localhost:{}/render",
+            listener.local_addr().unwrap().port()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let page = InertiaResponse::new("Home/Index", Props::new(), "/", "1.0");
+        let client = SsrClient::new(SsrConfig::new(endpoint));
+        let html = client
+            .render_to_html(&page, "app\" data-x=\"")
+            .await
+            .unwrap();
+        assert!(html.contains(r#"id="app&quot; data-x=&quot;" data-page="#));
+        assert!(html.contains("<p>SSR fixture</p>"));
+        server.abort();
     }
 }

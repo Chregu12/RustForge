@@ -1,10 +1,11 @@
 //! Code generators for different components
 
-use crate::{ModelOptions, ScaffoldEngine, ScaffoldResult};
+use crate::naming::{is_portable_name, is_rust_identifier};
+use crate::{ModelOptions, ScaffoldEngine, ScaffoldError, ScaffoldResult};
 use async_trait::async_trait;
 use jiff::Timestamp;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 /// Generator trait
 #[async_trait]
@@ -29,23 +30,32 @@ impl<'a> ModelGenerator<'a> {
         options: &ModelOptions<'_>,
     ) -> ScaffoldResult<PathBuf> {
         let naming = self.engine.naming();
-        let pascal_name = naming.to_pascal_case(name);
-        let snake_name = naming.to_snake_case(&pascal_name);
+        let (pascal_name, snake_name) = naming.component_names(name)?;
 
-        // Prepare template data
+        validate_model_fields(&options.fields)?;
         let fields: Vec<FieldData> = options
             .fields
             .iter()
-            .map(|(name, field_type)| FieldData {
-                name: name.to_string(),
-                field_type: field_type.to_string(),
+            .map(|&(name, field_type)| {
+                let rust_type = match field_type.trim() {
+                    "NaiveDateTime" => "jiff::civil::DateTime",
+                    "Option<NaiveDateTime>" => "Option<jiff::civil::DateTime>",
+                    rust_type => rust_type,
+                };
+                FieldData {
+                    name: name.to_string(),
+                    field_type: rust_type.to_string(),
+                    test_value: model_test_value(rust_type),
+                }
             })
             .collect();
+        let has_test_values = fields.iter().all(|field| field.test_value.is_some());
 
         let data = ModelData {
             name: pascal_name.clone(),
             snake_name: snake_name.clone(),
             fields,
+            has_test_values,
         };
 
         // Render template
@@ -79,12 +89,47 @@ struct ModelData {
     name: String,
     snake_name: String,
     fields: Vec<FieldData>,
+    has_test_values: bool,
 }
 
 #[derive(Serialize)]
 struct FieldData {
     name: String,
     field_type: String,
+    test_value: Option<&'static str>,
+}
+
+fn validate_model_fields(fields: &[(&str, &str)]) -> ScaffoldResult<()> {
+    let mut seen = HashSet::from([
+        "id".to_owned(),
+        "created_at".to_owned(),
+        "updated_at".to_owned(),
+    ]);
+    for &(name, field_type) in fields {
+        if !is_rust_identifier(name)
+            || field_type.trim().is_empty()
+            || !seen.insert(name.to_ascii_lowercase())
+        {
+            return Err(ScaffoldError::InvalidName(format!("model field {name}")));
+        }
+    }
+    Ok(())
+}
+
+fn model_test_value(field_type: &str) -> Option<&'static str> {
+    match field_type {
+        "String" => Some(r#"String::from("sample")"#),
+        "i32" | "i64" | "usize" | "u32" | "u64" => Some("42"),
+        "f32" | "f64" => Some("4.5"),
+        "bool" => Some("true"),
+        "Option<String>" => Some(r#"Some(String::from("sample"))"#),
+        "Option<i32>" | "Option<i64>" | "Option<usize>" | "Option<u32>" | "Option<u64>" => {
+            Some("Some(42)")
+        }
+        "Option<f32>" | "Option<f64>" => Some("Some(4.5)"),
+        "Option<bool>" => Some("Some(true)"),
+        _ => None,
+    }
 }
 
 /// Controller generator
@@ -99,8 +144,7 @@ impl<'a> ControllerGenerator<'a> {
 
     pub async fn generate(&self, name: &str, resource: bool) -> ScaffoldResult<PathBuf> {
         let naming = self.engine.naming();
-        let pascal_name = naming.to_pascal_case(name);
-        let snake_name = naming.to_snake_case(&pascal_name);
+        let (pascal_name, snake_name) = naming.component_names(name)?;
 
         // Extract model name
         let model_name = naming.extract_base(&pascal_name);
@@ -172,7 +216,9 @@ impl<'a> MigrationGenerator<'a> {
     pub async fn generate(&self, name: &str) -> ScaffoldResult<PathBuf> {
         let naming = self.engine.naming();
         let snake_name = naming.to_snake_case(name);
-
+        if !is_portable_name(name) || !is_portable_name(&snake_name) {
+            return Err(ScaffoldError::InvalidName(name.to_owned()));
+        }
         let data = MigrationData {
             name: name.to_string(),
             snake_name: snake_name.clone(),
@@ -207,8 +253,13 @@ impl<'a> MigrationGenerator<'a> {
         table_name: &str,
         fields: &[(&str, &str)],
     ) -> ScaffoldResult<PathBuf> {
+        if !is_portable_name(table_name) || table_name.contains('-') {
+            return Err(ScaffoldError::InvalidName(table_name.to_owned()));
+        }
+        validate_model_fields(fields)?;
+
         let naming = self.engine.naming();
-        let migration_name = format!("create_{}_table", table_name);
+        let migration_name = format!("create_{table_name}_table");
 
         let migration_fields: Vec<MigrationField> = fields
             .iter()
@@ -271,8 +322,7 @@ impl<'a> ServiceGenerator<'a> {
 
     pub async fn generate(&self, name: &str) -> ScaffoldResult<PathBuf> {
         let naming = self.engine.naming();
-        let pascal_name = naming.to_pascal_case(name);
-        let snake_name = naming.to_snake_case(&pascal_name);
+        let (pascal_name, snake_name) = naming.component_names(name)?;
 
         let data = ServiceData {
             name: pascal_name.clone(),
@@ -314,13 +364,18 @@ impl<'a> RepositoryGenerator<'a> {
 
     pub async fn generate(&self, name: &str, model_name: &str) -> ScaffoldResult<PathBuf> {
         let naming = self.engine.naming();
-        let pascal_name = naming.to_pascal_case(name);
-        let snake_name = naming.to_snake_case(&pascal_name);
+        let (pascal_name, snake_name) = naming.component_names(name)?;
 
         let data = RepositoryData {
             name: pascal_name.clone(),
             snake_name: snake_name.clone(),
             model_name: model_name.to_string(),
+            model_type: if model_name.contains("::") || model_name.contains('<') {
+                model_name.to_string()
+            } else {
+                let (model_type, model_module) = naming.component_names(model_name)?;
+                format!("crate::models::{model_module}::{model_type}")
+            },
         };
 
         // Render template
@@ -345,6 +400,7 @@ struct RepositoryData {
     name: String,
     snake_name: String,
     model_name: String,
+    model_type: String,
 }
 
 /// Map a Rust type to a SQLite column type string for use in plain-SQL migrations.
@@ -362,7 +418,8 @@ fn map_type_to_sql_type(rust_type: &str) -> String {
         "Timestamp" | "NaiveDateTime" => "TIMESTAMP NOT NULL".to_string(),
         // Optional variants — nullable columns
         "Option<String>" => "TEXT".to_string(),
-        "Option<i32>" | "Option<i64>" | "Option<bool>" => "INTEGER".to_string(),
+        "Option<i32>" | "Option<i64>" | "Option<usize>" | "Option<u32>" | "Option<u64>"
+        | "Option<bool>" => "INTEGER".to_string(),
         "Option<f32>" | "Option<f64>" => "REAL".to_string(),
         "Option<Timestamp>" | "Option<NaiveDateTime>" => "TIMESTAMP".to_string(),
         _ => "TEXT".to_string(),
@@ -391,21 +448,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_model_generator() {
+    async fn test_model_generator_preserves_types_and_tests_supported_values() {
         let dir = tempdir().unwrap();
         let engine = ScaffoldEngine::new(dir.path()).unwrap();
 
         let options = ModelOptions {
-            fields: vec![("name", "String"), ("age", "i32")],
+            fields: vec![
+                ("name", "String"),
+                ("weight", "f64"),
+                ("nickname", "Option<String>"),
+            ],
             with_migration: false,
             with_factory: false,
         };
+        let path = engine.generate_model("User", &options).await.unwrap();
+        let source = std::fs::read_to_string(path).unwrap();
+        assert!(source.contains("pub nickname: Option<String>"));
+        assert!(source.contains(r#"assert_eq!(model.nickname, Some(String::from("sample")))"#));
+        assert!(source.contains("assert_eq!(model.weight, 4.5)"));
+        assert!(!source.contains("&lt;"));
 
-        let result = engine.generate_model("User", &options).await;
-        assert!(result.is_ok());
+        let custom = ModelOptions {
+            fields: vec![("notes", "Vec<(i32, String)>")],
+            ..options
+        };
+        let path = engine.generate_model("CustomUser", &custom).await.unwrap();
+        let source = std::fs::read_to_string(path).unwrap();
+        assert!(source.contains("pub notes: Vec<(i32, String)>"));
+        assert!(!source.contains("#[test]"));
+    }
 
-        let path = result.unwrap();
-        assert!(path.exists());
+    #[tokio::test]
+    async fn rejects_repeated_and_reserved_model_fields_before_writing() {
+        let dir = tempdir().unwrap();
+        let engine = ScaffoldEngine::new(dir.path()).unwrap();
+        for fields in [
+            vec![("id", "String")],
+            vec![("name", "String"), ("name", "i64")],
+            vec![("type", "String")],
+        ] {
+            let options = ModelOptions {
+                fields,
+                with_migration: false,
+                with_factory: false,
+            };
+            assert!(matches!(
+                engine.generate_model("User", &options).await,
+                Err(ScaffoldError::InvalidName(_))
+            ));
+        }
+        assert!(!dir.path().join("src/models/user.rs").exists());
     }
 
     #[tokio::test]
@@ -413,11 +505,21 @@ mod tests {
         let dir = tempdir().unwrap();
         let engine = ScaffoldEngine::new(dir.path()).unwrap();
 
-        let result = engine.generate_controller("UserController", false).await;
-        assert!(result.is_ok());
+        let resource = engine
+            .generate_controller("UserController", true)
+            .await
+            .unwrap();
+        let resource = std::fs::read_to_string(resource).unwrap();
+        assert!(!resource.contains("StatusCode::CREATED"));
+        assert!(!resource.contains("StatusCode::NO_CONTENT"));
+        assert!(resource.contains("StatusCode::NOT_IMPLEMENTED"));
 
-        let path = result.unwrap();
-        assert!(path.exists());
+        let simple = engine
+            .generate_controller("SampleController", false)
+            .await
+            .unwrap();
+        let simple = std::fs::read_to_string(simple).unwrap();
+        assert!(simple.contains(r#"assert_eq!(data["id"], 42)"#));
     }
 
     #[tokio::test]
@@ -482,7 +584,7 @@ mod tests {
         let engine = ScaffoldEngine::new(dir.path()).unwrap();
 
         let options = ModelOptions {
-            fields: vec![("name", "String"), ("score", "i64")],
+            fields: vec![("group", "String"), ("score", "i64")],
             with_migration: true,
             with_factory: false,
         };
@@ -511,22 +613,22 @@ mod tests {
         let up_content = std::fs::read_to_string(&up_sql).unwrap();
         // Must contain a real CREATE TABLE for the pluralised table name
         assert!(
-            up_content.contains("CREATE TABLE IF NOT EXISTS articles"),
+            up_content.contains(r#"CREATE TABLE IF NOT EXISTS "articles""#),
             "up.sql must CREATE TABLE articles (plural of Article); got:\n{up_content}"
         );
         // Fields must appear with canonical SQLite types
         assert!(
-            up_content.contains("name TEXT NOT NULL"),
+            up_content.contains(r#""group" TEXT NOT NULL"#),
             "String field must map to TEXT NOT NULL; got:\n{up_content}"
         );
         assert!(
-            up_content.contains("score INTEGER NOT NULL"),
+            up_content.contains(r#""score" INTEGER NOT NULL"#),
             "i64 field must map to INTEGER NOT NULL; got:\n{up_content}"
         );
 
         let down_content = std::fs::read_to_string(&down_sql).unwrap();
         assert!(
-            down_content.contains("DROP TABLE IF EXISTS articles"),
+            down_content.contains(r#"DROP TABLE IF EXISTS "articles""#),
             "down.sql must DROP TABLE articles; got:\n{down_content}"
         );
     }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use tokio::sync::RwLock;
 
 use super::guard::{AuthError, Authenticatable, Credentials, Guard, Provider};
@@ -18,6 +18,13 @@ pub struct Session {
     pub expires_at: Timestamp,
 }
 
+fn expiration(now: Timestamp, ttl: Duration) -> Timestamp {
+    SignedDuration::try_from(ttl)
+        .ok()
+        .and_then(|duration| now.checked_add(duration).ok())
+        .unwrap_or(now)
+}
+
 impl Session {
     pub fn new(id: impl Into<String>, ttl: Duration) -> Self {
         let id = id.into();
@@ -29,14 +36,14 @@ impl Session {
             created_at: now,
             last_activity: now,
             // An unrepresentable expiry must not grant a fresh session.
-            expires_at: now.checked_add(ttl).unwrap_or(now),
+            expires_at: expiration(now, ttl),
         }
     }
 
     pub fn refresh(&mut self, ttl: Duration) {
         let now = Timestamp::now();
         self.last_activity = now;
-        self.expires_at = now.checked_add(ttl).unwrap_or(now);
+        self.expires_at = expiration(now, ttl);
     }
 
     pub fn is_expired(&self) -> bool {

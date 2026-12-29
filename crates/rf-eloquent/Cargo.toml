@@ -53,6 +53,7 @@ parking_lot = "0.12"
 lazy_static = "1.4"
 
 [dev-dependencies]
+rf-orm = { path = "../rf-orm", features = ["sqlite"] }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 # [[example]]
@@ -62,6 +63,9 @@ tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 [features]
 default = ["sqlite"]
 sqlite = ["rf-orm/sqlite"]
+mysql = ["rf-orm/mysql"]
+mongodb = ["rf-orm/mongodb"]
+sqlserver = ["rf-orm/sqlserver"]
 # AES-256-GCM encrypted attribute casting (pulls in rf-encryption, which is beta).
 # Required to use `CastType::Encrypted` with actual cryptography.
 encryption = ["dep:rf-encryption"]

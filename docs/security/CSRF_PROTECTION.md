@@ -1,56 +1,63 @@
-# CSRF protection for browser forms
+# Request forgery protection
 
-For state-changing requests authenticated by cookies, check that the
-submitted token belongs to the browser session that received it.
+Use `CsrfLayer` on routes that use browser session cookies. Put
+`session_scope` outside the CSRF layer so the token can be validated against
+the caller's session. Use a separate router for stateless APIs and webhooks.
 
-**The application must enforce session binding.** The
-[`rf-web` token store](../../crates/rf-web/src/csrf.rs) records token values
-and creation times in process memory. It has no session identifier.
-Registering `rf::session_scope` alongside a shared `CsrfLayer` does not
-connect the two stores. Do not rely on that combination alone for
-authenticated form submissions.
+In an HTTPS deployment, configure the public origin with `CsrfOriginPolicy`.
+When the request carries a matching `Origin` and `Sec-Fetch-Site: same-origin`,
+the browser check passes. Behind a TLS proxy, configure the HTTPS origin
+seen by the browser. [Laravel 13 origin verification](https://laravel.com/php/docs/13.x/csrf#origin-verification).
 
-## What the layer does
+```rust
+use axum::{
+    http::{header, StatusCode},
+    middleware,
+    routing::{get, post},
+    Router,
+};
+use rf::{session_scope, web::{CsrfLayer, CsrfOriginPolicy, InvalidCsrfOrigin}};
 
-The following API belongs to the `rf-web` crate, imported as `rf_web`.
-Install `CsrfLayer` explicitly on the protected Axum routes.
+fn browser_routes() -> Result<Router, InvalidCsrfOrigin> {
+    let policy = CsrfOriginPolicy::new("https://app.example.com")?;
+    let protection = CsrfLayer::new().with_origin_policy(policy);
+    let token_source = protection.clone();
 
-1. Clone the store with `layer.token_store().clone()` before attaching the
-   layer to the router. In the form handler, call `CsrfToken::generate()`
-   and `store.register(&token).await`. The
-   [Axum integration test](../../tests/probe-sweep/tests/csrf_protection.rs)
-   shows how the handler and layer share one store.
-2. `csrf_field(&token)` renders a hidden `_token` input.
-   `csrf_meta(&token)` renders a meta tag. A JavaScript client must send the
-   value in `X-CSRF-TOKEN` itself.
-3. The layer checks the header first. It also reads the configured field
-   from URL-encoded or multipart forms, buffering up to 4 MiB. For JSON or
-   larger uploads, send the header. A missing or invalid token returns 403.
-4. Successful validation consumes the token before the handler runs.
-   Issue a fresh token for another submission, including a retry after a
-   handler validation error.
+    Ok(Router::new()
+        .route("/csrf-token", get(move || {
+            let token_source = token_source.clone();
+            async move {
+                let token = token_source.session_token()
+                    .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+                Ok::<_, StatusCode>(([(header::CACHE_CONTROL, "no-store")], token.to_string()))
+            }
+        }))
+        .route("/save", post(|| async { StatusCode::NO_CONTENT }))
+        .layer(protection)
+        .layer(middleware::from_fn(session_scope)))
+}
+```
 
-The layer skips GET, HEAD and OPTIONS. Keep these methods read-only.
-`CsrfConfig::exempt` matches literal path prefixes. Review the full set of
-matching routes before adding an exception. The default lifetime is two
-hours. `lifetime_hours` can shorten it, but `CsrfToken::verify` still
-enforces a two-hour maximum. The HTML helper always uses `_token` even
-when the layer has a custom field name.
+For local HTTP development, use `CsrfLayer::new().bind_to_session()`. For
+a trusted frontend on a sibling origin, call
+`policy.allow_same_site("https://dashboard.example.com")?` to register that
+specific origin. The request must carry both the configured origin and
+`Sec-Fetch-Site: same-site`.
 
-## Application checks
+Requests without verified origin metadata use a session token by default.
+Submit it in the `X-CSRF-TOKEN` header or use the `_token` field in a
+URL-encoded or multipart form. Use `policy.origin_only()` when supported
+clients always send the required browser metadata. Failed verification
+returns HTTP 403.
 
-- Associate each issued token with the current session on the server.
-  Check the association before accepting a write. Invalidate outstanding
-  tokens when the login session changes. Keep tokens out of URLs and logs.
-- Test with two independent cookie jars. A token issued to the first
-  session must fail in the second. Also test missing, expired and reused
-  tokens, plus a valid submission with its original form fields intact.
-- Plan for restarts and replicas. The default token store and the
-  [session facade](../SESSIONS.md) both keep state in one process.
+Inside a handler covered by the layer, the `rf::prelude` helpers
+`csrf_token()` and `csrf_field()` use the current session token.
 
-The [layer and store tests](../../crates/rf-web/src/csrf.rs) cover
-single use, expiry, headers and form body preservation. The
-[session tests](../../crates/rf-web/src/session_facade.rs) cover session
-isolation and ID rotation separately. See the
-[OWASP CSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
-for the session checks required in the application.
+The session token can be reused until expiry. It rotates when
+`Session::regenerate()` changes the session ID and is discarded by
+`Session::flush()`. Use `CsrfConfig::lifetime_hours` to change the lifetime
+from two hours. The standalone `CsrfTokenStore` supports explicitly
+registered one-use tokens.
+
+Run the loopback HTTP verification with
+`cargo test --locked -p rf-web --test request_forgery`.

@@ -80,6 +80,8 @@ pub mod guard;
 
 // Auth features (require mail feature for email sending)
 #[cfg(feature = "mail")]
+mod mail_token;
+#[cfg(feature = "mail")]
 pub mod password_reset;
 pub mod remember_me;
 #[cfg(feature = "mail")]
@@ -91,10 +93,10 @@ pub use jwt::{Claims, JwtManager};
 pub use password::{HashAlgorithm, PasswordHasher};
 
 // Re-export facade types (Laravel-style static API)
-pub use facade::Auth;
 pub use auth_manager::{
     in_auth_scope, with_auth_scope, with_auth_scope_sync, AuthManager, UserProvider, GLOBAL_AUTH,
 };
+pub use facade::Auth;
 pub use guard::Guard;
 
 /// Ready-made JWT bearer-auth route guard. Apply it with

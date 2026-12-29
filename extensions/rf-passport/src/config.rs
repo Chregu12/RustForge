@@ -203,8 +203,8 @@ mod tests {
     fn test_default_config() {
         let config = PassportConfig::default();
         assert_eq!(config.access_token_lifetime, 3600);
-        assert_eq!(config.enforce_pkce, true);
-        assert_eq!(config.enable_password_grant, false);
+        assert!(config.enforce_pkce);
+        assert!(!config.enable_password_grant);
     }
 
     #[test]
@@ -215,8 +215,8 @@ mod tests {
             .enable_password_grant(true);
 
         assert_eq!(config.access_token_lifetime, 7200);
-        assert_eq!(config.enforce_pkce, false);
-        assert_eq!(config.enable_password_grant, true);
+        assert!(!config.enforce_pkce);
+        assert!(config.enable_password_grant);
     }
 
     #[test]

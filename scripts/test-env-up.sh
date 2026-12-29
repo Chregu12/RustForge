@@ -37,7 +37,7 @@ done
 echo ""
 echo "📊 Service URLs:"
 echo "  - Redis: redis://localhost:6379"
-echo "  - PostgreSQL: postgresql://rustforge:testpass@localhost:5432/rustforge_test"
+echo "  - PostgreSQL: postgresql://rustforge:testpass@localhost:5432/rustforge_test?sslmode=disable"
 echo "  - MailHog UI: http://localhost:8025"
 echo "  - MailHog SMTP: 127.0.0.1:${RF_TEST_SMTP_PORT:-1025}"
 if [[ ${RF_TEST_SMTP_PORT:-1025} != 1025 ]]; then

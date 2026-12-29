@@ -62,6 +62,10 @@ pub struct Package {
 
 impl Package {
     /// Create a new package with the given name
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "Preserve the public constructor that starts a fluent PackageBuilder"
+    )]
     pub fn new(name: impl Into<String>) -> PackageBuilder {
         PackageBuilder::new(name)
     }
@@ -83,16 +87,15 @@ impl Package {
             .get(tag)
             .ok_or_else(|| PackageError::PublishError(format!("Tag '{}' not found", tag)))?;
 
+        let mut plan = crate::PublishPlan::new(base_dest, Default::default())?;
         for asset_type in asset_types {
-            let dest = base_dest.as_ref().join(asset_type.default_path());
-            self.publish(asset_type.clone(), dest).await?;
+            plan.add(self, asset_type.clone())?;
         }
-
-        Ok(())
+        plan.apply()
     }
 
     /// Validate package name
-    fn validate_name(name: &str) -> PackageResult<()> {
+    pub(crate) fn validate_name(name: &str) -> PackageResult<()> {
         if name.is_empty() {
             return Err(PackageError::NameRequired);
         }
@@ -101,7 +104,7 @@ impl Package {
         let valid = name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        if !valid {
+        if !valid || name.starts_with('-') || name.ends_with('-') || name.len() > 128 {
             return Err(PackageError::InvalidName(
                 "Package name must be lowercase alphanumeric with hyphens".to_string(),
             ));

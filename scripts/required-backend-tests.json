@@ -1,0 +1,192 @@
+{
+  "package-discovery": [
+    "configured_target_env_and_explicit_target_have_cargo_precedence",
+    "target_features_aliases_and_exclusions_follow_cargo_resolution",
+    "malformed_providers_and_unmanaged_output_fail_without_changing_the_registry",
+    "discovered_providers_boot_and_resolve_lazily_in_a_real_application"
+  ],
+  "storage-fake": [
+    "fake_preserves_the_global_root_and_contains_configuration_changes",
+    "fake_scopes_survive_yields_and_isolate_parallel_writers",
+    "nested_fake_scopes_restore_on_unwind_and_cancelled_tasks_clean_up",
+    "facade_urls_encode_the_logical_key_and_use_distinct_fake_mounts"
+  ],
+  "jobs-fake": [
+    "facade_records_real_routing_metadata_and_leaves_every_backend_empty",
+    "sync_scopes_restore_the_outer_recorder_after_unwinding",
+    "fake_scopes_are_isolated_and_restore_the_caller",
+    "after_commit_fake_follows_registration_scope_even_when_commit_happens_later",
+    "jobs_fake_does_not_intercept_transactional_inserts_or_rollback"
+  ],
+  "event-facade": [
+    "facade_macros_and_compatibility_crate_share_one_listener_registry",
+    "event_macro_and_typed_facade_accept_payloads_without_serialization",
+    "selective_event_fakes_nest_and_capture_delays_without_starting_delivery",
+    "simultaneous_requests_and_aborted_tasks_restore_their_event_scopes",
+    "scoped_history_is_bounded_and_can_be_disabled_without_disabling_listeners"
+  ],
+  "feature-http": [
+    "separate_applications_resolve_the_same_account_in_different_stores",
+    "sqlite_namespaces_isolate_http_applications_using_one_database"
+  ],
+  "feature-views": [
+    "http_renders_rich_features_for_two_verified_users",
+    "allowlist_is_exact_and_an_error_never_renders_the_partial_snapshot"
+  ],
+  "http-contracts": [
+    "multipart_preview::tcp_multipart_preview_checks_only_selected_files_before_submission",
+    "multipart_preview::multipart_preview_rejects_ambiguous_inputs_and_enforces_independent_limits",
+    "validation_requests_accept_full_or_selected_fields_without_writes",
+    "invalid_selected_fields_return_messages_and_cross_field_rules_keep_the_payload",
+    "ambiguous_headers_unknown_fields_and_missing_authorization_cannot_call_the_write",
+    "tcp_preview_skips_the_handler_and_regular_submission_still_writes",
+    "tcp_nested_precognition_selects_concrete_fields_without_touching_submissions",
+    "nested_validation_keeps_literal_keys_separate_and_reports_concrete_paths",
+    "tcp_form_request_enforces_declared_rules_and_route_limits",
+    "application_isolates_concurrent_cache_memos_and_each_deferred_job",
+    "worker_gives_each_retry_an_independent_memo",
+    "download_macro_accepts_owned_paths_and_evaluates_them_once",
+    "download_streams_bounded_chunks_from_an_open_file_and_detects_truncation",
+    "invalid_names_and_missing_files_do_not_serve_a_previous_body",
+    "generated_download_preserves_backpressure_and_reports_stream_errors",
+    "utf8_download_headers_and_file_bytes_reach_an_http_client",
+    "encodes_multiline_updates_and_one_custom_final_event",
+    "error_ends_body_without_disclosing_source_or_sending_a_success_marker",
+    "dropping_a_body_cancels_the_producer",
+    "tcp_stream_flushes_first_event_before_producer_completes",
+    "deferred_jobs_wait_for_http_stream_completion_and_keep_the_trace",
+    "deferred_jobs_skip_failed_responses_and_isolate_concurrent_empty_ones",
+    "validates_nested_rows_with_indexed_errors_and_unicode_lengths",
+    "conditional_presence_is_checked_before_skipping_nulls",
+    "optional_required_fields_dates_and_numeric_formats_are_checked",
+    "uniqueness_excludes_only_the_loaded_records_own_identifier",
+    "validates_string_formats_and_numeric_sizes_on_typed_fields",
+    "generic_objects_preserve_nested_paths_and_missing_field_errors",
+    "derived_database_rules_use_the_field_name_by_default_and_hide_internal_names",
+    "unknown_chunked_and_declared_lengths_obey_the_same_limit",
+    "limit_applies_to_decoded_gzip_and_preserves_text_charsets",
+    "bounded_json_and_fake_requests_obey_per_request_overrides",
+    "fake_clients_are_task_local_and_follow_batch_builders",
+    "nested_fakes_cancellation_and_unmatched_requests_cannot_escape",
+    "facade_posts_json_over_tcp_and_preserves_failure_status"
+  ],
+  "rf-cache": [
+    "named_redis_memo_isolated_and_invalidated",
+    "config::tests::test_redis_config",
+    "config::tests::test_builder_redis",
+    "drivers::memcached::tests::test_memcached_basic_operations",
+    "drivers::memcached::tests::test_memcached_increment",
+    "redis::tests::test_redis_basic_operations",
+    "redis::tests::test_redis_distributed_cache",
+    "redis::tests::test_redis_ttl_expiration",
+    "redis::tests::test_redis_tags",
+    "redis::tests::test_redis_remember_with_lock",
+    "redis::tests::test_redis_concurrent_stampede_prevention",
+    "redis::tests::test_redis_lock_ownership_and_recovery"
+  ],
+  "rf-queue": [
+    "facade_records_real_routing_metadata_and_leaves_every_backend_empty",
+    "sync_scopes_restore_the_outer_recorder_after_unwinding",
+    "fake_scopes_are_isolated_and_restore_the_caller",
+    "after_commit_fake_follows_registration_scope_even_when_commit_happens_later",
+    "jobs_fake_does_not_intercept_transactional_inserts_or_rollback",
+    "dispatch_captures_route_payload_and_trace_before_outer_commit",
+    "rolled_back_and_cancelled_jobs_never_reach_a_worker",
+    "driver_failure_is_separate_from_the_committed_write",
+    "postgres_aborted_transaction_cannot_publish_a_job",
+    "transactional::sqlite_queue_and_business_write_commit_together",
+    "shutdown_waits_for_ack_and_does_not_reserve_from_the_next_queue",
+    "shutdown_reports_an_ack_error_without_retrying_it_or_polling_another_queue",
+    "memory_and_failover_inspection_preserve_dispatch_order",
+    "successful_attempt_reports_concrete_metadata_and_an_acknowledged_outcome",
+    "retries_and_terminal_failures_have_distinct_attempts_without_raw_errors",
+    "panics_and_timeouts_have_distinct_exception_categories",
+    "rejected_reservations_report_no_handler_duration",
+    "listener_panics_do_not_interrupt_jobs_or_later_events",
+    "sqlite::sqlite_worker_events_follow_durable_acknowledgements",
+    "sqlite::sqlite_rejected_retry_keeps_the_original_exception_and_reservation",
+    "sqlite::sqlite_rejected_ack_reports_backend_category_without_false_completion_or_retry",
+    "redis_inspection_includes_both_legacy_and_lease_reservations",
+    "config::tests::test_redis_config",
+    "config::tests::test_builder_redis",
+    "drivers::database::tests::test_postgres_queue_reservation_retry_and_failure",
+    "drivers::sqs::tests::test_sqs_queue_operations",
+    "drivers::sqs::tests::sqs_retry_replacement_keeps_metadata_and_stops_at_limit",
+    "drivers::sqs::tests::sqs_expired_receipt_cannot_acknowledge_delivery_by_another_worker",
+    "drivers::sqs::tests::sqs_worker_visibility_exceeds_thirty_seconds_for_long_handler",
+    "drivers::sqs::tests::sqs_dead_letter_preserves_terminal_and_exhausted_delivery_metadata",
+    "drivers::sqs::tests::sqs_receive_yields_after_a_bounded_exhausted_batch",
+    "redis::tests::test_redis_push_and_reserve",
+    "redis::tests::test_redis_queue_size",
+    "redis::tests::test_redis_delayed_jobs",
+    "redis::tests::test_redis_job_persistence",
+    "redis::tests::test_redis_retry_with_backoff",
+    "redis::tests::test_redis_delayed_promotion_retains_source_on_backend_error",
+    "redis::tests::test_redis_failed_transfer_retains_reservation_on_backend_error",
+    "redis::tests::test_redis_retry_retains_reservation_on_backend_error",
+    "redis::tests::test_redis_concurrent_retry_uses_original_reserved_bytes",
+    "redis::tests::test_redis_workers_reserve_due_jobs_once",
+    "redis::tests::test_redis_reservation_restores_expired_job_metadata",
+    "redis::tests::test_redis_large_retry_backoff_is_representable",
+    "redis::tests::test_redis_worker_retries_then_dead_letters_after_attempt_limit",
+    "redis::tests::test_redis_reclaimed_lease_rejects_every_stale_outcome",
+    "redis::tests::test_redis_lease_covers_long_handler_timeout",
+    "redis::tests::test_redis_worker_process_crash_recovers_lease",
+    "redis::tests::test_redis_leased_transitions_keep_receipt_on_destination_error",
+    "redis::tests::test_redis_lease_recovery_keeps_entry_when_ready_write_fails",
+    "postgres_failed_queue_operators_are_scoped_and_atomic",
+    "postgres_database_leases_reject_stale_outcomes_and_reclaim_once",
+    "drivers::sqs::tests::sqs_redelivery_uses_fresh_receipt_and_consumes_attempt_budget",
+    "drivers::sqs::tests::sqs_configured_backoff_replaces_the_receipt_only_after_publish",
+    "drivers::sqs::tests::sqs_rejects_unsupported_backoff_and_runtime_before_publish_or_ack",
+    "drivers::sqs::tests::sqs_dead_letter_send_failure_keeps_the_original_receipt",
+    "database::postgres_worker_respects_backoff_with_lease_reservations",
+    "redis_workers_respect_backoff_with_legacy_and_lease_reservations",
+    "named_route_pushes_to_a_redis_worker"
+  ],
+  "rf-ratelimit": [
+    "redis::tests::test_redis_rate_limiter",
+    "redis::tests::test_redis_reset",
+    "redis::tests::test_redis_info",
+    "redis::tests::test_redis_separate_keys",
+    "redis::tests::test_redis_concurrent_clients_enforce_one_shared_limit",
+    "redis::tests::test_redis_fractional_window"
+  ],
+  "rf-horizon": [
+    "collector::tests::test_metrics_collector_creation",
+    "collector::tests::test_record_job_lifecycle",
+    "collector::tests::test_record_job_failure",
+    "collector::tests::test_worker_registration",
+    "collector::tests::test_aggregate_stats"
+  ],
+  "pg-sessions": [
+    "postgres_sessions_cross_replicas_and_keep_only_the_latest_id",
+    "postgres_expired_ids_and_unavailable_storage_fail_closed",
+    "postgres_sessions_survive_a_process_restart",
+    "postgres_replicas_can_initialize_an_empty_schema_concurrently",
+    "postgres_waiting_for_a_row_lock_does_not_refresh_an_expired_id"
+  ],
+  "pg-builder": [
+    "query_builder::database_tests::postgres_typed_query_builder_round_trip"
+  ],
+  "pg-migrations": [
+    "postgres_migration_batches_survive_reopen_and_rollback",
+    "postgres_migration_failures_rollback_changes_and_allow_retry",
+    "postgres_concurrent_migrators_initialize_and_apply_once"
+  ],
+  "pg-relationships": [
+    "relationships::basic::tests::relationships_load_typed_rows_and_preserve_batch_alignment",
+    "relationships::morph_to_many::tests::builder_filters_and_paginates_within_the_polymorphic_parent",
+    "relationships::morph_to_many::tests::mutations_are_scoped_and_failed_sync_keeps_the_original_pivot_rows",
+    "relationships::through::tests::through_query_filters_orders_and_paginates_before_materializing",
+    "relationships::through::tests::through_uses_the_intermediate_primary_key_and_scopes_every_parent",
+    "relationships::through::tests::through_macros_execute_in_the_context_of_their_model"
+  ],
+  "pg-password-reset": [
+    "concurrent_postgres_replicas_throttle_and_redeem_once_across_restarts",
+    "postgres_rolls_back_a_failed_token_consumption_and_rejects_stale_links"
+  ],
+  "pg-email-verification": [
+    "postgres_account_email_verification_http"
+  ]
+}

@@ -4,9 +4,7 @@
 
 use rf_db_facade::DB;
 
-rf::prelude::Model!(User {
-    name: String,
-});
+rf::prelude::Model!(User { name: String });
 
 rf::prelude::Model!(Project {
     name: String,

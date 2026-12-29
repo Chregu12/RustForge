@@ -4,12 +4,20 @@ use rf::prelude::*;
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn sqlite_migration_round_trip() -> Result<(), Box<dyn std::error::Error>> {
+    use rf::data::sea_orm::{
+        sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+        SqlxSqliteConnector,
+    };
+
     let temp = tempfile::tempdir()?;
-    let file = temp.path().join("migration.sqlite");
+    let file = temp.path().join("test migration Zürich.sqlite");
     DB::connection(file.to_str().unwrap())?;
-    let connection = Database::connect(format!("sqlite://{}", file.display())).await?;
-    verify_migration(connection).await?;
+    let pool = SqlitePoolOptions::new()
+        .connect_with(SqliteConnectOptions::new().filename(&file))
+        .await?;
+    verify_migration(SqlxSqliteConnector::from_sqlx_sqlite_pool(pool.clone())).await?;
     // Release the file before its temporary directory is removed.
+    pool.close().await;
     DB::connection(":memory:")?;
     Ok(())
 }

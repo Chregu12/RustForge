@@ -55,7 +55,6 @@ impl Parse for FunctionInput {
 }
 
 pub fn function_impl(input: TokenStream) -> TokenStream {
-    let input = crate::transform_where_tokens(input);
     let FunctionInput {
         args,
         output,

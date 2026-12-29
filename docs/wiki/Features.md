@@ -598,31 +598,24 @@ let page  = coll.paginate(2, 1);  // per_page=2, page=1
 **[stable]** — crate: `forge-cli`
 
 ```bash
-# Scaffolding.
-forge new my-app
-forge make model Post
+# Run from a RustForge checkout with the current Forge CLI installed.
+forge new my-app --template api --framework-path "$PWD"
+cd my-app
 forge make model Comment --migration
-forge make controller PostController
-forge make migration create_posts_table
-
-# Database.
-forge migrate
-forge migrate --rollback
-
-# Dev server.
-forge serve
-forge serve --port 3001
-
-# Deploy artifacts (Dockerfile + docker-compose.yml + optional K8s manifests).
-forge deploy generate my-app --port 3001 --with-postgres 15
-forge deploy generate my-app --port 3001 --kubernetes --image my-app:v1.0.0
+forge make controller CommentController --api
+cargo test
+forge migrate run
+forge migrate status
+forge route:list --json
+forge deploy generate my-app --port 3001 --postgres 16-bookworm \
+  --kubernetes --image registry.example.test/my-app:v1
 ```
 
-Generated model code produces `Model!(Post { name: String })` with the table name `posts`
-(pluralised from the struct name). Generated code compiles warning-clean and is verified in CI.
-
-`foundry-cli` (the legacy command name) is retained for backward compatibility but `forge` is
-the canonical CLI.
+The generated model includes CRUD methods and pagination. Mount new
+controllers in `src/lib.rs`. Use `forge migrate rollback` to revert the last
+batch. The [Forge guide](../../crates/forge-cli/README.md) covers the console
+and worker. See the [deployment guide](../../extensions/rf-deploy/README.md)
+for required environment variables, database migrations and probes.
 
 ---
 

@@ -25,12 +25,46 @@
 //! ```
 
 pub mod collection;
+pub mod data;
+mod typed;
+pub use typed::UnexpectedType;
+mod operations;
+pub use operations::{Bounds, CardinalityError, KeyedCollection};
 pub mod lazy;
 pub mod methods;
 
 pub use collection::{collect, Collection};
 pub use lazy::{collect_lazy, LazyCollection};
 pub use methods::{CollectionMethods, Pipe, Tap};
+
+/// Define fluent extension methods for a collection in the caller's scope.
+/// Import the generated trait wherever the extension is needed. Extension
+/// names and argument types are checked by Rust at the call site.
+///
+/// ```
+/// use rf_collections::{collect, collection_macro};
+/// collection_macro! {
+///     pub trait ProductTotals for u32 {
+///         fn subtotal(self, tax: u32) -> u32 {
+///             self.into_iter().sum::<u32>() + tax
+///         }
+///     }
+/// }
+/// assert_eq!(collect([3, 7]).subtotal(2), 12);
+/// ```
+#[macro_export]
+macro_rules! collection_macro {
+    ($vis:vis trait $extension:ident for $item:ty {
+        $( $(#[$attr:meta])* fn $name:ident($this:ident $(, $arg:ident: $ty:ty)* $(,)?) -> $result:ty $body:block )+
+    }) => {
+        $vis trait $extension: Sized {
+            $( $(#[$attr])* fn $name($this $(, $arg: $ty)*) -> $result; )+
+        }
+        impl $extension for $crate::Collection<$item> {
+            $( fn $name($this $(, $arg: $ty)*) -> $result $body )+
+        }
+    };
+}
 
 #[cfg(test)]
 mod tests {

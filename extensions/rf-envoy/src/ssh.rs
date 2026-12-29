@@ -1,4 +1,4 @@
-//! SSH connection handling using russh
+//! Explicitly authorized external OpenSSH operations.
 
 use crate::{EnvoyError, EnvoyResult, Server};
 
@@ -18,8 +18,11 @@ impl SshSession {
 
     /// Connect to the server
     pub async fn connect(&mut self) -> EnvoyResult<()> {
-        // Note: Full russh implementation would go here
-        // For now, we use the CLI-based approach in TaskRunner
+        self.connected = false;
+        self.server.validate()?;
+        crate::TaskRunner::new(self.server.clone())
+            .run_command("true")
+            .await?;
         self.connected = true;
         Ok(())
     }
@@ -30,22 +33,14 @@ impl SshSession {
             return Err(EnvoyError::ConnectionError("Not connected".to_string()));
         }
 
-        // Use tokio process for now
-        let output = tokio::process::Command::new("ssh")
-            .arg("-o")
-            .arg("BatchMode=yes")
-            .arg("-p")
-            .arg(self.server.port.to_string())
-            .arg(self.server.ssh_host())
-            .arg(command)
-            .output()
-            .await
-            .map_err(|e| EnvoyError::ExecutionError(e.to_string()))?;
+        let output = crate::TaskRunner::new(self.server.clone())
+            .run("ssh", &[command.to_owned()], &self.server.host)
+            .await?;
 
         Ok(SshOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-            stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+            exit_code: output.exit_code,
+            stdout: output.stdout,
+            stderr: output.stderr,
         })
     }
 
@@ -91,8 +86,8 @@ pub async fn generate_key_pair(key_type: KeyType, comment: &str) -> EnvoyResult<
         KeyType::Ecdsa => "ecdsa",
     };
 
-    let temp_dir = tempfile::tempdir()
-        .map_err(|e| EnvoyError::IoError(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+    let temp_dir =
+        tempfile::tempdir().map_err(|e| EnvoyError::IoError(std::io::Error::other(e)))?;
     let key_path = temp_dir.path().join("key");
 
     let output = tokio::process::Command::new("ssh-keygen")
@@ -122,7 +117,14 @@ pub async fn generate_key_pair(key_type: KeyType, comment: &str) -> EnvoyResult<
 
 /// Add public key to authorized_keys on remote server
 pub async fn authorize_key(server: &Server, public_key: &str) -> EnvoyResult<()> {
-    let session = SshSession::new(server.clone());
+    server.validate()?;
+    if public_key.trim().is_empty() || public_key.trim().contains(['\r', '\n', '\0']) {
+        return Err(EnvoyError::ConfigError(
+            "expected a single public key".into(),
+        ));
+    }
+    let mut session = SshSession::new(server.clone());
+    session.connect().await?;
 
     // Escape single quotes in the public key to prevent shell injection
     let escaped_key = public_key.trim().replace('\'', "'\\''");
@@ -131,27 +133,38 @@ pub async fn authorize_key(server: &Server, public_key: &str) -> EnvoyResult<()>
         escaped_key
     );
 
-    session.exec(&command).await?;
+    if !session.exec(&command).await?.success() {
+        return Err(EnvoyError::ExecutionError(
+            "external SSH key registration failed".into(),
+        ));
+    }
 
     Ok(())
 }
 
 /// Copy a file to the remote server
-pub async fn scp_upload(
-    server: &Server,
-    local_path: &str,
-    remote_path: &str,
-) -> EnvoyResult<()> {
+pub async fn scp_upload(server: &Server, local_path: &str, remote_path: &str) -> EnvoyResult<()> {
+    server.validate()?;
     let remote = format!("{}:{}", server.ssh_host(), remote_path);
 
     let mut cmd = tokio::process::Command::new("scp");
-    cmd.arg("-P").arg(server.port.to_string());
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-P",
+    ])
+    .arg(server.port.to_string());
 
     if let Some(ref key) = server.identity_file {
         cmd.arg("-i").arg(key);
     }
 
-    cmd.arg(local_path).arg(&remote);
+    cmd.arg("--")
+        .arg(local_path)
+        .arg(&remote)
+        .kill_on_drop(true);
 
     let output = cmd
         .output()
@@ -168,21 +181,28 @@ pub async fn scp_upload(
 }
 
 /// Download a file from the remote server
-pub async fn scp_download(
-    server: &Server,
-    remote_path: &str,
-    local_path: &str,
-) -> EnvoyResult<()> {
+pub async fn scp_download(server: &Server, remote_path: &str, local_path: &str) -> EnvoyResult<()> {
+    server.validate()?;
     let remote = format!("{}:{}", server.ssh_host(), remote_path);
 
     let mut cmd = tokio::process::Command::new("scp");
-    cmd.arg("-P").arg(server.port.to_string());
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-P",
+    ])
+    .arg(server.port.to_string());
 
     if let Some(ref key) = server.identity_file {
         cmd.arg("-i").arg(key);
     }
 
-    cmd.arg(&remote).arg(local_path);
+    cmd.arg("--")
+        .arg(&remote)
+        .arg(local_path)
+        .kill_on_drop(true);
 
     let output = cmd
         .output()

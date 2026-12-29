@@ -14,7 +14,7 @@ pub mod health;
 
 use axum::{
     extract::MatchedPath,
-    http::{header, Request, StatusCode},
+    http::{header, Method, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Router,
@@ -121,14 +121,6 @@ lazy_static::lazy_static! {
     ).unwrap();
 }
 
-// Keep the gauge balanced if the client disconnects while a handler is pending.
-struct InFlight;
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        ACTIVE_CONNECTIONS.dec();
-    }
-}
-
 /// Install on the router after adding routes to capture Axum route templates.
 /// Unmatched URLs and custom methods share bounded labels.
 pub async fn metrics_middleware(
@@ -136,17 +128,32 @@ pub async fn metrics_middleware(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let start = Instant::now();
-    let method = req.method().clone();
-    let method = match method.as_str() {
-        known @ ("GET" | "POST" | "PUT" | "DELETE" | "HEAD" | "OPTIONS" | "PATCH" | "CONNECT"
-        | "TRACE") => known,
-        _ => "OTHER",
+    let method = match *req.method() {
+        Method::GET
+        | Method::HEAD
+        | Method::POST
+        | Method::PUT
+        | Method::PATCH
+        | Method::DELETE
+        | Method::OPTIONS
+        | Method::CONNECT
+        | Method::TRACE => req.method().as_str().to_owned(),
+        _ => "OTHER".to_owned(),
     };
-    let matched = req.extensions().get::<MatchedPath>().cloned();
-    let path = matched.as_ref().map_or("unmatched", MatchedPath::as_str);
+    let path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "<unmatched>".to_string());
 
+    struct ActiveRequest;
+    impl Drop for ActiveRequest {
+        fn drop(&mut self) {
+            ACTIVE_CONNECTIONS.dec();
+        }
+    }
     ACTIVE_CONNECTIONS.inc();
-    let _in_flight = InFlight;
+    let _active_request = ActiveRequest;
 
     let response = next.run(req).await;
 
@@ -154,11 +161,11 @@ pub async fn metrics_middleware(
     let status = response.status();
 
     HTTP_REQUEST_DURATION
-        .with_label_values(&[method, path, status.as_str()])
+        .with_label_values(&[method.as_str(), path.as_str(), status.as_str()])
         .observe(duration);
 
     HTTP_REQUEST_COUNT
-        .with_label_values(&[method, path, status.as_str()])
+        .with_label_values(&[method.as_str(), path.as_str(), status.as_str()])
         .inc();
 
     Ok(response)

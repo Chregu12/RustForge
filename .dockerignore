@@ -3,6 +3,8 @@
 !Cargo.toml
 !Cargo.lock
 !rust-toolchain.toml
+!vendor/
+!vendor/**
 !crates/
 !crates/**
 !extensions/
@@ -15,16 +17,79 @@
 !benchmarks/**
 
 **/target/
-**/.git/
+**/*.rs.bk
+*.pdb
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# Documentation
+*.md
+!vendor/**/*.md
+docs/
+CONTRIBUTING.md
+CHANGELOG.md
+CODE_OF_CONDUCT.md
+
+# CI/CD
+.github/
+.gitlab-ci.yml
+.travis.yml
+
+# Testing
+coverage/
+
+# Temporary files
+tmp/
+temp/
+*.tmp
+
+# Logs
+*.log
+logs/
+
+# Storage (exclude user data)
+!storage/.gitkeep
+
+# Docker
+docker-compose.override.yml
+Dockerfile.dev
+
+# Node (if using frontend build tools)
+node_modules/
+package-lock.json
+yarn.lock
+
+# Local secrets and data outside the workspace members
 **/.env
 **/.env.*
-**/node_modules/
-**/.DS_Store
+!.env.example
+!**/.env.example
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
 **/*.sqlite
 **/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
 **/*.db
 **/*.db-*
-**/*.eml
-**/*.log
-examples/reference-app/storage/
-extensions/rf-application/storage/framework/
+.aws/
+.agents/
+.claude/
+.codex/
+.rustforge/
+**/.rustforge/
+sandbox/
+storage/

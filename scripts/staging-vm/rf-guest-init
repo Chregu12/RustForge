@@ -1,0 +1,21 @@
+#!/bin/bash
+# Init for a private Debian ARM64 rehearsal disk only. Never run on the host.
+set -euo pipefail
+if [[ $$ != 1 || $EUID != 0 || $0 != /usr/local/bin/rf-guest-init ]]; then
+    echo "Use only as the RustForge test VM init" >&2
+    exit 64
+fi
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8
+if [[ ! -f /proc/cmdline ]]; then mount -t proc proc /proc; fi
+grep -qw 'rustforge.private_vm=1' /proc/cmdline
+[[ -e /rustforge-staging-image ]]
+mount -t sysfs sysfs /sys
+if [[ ! -c /dev/null ]]; then mount -t devtmpfs devtmpfs /dev; fi
+mkdir -p /dev/pts /dev/shm
+mount -t devpts devpts /dev/pts
+mount -t tmpfs -o mode=1777,nosuid,nodev,size=64M tmpfs /dev/shm
+mount -t tmpfs -o mode=0755,nosuid,nodev,size=64M tmpfs /run
+mount -t ext4 -o ro,noload,nodev,nosuid "$(blkid -L rf-vm-inputs)" /stage
+cd /stage
+# Keep this init as PID 1. The helper also checks its command line.
+source /stage/start.sh

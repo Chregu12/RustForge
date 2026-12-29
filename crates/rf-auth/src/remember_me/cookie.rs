@@ -100,16 +100,21 @@ impl RememberMe {
     /// Returns `AuthError::TokenGeneration` if token generation fails
     pub fn generate_token(&self, user_id: i64) -> AuthResult<String> {
         let now = Timestamp::now();
-        let exp = now
-            + jiff::SignedDuration::try_from(self.ttl)
-                .map_err(|e| AuthError::TokenGeneration(format!("Invalid TTL duration: {}", e)))?;
+        let ttl = jiff::SignedDuration::try_from(self.ttl).map_err(|error| {
+            AuthError::TokenGeneration(format!("Invalid TTL duration: {error}"))
+        })?;
+        let exp = now.checked_add(ttl).map_err(|_| {
+            AuthError::TokenGeneration("TTL exceeds the supported timestamp range".to_owned())
+        })?;
 
         // Generate unique token ID for rotation
         let jti = uuid::Uuid::new_v4().to_string();
 
         let claims = RememberClaims {
             sub: user_id,
-            exp: exp.as_second() as usize,
+            exp: usize::try_from(exp.as_second()).map_err(|error| {
+                AuthError::TokenGeneration(format!("Invalid expiry timestamp: {error}"))
+            })?,
             iat: now.as_second() as usize,
             jti,
         };

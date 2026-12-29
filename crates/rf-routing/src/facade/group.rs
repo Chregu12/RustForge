@@ -3,7 +3,7 @@
 //! This module provides a fluent API for defining route groups with
 //! shared configuration like prefixes, middleware, and names.
 
-use crate::facade::builder::FacadeRouteBuilder;
+use crate::facade::builder::{join_path, FacadeRouteBuilder};
 use crate::facade::registry::global_router;
 use crate::HttpMethod;
 
@@ -27,6 +27,7 @@ pub struct GroupBuilder {
     middleware: Vec<String>,
     name: Option<String>,
     domain: Option<String>,
+    controller: Option<String>,
 }
 
 impl GroupBuilder {
@@ -37,6 +38,7 @@ impl GroupBuilder {
             middleware: Vec::new(),
             name: None,
             domain: None,
+            controller: None,
         }
     }
 
@@ -54,7 +56,10 @@ impl GroupBuilder {
     ///     });
     /// ```
     pub fn prefix(mut self, prefix: impl Into<String>) -> Self {
-        self.prefix = Some(prefix.into());
+        self.prefix = Some(join_path(
+            self.prefix.as_deref().unwrap_or_default(),
+            &prefix.into(),
+        ));
         self
     }
 
@@ -92,7 +97,9 @@ impl GroupBuilder {
     ///     });
     /// ```
     pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = Some(name.into());
+        self.name
+            .get_or_insert_with(String::new)
+            .push_str(&name.into());
         self
     }
 
@@ -111,6 +118,12 @@ impl GroupBuilder {
     /// ```
     pub fn domain(mut self, domain: impl Into<String>) -> Self {
         self.domain = Some(domain.into());
+        self
+    }
+
+    /// Set the controller for shorthand action names within this group.
+    pub fn controller(mut self, name: impl Into<String>) -> Self {
+        self.controller = Some(name.into());
         self
     }
 
@@ -140,6 +153,7 @@ impl GroupBuilder {
             middleware: self.middleware.clone(),
             name: self.name,
             domain: self.domain,
+            controller: self.controller,
         };
 
         // Register the group
@@ -172,53 +186,64 @@ pub struct RouteGroupFacade {
     middleware: Vec<String>,
     name: Option<String>,
     domain: Option<String>,
+    controller: Option<String>,
 }
 
 impl RouteGroupFacade {
     /// Register a GET route within the group.
-    pub fn get(&self, path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        self.apply_group_config(FacadeRouteBuilder::new(path, vec![HttpMethod::Get]))
+    pub fn get(&self, path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        self.apply_group_config(
+            FacadeRouteBuilder::new(path, vec![HttpMethod::Get]),
+            handler,
+        )
     }
 
     /// Register a POST route within the group.
-    pub fn post(
-        &self,
-        path: impl Into<String>,
-        _handler: impl Into<String>,
-    ) -> FacadeRouteBuilder {
-        self.apply_group_config(FacadeRouteBuilder::new(path, vec![HttpMethod::Post]))
+    pub fn post(&self, path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        self.apply_group_config(
+            FacadeRouteBuilder::new(path, vec![HttpMethod::Post]),
+            handler,
+        )
     }
 
     /// Register a PUT route within the group.
-    pub fn put(&self, path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        self.apply_group_config(FacadeRouteBuilder::new(path, vec![HttpMethod::Put]))
+    pub fn put(&self, path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        self.apply_group_config(
+            FacadeRouteBuilder::new(path, vec![HttpMethod::Put]),
+            handler,
+        )
     }
 
     /// Register a PATCH route within the group.
-    pub fn patch(
-        &self,
-        path: impl Into<String>,
-        _handler: impl Into<String>,
-    ) -> FacadeRouteBuilder {
-        self.apply_group_config(FacadeRouteBuilder::new(path, vec![HttpMethod::Patch]))
+    pub fn patch(&self, path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        self.apply_group_config(
+            FacadeRouteBuilder::new(path, vec![HttpMethod::Patch]),
+            handler,
+        )
     }
 
     /// Register a DELETE route within the group.
     pub fn delete(
         &self,
         path: impl Into<String>,
-        _handler: impl Into<String>,
+        handler: impl Into<String>,
     ) -> FacadeRouteBuilder {
-        self.apply_group_config(FacadeRouteBuilder::new(path, vec![HttpMethod::Delete]))
+        self.apply_group_config(
+            FacadeRouteBuilder::new(path, vec![HttpMethod::Delete]),
+            handler,
+        )
     }
 
     /// Register an OPTIONS route within the group.
     pub fn options(
         &self,
         path: impl Into<String>,
-        _handler: impl Into<String>,
+        handler: impl Into<String>,
     ) -> FacadeRouteBuilder {
-        self.apply_group_config(FacadeRouteBuilder::new(path, vec![HttpMethod::Options]))
+        self.apply_group_config(
+            FacadeRouteBuilder::new(path, vec![HttpMethod::Options]),
+            handler,
+        )
     }
 
     /// Register a route that responds to multiple HTTP methods.
@@ -226,60 +251,51 @@ impl RouteGroupFacade {
         &self,
         methods: Vec<HttpMethod>,
         path: impl Into<String>,
-        _handler: impl Into<String>,
+        handler: impl Into<String>,
     ) -> FacadeRouteBuilder {
-        self.apply_group_config(FacadeRouteBuilder::new(path, methods))
+        self.apply_group_config(FacadeRouteBuilder::new(path, methods), handler)
     }
 
     /// Register a route that responds to any HTTP method.
-    pub fn any(&self, path: impl Into<String>, _handler: impl Into<String>) -> FacadeRouteBuilder {
-        self.apply_group_config(FacadeRouteBuilder::new(
-            path,
-            vec![
-                HttpMethod::Get,
-                HttpMethod::Post,
-                HttpMethod::Put,
-                HttpMethod::Patch,
-                HttpMethod::Delete,
-                HttpMethod::Options,
-            ],
-        ))
+    pub fn any(&self, path: impl Into<String>, handler: impl Into<String>) -> FacadeRouteBuilder {
+        self.apply_group_config(
+            FacadeRouteBuilder::new(
+                path,
+                vec![
+                    HttpMethod::Get,
+                    HttpMethod::Post,
+                    HttpMethod::Put,
+                    HttpMethod::Patch,
+                    HttpMethod::Delete,
+                    HttpMethod::Options,
+                ],
+            ),
+            handler,
+        )
     }
 
-    /// Apply group configuration to a route builder.
-    fn apply_group_config(&self, builder: FacadeRouteBuilder) -> FacadeRouteBuilder {
-        // Get the route first
-        let mut route = builder.into_route();
-
-        // Apply prefix by modifying the route's URI
-        if let Some(ref prefix) = self.prefix {
-            let new_uri = if route.uri.starts_with('/') {
-                format!("{}{}", prefix, route.uri)
-            } else {
-                format!("{}/{}", prefix, route.uri)
-            };
-            route.uri = new_uri;
+    fn apply_group_config(
+        &self,
+        mut builder: FacadeRouteBuilder,
+        handler: impl Into<String>,
+    ) -> FacadeRouteBuilder {
+        if let Some(prefix) = &self.prefix {
+            builder = builder.with_prefix(prefix);
         }
-
-        // Apply middleware
-        for mw in &self.middleware {
-            route.middleware.push(mw.clone());
+        builder
+            .route
+            .middleware
+            .extend(self.middleware.iter().cloned());
+        builder.name_prefix = self.name.clone().unwrap_or_default();
+        if let Some(domain) = &self.domain {
+            builder = builder.domain(domain);
         }
-
-        // Apply name prefix
-        if let Some(ref name_prefix) = self.name {
-            if let Some(ref name) = route.name {
-                route.name = Some(format!("{}{}", name_prefix, name));
-            }
-        }
-
-        // Apply domain
-        if let Some(ref domain) = self.domain {
-            route = route.with_metadata("domain", domain.clone());
-        }
-
-        // Create new builder with modified route
-        FacadeRouteBuilder { route }
+        let handler = handler.into();
+        let handler = match &self.controller {
+            Some(controller) if !handler.contains('@') => format!("{controller}@{handler}"),
+            _ => handler,
+        };
+        builder.metadata("handler", handler)
     }
 
     /// Create a nested group.
@@ -302,6 +318,10 @@ impl RouteGroupFacade {
             builder = builder.domain(domain.clone());
         }
 
+        if let Some(ref controller) = self.controller {
+            builder = builder.controller(controller.clone());
+        }
+
         builder
     }
 }
@@ -310,12 +330,6 @@ impl RouteGroupFacade {
 mod tests {
     use super::*;
     use crate::facade::registry::global_router;
-
-    /// Serializes tests that mutate the process-global router. Without this, a
-    /// concurrent `global_router().clear()` from another test races the route
-    /// assertions below. `into_inner` ignores poisoning so a failing test does
-    /// not cascade into the others.
-    static ROUTER_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn test_group_builder_new() {
@@ -353,8 +367,7 @@ mod tests {
 
     #[test]
     fn test_group_routes() {
-        let _g = ROUTER_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        global_router().clear();
+        let _guard = crate::facade::registry::test_registry();
 
         GroupBuilder::new()
             .prefix("/api")
@@ -365,7 +378,7 @@ mod tests {
             });
 
         let routes = global_router().routes();
-        assert!(routes.len() >= 2);
+        assert_eq!(routes.len(), 2);
 
         // Check that routes have the prefix
         let uris: Vec<String> = routes.iter().map(|r| r.uri.clone()).collect();
@@ -375,8 +388,7 @@ mod tests {
 
     #[test]
     fn test_group_applies_middleware() {
-        let _g = ROUTER_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        global_router().clear();
+        let _guard = crate::facade::registry::test_registry();
 
         GroupBuilder::new().middleware("auth").routes(|group| {
             group.get("/users", "handler".to_string());
@@ -391,31 +403,38 @@ mod tests {
 
     #[test]
     fn test_nested_groups() {
-        let _g = ROUTER_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        global_router().clear();
-
+        let _guard = crate::facade::registry::test_registry();
         GroupBuilder::new()
-            .prefix("/api")
+            .prefix("api/")
+            .name("api.")
             .middleware("auth")
             .routes(|group| {
                 group
                     .group()
                     .prefix("/v1")
+                    .name("v1.")
                     .middleware("throttle")
                     .routes(|nested| {
-                        nested.get("/users", "handler".to_string());
+                        nested
+                            .get("users/{id}", "UserController@show")
+                            .name("users.show");
                     });
             });
-
-        let routes = global_router().routes();
-        assert!(!routes.is_empty());
-
-        // Check nested prefix
-        let uris: Vec<String> = routes.iter().map(|r| r.uri.clone()).collect();
-        println!("Generated URIs: {:?}", uris);
-        // The current implementation creates nested groups, so we just check that routes exist
-        // Full nested prefix support would require more complex group management
-        assert!(routes.len() >= 1);
+        let router = global_router();
+        assert_eq!(router.routes().len(), 1);
+        let route = router.get_route("api.v1.users.show").unwrap();
+        assert_eq!(route.uri, "/api/v1/users/{id}");
+        assert_eq!(route.middleware, vec!["auth", "throttle"]);
+        assert_eq!(route.metadata("handler").unwrap(), "UserController@show");
+        assert_eq!(
+            router
+                .url(
+                    "api.v1.users.show",
+                    &std::collections::HashMap::from([("id".into(), "4".into())])
+                )
+                .as_deref(),
+            Some("/api/v1/users/4")
+        );
     }
 
     #[test]
@@ -425,6 +444,7 @@ mod tests {
             middleware: vec![],
             name: None,
             domain: None,
+            controller: None,
         };
 
         // Test all HTTP methods

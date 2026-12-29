@@ -8,11 +8,27 @@ use tokio::process::Command;
 /// Task runner executes commands on servers
 pub struct TaskRunner {
     server: Server,
+    arguments: Vec<String>,
+    known_hosts: Option<std::path::PathBuf>,
 }
 
 impl TaskRunner {
     pub fn new(server: Server) -> Self {
-        Self { server }
+        Self {
+            server,
+            arguments: Vec::new(),
+            known_hosts: None,
+        }
+    }
+
+    pub fn arguments(mut self, arguments: Vec<String>) -> Self {
+        self.arguments = arguments;
+        self
+    }
+
+    pub fn known_hosts(mut self, path: Option<std::path::PathBuf>) -> Self {
+        self.known_hosts = path;
+        self
     }
 
     /// Run commands on the server
@@ -60,11 +76,23 @@ impl TaskRunner {
 
     /// Execute script via SSH
     async fn execute_ssh(&self, script: &str) -> EnvoyResult<(i32, String, String)> {
+        self.server.validate()?;
         let mut cmd = Command::new("ssh");
 
         // Add SSH options
         cmd.arg("-o").arg("BatchMode=yes");
-        cmd.arg("-o").arg("StrictHostKeyChecking=accept-new");
+        cmd.arg("-o").arg("StrictHostKeyChecking=yes");
+        cmd.arg("-o").arg("ConnectTimeout=10");
+        if let Some(path) = &self.known_hosts {
+            cmd.args(["-F", "none", "-o", "GlobalKnownHostsFile=none"]);
+            let path = path
+                .to_str()
+                .filter(|path| !path.contains(['\r', '\n']))
+                .ok_or_else(|| EnvoyError::ConfigError("invalid known-hosts path".into()))?;
+            let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
+            cmd.arg("-o")
+                .arg(format!(r#"UserKnownHostsFile="{escaped}""#));
+        }
         cmd.arg("-p").arg(self.server.port.to_string());
 
         // Add identity file if specified
@@ -78,10 +106,19 @@ impl TaskRunner {
         }
 
         // Add host
-        cmd.arg(self.server.ssh_host());
+        cmd.arg("--").arg(self.server.ssh_host());
 
         // Add the script to execute
-        cmd.arg("bash").arg("-s");
+        let remote = format!(
+            "bash -s -- {}",
+            self.arguments
+                .iter()
+                .map(|argument| shell_quote(argument))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        cmd.arg(remote);
+        cmd.kill_on_drop(true);
 
         // Set up stdin for script
         cmd.stdin(Stdio::piped());
@@ -92,19 +129,18 @@ impl TaskRunner {
             .spawn()
             .map_err(|e| EnvoyError::ConnectionError(e.to_string()))?;
 
-        // Write script to stdin
-        if let Some(mut stdin) = child.stdin.take() {
+        let mut stdin = child.stdin.take().expect("stdin was piped");
+        let write = async {
             use tokio::io::AsyncWriteExt;
-            stdin
-                .write_all(script.as_bytes())
-                .await
-                .map_err(|e| EnvoyError::ExecutionError(e.to_string()))?;
+            stdin.write_all(script.as_bytes()).await?;
+            drop(stdin);
+            Ok::<_, std::io::Error>(())
+        };
+        let (written, output) = tokio::join!(write, child.wait_with_output());
+        let output = output.map_err(|e| EnvoyError::ExecutionError(e.to_string()))?;
+        if output.status.success() {
+            written.map_err(|e| EnvoyError::ExecutionError(e.to_string()))?;
         }
-
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|e| EnvoyError::ExecutionError(e.to_string()))?;
 
         let exit_code = output.status.code().unwrap_or(-1);
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
@@ -136,14 +172,28 @@ impl TaskRunner {
     }
 }
 
+pub(crate) fn shell_quote(argument: &str) -> String {
+    format!("'{}'", argument.replace('\'', "'\\''"))
+}
+
 /// Execute a local command
 pub async fn run_local(commands: &[String]) -> EnvoyResult<TaskResult> {
+    run_local_with_args(commands, &[]).await
+}
+
+pub(crate) async fn run_local_with_args(
+    commands: &[String],
+    arguments: &[String],
+) -> EnvoyResult<TaskResult> {
     let start = Instant::now();
-    let script = commands.join(" && ");
+    let script = format!("set -e\n{}", commands.join("\n"));
 
     let output = Command::new("bash")
         .arg("-c")
         .arg(&script)
+        .arg("envoy")
+        .args(arguments)
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| EnvoyError::ExecutionError(e.to_string()))?;

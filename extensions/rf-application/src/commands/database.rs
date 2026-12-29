@@ -176,7 +176,7 @@ impl FoundryCommand for MigrateCommand {
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
         let mut plan = self.compute_plan(&ctx);
         let format = ctx.format.clone();
-        let args_snapshot = ctx.args.clone();
+        let args_snapshot = rf_plugins::audit_arguments(&ctx.args);
         let options = ctx.options;
 
         // Show progress bar in Human format
@@ -256,7 +256,7 @@ impl FoundryCommand for MigrateRollbackCommand {
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
         let mut plan = self.compute_plan(&ctx);
         let format = ctx.format.clone();
-        let args_snapshot = ctx.args.clone();
+        let args_snapshot = rf_plugins::audit_arguments(&ctx.args);
         let options = ctx.options;
 
         let run = ctx
@@ -331,7 +331,7 @@ impl FoundryCommand for MigrateSeedCommand {
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
         let format = ctx.format.clone();
-        let args_snapshot = ctx.args.clone();
+        let args_snapshot = rf_plugins::audit_arguments(&ctx.args);
         if !ctx.args.is_empty() {
             return Err(CommandError::Message(
                 "`migrate:seed` akzeptiert keine zusätzlichen Argumente".into(),
@@ -394,7 +394,7 @@ impl FoundryCommand for MigrateRefreshCommand {
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
         let format = ctx.format.clone();
-        let args_snapshot = ctx.args.clone();
+        let args_snapshot = rf_plugins::audit_arguments(&ctx.args);
         let seed_requested = should_seed(&ctx.args);
         let options = ctx.options;
 
@@ -521,7 +521,7 @@ impl FoundryCommand for MigrateFreshCommand {
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
         let format = ctx.format.clone();
-        let args_snapshot = ctx.args.clone();
+        let args_snapshot = rf_plugins::audit_arguments(&ctx.args);
         let seed_requested = should_seed(&ctx.args);
         let options = ctx.options;
 
@@ -1311,7 +1311,7 @@ mod tests {
         seeds: Arc<CountingSeeds>,
         options: ExecutionOptions,
     ) -> CommandContext {
-        let artifacts: Arc<dyn ArtifactPort> = Arc::new(NoopArtifacts::default());
+        let artifacts: Arc<dyn ArtifactPort> = Arc::new(NoopArtifacts);
         let migrations_port: Arc<dyn MigrationPort> = migrations;
         let seeds_port: Arc<dyn SeedPort> = seeds;
 
@@ -1324,7 +1324,7 @@ mod tests {
             artifacts,
             migrations: migrations_port,
             seeds: seeds_port,
-            validation: Arc::new(SimpleValidationService::default()),
+            validation: Arc::new(SimpleValidationService),
             storage: Arc::new(InMemoryStorage::default()),
             cache: Arc::new(InMemoryCacheStore::default()),
             queue: Arc::new(InMemoryQueue::default()),
@@ -1372,11 +1372,11 @@ mod tests {
 
     #[test]
     fn should_seed_detects_variants() {
-        assert!(should_seed(&vec!["--seed".into()]));
-        assert!(should_seed(&vec!["--seed=true".into()]));
-        assert!(should_seed(&vec!["-s".into()]));
-        assert!(!should_seed(&vec![]));
-        assert!(!should_seed(&vec!["--seed=false".into()]));
+        assert!(should_seed(&["--seed".into()]));
+        assert!(should_seed(&["--seed=true".into()]));
+        assert!(should_seed(&["-s".into()]));
+        assert!(!should_seed(&[]));
+        assert!(!should_seed(&["--seed=false".into()]));
     }
 
     #[tokio::test(flavor = "current_thread")]

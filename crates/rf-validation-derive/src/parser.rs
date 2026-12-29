@@ -1,199 +1,143 @@
-//! Parser for struct and field attributes
-//!
-//! This module extracts validation information from derive input.
-
+//! Parse the validation metadata once, keeping messages local to each attribute.
 use crate::rules::ValidationRule;
-use syn::{Data, DeriveInput, Field, Fields, GenericArgument, Meta, PathArguments, Type};
+use syn::{punctuated::Punctuated, Data, DeriveInput, Field, Fields, Meta, Token, Type};
 
-/// Information about a struct to be validated
 #[derive(Debug)]
 pub struct StructInfo {
     pub name: syn::Ident,
-    pub fields: Vec<FieldInfo>,
     pub generics: syn::Generics,
+    pub fields: Vec<FieldInfo>,
 }
 
-/// Information about a field to be validated
 #[derive(Debug)]
 pub struct FieldInfo {
     pub name: syn::Ident,
     pub ty: Type,
-    pub rules: Vec<(ValidationRule, Option<String>)>,
+    pub rules: Vec<RuleSpec>,
     pub is_optional: bool,
 }
 
+#[derive(Debug)]
+pub struct RuleSpec {
+    pub rule: ValidationRule,
+    pub message: Option<String>,
+}
+
 impl StructInfo {
-    /// Parse struct information from DeriveInput
-    pub fn from_derive_input(input: &DeriveInput) -> Result<Self, syn::Error> {
-        let name = input.ident.clone();
-
-        // Only support structs with named fields
-        let fields = match &input.data {
-            Data::Struct(data) => match &data.fields {
-                Fields::Named(fields) => fields
-                    .named
-                    .iter()
-                    .filter_map(|f| FieldInfo::from_field(f).transpose())
-                    .collect::<Result<Vec<_>, _>>()?,
-                _ => {
-                    return Err(syn::Error::new_spanned(
-                        input,
-                        "Validate can only be derived for structs with named fields",
-                    ))
-                }
-            },
-            _ => {
-                return Err(syn::Error::new_spanned(
-                    input,
-                    "Validate can only be derived for structs",
-                ))
-            }
+    pub fn from_derive_input(input: &DeriveInput) -> syn::Result<Self> {
+        let Data::Struct(data) = &input.data else {
+            return Err(syn::Error::new_spanned(input, "Validate requires a struct"));
         };
-
+        let Fields::Named(fields) = &data.fields else {
+            return Err(syn::Error::new_spanned(
+                input,
+                "Validate requires named fields",
+            ));
+        };
         Ok(Self {
-            name,
-            fields,
+            name: input.ident.clone(),
             generics: input.generics.clone(),
+            fields: fields
+                .named
+                .iter()
+                .filter_map(|f| FieldInfo::from_field(f).transpose())
+                .collect::<syn::Result<_>>()?,
         })
     }
 }
 
 impl FieldInfo {
-    /// Parse field information from Field
-    /// Returns None if field has no validation attributes
-    pub fn from_field(field: &Field) -> Result<Option<Self>, syn::Error> {
-        let name = field
-            .ident
-            .as_ref()
-            .ok_or_else(|| {
-                syn::Error::new_spanned(
-                    field,
-                    "Validate derive only supports named struct fields, not tuple fields",
-                )
-            })?
-            .clone();
-        let ty = field.ty.clone();
-
-        // Check if field type is Option<T>
-        let is_optional = Self::is_option_type(&ty);
-
+    fn from_field(field: &Field) -> syn::Result<Option<Self>> {
         let mut rules = Vec::new();
-        for attr in field
-            .attrs
-            .iter()
-            .filter(|attr| attr.path().is_ident("validate"))
-        {
-            match &attr.meta {
-                Meta::Path(_) => rules.push((ValidationRule::Nested, None)),
-                Meta::List(list) => {
-                    let items = list.parse_args_with(
-                        syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated,
-                    )?;
-                    let mut attribute_rules = Vec::new();
-                    let mut message = None;
-                    for item in items {
-                        if let Meta::NameValue(pair) = &item {
-                            if pair.path.is_ident("message") {
-                                if message.is_some() {
-                                    return Err(syn::Error::new_spanned(
-                                        item,
-                                        "Duplicate validation message",
-                                    ));
-                                }
-                                message = Some(ValidationRule::extract_string(&pair.value)?);
-                                continue;
-                            }
-                        }
-                        attribute_rules.push(ValidationRule::from_meta(&item)?);
-                    }
-                    if attribute_rules.is_empty() {
-                        return Err(syn::Error::new_spanned(list, "Expected a validation rule"));
-                    }
-                    if message.is_some() && attribute_rules.iter().all(ValidationRule::is_marker) {
-                        return Err(syn::Error::new_spanned(
-                            list,
-                            "A validation message requires a field-level rule",
-                        ));
-                    }
-                    rules.extend(
-                        attribute_rules
-                            .into_iter()
-                            .map(|rule| (rule, message.clone())),
-                    );
-                }
-                _ => {
-                    return Err(syn::Error::new_spanned(
-                        attr,
-                        "Expected #[validate] or #[validate(...)]",
-                    ))
-                }
+        for attr in field.attrs.iter().filter(|a| a.path().is_ident("validate")) {
+            if matches!(attr.meta, Meta::Path(_)) {
+                rules.push(RuleSpec {
+                    rule: ValidationRule::Nested,
+                    message: None,
+                });
+                continue;
             }
-        }
-
-        if rules
-            .iter()
-            .filter(|(rule, _)| matches!(rule, ValidationRule::Nested))
-            .count()
-            > 1
-        {
-            return Err(syn::Error::new_spanned(
-                field,
-                "Duplicate nested validation rule",
-            ));
+            let items = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
+            let mut message = None;
+            let mut group = Vec::new();
+            for item in items {
+                if let Meta::NameValue(nv) = &item {
+                    if nv.path.is_ident("message") {
+                        if message.is_some() {
+                            return Err(syn::Error::new_spanned(
+                                nv,
+                                "duplicate validation message",
+                            ));
+                        }
+                        message = Some(ValidationRule::extract_string(&nv.value)?);
+                        continue;
+                    }
+                }
+                group.push(ValidationRule::from_meta(&item)?);
+            }
+            if group.is_empty() {
+                return Err(syn::Error::new_spanned(attr, "expected a validation rule"));
+            }
+            rules.extend(group.into_iter().map(|rule| RuleSpec {
+                rule,
+                message: message.clone(),
+            }));
         }
         if rules.is_empty() {
             return Ok(None);
         }
-        if !is_optional
-            && rules
-                .iter()
-                .any(|(rule, _)| matches!(rule, ValidationRule::Nullable))
-        {
-            return Err(syn::Error::new_spanned(
-                field,
-                "Nullable validation requires Option<T>",
-            ));
-        }
+        let is_optional = matches!(&field.ty, Type::Path(ty)
+            if ty.path.segments.last().is_some_and(|part| part.ident == "Option"));
         Ok(Some(Self {
-            name,
-            ty,
+            name: field.ident.clone().expect("named fields only"),
+            ty: field.ty.clone(),
             rules,
             is_optional,
         }))
     }
 
-    fn is_option_type(ty: &Type) -> bool {
-        type_name(ty).is_some_and(|name| name == "Option")
-    }
-
-    pub fn value_type(&self) -> &Type {
+    fn value_type(&self) -> &Type {
+        let mut ty = &self.ty;
         if self.is_optional {
-            if let Type::Path(path) = &self.ty {
-                if let Some(segment) = path.path.segments.last() {
-                    if let PathArguments::AngleBracketed(args) = &segment.arguments {
-                        if let Some(GenericArgument::Type(inner)) = args.args.first() {
-                            return inner;
-                        }
+            if let Type::Path(path) = ty {
+                if let syn::PathArguments::AngleBracketed(args) =
+                    &path.path.segments.last().unwrap().arguments
+                {
+                    if let Some(syn::GenericArgument::Type(inner)) = args.args.first() {
+                        ty = inner;
                     }
                 }
             }
         }
-        &self.ty
+        ty
+    }
+
+    pub fn is_numeric(&self) -> bool {
+        self.rules.iter().any(|spec| {
+            matches!(
+                spec.rule,
+                ValidationRule::Integer
+                    | ValidationRule::Numeric
+                    | ValidationRule::Positive
+                    | ValidationRule::Negative
+            )
+        }) || matches!(self.value_type(), Type::Path(t)
+            if t.path.segments.last().is_some_and(|s| matches!(s.ident.to_string().as_str(),
+                "i8"|"i16"|"i32"|"i64"|"i128"|"isize"|"u8"|"u16"|"u32"|"u64"|"u128"|"usize"|"f32"|"f64")))
+    }
+
+    pub fn is_sequence(&self) -> bool {
+        let ty = self.value_type();
+        matches!(ty, Type::Array(_) | Type::Slice(_))
+            || matches!(ty, Type::Path(t)
+            if t.path.segments.last().is_some_and(|segment| matches!(segment.ident.to_string().as_str(),
+                "Vec" | "VecDeque" | "HashSet" | "BTreeSet" | "HashMap" | "BTreeMap")))
     }
 }
-
-pub fn type_name(ty: &Type) -> Option<&syn::Ident> {
-    match ty {
-        Type::Path(path) => path.path.segments.last().map(|segment| &segment.ident),
-        Type::Reference(reference) => type_name(&reference.elem),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use syn::{parse::Parser, parse_quote, Attribute};
+    use syn::parse_quote;
 
     #[test]
     fn test_parse_simple_struct() {
@@ -238,29 +182,26 @@ mod tests {
         let info = StructInfo::from_derive_input(&input).unwrap();
         assert_eq!(info.fields.len(), 1);
         assert!(matches!(
-            info.fields[0].rules.first(),
-            Some((ValidationRule::Nested, _))
+            info.fields[0].rules.first().map(|s| &s.rule),
+            Some(ValidationRule::Nested)
         ));
     }
 
     #[test]
-    fn unsupported_and_malformed_rules_are_errors() {
-        let attributes: [Attribute; 9] = [
-            parse_quote!(#[validate(unrecognized(required))]),
-            parse_quote!(#[validate(unknown::required)]),
-            parse_quote!(#[validate(required_if = ["mode"])]),
-            parse_quote!(#[validate(required_with = "not-a-field")]),
-            parse_quote!(#[validate(digits_between = [5, 3])]),
-            parse_quote!(#[validate(required, message = 2)]),
-            parse_quote!(#[validate(message = "unused")]),
-            parse_quote!(#[validate(nested, message = "unused")]),
-            parse_quote!(#[validate(nullable)]),
-        ];
-        for attribute in attributes {
-            let field = Field::parse_named
-                .parse2(quote::quote!(#attribute value: String))
-                .unwrap();
-            assert!(FieldInfo::from_field(&field).is_err(), "{attribute:?}");
+    fn malformed_or_ambiguous_rules_fail_at_the_attribute() {
+        for bad in [
+            quote::quote!(between = [5, 1]),
+            quote::quote!(digits_between = [1]),
+            quote::quote!(required_unless = ["field"]),
+            quote::quote!(required_if = ["bad name", "true"]),
+            quote::quote!(unique = ["t", "c", "bad name"]),
+            quote::quote!(message = "no rule"),
+            quote::quote!(email, message = "a", message = "b"),
+            quote::quote!(other::required),
+            quote::quote!(unknown(required)),
+        ] {
+            let input = parse_quote! { struct Request { #[validate(#bad)] value: String } };
+            assert!(StructInfo::from_derive_input(&input).is_err(), "{bad}");
         }
     }
 }

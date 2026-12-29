@@ -4,7 +4,11 @@
 //! can inspect and then persist them with [`UploadedFile::store`].
 
 use bytes::Bytes;
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 
 /// A file received on a `multipart/form-data` request, before it is stored.
 #[derive(Debug, Clone)]
@@ -68,23 +72,71 @@ impl UploadedFile {
             .and_then(|e| e.to_str())
     }
 
-    /// Persist the file into `dir`, creating the directory if needed, and return
-    /// the written path. The filename is the client-provided name, falling back
-    /// to the field name when none was sent.
-    pub fn store(&self, dir: impl AsRef<Path>) -> std::io::Result<PathBuf> {
-        let dir = dir.as_ref();
-        std::fs::create_dir_all(dir)?;
+    /// Create a new file in a trusted storage directory.
+    ///
+    /// Uses the basename of the client filename or the field name if no filename
+    /// was supplied. Returns [`io::ErrorKind::AlreadyExists`] for collisions.
+    /// Prefer [`Self::store_as`] with a server-generated name.
+    pub fn store(&self, dir: impl AsRef<Path>) -> io::Result<PathBuf> {
         let name = self
-            .filename
-            .clone()
-            .unwrap_or_else(|| self.field.clone());
-        // Guard against path traversal: keep only the final path component.
-        let safe = Path::new(&name)
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.field.clone());
-        let path = dir.join(safe);
-        std::fs::write(&path, &self.bytes)?;
+            .filename()
+            .unwrap_or_else(|| self.field())
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        self.store_as(dir, name)
+    }
+
+    /// Create a new file under an application-selected name in a trusted directory.
+    ///
+    /// The name must be one filename component. Existing files and symlinks are
+    /// left intact, including when multiple uploads choose the same name. The
+    /// application controls the directory and validates the bytes before storing.
+    pub fn store_as(&self, dir: impl AsRef<Path>, name: &str) -> io::Result<PathBuf> {
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let numbered_device = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|number| {
+                matches!(
+                    number,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
+        if name.is_empty()
+            || name.ends_with([' ', '.'])
+            || name
+                .chars()
+                .any(|c| c.is_control() || "/\\:<>\"|?*".contains(c))
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || numbered_device
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Upload destination must be one portable filename",
+            ));
+        }
+
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir)?;
+        let path = dir.join(name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        if let Err(error) = file.write_all(&self.bytes) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
         Ok(path)
     }
 }

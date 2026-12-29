@@ -1,8 +1,26 @@
 # Run the storage integration tests with a disposable S3-compatible server.
 # The base file retains the optional MinIO service for local setups.
 services:
-  s3:
-    image: chrislusf/seaweedfs@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+  # Keep the base PostgreSQL major and exercise the vector extension in CI.
+  postgres:
+    image: pgvector/pgvector:1.0.0-pg15-bookworm@sha256:b596c2b56a08e90fba3d05ca83d3b9835894329821afa0f1592a273ab573afc0
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.57@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f
+    entrypoint: ["/usr/bin/weed"]
+    command:
+      - mini
+      - -dir=/data
+      - -ip=127.0.0.1
+      - -ip.bind=0.0.0.0
+      - -master.telemetry=false
+      - -master.volumeSizeLimitMB=64
+      - -volume.max=8
+      - -admin.ui=false
+      - -webdav=false
+      - -mq.broker=false
+      - -vector=false
+      - -s3.port.iceberg=0
+      - -s3.port.lance=0
     environment:
       AWS_ACCESS_KEY_ID: minioadmin
       AWS_SECRET_ACCESS_KEY: minioadmin
@@ -10,6 +28,6 @@ services:
     ports:
       - "127.0.0.1:9000:8333"
     tmpfs:
-      - /data
+      - /data:size=512m
     networks:
       - rustforge_test

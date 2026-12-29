@@ -1,11 +1,10 @@
 //! # Concrete Eager Loading Implementation
 //!
-//! This module provides a working implementation of eager loading that prevents N+1 queries.
-//! It uses a value-based approach with JSON serialization to work around Rust's type system limitations.
+//! Batch relationship queries with typed SeaORM projections.
 
-use sea_orm::sea_query::ExprTrait;
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    ColumnTrait, DatabaseConnection, DbErr, EntityTrait, ExprTrait, JoinType, ModelTrait,
+    QueryFilter, QueryOrder, QueryTrait, Value,
 };
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -66,12 +65,8 @@ impl<'a> ConcreteEagerLoader<'a> {
             foreign_key_column
         );
 
-        // Convert parent IDs to sea_orm::Value for the IN clause
-        let values: Vec<sea_orm::Value> = parent_ids.iter().map(|id| id.clone().into()).collect();
-
-        // Execute single query with IN clause - THIS IS THE KEY OPTIMIZATION!
-        // Instead of N queries (one per parent), we do 1 query for all parents
-        let related_models = E::find()
+        let values = crate::keys::bindings(foreign_key_column, parent_ids)?;
+        let related_models = crate::scopes::scoped_select::<E>()
             .filter(foreign_key_column.is_in(values))
             .all(self.db)
             .await
@@ -109,12 +104,9 @@ impl<'a> ConcreteEagerLoader<'a> {
             foreign_key_values.len()
         );
 
-        let values: Vec<sea_orm::Value> = foreign_key_values
-            .iter()
-            .map(|id| id.clone().into())
-            .collect();
+        let values = crate::keys::bindings(primary_key_column, foreign_key_values)?;
 
-        let related_models = E::find()
+        let related_models = crate::scopes::scoped_select::<E>()
             .filter(primary_key_column.is_in(values))
             .all(self.db)
             .await
@@ -128,27 +120,13 @@ impl<'a> ConcreteEagerLoader<'a> {
         Ok(related_models)
     }
 
-    /// Load a many-to-many relationship through a pivot table
+    /// Join a pivot table once and group related models by the requested parent key.
     ///
-    /// This is more complex as it requires a join through the pivot table:
-    /// SELECT related.* FROM related
-    /// INNER JOIN pivot ON related.id = pivot.related_id
-    /// WHERE pivot.parent_id IN (parent_ids...)
-    ///
-    /// This prevents N+1 queries by loading ALL related records for ALL parents in ONE query.
-    ///
-    /// # Arguments
-    ///
-    /// * `parent_ids` - IDs of all parent models
-    /// * `pivot_entity` - The pivot table entity type
-    /// * `foreign_pivot_key` - Column in pivot table that references the parent
-    /// * `related_pivot_key` - Column in pivot table that references the related model
-    /// * `related_primary_key` - Primary key column of the related table
-    ///
-    /// # Returns
-    ///
-    /// A vector of tuples: (related_model, parent_id) that preserves the mapping
-    /// so we can group related models by parent ID.
+    /// Repeated parent IDs share one group. Parents with no matching rows have
+    /// an empty vector. Each pivot row contributes its own related projection,
+    /// ordered by the related key. The two pivot columns reference the parent
+    /// and related entities respectively. The pivot model must describe the
+    /// columns stored by that table.
     pub async fn load_belongs_to_many<RE, PE, M, K>(
         &self,
         parent_ids: &[K],
@@ -165,77 +143,74 @@ impl<'a> ConcreteEagerLoader<'a> {
         <PE as EntityTrait>::Column: ColumnTrait,
         PE::Model: sea_orm::ModelTrait,
     {
-        use sea_orm::QueryFilter;
-        use std::collections::HashMap;
-
         if parent_ids.is_empty() {
             return Ok(HashMap::new());
         }
-
-        tracing::debug!(
-            "Loading belongs-to-many relationship for {} parents using eager loading",
-            parent_ids.len()
-        );
-
-        // Step 1: Load all pivot rows for all parent IDs in ONE query
-        // WHERE parent_id IN (1, 2, 3, 4, 5...)
-        let parent_values: Vec<sea_orm::Value> =
-            parent_ids.iter().map(|id| id.clone().into()).collect();
-
-        let pivot_rows = PE::find()
-            .filter(foreign_pivot_key.is_in(parent_values.clone()))
-            .all(self.db)
-            .await
-            .map_err(EagerLoadError::DatabaseError)?;
-
-        if pivot_rows.is_empty() {
-            return Ok(HashMap::new());
+        let mut parents = HashMap::with_capacity(parent_ids.len());
+        let mut groups = HashMap::with_capacity(parent_ids.len());
+        let mut values = Vec::with_capacity(parent_ids.len());
+        for id in parent_ids {
+            if groups.contains_key(id) {
+                continue;
+            }
+            let value = crate::keys::binding(foreign_pivot_key, id.clone().into())?;
+            if parents.insert(parent_key(&value), id).is_some() {
+                return Err(EagerLoadError::InvalidPath(
+                    "distinct parent keys have the same database representation".into(),
+                ));
+            }
+            values.push(value);
+            groups.insert(id.clone(), Vec::new());
         }
 
-        tracing::debug!(
-            "Loaded {} pivot rows for {} parents",
-            pivot_rows.len(),
-            parent_ids.len()
+        // SelectTwoRequired prefixes both sets of columns. A related table
+        // and its pivot may each contain an id or a column with the same name.
+        let pivot = crate::scopes::scoped_select::<PE>()
+            .filter(foreign_pivot_key.is_in(values))
+            .into_query();
+        let mut related = crate::scopes::scoped_select::<RE>();
+        QueryTrait::query(&mut related).join_subquery(
+            JoinType::InnerJoin,
+            pivot,
+            PE::default(),
+            sea_orm::sea_query::Expr::col((RE::default(), related_primary_key))
+                .equals((PE::default(), related_pivot_key)),
         );
-
-        // Step 2: We need to extract related IDs from pivot rows AND preserve parent mapping
-        // Since we can't generically extract column values, we'll use a subquery approach
-
-        // Use the same approach as belongs_to_many but for multiple parents
-        let related_models = RE::find()
-            .filter(
-                related_primary_key.in_subquery(
-                    sea_orm::sea_query::Query::select()
-                        .expr(sea_orm::sea_query::Expr::col((
-                            PE::default(),
-                            related_pivot_key,
-                        )))
-                        .from(PE::default())
-                        .and_where(
-                            sea_orm::sea_query::Expr::col((PE::default(), foreign_pivot_key))
-                                .is_in(parent_values),
-                        )
-                        .to_owned(),
-                ),
-            )
-            .into_model::<M>()
+        let rows = related
+            .order_by_asc(related_primary_key)
+            .select_two_required(PE::default())
+            .into_model::<M, PE::Model>()
             .all(self.db)
-            .await
-            .map_err(EagerLoadError::DatabaseError)?;
+            .await?;
 
-        tracing::debug!(
-            "Loaded {} related models in single query (prevented {} additional queries)",
-            related_models.len(),
-            parent_ids.len() - 1
-        );
+        for (model, pivot) in rows {
+            let key = parent_key(&pivot.get(foreign_pivot_key));
+            let group = parents
+                .get(&key)
+                .and_then(|id| groups.get_mut(*id))
+                .ok_or_else(|| {
+                    DbErr::Custom("pivot key does not match a requested parent".into())
+                })?;
+            group.push(model);
+        }
+        Ok(groups)
+    }
+}
 
-        // Step 3: Group related models by parent ID
-        // This is the tricky part - we need to map back through the pivot table
-        // For now, we'll return an empty HashMap as this requires raw SQL to preserve the mapping
-
-        // TODO: Implement proper grouping using JOIN query or additional pivot query
-        // For MVP, return empty HashMap
-        Ok(HashMap::new())
+// Callers can bind a wider integer than the pivot model (e.g. i64 and i32).
+// Preserve the original SQL binding type and normalize only for grouping.
+pub(crate) fn parent_key(value: &Value) -> Value {
+    match value {
+        Value::TinyInt(Some(n)) => Value::from(i64::from(*n)),
+        Value::SmallInt(Some(n)) => Value::from(i64::from(*n)),
+        Value::Int(Some(n)) => Value::from(i64::from(*n)),
+        Value::TinyUnsigned(Some(n)) => Value::from(i64::from(*n)),
+        Value::SmallUnsigned(Some(n)) => Value::from(i64::from(*n)),
+        Value::Unsigned(Some(n)) => Value::from(i64::from(*n)),
+        Value::BigUnsigned(Some(n)) => i64::try_from(*n)
+            .map(Value::from)
+            .unwrap_or_else(|_| value.clone()),
+        other => other.clone(),
     }
 }
 

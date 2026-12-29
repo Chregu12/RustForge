@@ -42,22 +42,30 @@ pub mod collection;
 pub mod conditional;
 pub mod jsonapi;
 pub mod nested;
+#[cfg(feature = "orm")]
+pub mod orm_resource;
+#[cfg(feature = "orm")]
+pub use orm_resource::{ResourceEntity, ToResource, ToResourceCollection};
 pub mod resource;
 pub mod resource_builder;
+mod resource_response;
 
 pub use collection::{
     Collection, PaginatedCollection, PaginationLinks, PaginationMeta, ResourceCollection,
 };
 pub use conditional::{Conditional, LoadRelations, MergeWhen, WithRelation};
 pub use jsonapi::{
-    document_from_collection, JsonApiDocument, JsonApiResource, PrimaryData, Relationship,
-    RelationshipData, RelationshipMap, ResourceIdentifier, ResourceObject,
+    document_from_collection, JsonApiBody, JsonApiDocument, JsonApiError, JsonApiErrors,
+    JsonApiFields, JsonApiPage, JsonApiProjection, JsonApiRequest, JsonApiRequestError,
+    JsonApiResource, JsonApiSelection, PrimaryData, Relationship, RelationshipData,
+    RelationshipMap, ResourceIdentifier, ResourceObject, JSON_API_MEDIA_TYPE,
 };
 pub use nested::{
     parse_with_param, LoadError, LoadsRelations, NestedResource, ResourceTransformer,
 };
 pub use resource::{ConditionalAttribute, Resource, ResourceWithMeta, WrappedResource};
 pub use resource_builder::ResourceBuilder;
+pub use resource_response::ResourceResponse;
 
 #[cfg(test)]
 mod tests {

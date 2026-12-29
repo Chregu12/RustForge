@@ -480,7 +480,22 @@ impl MakeCommandCommand {
 
     fn compute_plan(&self, ctx: &CommandContext) -> Result<(String, GeneratorPlan), CommandError> {
         let name = extract_primary_argument(ctx, "make:command")?;
+        if !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_-".contains(&byte))
+        {
+            return Err(CommandError::Message(
+                "A command name must start with an ASCII letter and use only letters, digits, underscores, or hyphens".into(),
+            ));
+        }
         let slug = slugify(&name);
+        let mut type_name = String::new();
+        for segment in name.split(['-', '_']).filter(|segment| !segment.is_empty()) {
+            let (first, rest) = segment.split_at(1);
+            type_name.push_str(&first.to_ascii_uppercase());
+            type_name.push_str(rest);
+        }
         let commands_root = config_path(ctx, "FOUNDRY_COMMANDS", "app/commands");
         let command_path = format!("{commands_root}/{slug}_command.rs");
 
@@ -488,7 +503,7 @@ impl MakeCommandCommand {
             artifacts: vec![GeneratedArtifact {
                 path: command_path,
                 description: format!("Command `{name}` mit async execute() Methode"),
-                preview: Some(command_template(&name)),
+                preview: Some(command_template(&type_name, &slug)),
             }],
             summary: Some(format!("Legt Command `{name}` an")),
         };
@@ -515,8 +530,14 @@ impl FoundryCommand for MakeModelCommand {
         // Validate name format: must start with a letter, contain only [A-Za-z0-9_], 3-40 chars
         let name_valid = name_arg.len() >= 3
             && name_arg.len() <= 40
-            && name_arg.chars().next().map(|c| c.is_ascii_alphabetic()).unwrap_or(false)
-            && name_arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            && name_arg
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_alphabetic())
+                .unwrap_or(false)
+            && name_arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !name_valid {
             let error = AppError::new("VALIDATION_FAILED", "Model creation validation failed")
                 .with_status(422)
@@ -1239,7 +1260,10 @@ fn slugify(value: &str) -> String {
                 slug.push(ch);
             }
             last_was_separator = false;
-        } else if matches!(ch, '-' | ' ' | '/' | ':' | '_') && !last_was_separator && !slug.is_empty() {
+        } else if matches!(ch, '-' | ' ' | '/' | ':' | '_')
+            && !last_was_separator
+            && !slug.is_empty()
+        {
             slug.push('_');
             last_was_separator = true;
         }
@@ -1313,7 +1337,20 @@ fn request_template(name: &str) -> String {
 
 fn job_template(name: &str) -> String {
     format!(
-        "#![allow(dead_code)]\nuse rf_plugins::CommandContext;\nuse serde::{{Deserialize, Serialize}};\n\n#[derive(Debug, Clone, Serialize, Deserialize)]\npub struct {name}Job {{\n    // TODO: Job-Payload-Felder hier definieren\n}}\n\nimpl {name}Job {{\n    pub async fn handle(&self, _ctx: &CommandContext) -> Result<(), String> {{\n        // TODO: Implementiere die asynchrone Job-Logik hier\n        // Beispiel: E-Mail versenden, Datei verarbeiten, API-Anfrage, etc.\n        println!(\"Executing {name}Job...\");\n        Ok(())\n    }}\n}}\n"
+        r#"use rf_plugins::CommandContext;
+use serde::{{Deserialize, Serialize}};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct {name}Job {{
+    // Define the input fields for the queued job here.
+}}
+
+impl {name}Job {{
+    pub async fn handle(&self, _ctx: &CommandContext) -> Result<(), String> {{
+        Err("Implement the {name}Job handler before dispatching the job.".into())
+    }}
+}}
+"#
     )
 }
 
@@ -1329,10 +1366,52 @@ fn listener_template(name: &str) -> String {
     )
 }
 
-fn command_template(name: &str) -> String {
-    let slug = slugify(name);
+fn command_template(name: &str, slug: &str) -> String {
     format!(
-        "#![allow(dead_code)]\nuse async_trait::async_trait;\nuse rf_domain::{{CommandDescriptor, CommandKind}};\nuse rf_plugins::{{CommandContext, CommandError, CommandResult, CommandStatus, FoundryCommand}};\nuse serde_json::json;\n\n/// Custom Command: {name}\n///\n/// Dieser Command kann über `foundry {slug}` ausgeführt werden.\n/// Implementiere die `execute()` Methode, um die Command-Logik zu definieren.\npub struct {name}Command {{\n    descriptor: CommandDescriptor,\n}}\n\nimpl {name}Command {{\n    pub fn new() -> Self {{\n        Self {{\n            descriptor: CommandDescriptor::builder(\"custom.{slug}\", \"{slug}\")\n                .summary(\"Custom Command: {name}\")\n                .description(\"Führt eine benutzerdefinierte Aktion aus.\")\n                .category(CommandKind::Custom)\n                .build(),\n        }}\n    }}\n}}\n\nimpl Default for {name}Command {{\n    fn default() -> Self {{\n        Self::new()\n    }}\n}}\n\n#[async_trait]\nimpl FoundryCommand for {name}Command {{\n    fn descriptor(&self) -> &CommandDescriptor {{\n        &self.descriptor\n    }}\n\n    async fn execute(&self, _ctx: CommandContext) -> Result<CommandResult, CommandError> {{\n        // TODO: Implementiere hier die Command-Logik\n        println!(\"Executing {name}Command...\");\n        \n        // Beispiel: Zugriff auf Command-Argumente\n        // let arg = ctx.args.get(0).ok_or_else(|| CommandError::Message(\"Argument fehlt\".into()))?;\n        \n        // Beispiel: Zugriff auf Config\n        // let config_value = ctx.config.get(\"SOME_KEY\");\n        \n        let message = format!(\"Command {name} erfolgreich ausgeführt\");\n        let data = json!({{\n            \"executed\": true,\n            \"timestamp\": jiff::Timestamp::now().to_string(),\n        }});\n\n        Ok(CommandResult {{\n            status: CommandStatus::Success,\n            message: Some(message),\n            data: Some(data),\n            error: None,\n        }})\n    }}\n}}\n"
+        r#"use async_trait::async_trait;
+use rf_domain::{{CommandDescriptor, CommandKind}};
+use rf_plugins::{{AppError, CommandContext, CommandError, CommandResult, FoundryCommand}};
+
+/// Register an instance with the application's Foundry command registry.
+/// Implement the action in the execute method before running the command.
+pub struct {name}Command {{
+    descriptor: CommandDescriptor,
+}}
+
+impl {name}Command {{
+    pub fn new() -> Self {{
+        Self {{
+            descriptor: CommandDescriptor::builder("custom.{slug}", "{slug}")
+                .summary("Custom command: {name}")
+                .category(CommandKind::Utility)
+                .build(),
+        }}
+    }}
+}}
+
+impl Default for {name}Command {{
+    fn default() -> Self {{
+        Self::new()
+    }}
+}}
+
+#[async_trait]
+impl FoundryCommand for {name}Command {{
+    fn descriptor(&self) -> &CommandDescriptor {{
+        &self.descriptor
+    }}
+
+    async fn execute(&self, _ctx: CommandContext) -> Result<CommandResult, CommandError> {{
+        Ok(CommandResult::failure(
+            AppError::new(
+                "COMMAND_NOT_IMPLEMENTED",
+                "Implement the {name}Command execute method before running this command.",
+            )
+            .with_status(501),
+        ))
+    }}
+}}
+"#
     )
 }
 
@@ -1366,7 +1445,13 @@ fn routes_template(_name: &str, slug: &str) -> String {
 
 fn middleware_template(name: &str, slug: &str) -> String {
     format!(
-        "#![allow(dead_code)]\n// Middleware `{name}`\nuse axum::{{body::Body, http::StatusCode, middleware::Next}};\nuse axum::http::Request;\nuse axum::response::IntoResponse;\n\npub async fn {slug}(mut request: Request<Body>, next: Next) -> impl IntoResponse {{\n    let token = request\n        .headers()\n        .get(\"x-api-token\")\n        .and_then(|value| value.to_str().ok());\n\n    if token != Some(\"my-secret-token\") {{\n        return StatusCode::UNAUTHORIZED;\n    }}\n\n    next.run(request).await\n}}\n"
+        r#"use axum::{{extract::Request, http::StatusCode, middleware::Next, response::IntoResponse}};
+
+/// {name} middleware. Run the next handler only after implementing the guard.
+pub async fn {slug}(_request: Request, _next: Next) -> impl IntoResponse {{
+    (StatusCode::NOT_IMPLEMENTED, "Configure the {name} middleware before using this route.")
+}}
+"#
     )
 }
 
@@ -1522,8 +1607,8 @@ fn wire_route_into_kernel(ctx: &CommandContext, slug: &str) -> Result<(), Comman
     }
 
     let route_call = format!("crate::app::http::routes::{}::routes()", slug);
-    let mut content = fs::read_to_string(&kernel_path)
-        .map_err(|err| CommandError::Other(err.into()))?;
+    let mut content =
+        fs::read_to_string(&kernel_path).map_err(|err| CommandError::Other(err.into()))?;
 
     // Idempotent: skip if the merge call is already present.
     if content.contains(&route_call) {
@@ -1537,13 +1622,9 @@ fn wire_route_into_kernel(ctx: &CommandContext, slug: &str) -> Result<(), Comman
     let anchor = "\n    app_router()";
     if let Some(pos) = content.find(anchor) {
         let insert_at = pos + anchor.len();
-        let merge_line = format!(
-            "\n        .merge({})",
-            route_call
-        );
+        let merge_line = format!("\n        .merge({})", route_call);
         content.insert_str(insert_at, &merge_line);
-        fs::write(&kernel_path, &content)
-            .map_err(|err| CommandError::Other(err.into()))?;
+        fs::write(&kernel_path, &content).map_err(|err| CommandError::Other(err.into()))?;
     }
 
     Ok(())
@@ -1679,7 +1760,7 @@ impl MakeAuthCommand {
             descriptor: CommandDescriptor::builder("generator.make_auth", "make:auth")
                 .summary("Generiert eine vollständige Authentication-Struktur")
                 .description(
-                    "Erstellt Auth-Controller, Login/Register-Requests und Route-Stubs für eine Basic-Auth-Flow.",
+                    "Erstellt Auth-Routen und Anfragen. Mit --sqlite werden echte SQLite-Accounts und persistente Sitzungen für eine konfigurierte Anwendung erzeugt.",
                 )
                 .category(CommandKind::Generator)
                 .alias("make auth")
@@ -1692,17 +1773,26 @@ impl MakeAuthCommand {
         let routes_root = config_path(ctx, "FOUNDRY_HTTP_ROUTES", "app/http/routes");
         let request_root = config_path(ctx, "FOUNDRY_HTTP_REQUESTS", "app/http/requests");
 
-        let plan = GeneratorPlan {
+        let sqlite = ctx.args.iter().any(|arg| arg == "--sqlite");
+        let mut plan = GeneratorPlan {
             artifacts: vec![
                 GeneratedArtifact {
                     path: format!("{controller_root}/auth_controller.rs"),
                     description: "Auth Controller mit Login/Register/Logout".to_string(),
-                    preview: Some(auth_controller_template()),
+                    preview: Some(if sqlite {
+                        include_str!("templates/foundry_auth_sqlite_controller.rs.in").into()
+                    } else {
+                        auth_controller_template()
+                    }),
                 },
                 GeneratedArtifact {
                     path: format!("{routes_root}/auth.rs"),
                     description: "Auth-Routes für /auth endpoints".to_string(),
-                    preview: Some(auth_routes_template()),
+                    preview: Some(if sqlite {
+                        include_str!("templates/foundry_auth_sqlite_routes.rs.in").into()
+                    } else {
+                        auth_routes_template()
+                    }),
                 },
                 GeneratedArtifact {
                     path: format!("{request_root}/login_request.rs"),
@@ -1712,7 +1802,7 @@ impl MakeAuthCommand {
                 GeneratedArtifact {
                     path: format!("{request_root}/register_request.rs"),
                     description: "Register Payload mit Validierung".to_string(),
-                    preview: Some(register_request_template()),
+                    preview: Some(register_request_template(sqlite)),
                 },
             ],
             summary: Some(
@@ -1720,6 +1810,16 @@ impl MakeAuthCommand {
             ),
         };
 
+        if sqlite {
+            plan.artifacts.push(GeneratedArtifact {
+                path: format!("{controller_root}/auth_backend.rs"),
+                description: "Persistente SQLite-Accounts und Cookie-Sitzungen".to_string(),
+                preview: Some(include_str!("templates/foundry_auth_sqlite_backend.rs.in").into()),
+            });
+            plan.summary = Some(
+                "Erzeugt SQLite-Auth. Binde den generierten AuthBackend beim Start ein.".to_owned(),
+            );
+        }
         Ok(plan)
     }
 }
@@ -1738,21 +1838,24 @@ impl FoundryCommand for MakeAuthCommand {
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
         let plan = self.compute_plan(&ctx)?;
+        let sqlite = ctx.args.iter().any(|arg| arg == "--sqlite");
         let format = ctx.format.clone();
         let args_snapshot = ctx.args.clone();
         let total = plan.artifacts.len();
         let written = apply_generator_plan(&ctx, &plan)?;
 
         if !ctx.options.dry_run {
-            register_auth_modules(&ctx)?;
+            register_auth_modules(&ctx, sqlite)?;
         }
 
         let message = match format {
             ResponseFormat::Human => {
                 if ctx.options.dry_run {
                     format!("make:auth → {total} Artefakte geplant (dry-run).")
+                } else if sqlite {
+                    format!("make:auth → {total} Artefakte erzeugt. Binde den SQLite-AuthBackend beim Start ein.")
                 } else {
-                    format!("make:auth → {total} Artefakte erzeugt. Auth-Flow bereit!")
+                    format!("make:auth → {total} Artefakte erzeugt. Implementiere die Auth-Handler vor der Nutzung.")
                 }
             }
             ResponseFormat::Json => {
@@ -1866,9 +1969,13 @@ impl FoundryCommand for InstallPackageCommand {
 // =============================================================================
 
 fn auth_controller_template() -> String {
-    r#"use axum::extract::State;
-use rf_api::{AppJson, ApiResult, AppState, JsonResponse};
-use serde::{Deserialize, Serialize};
+    r#"use axum::{extract::State, http::StatusCode};
+use rf_api::{error::HttpError, AppJson, ApiResult, AppState};
+use rf_plugins::AppError;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::app::http::requests::{login_request::LoginRequest, register_request::RegisterRequest};
 
 #[derive(Clone)]
 pub struct AuthController;
@@ -1884,58 +1991,52 @@ pub struct LogoutResponse {
     pub message: String,
 }
 
-/// POST /auth/login
 pub async fn login(
     State(state): State<AppState>,
-    payload: AppJson<crate::app::http::requests::login_request::LoginRequest>,
+    AppJson(input): AppJson<LoginRequest>,
 ) -> ApiResult<AuthResponse> {
-    payload.validate(&state, crate::app::http::requests::login_request::LoginRequest::rules()).await?;
-    let input = payload.into_inner();
+    state.ensure_valid(
+        json!({"email": input.email, "password": input.password}),
+        LoginRequest::rules(),
+    ).await?;
 
-    // TODO: Implementiere Login-Logik
-    // 1. Finde User in Datenbank
-    // 2. Verifiziere Passwort (bcrypt)
-    // 3. Generiere JWT-Token oder Session
-
-    // Placeholder response
-    Ok(JsonResponse::ok(AuthResponse {
-        token: "dummy-jwt-token".to_string(),
-        user_id: 1,
-    }))
+    // Connect the application's account lookup, password verification, and session issuance here.
+    Err(auth_not_implemented("login"))
 }
 
-/// POST /auth/register
 pub async fn register(
     State(state): State<AppState>,
-    payload: AppJson<crate::app::http::requests::register_request::RegisterRequest>,
+    AppJson(input): AppJson<RegisterRequest>,
 ) -> ApiResult<AuthResponse> {
-    payload.validate(&state, crate::app::http::requests::register_request::RegisterRequest::rules()).await?;
-    let input = payload.into_inner();
+    state.ensure_valid(
+        json!({
+            "email": input.email,
+            "password": input.password,
+            "password_confirmation": input.password_confirmation,
+            "name": input.name,
+        }),
+        RegisterRequest::rules(),
+    ).await?;
 
-    // TODO: Implementiere Registration-Logik
-    // 1. Validiere ob Email bereits existiert
-    // 2. Hash Passwort (bcrypt)
-    // 3. Erstelle User in Datenbank
-    // 4. Generiere JWT-Token oder Session
-
-    // Placeholder response
-    Ok(JsonResponse::created(AuthResponse {
-        token: "dummy-jwt-token".to_string(),
-        user_id: 1,
-    }))
+    // Connect account creation, password hashing, and session issuance here.
+    Err(auth_not_implemented("registration"))
 }
 
-/// POST /auth/logout
 pub async fn logout(State(_state): State<AppState>) -> ApiResult<LogoutResponse> {
-    // TODO: Implementiere Logout-Logik
-    // 1. Invalidiere JWT-Token (Blacklist)
-    // 2. Oder lösche Session aus Store
-
-    Ok(JsonResponse::ok(LogoutResponse {
-        message: "Successfully logged out".to_string(),
-    }))
+    // Revoke the authenticated user's session before sending a success response.
+    Err(auth_not_implemented("logout"))
 }
-"#.to_string()
+
+fn auth_not_implemented(operation: &str) -> HttpError {
+    AppError::new(
+        "AUTH_NOT_IMPLEMENTED",
+        format!("Configure the application's {operation} handler before using this endpoint."),
+    )
+    .with_status(StatusCode::NOT_IMPLEMENTED.as_u16())
+    .into()
+}
+"#
+    .to_string()
 }
 
 fn auth_routes_template() -> String {
@@ -1965,7 +2066,7 @@ fn login_request_template() -> String {
     r#"use rf_plugins::ValidationRules;
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
@@ -1993,11 +2094,17 @@ impl LoginRequest {
     .to_string()
 }
 
-fn register_request_template() -> String {
+fn register_request_template(sqlite: bool) -> String {
+    let password_rules = if sqlite {
+        r#""min_length": 15, "max_length": 1024"#
+    } else {
+        r#""min_length": 8,
+                        "matches": "^(?=.*[A-Za-z])(?=.*\\d)[A-Za-z\\d@$!%*#?&]{8,}$""#
+    };
     r#"use rf_plugins::ValidationRules;
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct RegisterRequest {
     pub email: String,
     pub password: String,
@@ -2016,8 +2123,7 @@ impl RegisterRequest {
                         "min_length": 3
                     },
                     "password": {
-                        "min_length": 8,
-                        "matches": "^(?=.*[A-Za-z])(?=.*\\d)[A-Za-z\\d@$!%*#?&]{8,}$"
+                        @PASSWORD_RULES@
                     },
                     "password_confirmation": {
                         "matches_field": "password"
@@ -2031,16 +2137,19 @@ impl RegisterRequest {
     }
 }
 "#
-    .to_string()
+    .replace("@PASSWORD_RULES@", password_rules)
 }
 
-fn register_auth_modules(ctx: &CommandContext) -> Result<(), CommandError> {
+fn register_auth_modules(ctx: &CommandContext, sqlite: bool) -> Result<(), CommandError> {
     let controller_root = PathBuf::from(config_path(
         ctx,
         "FOUNDRY_HTTP_CONTROLLERS",
         "app/http/controllers",
     ));
     ensure_module_listing(controller_root.join("mod.rs"), "auth_controller")?;
+    if sqlite {
+        ensure_module_listing(controller_root.join("mod.rs"), "auth_backend")?;
+    }
 
     let routes_root = PathBuf::from(config_path(ctx, "FOUNDRY_HTTP_ROUTES", "app/http/routes"));
     ensure_module_listing(routes_root.join("mod.rs"), "auth")?;
@@ -2063,7 +2172,8 @@ fn register_auth_modules(ctx: &CommandContext) -> Result<(), CommandError> {
         ensure_module_listing(mod_path, &child)?;
     }
 
-    Ok(())
+    ensure_http_kernel(ctx)?;
+    wire_route_into_kernel(ctx, "auth")
 }
 
 #[cfg(test)]
@@ -2178,9 +2288,9 @@ mod tests {
             config,
             options: ExecutionOptions::default(),
             artifacts: artifacts.clone() as Arc<dyn ArtifactPort>,
-            migrations: Arc::new(NoopMigrations::default()),
-            seeds: Arc::new(NoopSeeds::default()),
-            validation: Arc::new(SimpleValidationService::default()),
+            migrations: Arc::new(NoopMigrations),
+            seeds: Arc::new(NoopSeeds),
+            validation: Arc::new(SimpleValidationService),
             storage: Arc::new(InMemoryStorage::default()),
             cache: Arc::new(InMemoryCacheStore::default()),
             queue: Arc::new(InMemoryQueue::default()),

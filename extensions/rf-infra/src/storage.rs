@@ -17,8 +17,9 @@ impl FileStorageAdapter {
     }
 
     fn disk(&self, name: &str) -> Result<Arc<dyn Storage>, CommandError> {
-        self.manager.disk(name)
-            .map(|d| d.clone())
+        self.manager
+            .disk(name)
+            .cloned()
             .map_err(|e| CommandError::Other(e.into()))
     }
 }
@@ -46,17 +47,23 @@ impl StoragePort for FileStorageAdapter {
 
     async fn get(&self, disk_name: &str, path: &str) -> Result<Vec<u8>, CommandError> {
         let disk = self.disk(disk_name)?;
-        disk.get(path).await.map_err(|e| CommandError::Other(e.into()))
+        disk.get(path)
+            .await
+            .map_err(|e| CommandError::Other(e.into()))
     }
 
     async fn delete(&self, disk_name: &str, path: &str) -> Result<(), CommandError> {
         let disk = self.disk(disk_name)?;
-        disk.delete(path).await.map_err(|e| CommandError::Other(e.into()))
+        disk.delete(path)
+            .await
+            .map_err(|e| CommandError::Other(e.into()))
     }
 
     async fn exists(&self, disk_name: &str, path: &str) -> Result<bool, CommandError> {
         let disk = self.disk(disk_name)?;
-        disk.exists(path).await.map_err(|e| CommandError::Other(e.into()))
+        disk.exists(path)
+            .await
+            .map_err(|e| CommandError::Other(e.into()))
     }
 
     async fn url(&self, disk_name: &str, path: &str) -> Result<String, CommandError> {

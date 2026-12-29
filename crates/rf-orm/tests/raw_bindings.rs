@@ -1,3 +1,5 @@
+#![cfg(feature = "sqlite")]
+
 use rf_orm::DB;
 use serde_json::json;
 

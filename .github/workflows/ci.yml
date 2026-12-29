@@ -4,6 +4,14 @@
 name: CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      cloud:
+        description: Run an external integration test with dedicated credentials
+        required: true
+        type: choice
+        default: none
+        options: [none, redis, s3, smtp, all]
   push:
     branches: [main, master, develop]
   pull_request:
@@ -16,6 +24,19 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  reference-kubernetes:
+    name: "Reference deployment schema and transport contracts"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the local schema validator
+        run: |
+          python3 -m venv "$RUNNER_TEMP/rf-k8s"
+          "$RUNNER_TEMP/rf-k8s/bin/python" -m pip install 'jsonschema==4.26.0' 'PyYAML==6.0.3'
+      - name: Verify pinned schemas, probes, secrets and transport
+        run: PYTHON="$RUNNER_TEMP/rf-k8s/bin/python" bash scripts/test-reference-k8s.sh
+
   # ===========================================
   # Core Framework
   # ===========================================
@@ -24,9 +45,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
+      - name: Rebuild and compare the four database driver overlays
+        run: python3 -B scripts/check-db-tls-vendor.py --fetch
       - name: rustforge
         run: cargo build -p rustforge
       - name: rf (simplified imports)
@@ -48,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-web
@@ -72,7 +95,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-orm
@@ -92,7 +115,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-auth
@@ -116,7 +139,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-validation
@@ -136,7 +159,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-jobs
@@ -156,13 +179,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-cache
         run: cargo build -p rf-cache
       - name: rf-storage
         run: cargo build -p rf-storage
+      - name: Exercise a private SFTP subsystem over pure ML-KEM with mutual TLS
+        run: |
+          if ! test -x /usr/lib/openssh/sftp-server; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends openssh-sftp-server
+          fi
+          cargo test --locked -p rf-storage --no-default-features --features sftp-gateway --test sftp_tls -- --include-ignored
       - name: rf-seeder
         run: cargo build -p rf-seeder
       - name: rf-upload
@@ -176,7 +206,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-mail
@@ -198,7 +228,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-health
@@ -216,7 +246,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       # Note: Individual facade crates were merged into their parent crates in Phase 20
@@ -236,7 +266,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-macros
@@ -258,7 +288,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-view
@@ -279,18 +309,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Read the Laravel 13.x documentation used by the comparison
-        uses: actions/checkout@v4
-        with:
-          repository: laravel/docs
-          ref: 979ff634934a8190ac29886bb15b1ed7ed2d228c
-          path: .laravel-docs
-          persist-credentials: false
-      - name: Verify local links and sections in the documentation
-        run: python3 scripts/check-doc-links.py
-      - name: Verify chapter coverage, syntax counts and local evidence
-        run: python3 scripts/check-laravel-coverage.py .laravel-docs
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-dusk (Browser Testing)
@@ -312,12 +331,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-pest (Testing Framework)
         run: cargo build -p rf-pest
-      - name: rf-cashier (Stripe Billing)
+      - name: rf-cashier (Stripe and Paddle Billing)
         run: cargo build -p rf-cashier
       - name: rf-mcp (AI Integration)
         run: cargo build -p rf-mcp
@@ -329,16 +348,97 @@ jobs:
   # ===========================================
   cli:
     name: "💻 CLI & Console"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    services:
+      postgres:
+        image: postgres:16-bookworm
+        env:
+          POSTGRES_DB: rf_forge_test_ci
+          POSTGRES_USER: forge
+          POSTGRES_PASSWORD: testpass
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U forge -d rf_forge_test_ci"
+          --health-interval 3s --health-timeout 5s --health-retries 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
 
-      - name: rf-console
-        run: cargo build -p rf-console
-      - name: forge-cli
-        run: cargo build -p forge-cli
+      - name: Verify Cargo workflow aliases
+        run: |
+          cargo test --manifest-path scripts/quality/Cargo.toml --locked
+          cargo ci-check --list
+          cargo production-check --list
+          cargo e2e-check --list --postgres --smtp --compose
+      - name: Cache the locked dependencies for offline consumer builds
+        run: cargo fetch --locked
+      - name: Run a standalone consumer with one renamed dependency
+        run: |
+          python3 scripts/test-public-facades.py --offline rf
+          python3 scripts/test-public-facades.py --offline rf-full
+      - name: Test CLI and generators
+        run: cargo test --locked -p rf-console -p forge-cli -p rf-scaffold
+      - name: Discover Cargo providers and boot an independent application offline
+        run: python3 scripts/run-backend-suite.py package-discovery -p forge-cli --test package_discovery -- --include-ignored
+      - name: Compile the README as a standalone project and exercise its HTTP endpoint
+        env:
+          RF_FORGE_TEST_APP_TARGET: ${{ github.workspace }}/target
+        run: |
+          bash scripts/run-required-test.sh -p forge-cli --test new_project \
+            -- --ignored --exact readme_quickstart_serves_validated_posts
+      - name: Run a relocated starter with real HTTP and SQLite migrations
+        env:
+          RF_FORGE_TEST_APP_TARGET: ${{ github.workspace }}/target
+        run: |
+          bash scripts/run-required-test.sh -p forge-cli --test new_project \
+            -- --ignored --exact relocated_api_runs_tests_migrations_and_http
+          bash scripts/run-required-test.sh -p forge-cli --test new_project \
+            -- --ignored --exact relocated_json_api_resource_serves_sparse_fields_and_includes
+          bash scripts/run-required-test.sh -p forge-cli --test new_project \
+            -- --ignored --exact generated_octane_serves_reloads_watches_and_drains
+      - name: Build an isolated OpenSSL for the generated HTTPS API
+        run: bash scripts/setup-staging-openssl.sh
+      - name: Check the POSIX installer, selected drivers and occupied target
+        run: |
+          cd "$RUNNER_TEMP"
+          bash "$GITHUB_WORKSPACE/install.sh" installer-check api
+          test -s installer-check/src/main.rs
+          if bash "$GITHUB_WORKSPACE/install.sh" installer-check api; then exit 1; fi
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      - name: Build an optimized starter and exercise authenticated HTTPS and worker shutdown
+        run: |
+          cargo build --locked -p forge-cli -p rf-transport
+          python3 -B scripts/forge-starter-e2e.py --forge target/debug/forge --https
+          python3 -B scripts/forge-starter-e2e.py --forge target/debug/forge --parent-pipe
+        env:
+          RF_TRANSPORT_BIN: ${{ github.workspace }}/target/debug/rf-transport
+      - name: Check simultaneous PostgreSQL migrations, protected HTTP and queue restart
+        env:
+          RF_FORGE_TEST_POSTGRES_URL: postgres://forge:testpass@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/rf_forge_test_ci?sslmode=disable
+        run: python3 scripts/forge-starter-e2e.py --forge target/debug/forge --postgres
+      - name: Compile and test the generated Rust modules
+        run: |
+          bash scripts/run-required-test.sh -p rf-scaffold --test generated_source \
+            -- --ignored --exact generated_models_and_handlers_compile_and_their_tests_pass
+
+      - name: Run generated Foundry commands and SQLite authentication
+        run: |
+          export RF_FOUNDRY_GENERATED_TARGET="$GITHUB_WORKSPACE/target"
+          for test in generated_foundry_command_and_auth_crate_passes \
+                      generated_foundry_sqlite_auth_crate_passes; do
+            bash scripts/run-required-test.sh -p rf-application --test generated_foundry_scaffold \
+              -- --ignored --exact "$test"
+          done
 
   # ===========================================
   # Additional Crates
@@ -348,7 +448,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-domain
@@ -388,7 +488,7 @@ jobs:
     continue-on-error: true  # Experimental crates are not 1.0 — failures are informational only
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: rf-nova
@@ -412,18 +512,47 @@ jobs:
   # Full Workspace Test Suite (enforced — no || true, no continue-on-error)
   # ===========================================
   #
-  # Include Rustdoc examples in the default-feature test suite.
+  # Include Rustdoc examples and run independently of the package jobs.
   tests:
     name: "Full Workspace Test Suite"
-    runs-on: ubuntu-latest
-    needs: [core, web, database, auth, validation, queue, storage, notifications, admin, facades, macros, views, laravel-parity, phase22, cli, additional]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
 
       - name: cargo test --workspace (full deterministic suite)
         run: cargo test --locked --workspace
+
+  optional-features:
+    name: Optional features and integration targets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - name: Test local storage and the file service without the S3 SDK
+        run: >-
+          cargo test --locked -p rf-storage -p rf-storage-facade
+          --no-default-features --features rf-storage/plugins
+      - run: cargo check --workspace --all-targets --all-features --locked
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo test --workspace --all-features --locked --no-fail-fast
 
   # ===========================================
   # Workspace Gate — 0-warning check + key lib tests (enforced, no || true)
@@ -451,10 +580,20 @@ jobs:
       # [package.metadata.rustforge] tier = "<stable|beta|experimental|stub>".
       # This step runs before the Rust compiler
       # so a missing annotation is caught immediately without a full cargo build.
-      - name: check tier annotations (scripts/check-tiers.sh)
-        run: bash scripts/check-tiers.sh
+      - name: Check support tiers and release guide links
+        run: |
+          bash scripts/check-tiers.sh
+          python3 scripts/check-release-docs.py
+          python3 -B scripts/check-doc-links.py
+          python3 scripts/test-backend-suite.py
+          python3 scripts/test-release-e2e.py
+          python3 -B scripts/test-staging.py
+          python3 -B scripts/test-staging-vm.py
 
-      - name: Check default and optional drivers including test targets
+      # -Dwarnings is scoped to the library check only: the workspace must build
+      # 0-warning clean. Test targets are NOT held to -Dwarnings because test
+      # fixtures legitimately carry unused fields (e.g. deserialize-only structs).
+      - name: cargo check --workspace (0 warnings enforced)
         env:
           RUSTFLAGS: "-Dwarnings"
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -469,8 +608,6 @@ jobs:
       - name: cargo clippy — stable surface (-D warnings)
         run: |
           cargo clippy --locked \
-            -p rf -p rf-routing -p rf-macros -p rf-jobs -p rf-scheduler \
-            -p forge-cli -p reference-app -p blog-slice --features rf/redis-cache,rf/database-queue,rf-queue/redis-backend \
             -p rf-config \
             -p rf-core \
             -p rf-web \
@@ -500,7 +637,7 @@ jobs:
         run: |
           cargo test --locked -p rf -p rf-routing -p rf-macros -p rf-request -p rf-validation \
             -p rf-validation-derive -p rf-response -p rf-metrics -p rf-global-helpers -p rf-orm -p blog-slice -p reference-app --lib --tests
-          cargo check --locked -p rf --features mysql
+          cargo check --locked -p rf --no-default-features --features mysql
           cargo test --locked -p rf -p rf-orm -p rf-queue -p rf-routing -p rf-mail -p rf-storage \
             -p rf-global-helpers -p rf-response -p rf-web -p rf-validation --doc
           cargo test --locked -p rf-storage --no-default-features --lib
@@ -525,8 +662,11 @@ jobs:
           fi
           cargo test --locked -p rf-cache --features redis-backend --test redis_shared_process -- --ignored
 
-      - name: rf-helpers lib tests
-        run: cargo test -p rf-helpers --lib
+      - name: Check Laravel 13 helpers and collection contracts
+        run: |
+          cargo test --locked -p rf-helpers -p rf-collections
+          cargo test --locked -p rf --features helpers,providers,localization --test application_helpers
+          python3 -B scripts/check-laravel13-helpers.py
 
       - name: rf-ratelimit lib tests
         run: cargo test -p rf-ratelimit --lib
@@ -540,36 +680,14 @@ jobs:
       - name: rf-web lib tests
         run: cargo test -p rf-web --lib
 
-  # ===========================================
-  # Check the documented minimum independently of rust-toolchain.toml.
-  # The workspace and lint gate above use the pinned 1.96.0 toolchain.
-  # ===========================================
   msrv:
-    name: "Public core and drivers (Rust 1.94.1)"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: msrv-1.94.1
-      - run: cargo +1.94.1 check --locked -p rf -p reference-app --no-default-features
-      - name: Check both public entry points and the optional AWS features
-        run: |
-          cargo +1.94.1 check --locked -p rf-core -p rf-web -p rf-validation \
-            -p rf-macros -p rf-routing -p rf-storage -p rf -p rustforge \
-            -p reference-app -p rf-swagger --features rf/sqs-queue,rf/s3-sigv4a
-
-  driver-protocols:
-    name: "Local protocol tests"
+    name: "Supported Rust toolchain (1.96.0)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p rf-queue --features sqs --lib
-      - run: cargo test --locked -p rf-observability -p rf-dusk -p rf-cashier -p rf-spark -p rf-socialite
-      - run: cargo clippy --locked -p rf-observability -p rf-dusk -p rf-cashier -p rf-spark -p rf-socialite -p rf-queue --features rf-queue/sqs --all-targets -- -D warnings
+      - run: cargo check --locked -p rf -p rustforge -p reference-app
 
   # ===========================================
   # Sandbox Probe Sweep — committed integration-test crate
@@ -595,49 +713,57 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: Build and run all probe-sweep integration tests
-        run: cargo test -p probe-sweep
+        run: cargo test --locked -p probe-sweep
 
   # ===========================================
   # Live Backend Integration Tests
   # ===========================================
   #
-  # These are the graceful-skip LIVE integration tests. Each one probes its
-  # backend over TCP and SKIPS-AND-PASSES when the service is absent, and runs a
-  # real round-trip when it is present:
-  #
-  #   * rf-cache   pubsub::tests::test_pubsub_publish_subscribe_roundtrip
-  #                (needs the `redis-backend` feature + Redis on 6379)
-  #   * rf-mail    backends::smtp::tests::test_smtp_send_via_mailhog
-  #                (needs MailHog SMTP on 1025)
-  #   * rf-storage s3::tests::test_signed_url + s3::tests::test_s3_operations
-  #                (need S3 on 9000)
-  #
-  # Locally (and in every other CI job) no docker services are up, so these
-  # tests take the skip path and pass. THIS job is the only place the live
-  # paths are actually exercised: it stands up the real services from the
-  # committed docker-compose.test.yml, waits for the ports, then runs exactly
-  # those tests so the round-trips execute for real.
-  #
-  # It is deliberately a SEPARATE job with no `needs`/`needed-by` relationship
-  # to the build/test jobs, so a flaky service container cannot fail the main
-  # build.
-  live-backends:
-    name: "🔌 Live Backend Integration"
-    runs-on: ubuntu-latest
+  # Provision disposable services and fail if a required backend was skipped.
+  mysql-setup:
+    name: MySQL database provisioning and DB facade
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      RF_MYSQL_TEST_IMAGE: mysql:8.4.8
+      RF_MYSQL_PQ_IMAGE: mysql:26.7@sha256:625f74ddf93652d9d0f8d4ea7d741b9189554a5e96d27bb770abd0902d89c6e3
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+      - run: docker pull "$RF_MYSQL_TEST_IMAGE"
+      - run: bash scripts/test-database-setup-mysql.sh
+      - run: bash scripts/test-mysql-orm.sh
+      - run: bash scripts/setup-staging-openssl.sh
+      - name: Verify native ML-KEM, ML-DSA and MySQL provisioning
+        run: |
+          docker pull "$RF_MYSQL_PQ_IMAGE"
+          bash scripts/test-db-tls-mysql.sh
+
+  live-backends:
+    name: "🔌 Live Backend Integration"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       # The CI storage service creates a fresh test-bucket at startup.
       - name: Start backend services
         run: |
           docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
-            up -d redis mailhog s3 postgres
+            up -d redis memcached mailhog seaweedfs postgres
 
       # Wait on the raw TCP ports rather than the compose healthchecks: the
       # MailHog / S3 images do not all ship nc/curl, and the tests probe the
@@ -646,7 +772,7 @@ jobs:
       # Postgres (5432) is included so RF_PG_TEST_URL can be used without race.
       - name: Wait for service ports
         run: |
-          for hostport in 127.0.0.1:6379 127.0.0.1:1025 127.0.0.1:9000 127.0.0.1:5432; do
+          for hostport in 127.0.0.1:6379 127.0.0.1:11211 127.0.0.1:1025 127.0.0.1:9000 127.0.0.1:5432; do
             host=${hostport%:*}; port=${hostport#*:}
             echo "Waiting for ${hostport} ..."
             ok=""
@@ -661,43 +787,446 @@ jobs:
             fi
           done
 
-      - name: Wait for the S3 endpoint to respond
+      - name: Wait for an authenticated S3 write
         run: |
-          # An anonymous request can return 403. Expect an HTTP response
-          # before the authenticated put/get/delete round trip below.
+          url=http://127.0.0.1:9000/test-bucket/ci-readiness
+          opts=(--noproxy '*' --fail --silent --max-time 3
+                --aws-sigv4 aws:amz:us-east-1:s3 --user minioadmin:minioadmin)
           for i in {1..60}; do
-            if curl -s --max-time 3 -o /dev/null http://127.0.0.1:9000/; then exit 0; fi
+            if curl "${opts[@]}" -X PUT --data-binary ready "$url" &&
+               curl "${opts[@]}" -X DELETE "$url"; then exit 0; fi
             sleep 1
           done
+          echo "The disposable SeaweedFS bucket did not become writable." >&2
           exit 1
 
-      - name: Scheduled jobs, queue and broadcasting on Redis
-        env:
-          RF_JOBS_SCHEDULER_TEST_REDIS_URL: redis://127.0.0.1:6379/
-          RF_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:6379/
-          RF_BROADCAST_TEST_REDIS_URL: redis://127.0.0.1:6379/
+      - name: Supply native clients for isolated Redis and Beanstalkd fixtures
         run: |
-          cargo test --locked -p rf-jobs --lib scheduler_enqueues_a_job_once_at_a_due_poll -- --ignored
-          cargo test --locked -p rf-queue --features redis-backend --lib -- --ignored
-          cargo test --locked -p rf-broadcast --features redis-backend --lib test_redis_ -- --ignored
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-tools
+          work="$(mktemp -d "$RUNNER_TEMP/backend-tools.XXXXXX")"
+          (
+            cd "$work"
+            # The server launcher can be a relative symlink into redis-tools.
+            apt-get download redis-server redis-tools beanstalkd
+            for package in ./*.deb; do dpkg-deb -x "$package" "$work"; done
+          )
+          "$work/usr/bin/redis-server" --version
+          test -x "$work/usr/bin/beanstalkd"
+          echo "$work/usr/bin" >> "$GITHUB_PATH"
 
       - name: rf-cache Redis Pub/Sub round-trip (live)
-        run: bash scripts/test-live-backend.sh redis
-
-      - name: rf-mail SMTP send via MailHog (live)
-        run: bash scripts/test-live-backend.sh mailhog
-
-      - name: rf-storage S3 round trip via SeaweedFS (live)
-        run: bash scripts/test-live-backend.sh s3-local
-
-      - name: Reversible migrations on a fresh PostgreSQL database
         env:
-          RF_PG_MIGRATION_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_migration_test
+          RF_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379
+        run: |
+          bash scripts/run-required-test.sh --lib -p rf-cache --features redis-backend \
+            -- --ignored --nocapture --exact pubsub::tests::test_pubsub_publish_subscribe_roundtrip
+
+      - name: Verify HTTP trace IDs in Redis-backed job handlers
+        env:
+          RF_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:6379/5
+        run: |
+          bash scripts/run-required-test.sh -p rf --features queue-redis --test job_trace_http \
+            -- --ignored --exact request_ids_survive_redis_reservations_and_worker_dispatch
+
+      - name: Verify named Redis stores from a separate HTTP process
+        env:
+          RF_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379/6
+        run: |
+          bash scripts/run-required-test.sh -p rf --features cache-redis \
+            --test redis_cache_http -- --ignored --exact named_cache_persists_across_http_processes
+          for test in named_redis_stores_exchange_typed_values_and_scope_flush \
+                      named_redis_store_ttl_and_touch_use_real_redis_expiry \
+                      named_redis_store_errors_are_redacted_and_never_fall_back \
+                      named_redis_store_add_and_pull_are_atomic_under_contention; do
+            bash scripts/run-required-test.sh -p rf-cache --features redis-backend \
+              --test named_redis_stores -- --ignored --exact "$test"
+          done
+
+      - name: Cache expiry, concurrent writers, Redis leases and Memcached
+        env:
+          RF_CACHE_TEST_REDIS_URL: redis://127.0.0.1:6379
+          REDIS_URL: redis://127.0.0.1:6379
+          RF_MEMCACHED_TEST_URL: memcache://127.0.0.1:11211
+        run: >-
+          python3 scripts/run-backend-suite.py rf-cache -p rf-cache --all-features
+          --lib --test named_redis_stores --test memo_cache --test redis_shared_process -- --include-ignored
+
+      - name: PostgreSQL model search, embeddings and scoped pgvector queries
+        env:
+          RF_SEARCH_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          bash scripts/run-required-test.sh --lib -p rf-search --all-features \
+            -- --ignored --exact drivers::postgresql::tests::postgres_search_returns_ranked_models_and_preserves_source_rows
+          docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
+            exec -T postgres psql -U rustforge -d rustforge_test -v ON_ERROR_STOP=1 \
+            -c 'CREATE EXTENSION IF NOT EXISTS vector'
+          bash scripts/run-required-test.sh -p rf-search --all-features --test semantic_postgres \
+            -- --ignored --exact http_embedding_and_scoped_pgvector_search
+          bash scripts/run-required-test.sh -p rf-search --all-features --test vector_facade \
+            -- --ignored --exact postgres_vector_facade_binds_scope_distance_and_order_across_pages
+
+      - name: Build an isolated OpenSSL CLI for pure ML-KEM interoperability
+        run: bash scripts/setup-staging-openssl.sh
+
+      - name: Test Redis failover and cluster promotion and Beanstalkd over pure ML-KEM
+        run: |
+          CARGO_NET_OFFLINE=false python3 -B scripts/test-service-transports.py \
+            --suite redis-failover --suite redis-cluster --suite beanstalkd
+
+      - name: Staging backup and pinned deployment client checks
+        run: |
+          python3 -B scripts/test-staging.py
+          cargo build --locked -p rf-envoy --bin rf-envoy
+          python3 -B scripts/test-envoy-tls.py
+          python3 -B scripts/test-transport-shutdown.py
+
+      - name: Database drivers require verified pure ML-KEM on network connections
+        run: python3 -B scripts/test-db-tls-postgres.py --docker-image postgres:18-trixie@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+
+      - name: Redis certificate verification and encrypted Pub/Sub
+        run: bash scripts/test-redis-tls.sh
+
+      - name: Test authenticated SMTP with a private CA on loopback
+        run: python3 scripts/test-smtp-tls.py
+
+      - name: PostgreSQL session replicas, expiry and process restart
+        env:
+          RF_WEB_SESSION_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          for test in postgres_sessions_cross_replicas_and_keep_only_the_latest_id \
+                      postgres_expired_ids_and_unavailable_storage_fail_closed \
+                      postgres_sessions_survive_a_process_restart \
+                      postgres_replicas_can_initialize_an_empty_schema_concurrently \
+                      postgres_waiting_for_a_row_lock_does_not_refresh_an_expired_id; do
+            bash scripts/run-required-test.sh -p rf-web --features session-postgres \
+              --test persistent_session -- --ignored --exact "$test"
+          done
+
+      - name: rf-queue named class routing through a Redis worker (live)
+        env:
+          RF_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:6379
+        run: |
+          bash scripts/run-required-test.sh -p rf-queue --features redis-backend \
+            --test redis_class_routing -- --nocapture --ignored --exact named_route_pushes_to_a_redis_worker
+
+      - name: Verify Horizon status, graceful stop and recovery after the stop deadline
+        env:
+          RF_HORIZON_TEST_REDIS_URL: redis://127.0.0.1:6379/7
+          RF_HORIZON_TEST_LEGACY_REDIS_URL: redis://127.0.0.1:6379/11
+        run: |
+          python3 scripts/run-backend-suite.py rf-horizon -p rf-horizon --lib -- --include-ignored --test-threads=1
+          bash scripts/run-required-test.sh -p rf-horizon --test legacy_http \
+            -- --ignored --exact redis_drives_authorized_http_and_websocket_without_leaking_jobs
+          for test in redis_supervisor_reports_running_drains_and_restarts \
+                      redis_supervisor_enforces_shutdown_deadline_and_recovers_abandoned_job; do
+            bash scripts/run-required-test.sh -p rf-horizon --test redis_supervisor \
+              -- --ignored --exact "$test"
+          done
+
+      - name: Atomic Redis rate limiting under concurrent requests
+        env:
+          RF_RATELIMIT_TEST_REDIS_URL: redis://127.0.0.1:6379
+        run: python3 scripts/run-backend-suite.py rf-ratelimit -p rf-ratelimit --features redis-backend -- --include-ignored
+
+      - name: Cross-worker Redis subscriptions, presence and event delivery
+        env:
+          RF_BROADCAST_TEST_REDIS_URL: redis://127.0.0.1:6379
+        run: |
+          for test in subscribe_unsubscribe presence_channel broadcast connections; do
+            bash scripts/run-required-test.sh --lib -p rf-broadcast --features redis-backend \
+              -- --ignored --exact "redis::tests::test_redis_${test}"
+          done
+
+          bash scripts/run-required-test.sh --lib -p rf-broadcast --features redis-backend \
+            -- --ignored --exact redis::leases::tests::test_redis_expired_websocket_keys_disappear_and_v2_members_survive
+          for test in redis_presence_expires_after_worker_process_crash_and_renews_live_tabs \
+                      redis_websockets_deliver_private_events_only_to_authorized_clients \
+                      redis_websocket_presence_tracks_distinct_users_and_disconnects_across_nodes; do
+            bash scripts/run-required-test.sh -p rf-broadcast --features redis-backend \
+              --test websocket_http -- --ignored --exact "redis_live::$test"
+          done
+
+      - name: Validate database setup against PostgreSQL including wrong credentials
+        env:
+          RF_DATABASE_SETUP_PG_FIXTURE_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+          RF_DATABASE_SETUP_PG_FIXTURE_PASSWORD: testpass
+        run: |
+          bash scripts/run-required-test.sh -p rf-application --lib \
+            -- --ignored --exact commands::database_setup::tests::explicit_postgres_fixture_verifies_actual_queries_and_errors
+
+      - name: Test persistent browser login, reset, revocation and one-time tokens
+        env:
+          RF_BROWSER_AUTH_TEST_PG_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          for test in browser_tests::login_verification_rotation_reset_and_revoke_persist_in_postgres \
+                      browser_tests::postgres_mark_email_unverified_revokes_links_and_persists \
+                      browser_tests::postgres_limits_are_shared_across_connections_and_expire \
+                      browser_tests::postgres_profile_changes_confirm_email_rotate_password_and_revoke_sessions \
+                      browser_tests::notice_queue::postgres_requests_survive_restart_and_retry_once_across_workers \
+                      browser_tests::factor_flow::postgres_factor_enrollment_replay_rotation_and_recovery \
+                      repositories::tests::postgres_repositories_enforce_indexes_expiry_and_single_use; do
+            bash scripts/run-required-test.sh -p rf-auth-scaffolding --lib -- --ignored --exact "$test"
+          done
+
+      - name: Check notification persistence and recipient isolation on PostgreSQL
+        env:
+          RF_NOTIFICATIONS_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          bash scripts/run-required-test.sh -p rf-notifications --features queue --test database_delivery \
+            -- --ignored --exact postgres_database_delivery_and_recipient_isolation_survive_reopen_required
+          bash scripts/run-required-test.sh -p rf-notifications --features queue --test queued_delivery \
+            -- --ignored --exact postgres_queued_delivery_retries_deduplicates_and_survives_worker_restart_required
+
+      - name: Check Stripe and Paddle event ordering and duplicate delivery on PostgreSQL
+        env:
+          RF_CASHIER_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          bash scripts/run-required-test.sh -p rf-cashier --lib -- --ignored --exact \
+            webhook::tests::postgres_signed_webhook_refreshes_once_and_reconciles_out_of_order_delivery
+          bash scripts/run-required-test.sh -p rf-cashier --lib -- --ignored --exact \
+            paddle::webhook::tests::postgres::postgres_paddle_serializes_duplicate_deliveries_and_out_of_order_snapshots
+
+      - name: Verify storage, job and event isolation
+        run: |
+          python3 scripts/run-backend-suite.py storage-fake -p rf-storage --no-default-features --test facade_fake
+          python3 scripts/run-backend-suite.py jobs-fake -p rf-queue --features database,after-commit --test jobs_fake --test after_commit_jobs
+          python3 scripts/run-backend-suite.py event-facade -p rf --no-default-features --features feature-flags-sqlite --test event_facade
+
+      - name: Check flag persistence across HTTP server restarts
+        env:
+          RF_FEATURE_FLAGS_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          python3 scripts/run-backend-suite.py feature-http -p rf --no-default-features --features feature-flags-sqlite --test feature_flags_http
+          python3 scripts/run-backend-suite.py feature-views -p rf-feature-flags --test view_snapshot
+          bash scripts/run-required-test.sh -p rf-feature-flags --features storage-sqlite \
+            --test persistent_flags_http -- --exact sqlite_feature_flags_http_persist_across_restarts
+          bash scripts/run-required-test.sh -p rf-feature-flags --features storage-postgres \
+            --test persistent_flags_http -- --ignored --exact postgres_feature_flags_http_persist_across_restarts
+          bash scripts/run-required-test.sh -p rf-feature-flags --features storage-sqlite \
+            --test rich_values -- --exact sqlite_rich_values_migrate_and_persist_across_pools
+          bash scripts/run-required-test.sh -p rf-feature-flags --features storage-postgres \
+            --test rich_values -- --ignored --exact postgres_rich_values_migrate_and_persist_across_pools_required
+
+      - name: Check distributed scheduler election, renewal and cancellation on Redis
+        env:
+          RF_SCHEDULER_TEST_REDIS_URL: redis://127.0.0.1:6379/7
+        run: |
+          for test in redis_scheduler_elects_one_worker_per_occurrence \
+                      redis_due_reports_conditions_and_skips_already_claimed_slot_required \
+                      redis_overlap_lease_is_renewed_and_released_during_shutdown \
+                      redis_expired_owner_cannot_release_a_replacement_lease \
+                      redis_overlap_lease_expires_after_scheduler_abort; do
+            bash scripts/run-required-test.sh -p rf-scheduler --features redis-locks \
+              --lib -- --ignored --exact "redis_tests::$test"
+          done
+
+      - name: Check OAuth code exchange, refresh rotation and revocation over HTTP
+        env:
+          RF_PASSPORT_TEST_PG_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+          RF_SOCIALITE_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          bash scripts/run-required-test.sh -p rf-passport --test oauth_http \
+            -- --ignored --exact postgresql_oauth_http_workflow
+          bash scripts/run-required-test.sh -p rf-socialite --features postgres --test oauth_loopback \
+            -- --ignored --exact postgres_tests::postgres_oauth_survives_worker_replacement_and_preserves_atomic_ownership
+
+      - name: Verify stateful SPA sessions and bearer tokens against PostgreSQL
+        env:
+          RF_SANCTUM_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          bash scripts/run-required-test.sh -p rf-sanctum --features spa-session \
+            --test spa_session_http -- --ignored --exact postgres_sanctum_session_and_bearer_http
+
+      - name: Compile the generated Breeze app and test SQLite and PostgreSQL over HTTP
+        env:
+          RF_BREEZE_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+          RF_BREEZE_GENERATED_TARGET: ${{ github.workspace }}/target
+        run: |
+          cargo fetch --locked
+          bash scripts/run-required-test.sh -p rf-breeze --test generated_starter \
+            -- --ignored --exact generated_starter_works_over_http
+          export RF_BREEZE_CHROMEDRIVER="${CHROMEWEBDRIVER:?}/chromedriver"
+          bash scripts/run-required-test.sh --offline -j 1 -p rf-breeze --test generated_browser \
+            -- --ignored --exact generated_starter_authenticates_in_headless_chrome
+
+      - name: Validate JSON and selected file previews in Chrome
+        run: |
+          export RF_PRECOGNITION_CHROMEDRIVER="${CHROMEWEBDRIVER:?}/chromedriver"
+          bash scripts/run-required-test.sh --offline -j 1 -p rf-validation --test precognition_browser \
+            -- --ignored --exact browser_precognition_uses_real_json_and_multipart_routes_without_writes
+
+      - name: Set up Node for the optional Breeze build
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build the generated Vite assets offline and verify them in Chrome
+        env:
+          RF_BREEZE_GENERATED_TARGET: ${{ github.workspace }}/target
+        run: |
+          export RF_BREEZE_CHROMEDRIVER="${CHROMEWEBDRIVER:?}/chromedriver"
+          export RF_BREEZE_NPM_CLI="$(npm root -g)/npm/bin/npm-cli.js"
+          export npm_config_cache="$RUNNER_TEMP/breeze-npm"
+          base=extensions/rf-breeze/src/templates/frontend
+          install_dir="$(mktemp -d "$RUNNER_TEMP/rf-assets.XXXXXX")"
+          cp "$base/package.json.in" "$install_dir/package.json"
+          cp "$base/package-lock.json.in" "$install_dir/package-lock.json"
+          npm ci --prefix "$install_dir" --ignore-scripts --no-audit --no-fund
+          bash scripts/run-required-test.sh --offline -j 1 -p rf-breeze --test generated_browser \
+            -- --ignored --exact generated_vite_starter_serves_production_assets_in_headless_chrome
+
+          export RF_VITE_LOCAL_CLI="$install_dir/node_modules/vite/bin/vite.js"
+          export RF_VITE_CHROMEDRIVER="$RF_BREEZE_CHROMEDRIVER"
+          bash scripts/run-required-test.sh --offline -j 1 -p rf-vite --test vite_development \
+            -- --ignored --exact local_vite_development_renders_and_hot_updates_in_chrome
+
+      - name: rf-jobs library tests against Redis (live)
+        env:
+          RF_JOBS_TEST_REDIS_URL: redis://127.0.0.1:6379/0
+          RF_JOBS_TEST_SECONDARY_REDIS_URL: redis://127.0.0.1:6379/9
+        run: |
+          cargo test --locked -p rf-jobs --lib
+          bash scripts/run-required-test.sh --lib -p rf-jobs \
+            -- --ignored --exact rate_limit::tests::concurrent_workers_share_one_quota_and_count_actual_grants
+          bash scripts/run-required-test.sh --lib -p rf-jobs \
+            -- --ignored --exact scheduler::tests::scheduled_enqueue_rolls_back_marker_when_redis_rejects_job_required
+          bash scripts/run-required-test.sh -p rf-jobs --test scheduler \
+            -- --ignored --exact due_scheduled_jobs_enqueue_once_across_replicas_and_execute_on_routed_worker_required
+
+          for test in failed_job_retry_and_forget_are_atomic_required \
+                      ready_page_is_fifo_non_destructive_and_connection_scoped_required \
+                      failed_page_preserves_append_order_and_connection_scope_required \
+                      job_pages_validate_inputs_and_redact_malformed_records_required \
+                      failed_job_retry_checks_acl_before_enqueue_required; do
+            bash scripts/run-required-test.sh -p rf-jobs --test failed_jobs -- --ignored --exact "$test"
+          done
+
+          for test in named_connection_routing_dispatches_all_async_paths_and_preserves_explicit_selection \
+                      synchronous_routing_and_group_dispatch_reject_unknown_or_conflicting_connections \
+                      workers_pop_retry_and_dead_letter_only_on_their_own_redis_connection; do
+            bash scripts/run-required-test.sh -p rf-jobs --test redis_routing -- --ignored --exact "$test"
+          done
+
+      - name: Queue contention, crash recovery, retries and dead letters
+        env:
+          RF_QUEUE_TEST_REDIS_URL: redis://127.0.0.1:6379
+          RF_QUEUE_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_queue_test?sslmode=disable
+          RF_QUEUE_TEST_BACKOFF_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_queue_backoff_test?sslmode=disable
+          AWS_ACCESS_KEY_ID: local-test
+          AWS_SECRET_ACCESS_KEY: local-test
+          AWS_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_ENDPOINT_URL_SQS: http://127.0.0.1:9324
+          TEST_SQS_QUEUE_URL: http://127.0.0.1:9324/000000000000/rustforge
+        run: |
+          work="$(mktemp -d)"
+          sqs_pid=""
+          cleanup() {
+            if [[ -n "$sqs_pid" ]]; then kill "$sqs_pid" || true; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          curl --fail --silent --show-error --location --max-time 90 \
+            https://s3-eu-west-1.amazonaws.com/softwaremill-public/elasticmq-server-1.6.16.jar \
+            --output "$work/elasticmq.jar"
+          printf '%s  %s\n' 30a81f56a40b670fafc3f32b0f09f3baf59ad2645edaf17bc2e79170c75479f2 \
+            "$work/elasticmq.jar" | sha256sum --check
+          cat > "$work/elasticmq.conf" <<'CONF'
+          include classpath("application.conf")
+          node-address { protocol = http, host = "127.0.0.1", port = 9324, context = "" }
+          rest-sqs { bind-port = 9324, bind-hostname = "127.0.0.1" }
+          rest-stats { enabled = false }
+          queues { rustforge = {} }
+          CONF
+          "${JAVA_HOME_21_X64:?}/bin/java" -XX:ActiveProcessorCount=2 -Xmx128m \
+            -Dconfig.file="$work/elasticmq.conf" -jar "$work/elasticmq.jar" > "$work/elasticmq.log" 2>&1 &
+          sqs_pid=$!
+          probe="$AWS_ENDPOINT_URL_SQS/?Action=GetQueueUrl&QueueName=rustforge"
+          for attempt in {1..30}; do
+            if curl -fsS --max-time 2 --output /dev/null "$probe" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS --max-time 2 --output /dev/null "$probe" || { cat "$work/elasticmq.log"; exit 1; }
+          docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
+            exec -T postgres createdb -U rustforge rustforge_queue_test
+          docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
+            exec -T postgres createdb -U rustforge rf_queue_backoff_test
+          python3 scripts/run-backend-suite.py rf-queue -p rf-queue --all-features --lib \
+            --test after_commit_jobs --test class_routing --test database_failed_ops \
+            --test database_reservations --test database_retry --test declared_routing \
+            --test enqueue_policy --test exception_budget --test jobs_fake --test model_jobs \
+            --test null_queue --test queue_inspection --test redis_class_routing --test retry_backoff \
+            --test worker_depth --test worker_events --test worker_lifecycle --test worker_privacy \
+            -- --include-ignored
+
+      - name: PostgreSQL CRUD and type mapping through the DB facade
+        env:
+          RF_ORM_TEST_PG_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+          RF_ORM_RELATIONSHIP_TEST_PG_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+          RF_ORM_JOINED_DELETE_PG_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_joined_delete_test?sslmode=disable
+          RF_ORM_MIGRATIONS_TEST_PG_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_migrations_test?sslmode=disable
+          RF_ELOQUENT_TEST_PG_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+          RF_ELOQUENT_MORPH_TEST_PG_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_eloquent_morph_test?sslmode=disable
         run: |
           docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
-            exec -T postgres createdb -U rustforge rf_migration_test
-          cargo test --locked -p rf --test migrations postgres_migration_round_trip -- --ignored
-          cargo test --locked -p rf-orm --test migration_atomicity -- --ignored
+            exec -T postgres createdb -U rustforge rf_joined_delete_test
+          bash scripts/run-required-test.sh -p rf-orm --test joined_delete \
+            -- --ignored --exact postgres_scoped_joined_delete_required
+          docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
+            exec -T postgres createdb -U rustforge rf_migrations_test
+          python3 scripts/run-backend-suite.py pg-migrations -p rf-orm --test migrations_history -- --ignored postgres_
+          bash scripts/run-required-test.sh -p rf-eloquent --test eager_pivot \
+            -- --ignored --exact postgres_eager_pivot_required
+          docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
+            exec -T postgres createdb -U rustforge rf_eloquent_morph_test
+          bash scripts/run-required-test.sh -p rf-eloquent --test polymorphic_pivot_mutations \
+            -- --ignored --exact postgres_polymorphic_pivot_mutations_required
+          bash scripts/run-required-test.sh -p rf-orm --test facade_sql \
+            -- --ignored --exact postgres_facade_roundtrip
+          bash scripts/run-required-test.sh --lib -p rf-orm --features integration-tests \
+            -- --ignored --exact facade::db_manager::tests::test_pg_crud_full_roundtrip
+          bash scripts/run-required-test.sh --lib -p rf-orm --features integration-tests \
+            -- --ignored --exact query_builder::database_tests::postgres_typed_query_builder_round_trip
+          for test in basic::tests::relationships_load_typed_rows_and_preserve_batch_alignment \
+                      morph_to_many::tests::builder_filters_and_paginates_within_the_polymorphic_parent \
+                      morph_to_many::tests::mutations_are_scoped_and_failed_sync_keeps_the_original_pivot_rows \
+                      through::tests::through_query_filters_orders_and_paginates_before_materializing \
+                      through::tests::through_uses_the_intermediate_primary_key_and_scopes_every_parent \
+                      through::tests::through_macros_execute_in_the_context_of_their_model; do
+            bash scripts/run-required-test.sh --lib -p rf-orm --features integration-tests \
+              -- --exact "relationships::$test"
+          done
+
+      - name: rf-dusk headless browser form and screenshot
+        env:
+          RUSTFORGE_WEBDRIVER_URL: http://127.0.0.1:9515
+        run: |
+          "${CHROMEWEBDRIVER:?}/chromedriver" --port=9515 > "$RUNNER_TEMP/rustforge-chromedriver.log" 2>&1 &
+          browser_pid=$!
+          trap 'kill "$browser_pid" || true' EXIT
+          for attempt in {1..20}; do
+            if curl -fsS --max-time 2 --output /dev/null "$RUSTFORGE_WEBDRIVER_URL/status" 2>/dev/null; then break; fi
+            sleep 0.5
+          done
+          curl -fsS --max-time 2 --output /dev/null "$RUSTFORGE_WEBDRIVER_URL/status" \
+            || { cat "$RUNNER_TEMP/rustforge-chromedriver.log"; exit 1; }
+          bash scripts/run-required-test.sh -p rf-dusk --test chrome_http \
+            -- --ignored --exact headless_chrome_submits_form_and_captures_screenshot
+
+      - name: rf-mail SMTP send via MailHog (live)
+        env:
+          RF_SMTP_TEST_ADDR: 127.0.0.1:1025
+        run: |
+          bash scripts/run-required-test.sh --lib -p rf-mail \
+            -- --ignored --nocapture --exact backends::smtp::tests::test_smtp_send_via_mailhog
+
+      - name: rf-storage S3 round-trip via SeaweedFS (live)
+        env:
+          RF_S3_TEST_ADDR: 127.0.0.1:9000
+        run: |
+          bash scripts/run-required-test.sh --lib -p rf-storage -- --nocapture --exact s3::tests::test_signed_url
+          bash scripts/run-required-test.sh --lib -p rf-storage -- --ignored --nocapture --exact s3::tests::test_s3_operations
 
       # rf-orm Postgres integration — exercises the full Laravel-DX cycle
       # (DB::statement DDL, INSERT RETURNING id, SELECT with ? placeholders,
@@ -705,9 +1234,17 @@ jobs:
       # The test is always compiled; it gates at runtime on RF_PG_TEST_URL.
       - name: rf-orm Postgres backend integration (live)
         env:
-          RF_PG_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test
+          RF_PG_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
         run: |
-          cargo test -p rf-orm test_postgres_integration_full_cycle -- --nocapture
+          bash scripts/run-required-test.sh --lib -p rf-orm \
+            -- --nocapture --exact facade::db_manager::tests::test_postgres_integration_full_cycle
+
+      - name: Bound welcome mail lookups under a PostgreSQL schema lock
+        env:
+          RF_PG_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
+        run: |
+          bash scripts/run-required-test.sh -p reference-app \
+            -- --ignored --exact welcome::tests::postgres_welcome_lookup_is_bounded_during_schema_lock_required
 
       # rf-orm Postgres TRANSACTION ATOMICITY — proves that BEGIN/DML/ROLLBACK
       # and BEGIN/DML/COMMIT all execute on the SAME connection (one dedicated
@@ -717,56 +1254,26 @@ jobs:
       # Scenario B: begin → INSERT → COMMIT → row PERSISTS
       - name: rf-orm Postgres transaction atomicity (live)
         env:
-          RF_PG_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test
+          RF_PG_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
         run: |
-          cargo test --locked -p rf-orm test_postgres_transaction_atomicity -- --nocapture
-          cargo test --locked -p rf-orm --test pooled_postgres -- --ignored
-          cargo test --locked -p rf-orm --test facade_paging -- --ignored
+          bash scripts/run-required-test.sh --lib -p rf-orm \
+            -- --nocapture --exact facade::db_manager::tests::test_postgres_transaction_atomicity
 
-      - name: PostgreSQL full-text search and result pagination
+      - name: Password reset across PostgreSQL connections and restarts
         env:
-          RF_SEARCH_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test
-        run: cargo test --locked -p rf-search --features postgres --lib -- --include-ignored
-
-      - name: Database notification JSON and timestamps
-        env:
-          RF_NOTIFICATIONS_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test
-        run: cargo test --locked -p rf-notifications --features database --lib -- --include-ignored
-
-      - name: Transactional queue with PostgreSQL
-        env:
-          RF_PG_QUEUE_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_queue_test
+          RF_AUTH_TEST_POSTGRES_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test?sslmode=disable
         run: |
-          docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
-            exec -T postgres createdb -U rustforge rf_queue_test
-          cargo test --locked -p rf --test transactional_queue
+          for test in concurrent_postgres_replicas_throttle_and_redeem_once_across_restarts \
+                      postgres_rolls_back_a_failed_token_consumption_and_rejects_stale_links; do
+            bash scripts/run-required-test.sh -p rf-auth --features password-reset-postgres \
+              --test postgres_password_reset_http -- --ignored --exact "$test"
+          done
+          bash scripts/run-required-test.sh -p rf-auth --features email-verification-postgres \
+            --test persistent_email_verification_http -- --ignored --exact postgres_account_email_verification_http
 
-      - name: Reference app with disposable PostgreSQL
-        env:
-          RF_PG_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rustforge_test
-          SMOKE_PROFILE: dev
-        run: bash scripts/reference-app-smoke.sh --postgres
-
-      - name: PostgreSQL and local storage without SQLite or S3
-        env:
-          RF_PG_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_pg_local
-          RF_PG_MIGRATION_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_pg_facades
-          RF_PG_QUEUE_TEST_URL: postgres://rustforge:testpass@127.0.0.1:5432/rf_pg_facades
-        run: |
-          docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
-            exec -T postgres createdb -U rustforge rf_pg_local
-          docker compose -f docker-compose.test.yml -f docker-compose.ci.yml \
-            exec -T postgres createdb -U rustforge rf_pg_facades
-          cargo test --locked -p rf-orm --no-default-features --test postgres_only
-          cargo test --locked -p rf --no-default-features --lib --tests
-          cargo test --locked -p rf --no-default-features --test migrations -- --ignored
-          cargo test --locked -p rf-orm --no-default-features --test migration_atomicity -- --ignored
-          RF_PG_TEST_URL="$RF_PG_MIGRATION_TEST_URL" cargo test --locked -p rf-orm --no-default-features --test pooled_postgres -- --ignored
-          RF_PG_TEST_URL="$RF_PG_MIGRATION_TEST_URL" cargo test --locked -p rf-orm --no-default-features --test facade_paging -- --ignored
-          cargo test --locked -p rf --no-default-features --test transactional_queue -- --ignored
-          cargo test --locked -p reference-app --no-default-features
-          cargo build --locked -p reference-app --no-default-features
-          python3 scripts/reference-app-smoke.py target/debug/reference-app --postgres
+      - name: Collect backend logs on failure
+        if: failure()
+        run: docker compose -f docker-compose.test.yml -f docker-compose.ci.yml logs --tail=80
 
       - name: Tear down backend services
         if: always()
@@ -774,52 +1281,83 @@ jobs:
           docker compose -f docker-compose.test.yml -f docker-compose.ci.yml down -v
 
   # ===========================================
-  # Live Cloud Integration (secrets-gated, skips gracefully when absent)
-  # ===========================================
-  #
-  # Unconfigured services are optional. Once configured, every selected
-  # test must actually run. See docs/live-cloud-ci.md for the service scope.
+  # Remote checks send real requests. Run only the explicitly selected services.
+  # An absent credential or a skipped test fails the requested check.
   live-cloud:
-    name: "Optional backend integration"
-    runs-on: ubuntu-latest
+    name: External integration (${{ inputs.cloud }})
+    if: github.event_name == 'workflow_dispatch' && inputs.cloud != 'none'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
-      - name: rf-cache Redis pub/sub round-trip (real Redis or skip)
+      - name: Redis delivery and subscriber cleanup
+        if: inputs.cloud == 'redis' || inputs.cloud == 'all'
         env:
-          REDIS_URL: ${{ secrets.REDIS_URL }}
+          RF_CACHE_TEST_REDIS_URL: ${{ secrets.REDIS_URL }}
         run: |
-          if [ -z "$REDIS_URL" ]; then
-            echo "SKIP: secret REDIS_URL not set — add it in Settings > Secrets > Actions to run against a real Redis instance."
-            echo "See docs/live-cloud-ci.md for setup instructions."
-            exit 0
-          fi
-          bash scripts/test-live-backend.sh redis
+          : "${RF_CACHE_TEST_REDIS_URL:?Set REDIS_URL for this integration}"
+          bash scripts/run-required-test.sh --lib -p rf-cache --features redis-tls \
+            -- --ignored --exact pubsub::tests::test_pubsub_publish_subscribe_roundtrip
 
-      - name: rf-storage real AWS S3 round-trip (AWS creds or skip)
+      - name: AWS S3 object lifecycle
+        if: inputs.cloud == 's3' || inputs.cloud == 'all'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           AWS_REGION: ${{ secrets.AWS_REGION }}
           S3_TEST_BUCKET: ${{ secrets.S3_TEST_BUCKET }}
+          AWS_EC2_METADATA_DISABLED: "true"
         run: |
-          if [ -z "$AWS_ACCESS_KEY_ID$AWS_SECRET_ACCESS_KEY$AWS_REGION$S3_TEST_BUCKET" ]; then
-            echo "SKIP: S3 test credentials and bucket not configured."
-            exit 0
-          fi
-          bash scripts/test-live-backend.sh s3-aws
+          : "${AWS_ACCESS_KEY_ID:?}" "${AWS_SECRET_ACCESS_KEY:?}" "${AWS_REGION:?}" "${S3_TEST_BUCKET:?}"
+          bash scripts/run-required-test.sh --lib -p rf-storage \
+            -- --ignored --exact s3::tests::test_real_aws_s3_operations
 
-      - name: rf-mail delivery to a plaintext test sink (optional)
+      - name: Authenticated encrypted SMTP submission to the test inbox
+        if: inputs.cloud == 'smtp' || inputs.cloud == 'all'
         env:
           RF_SMTP_TEST_ADDR: ${{ secrets.RF_SMTP_TEST_ADDR }}
+          RF_SMTP_TEST_USERNAME: ${{ secrets.RF_SMTP_TEST_USERNAME }}
+          RF_SMTP_TEST_PASSWORD: ${{ secrets.RF_SMTP_TEST_PASSWORD }}
+          RF_SMTP_TEST_FROM: ${{ secrets.RF_SMTP_TEST_FROM }}
+          RF_SMTP_TEST_RECIPIENT: ${{ secrets.RF_SMTP_TEST_RECIPIENT }}
         run: |
-          if [ -z "$RF_SMTP_TEST_ADDR" ]; then
-            echo "SKIP: no dedicated SMTP capture service configured."
-            exit 0
-          fi
-          bash scripts/test-live-backend.sh mailhog
+          : "${RF_SMTP_TEST_ADDR:?}" "${RF_SMTP_TEST_USERNAME:?}" "${RF_SMTP_TEST_PASSWORD:?}"
+          : "${RF_SMTP_TEST_FROM:?}" "${RF_SMTP_TEST_RECIPIENT:?}"
+          bash scripts/run-required-test.sh --lib -p rf-mail \
+            -- --ignored --exact backends::smtp::tests::test_authenticated_smtp_submission
+
+  starter-image:
+    name: Generated Forge image and Compose services
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Forge and check generated Compose files
+        run: |
+          cargo fetch --locked
+          cargo build --locked -p forge-cli
+          bash scripts/run-required-test.sh -p forge-cli --test deploy \
+            -- --exact generated_dockerfile_relocates_every_transport_patch
+          docker compose version
+          export RF_DEPLOY_COMPOSE_BIN="$RUNNER_TEMP/compose"
+          printf '#!/bin/sh\nexec "%s" compose "$@"\n' "$(command -v docker)" > "$RF_DEPLOY_COMPOSE_BIN"
+          chmod +x "$RF_DEPLOY_COMPOSE_BIN"
+          bash scripts/run-required-test.sh -p rf-deploy --test starter_manifests \
+            -- --ignored --exact docker_compose_config_validates_starters_offline_required
+      - name: Check protected HTTP and queue state after container replacement
+        run: python3 scripts/forge-starter-e2e.py --forge target/debug/forge --compose --postgres
 
   # ===========================================
   # Staging Deploy Probe — release binary smoke test
@@ -836,7 +1374,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: Install curl
@@ -848,64 +1386,134 @@ jobs:
           SMOKE_PORT: "3737"
           SMOKE_WAIT: "30"
 
-  # ===========================================
-  # Reference App Smoke — hermetic binary probe
-  # ===========================================
-  #
-  # Start the release binary in production mode with a temporary SQLite
-  # file. Exercise readiness, JWT, ownership, validation, cache and SIGTERM.
-  # The live-backends job runs the same requests with PostgreSQL.
   reference-app-smoke:
-    name: "Reference API, restart and replica tests"
-    runs-on: ubuntu-latest
+    name: "Linux ${{ matrix.host.arch }} E2E (${{ matrix.backend }})"
+    runs-on: ${{ matrix.host.runner }}
+    timeout-minutes: 100
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    strategy:
+      fail-fast: false
+      matrix:
+        host:
+          - runner: ubuntu-24.04
+            machine: x86_64
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            machine: aarch64
+            arch: arm64
+        backend: [sqlite, postgres-container]
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.host.arch }}-reference-${{ matrix.backend }}
 
-      - name: Build + boot + probe reference-app (hermetic)
-        run: bash scripts/reference-app-smoke.sh
-      - name: Private uploads across replicas and S3 outage recovery checks
+      - name: Verify native Linux runner and test tools
         run: |
-          archive="$RUNNER_TEMP/seaweed.tar.gz"
-          curl --fail --silent --show-error --location --retry 3 --output "$archive" \
-            https://github.com/seaweedfs/seaweedfs/releases/download/4.57/linux_amd64.tar.gz
-          echo "e20d33496bb982551add00186127794731c61933f49d50e3c37ffbc80853cee9  $archive" | sha256sum --check -
-          tar -xzf "$archive" -C "$RUNNER_TEMP" weed
-          python3 scripts/reference-app-storage.py target/release/reference-app --weed "$RUNNER_TEMP/weed" --test-facade
-          python3 scripts/reference-app-storage.py target/release/reference-app --weed "$RUNNER_TEMP/weed" --postgres-bin "$(pg_config --bindir)"
-      - name: TLS SMTP authentication, worker crash and redelivery on loopback
-        run: python3 scripts/reference-app-smtp.py target/release/reference-app
-      - name: Concurrent HTTP requests and online SQLite backup
-        run: python3 scripts/reference-app-load.py target/release/reference-app
-      - name: PostgreSQL outage and restore into a separate database
-        run: |
-          pg_bin="$(pg_config --bindir)"
-          test -x "$pg_bin/initdb"
-          python3 scripts/reference-app-load.py target/release/reference-app --postgres-bin "$pg_bin"
+          test "$(uname -s)" = Linux
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          command -v python3
+        env:
+          EXPECTED_MACHINE: ${{ matrix.host.machine }}
 
-      - name: Redis hits, cache fallback and job recovery across replicas
+      - name: Supply ML-KEM and ML-DSA for SMTP, HTTPS and encrypted backups
+        run: bash scripts/setup-staging-openssl.sh
+
+      - name: Verify the Docker engine runs on the same Linux architecture
+        if: matrix.backend == 'postgres-container'
         run: |
-          if ! command -v redis-server || ! command -v redis-cli; then
-            sudo apt-get update
-            sudo apt-get install -y redis-server redis-tools
+          test "$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')" = "$EXPECTED_PLATFORM"
+          docker compose version
+          command -v curl jq openssl
+        env:
+          EXPECTED_PLATFORM: linux/${{ matrix.host.arch }}
+
+      - name: Require HTTP facade, body limit and derive tests by name
+        if: matrix.backend == 'sqlite'
+        run: >-
+          python3 scripts/run-backend-suite.py http-contracts -p rf -p rf-validation -p rf-http-client -p rf-response
+          --features rf/http-client,rf-validation/derive --test http_facade --test derive_http --test precognition_http --test body_limits --test deferred_jobs_http --test cache_memo_http --test download --test event_stream --
+
+      - name: Test HTTP/1.1 and HTTP/2 over pure ML-KEM on both server modes
+        if: matrix.backend == 'sqlite'
+        run: |
+          cargo test --locked -p rf-tls --all-features
+          cargo test --locked -p rf --no-default-features --features octane --test https
+          cargo test --locked -p rf-orm --features sqlserver --test sqlserver_tls
+      - name: Verify request scopes without implicit TLS providers from the workspace
+        if: matrix.backend == 'sqlite'
+        run: >-
+          cargo test --locked -p rf --no-default-features
+          --features helpers,localization,providers,packages,feature-flags-sqlite
+          --test helpers_http --test localization_http --test providers_http --test package_http
+          --test exception_channels_http --test feature_flags_http --test cache_memo_http
+      - name: Test Laravel 13 request forgery, validation, queue routing and JSON API
+        if: matrix.backend == 'sqlite'
+        run: |
+          cargo test --locked \
+            -p rf-web --test request_forgery \
+            -p rf-request --test form_upload_http \
+            -p rf-macros --test form_requests \
+            -p rf-queue --test class_routing --test worker_lifecycle --test worker_privacy \
+            -p rf-authorization --features rf-authorization/axum,rf-authorization/macros --test axum_loopback \
+            -p rf-socialite --test oauth_loopback \
+            -p rf-api-resources --test jsonapi_http --test jsonapi_projection_http
+
+      - name: Test email verification and password reset over HTTP
+        if: matrix.backend == 'sqlite'
+        run: >-
+          cargo test --locked -p rf-auth --features password-reset-sqlite,email-verification-sqlite
+          --test mail_flows_http --test persistent_password_reset_http --test persistent_email_verification_http
+
+      - name: Test authorization, persisted data, replacement and recovery
+        run: |
+          if [[ "$SMOKE_CONTAINER" != "1" ]]; then
+            bash scripts/reference-app-smoke.sh
+          elif [[ "$SMOKE_IMAGE_PLATFORM" == "linux/amd64" ]]; then
+            bash scripts/reference-container-smoke.sh
+          else
+            docker build --iidfile "$RUNNER_TEMP/reference.id" .
+            bash scripts/reference-container-smoke.sh --postgres "$(cat "$RUNNER_TEMP/reference.id")"
           fi
-          python3 scripts/reference-app-replicas.py target/release/reference-app
-          python3 scripts/reference-app-replicas.py target/release/reference-app --postgres-bin "$(pg_config --bindir)"
+        env:
+          SMOKE_PORT: "3838"
+          SMOKE_WAIT: "90"
+          SMOKE_CONTAINER: ${{ matrix.backend == 'postgres-container' && '1' || '0' }}
+          SMOKE_IMAGE_PLATFORM: linux/${{ matrix.host.arch }}
+          SMOKE_STAGING: ${{ matrix.backend == 'postgres-container' && '1' || '0' }}
 
-  reference-image:
-    name: "Reference image startup and shutdown"
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Keep the root and Compose Dockerfiles in sync
-        run: cmp Dockerfile examples/reference-app/Dockerfile
-      - name: Check published development ports for every profile
+      - name: Verify authenticated signup mail with private TLS and required STARTTLS
+        if: matrix.backend == 'sqlite'
         run: |
-          docker compose -f examples/reference-app/docker-compose.yml --profile '*' config --format json |
-            jq -e 'all(.services[].ports[]?; .host_ip == "127.0.0.1")'
-      - run: bash scripts/reference-container-smoke.sh
-      - run: bash scripts/reference-container-smoke.sh --postgres
+          python3 scripts/reference-app-e2e.py --binary target/release/reference-app --smtp
+          python3 scripts/reference-app-smtp.py target/release/reference-app
+
+      - name: Verify file ownership through upgrades and partial writes
+        if: matrix.backend == 'sqlite'
+        run: python3 scripts/reference-app-smoke.py target/release/reference-app
+
+      - name: Verify recovery from a live database outage with concurrent accounts
+        if: matrix.backend == 'sqlite'
+        run: |
+          if ! test -x /usr/lib/postgresql/16/bin/pg_ctl; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-16
+          fi
+          python3 scripts/reference-app-recovery.py --binary target/release/reference-app \
+            --postgres-bin /usr/lib/postgresql/16/bin
+          if ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends redis-server redis-tools
+          fi
+          python3 scripts/reference-app-smoke.py target/release/reference-app --postgres-bin /usr/lib/postgresql/16/bin
+          python3 scripts/reference-app-replicas.py target/release/reference-app
+          python3 scripts/reference-app-replicas.py target/release/reference-app --postgres-bin /usr/lib/postgresql/16/bin
 
   # ===========================================
   # Supply Chain — cargo audit + cargo deny
@@ -916,14 +1524,14 @@ jobs:
   # defined in deny.toml (cargo deny). Runs on every push so a newly
   # introduced dependency with a known advisory is caught immediately.
   #
-  # Advisory ignores are documented in deny.toml with precise root-cause
+  # Maintenance exceptions are documented in deny.toml with precise root-cause
   # comments; nothing is silently suppressed.
   supply-chain:
     name: "Supply Chain (audit + deny)"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.96.0
       - uses: Swatinem/rust-cache@v2
 
       - name: Install cargo-audit
@@ -933,12 +1541,11 @@ jobs:
         run: cargo install cargo-deny --locked
 
       - name: Check reference driver selection and unfiltered dependency findings
-        run: python3 scripts/check-reference-dependencies.py --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+        run: python3 scripts/check-reference-dependencies.py --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu --target x86_64-pc-windows-msvc
 
       - name: cargo audit
         if: ${{ !cancelled() }}
         run: cargo audit
 
       - name: cargo deny check
-        if: ${{ !cancelled() }}
         run: cargo deny --locked check

@@ -57,7 +57,7 @@ tested reference API profiles and outstanding work. The
   [header integration test](../../tests/probe-sweep/tests/security_headers.rs).
 - [ ] Verify which state survives restarts and which is shared across
   instances. The session facade uses process memory. Review the
-  [backend checklist](../PRODUCTION_BACKENDS.md#deployment-checklist)
+  [backend checklist](../PRODUCTION_BACKENDS.md#verification-and-rollout)
   before adding replicas.
 
 ### Release checks

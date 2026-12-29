@@ -11,15 +11,13 @@ pub struct CacheWarmer {
     tasks: Vec<WarmingTask>,
 }
 
+type WarmingFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = CacheResult<Vec<u8>>> + Send>>;
+
 struct WarmingTask {
     key: String,
     ttl: Duration,
-    task: Box<
-        dyn Fn()
-                -> std::pin::Pin<Box<dyn std::future::Future<Output = CacheResult<Vec<u8>>> + Send>>
-            + Send
-            + Sync,
-    >,
+    task: Box<dyn Fn() -> WarmingFuture + Send + Sync>,
 }
 
 impl CacheWarmer {
@@ -44,8 +42,7 @@ impl CacheWarmer {
             Box::pin(async move {
                 let value = fut.await?;
                 serde_json::to_vec(&value).map_err(|e| CacheError::Serialization(e.to_string()))
-            })
-                as std::pin::Pin<Box<dyn std::future::Future<Output = CacheResult<Vec<u8>>> + Send>>
+            }) as WarmingFuture
         });
 
         self.tasks.push(WarmingTask { key, ttl, task });

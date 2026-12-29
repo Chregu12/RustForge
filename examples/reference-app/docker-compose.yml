@@ -1,184 +1,110 @@
-# =============================================================================
-# RustForge Reference Application — Docker Compose
-# =============================================================================
-#
-# Runs the reference app and backing services for local development.
-#
-# Usage (from repo root):
-#   docker compose -f examples/reference-app/docker-compose.yml up
-#   docker compose -f examples/reference-app/docker-compose.yml up --build
-#
-# Or from examples/reference-app/:
-#   docker compose up
-#
-# HONEST CAPABILITY MAP — what is wired today vs future work:
-#
-#   Service   | Env wired to app           | What the app does today
-#   ----------|----------------------------|--------------------------------------------
-#   mailhog   | (optional profile)        | Plain SMTP capture for local clients
-#   postgres  | DATABASE_URL               | Use a postgres:// URL to select this service
-#   redis     | RF_POSTS_REDIS_URL         | Optional shared cache for GET /posts
-#   minio     | RF_STORAGE_DISK=s3         | Optional S3-compatible upload storage
-#
-# The app is wired to:
-#   - SQLite file at /app/data/blog.db (persisted via volume)
-#   - FileMailer for local .eml delivery in the mailbox volume
-#   - SQL-backed welcome queue
-#   - Optional shared post cache (set RF_POSTS_REDIS_URL=redis://redis:6379/)
-#   - Local uploads in the app-data volume or a configured S3 bucket
-#
-# MailHog web UI:  http://localhost:8025  (enable with --profile mailhog)
-# MinIO console:   http://localhost:9001  (enable with --profile minio)
-# App API:         http://localhost:3000
-#
-# See examples/reference-app/README.md for deployment configuration.
-
+# Isolated HTTPS application with PostgreSQL 18 over verified, pure ML-KEM.
+# Use scripts/reference-compose.py init to create a private test identity.
+name: rustforge-reference-pq
 services:
-  # ── Application ─────────────────────────────────────────────────────────────
   app:
     build:
-      # Build context is the repo root so the workspace Cargo.toml is included.
       context: ../..
-      dockerfile: examples/reference-app/Dockerfile
-    image: rustforge/reference-app:1.0.0-rc.3
-    container_name: reference-app
+    image: ${APP_IMAGE:-rustforge/reference-app:local}
     ports:
       - "127.0.0.1:${APP_PORT:-3000}:3000"
+    networks: [default, data]
     environment:
-      APP_ENV: "${APP_ENV:-development}"
+      APP_ENV: production
+      HOST: 0.0.0.0
       PORT: "3000"
-      RF_STORAGE_ROOT: "/app/data/storage"
-      RF_STORAGE_DISK: "${RF_STORAGE_DISK:-local}"
-      S3_BUCKET:
-      S3_REGION:
-      S3_ENDPOINT:
-      S3_ACCESS_KEY_ID:
-      S3_SECRET_ACCESS_KEY:
-      S3_PATH_STYLE:
-      # SQLite file in a mounted volume (persists across restarts).
-      # Override with a Postgres URL to use the postgres service.
-      DATABASE_URL: "${DATABASE_URL:-/app/data/blog.db}"
-      JWT_SECRET: "${JWT_SECRET:-rustforge-reference-app-jwt-secret-key-32ch!!}"
-      # Export these variables to configure a TLS SMTP relay.
-      SMTP_HOST:
-      SMTP_PORT: "${SMTP_PORT:-465}"
-      SMTP_USER:
-      SMTP_PASS:
-      MAIL_FROM:
-      # For a private relay, mount the root certificate and set its container path.
-      SMTP_CA_DER:
-      MAIL_MAILBOX: "/tmp/rustforge-mailbox"
-      RF_POSTS_REDIS_URL: "${RF_POSTS_REDIS_URL:-}"
-      RF_POSTS_REDIS_PREFIX: "${RF_POSTS_REDIS_PREFIX:-rustforge:reference-app}"
-      RF_QUEUE_WORKER: "${RF_QUEUE_WORKER:-true}"
+      JWT_SECRET_FILE: /run/secrets/jwt
+      DATABASE_URL_FILE: /run/secrets/db_url
+      RF_TLS_CERT_FILE: /run/secrets/app_cert
+      RF_TLS_KEY_FILE: /run/secrets/app_key
+      PGOPTIONS: "-c statement_timeout=15s -c lock_timeout=5s"
+      RF_STORAGE_ROOT: /var/lib/rustforge
     depends_on:
       postgres:
         condition: service_healthy
     volumes:
-      - app-data:/app/data
-      - app-mailbox:/tmp/rustforge-mailbox
-    networks:
-      - reference-net
-    restart: unless-stopped
+      - uploads:/var/lib/rustforge
+    secrets: [jwt, db_url, ca, app_cert, app_key]
     healthcheck:
-      test: ["CMD", "curl", "-sf", "http://localhost:3000/health/ready"]
-      interval: 10s
-      timeout: 3s
-      start_period: 15s
-      retries: 3
+      test: [CMD, rf-transport, get, --ca, /run/secrets/ca]
+      interval: 5s
+      timeout: 9s
+      retries: 8
+      start_period: 20s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=32m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 40s
+    restart: unless-stopped
+    mem_limit: 512m
+    cpus: 1.5
+    pids_limit: 128
 
-  # ── PostgreSQL ───────────────────────────────────────────────────────────────
-  # To use this backend, set the app's DATABASE_URL to a Postgres URL
-  # with the credentials from this service and the host postgres:5432.
   postgres:
-    image: postgres:16-alpine
-    container_name: reference-app-postgres
+    image: postgres:18-trixie@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+    # Compose file secrets keep the source file's owner. Give the database
+    # account a private copy of its TLS key on a per-container tmpfs.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        install -d -m 700 -o postgres -g postgres /run/pg-tls/server
+        install -m 600 -o postgres -g postgres /run/secrets/pg_key /run/pg-tls/server/tls.key
+        exec docker-entrypoint.sh postgres \
+          -c hba_file=/etc/postgresql/pg_hba.conf \
+          -c ssl=on -c ssl_min_protocol_version=TLSv1.3 -c ssl_groups=MLKEM768 \
+          -c ssl_key_file=/run/pg-tls/server/tls.key -c ssl_cert_file=/run/secrets/pg_cert
+    tmpfs:
+      - /run/pg-tls:rw,nosuid,nodev,noexec,size=1m,mode=0755
+    networks: [data]
     environment:
-      POSTGRES_DB: "${POSTGRES_DB:-referenceapp}"
-      POSTGRES_USER: "${POSTGRES_USER:-referenceapp}"
-      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-referenceapp_secret}"
-    ports:
-      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+      POSTGRES_DB: rustforge
+      POSTGRES_PASSWORD_FILE: /run/secrets/admin
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    secrets: [admin, db_user, pg_cert, pg_key, ca]
     volumes:
-      - postgres-data:/var/lib/postgresql/data
-    networks:
-      - reference-net
+      - postgres-data:/var/lib/postgresql
+      - ./reference-pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./staging/init-db.sql:/docker-entrypoint-initdb.d/10-rustforge.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-referenceapp}"]
-      interval: 5s
+      test: [CMD-SHELL, 'test "$(cat /proc/1/comm)" = postgres && psql -h /var/run/postgresql -U rf_app -d rustforge -X -w -q -c "SELECT 1" >/dev/null']
+      interval: 3s
       timeout: 3s
-      retries: 5
+      retries: 12
+      # A first boot runs initdb, provisioning and an orderly restart.
+      start_period: 150s
     restart: unless-stopped
-
-  # ── Redis ────────────────────────────────────────────────────────────────────
-  # The app can keep serving the post list from SQL while Redis restarts.
-  redis:
-    image: redis:7-alpine
-    container_name: reference-app-redis
-    ports:
-      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
-    volumes:
-      - redis-data:/data
-    networks:
-      - reference-net
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-
-  # ── MinIO (S3-compatible storage) ────────────────────────────────────────────
-  # Create a bucket before switching the app to RF_STORAGE_DISK=s3.
-  # The app connects from this network using S3_ENDPOINT=http://minio:9000.
-  # Console: http://localhost:9001  (enable with --profile minio)
-  minio:
-    profiles: ["minio"]
-    image: "${MINIO_IMAGE:-minio/minio:latest}"
-    container_name: reference-app-minio
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: "${MINIO_ROOT_USER:-admin}"
-      MINIO_ROOT_PASSWORD: "${MINIO_ROOT_PASSWORD:-miniopassword}"
-    ports:
-      - "127.0.0.1:${MINIO_API_PORT:-9000}:9000"
-      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
-    volumes:
-      - minio-data:/data
-    networks:
-      - reference-net
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-    restart: unless-stopped
-
-  # ── MailHog (SMTP trap) ──────────────────────────────────────────────────────
-  # MailHog listens on plaintext SMTP. The app's SMTP transport requires TLS.
-  mailhog:
-    profiles: ["mailhog"]
-    image: mailhog/mailhog:latest
-    container_name: reference-app-mailhog
-    ports:
-      - "127.0.0.1:${MAILHOG_SMTP_PORT:-1025}:1025"   # SMTP (app → MailHog)
-      - "127.0.0.1:${MAILHOG_UI_PORT:-8025}:8025"     # Web UI (browser)
-    networks:
-      - reference-net
-    restart: unless-stopped
+    mem_limit: 512m
+    shm_size: 128m
+    cpus: 1.5
 
 volumes:
-  app-data:
-    driver: local
-  app-mailbox:
-    driver: local
+  uploads:
   postgres-data:
-    driver: local
-  redis-data:
-    driver: local
-  minio-data:
-    driver: local
 
 networks:
-  reference-net:
-    driver: bridge
+  data:
+    internal: true
+
+secrets:
+  admin:
+    file: "${RF_REFERENCE_DIR:?}/admin"
+  db_user:
+    file: "${RF_REFERENCE_DIR:?}/db-user"
+  db_url:
+    file: "${RF_REFERENCE_DIR:?}/db-url"
+  jwt:
+    file: "${RF_REFERENCE_DIR:?}/jwt"
+  ca:
+    file: "${RF_REFERENCE_DIR:?}/ca.pem"
+  app_cert:
+    file: "${RF_REFERENCE_DIR:?}/app.pem"
+  app_key:
+    file: "${RF_REFERENCE_DIR:?}/app.key"
+  pg_cert:
+    file: "${RF_REFERENCE_DIR:?}/postgres.pem"
+  pg_key:
+    file: "${RF_REFERENCE_DIR:?}/postgres.key"

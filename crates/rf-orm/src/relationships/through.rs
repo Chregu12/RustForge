@@ -72,8 +72,12 @@
 //! # }
 //! ```
 
+use super::basic::{count_relationship, single_primary_key, RelationshipQueryOptions};
 use async_trait::async_trait;
-use sea_orm::{DatabaseConnection, DbErr, EntityTrait};
+use sea_orm::{
+    sea_query::{Expr, ExprTrait},
+    DatabaseConnection, DbErr, EntityTrait, IdenStatic, Iterable, QuerySelect, Select,
+};
 
 /// Result type for through relationship queries
 pub type ThroughResult<T> = Result<T, DbErr>;
@@ -373,10 +377,7 @@ where
     parent_id: i64,
     first_key: String,
     second_key: String,
-    where_clauses: Vec<String>,
-    order_by: Option<(String, String)>,
-    limit_value: Option<u64>,
-    offset_value: Option<u64>,
+    options: RelationshipQueryOptions,
     _phantom_t: std::marker::PhantomData<T>,
     _phantom_i: std::marker::PhantomData<I>,
 }
@@ -398,16 +399,13 @@ where
             parent_id,
             first_key: first_key.to_string(),
             second_key: second_key.to_string(),
-            where_clauses: Vec::new(),
-            order_by: None,
-            limit_value: None,
-            offset_value: None,
+            options: RelationshipQueryOptions::default(),
             _phantom_t: std::marker::PhantomData,
             _phantom_i: std::marker::PhantomData,
         }
     }
 
-    /// Add a raw WHERE clause to the query
+    /// Add a trusted SQL predicate inside the current relationship scope.
     ///
     /// # Example
     ///
@@ -437,7 +435,7 @@ where
     /// # }
     /// ```
     pub fn where_raw(mut self, clause: &str) -> Self {
-        self.where_clauses.push(clause.to_string());
+        self.options.where_clauses.push(clause.to_string());
         self
     }
 
@@ -471,7 +469,7 @@ where
     /// # }
     /// ```
     pub fn order_by(mut self, column: &str, direction: &str) -> Self {
-        self.order_by = Some((column.to_string(), direction.to_string()));
+        self.options.order_by = Some((column.to_string(), direction.to_string()));
         self
     }
 
@@ -487,13 +485,13 @@ where
 
     /// Add a LIMIT clause
     pub fn limit(mut self, limit: u64) -> Self {
-        self.limit_value = Some(limit);
+        self.options.limit = Some(limit);
         self
     }
 
     /// Add an OFFSET clause
     pub fn offset(mut self, offset: u64) -> Self {
-        self.offset_value = Some(offset);
+        self.options.offset = Some(offset);
         self
     }
 
@@ -526,10 +524,11 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn first(mut self) -> ThroughResult<Option<T::Model>> {
-        self.limit_value = Some(1);
-        let mut results = self.get().await?;
-        Ok(results.pop())
+    pub async fn first(self) -> ThroughResult<Option<T::Model>> {
+        if self.options.limit == Some(0) {
+            return Ok(None);
+        }
+        self.select()?.one(self.db).await
     }
 
     /// Execute the query and return all results
@@ -538,74 +537,39 @@ where
     /// ```sql
     /// SELECT target.*
     /// FROM target
-    /// INNER JOIN intermediate ON target.second_key = intermediate.id
+    /// INNER JOIN intermediate ON target.second_key = intermediate.primary_key
     /// WHERE intermediate.first_key = parent_id
     /// ```
     pub async fn get(self) -> ThroughResult<Vec<T::Model>> {
-        // Get table names (store in owned Strings)
-        let target_entity = T::default();
-        let intermediate_entity = I::default();
-        let target_table = target_entity.table_name();
-        let intermediate_table = intermediate_entity.table_name();
+        self.select()?.all(self.db).await
+    }
 
-        // Build the SQL query manually since SeaORM's join API is limited
-        // In a real-world scenario, you'd use raw SQL or a more complex query builder
+    fn select(&self) -> ThroughResult<Select<T>> {
+        let target = T::default();
+        let intermediate = I::default();
+        let primary_key = single_primary_key::<I>()?;
+        let mut select = T::find();
+        let query = QuerySelect::query(&mut select);
+        query
+            .inner_join(
+                intermediate.table_ref(),
+                Expr::col((target.table_name(), self.second_key.clone()))
+                    .equals((intermediate.table_name(), primary_key.as_str())),
+            )
+            .and_where(
+                Expr::col((intermediate.table_name(), self.first_key.clone())).eq(self.parent_id),
+            );
+        self.options.apply(query, self.db.get_database_backend())?;
+        Ok(select)
+    }
 
-        // For this implementation, we'll use a workaround:
-        // 1. Find all intermediate models
-        // 2. Extract their IDs
-        // 3. Query target models with those IDs
-
-        use sea_orm::Statement;
-
-        // Build the raw SQL
-        let mut sql = format!(
-            "SELECT {}.*
-             FROM {}
-             INNER JOIN {} ON {}.{} = {}.id
-             WHERE {}.{} = ?",
-            target_table,
-            target_table,
-            intermediate_table,
-            target_table,
-            self.second_key,
-            intermediate_table,
-            intermediate_table,
-            self.first_key
-        );
-
-        // Add WHERE clauses
-        for clause in &self.where_clauses {
-            sql.push_str(&format!(" AND {}", clause));
+    /// Preserve the through macro's latest-record convention for timestamped entities.
+    #[doc(hidden)]
+    pub fn latest_if_timestamped(self) -> Self {
+        if T::Column::iter().any(|column| column.as_str() == "created_at") {
+            return self.order_by_desc(&format!("{}.created_at", T::default().table_name()));
         }
-
-        // Add ORDER BY
-        if let Some((column, direction)) = &self.order_by {
-            sql.push_str(&format!(
-                " ORDER BY {} {}",
-                column,
-                direction.to_uppercase()
-            ));
-        }
-
-        // Add LIMIT
-        if let Some(limit) = self.limit_value {
-            sql.push_str(&format!(" LIMIT {}", limit));
-        }
-
-        // Add OFFSET
-        if let Some(offset) = self.offset_value {
-            sql.push_str(&format!(" OFFSET {}", offset));
-        }
-
-        // Execute the raw query
-        let stmt = Statement::from_sql_and_values(
-            self.db.get_database_backend(),
-            &sql,
-            vec![sea_orm::Value::BigInt(Some(self.parent_id))],
-        );
-
-        T::find().from_raw_sql(stmt).all(self.db).await
+        self
     }
 
     /// Count the number of results without retrieving them
@@ -638,8 +602,7 @@ where
     /// # }
     /// ```
     pub async fn count(self) -> ThroughResult<u64> {
-        let results = self.get().await?;
-        Ok(results.len() as u64)
+        count_relationship(self.select()?, self.db).await
     }
 }
 
@@ -704,7 +667,7 @@ macro_rules! has_many_through {
             > {
                 $crate::relationships::through::has_many_through::<$target, $intermediate>(
                     db,
-                    self.id,
+                    ::std::primitive::i64::from(self.id),
                     $first_key,
                     $second_key,
                 )
@@ -775,11 +738,11 @@ macro_rules! has_one_through {
             > {
                 $crate::relationships::through::has_one_through::<$target, $intermediate>(
                     db,
-                    self.id,
+                    ::std::primitive::i64::from(self.id),
                     $first_key,
                     $second_key,
                 )
-                .order_by_desc("created_at")
+                .latest_if_timestamped()
                 .first()
                 .await
             }
@@ -789,20 +752,105 @@ macro_rules! has_one_through {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_through_query_builder_creation() {
-        // Verify builder can be created and configured
-        // Would need actual entities for full test
+    use super::{
+        super::basic::test_fixture::{article, author, database, note, region},
+        *,
+    };
+
+    crate::has_many_through!(
+        region::Model,
+        article::Entity,
+        author::Entity,
+        posts,
+        "region_id",
+        "author_id"
+    );
+    crate::has_one_through!(
+        region::Model,
+        article::Entity,
+        author::Entity,
+        latest_post,
+        "region_id",
+        "author_id"
+    );
+
+    crate::has_one_through!(
+        region::Model,
+        note::Entity,
+        author::Entity,
+        note,
+        "region_id",
+        "author_id"
+    );
+
+    #[tokio::test]
+    async fn through_uses_the_intermediate_primary_key_and_scopes_every_parent() {
+        let db = database().await;
+        let mut posts =
+            has_many_through::<article::Entity, author::Entity>(&db, 1, "region_id", "author_id")
+                .await
+                .unwrap();
+        posts.sort_by_key(|post| post.id);
+        assert_eq!(
+            posts.iter().map(|post| post.id).collect::<Vec<_>>(),
+            [101, 103, 205]
+        );
+        let absent =
+            has_one_through::<article::Entity, author::Entity>(&db, 3, "region_id", "author_id")
+                .first()
+                .await
+                .unwrap();
+        assert!(absent.is_none());
     }
 
-    #[test]
-    fn test_through_builder_chaining() {
-        // Verify all methods return Self for chaining
+    #[tokio::test]
+    async fn through_query_filters_orders_and_paginates_before_materializing() {
+        let db = database().await;
+        let builder =
+            || has_one_through::<article::Entity, author::Entity>(&db, 1, "region_id", "author_id");
+        let filtered = builder().where_raw("articles.published = TRUE OR articles.featured = TRUE");
+        assert_eq!(filtered.count().await.unwrap(), 2);
+        let page = builder()
+            .order_by_asc("articles.created_at")
+            .offset(1)
+            .get()
+            .await
+            .unwrap();
+        assert_eq!(
+            page.iter().map(|post| post.id).collect::<Vec<_>>(),
+            [205, 103]
+        );
+        assert_eq!(
+            builder()
+                .order_by_desc("articles.created_at")
+                .limit(1)
+                .offset(1)
+                .count()
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(builder().limit(0).first().await.unwrap().is_none());
     }
 
-    #[test]
-    fn test_macros_compile() {
-        // Macros would be tested in integration tests
-        // with actual entity definitions
+    #[tokio::test]
+    async fn through_macros_execute_in_the_context_of_their_model() {
+        let db = database().await;
+        let region = region::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(region.posts(&db).await.unwrap().len(), 3);
+        assert_eq!(region.latest_post(&db).await.unwrap().unwrap().id, 103);
+        assert_eq!(region.note(&db).await.unwrap().unwrap().id, 33);
+
+        let empty = region::Entity::find_by_id(3)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(empty.posts(&db).await.unwrap().is_empty());
+        assert!(empty.latest_post(&db).await.unwrap().is_none());
     }
 }

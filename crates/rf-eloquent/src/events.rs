@@ -248,12 +248,16 @@ impl EventDispatcher {
     /// Dispatch an event to all registered listeners
     pub async fn dispatch(&self, context: &EventContext) -> EventResult {
         let key = format!("{}::{}", context.model_type, context.event.name());
-        let listeners = self.listeners.read().await;
+        let listeners = self
+            .listeners
+            .read()
+            .await
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
 
-        if let Some(event_listeners) = listeners.get(&key) {
-            for listener in event_listeners {
-                listener(context)?;
-            }
+        for listener in listeners {
+            listener(context)?;
         }
 
         Ok(())

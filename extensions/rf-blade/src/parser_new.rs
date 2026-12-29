@@ -1,6 +1,6 @@
 //! Blade template parser - builds AST from tokens
 
-use crate::ast::{AstNode, Expr};
+use crate::ast::{AstNode, Expr, UnaryOperator};
 use crate::lexer::{DirectiveType, Lexer, Token};
 use thiserror::Error;
 
@@ -49,7 +49,11 @@ impl Parser {
 
         // Parse tokens
         let mut parser = Self::new(tokens);
-        parser.parse_nodes()
+        let nodes = parser.parse_nodes()?;
+        if let Some(token) = parser.current() {
+            return Err(ParseError::UnexpectedToken(format!("{token:?}")));
+        }
+        Ok(nodes)
     }
 
     /// Parse a sequence of nodes
@@ -154,13 +158,33 @@ impl Parser {
         args: String,
     ) -> ParseResult<AstNode> {
         match directive_type {
-            DirectiveType::If => self.parse_if(args),
-            DirectiveType::ForEach => self.parse_foreach(args),
+            DirectiveType::If => self.parse_if(Expr::parse(&args), DirectiveType::EndIf, "@if"),
+            DirectiveType::Unless => self.parse_condition(
+                args,
+                UnaryOperator::Not,
+                DirectiveType::EndUnless,
+                "@unless",
+            ),
+            DirectiveType::Isset => self.parse_condition(
+                args,
+                UnaryOperator::Isset,
+                DirectiveType::EndIsset,
+                "@isset",
+            ),
+            DirectiveType::Empty => self.parse_condition(
+                args,
+                UnaryOperator::Empty,
+                DirectiveType::EndEmpty,
+                "@empty",
+            ),
+            DirectiveType::ForEach => self.parse_foreach(args, false),
+            DirectiveType::ForElse => self.parse_foreach(args, true),
             DirectiveType::For => self.parse_for(args),
             DirectiveType::While => self.parse_while(args),
             DirectiveType::Section => self.parse_section(args),
             DirectiveType::Auth => self.parse_auth(),
             DirectiveType::Guest => self.parse_guest(),
+            DirectiveType::Error => self.parse_error(args),
             DirectiveType::Slot => self.parse_slot(args),
             DirectiveType::Else => {
                 // Else is handled in parse_if
@@ -182,17 +206,51 @@ impl Parser {
             DirectiveType::Include => self.parse_include(args),
             DirectiveType::Csrf => Ok(AstNode::Csrf),
             DirectiveType::Method => self.parse_method(args),
+            DirectiveType::BooleanAttribute(attribute) => {
+                if args.trim().is_empty() {
+                    return Err(ParseError::InvalidArguments(args));
+                }
+                Ok(AstNode::If {
+                    condition: Expr::parse(&args),
+                    then_branch: vec![AstNode::Text(attribute.to_owned())],
+                    else_if_branches: Vec::new(),
+                    else_branch: None,
+                })
+            }
             DirectiveType::Json => self.parse_json(args),
             DirectiveType::Dump => self.parse_dump(args),
-            DirectiveType::Error => self.parse_error(args),
             DirectiveType::Custom(name) => Ok(AstNode::Custom { name, args }),
             _ => Err(ParseError::UnexpectedToken(format!("{:?}", directive_type))),
         }
     }
 
-    /// Parse @if directive with optional @elseif and @else
-    fn parse_if(&mut self, condition_str: String) -> ParseResult<AstNode> {
-        let condition = Expr::parse(&condition_str);
+    fn parse_condition(
+        &mut self,
+        args: String,
+        op: UnaryOperator,
+        closing: DirectiveType,
+        opening: &str,
+    ) -> ParseResult<AstNode> {
+        if args.trim().is_empty() {
+            return Err(ParseError::InvalidArguments(args));
+        }
+        self.parse_if(
+            Expr::UnaryOp {
+                op,
+                expr: Box::new(Expr::parse(&args)),
+            },
+            closing,
+            opening,
+        )
+    }
+
+    /// Parse a conditional block with optional @elseif and @else.
+    fn parse_if(
+        &mut self,
+        condition: Expr,
+        closing: DirectiveType,
+        opening: &str,
+    ) -> ParseResult<AstNode> {
         let then_branch = self.parse_nodes()?;
 
         let mut else_if_branches = Vec::new();
@@ -212,16 +270,21 @@ impl Parser {
                 Some(Token::DirectiveStart(DirectiveType::Else, _)) => {
                     self.advance();
                     else_branch = Some(self.parse_nodes()?);
+                    if !matches!(self.current(), Some(Token::DirectiveEnd(end)) if *end == closing)
+                    {
+                        return Err(ParseError::UnclosedDirective(opening.to_owned()));
+                    }
+                    self.advance();
                     break;
                 }
 
-                Some(Token::DirectiveEnd(DirectiveType::EndIf)) => {
+                Some(Token::DirectiveEnd(end)) if *end == closing => {
                     self.advance();
                     break;
                 }
 
                 _ => {
-                    return Err(ParseError::UnclosedDirective("@if".to_string()));
+                    return Err(ParseError::UnclosedDirective(opening.to_owned()));
                 }
             }
         }
@@ -234,8 +297,8 @@ impl Parser {
         })
     }
 
-    /// Parse @foreach directive
-    fn parse_foreach(&mut self, args: String) -> ParseResult<AstNode> {
+    /// Parse @foreach or @forelse, which shares the iterable syntax.
+    fn parse_foreach(&mut self, args: String, has_fallback: bool) -> ParseResult<AstNode> {
         // Parse: $items as $item or $items as $key => $value
         let parts: Vec<&str> = args.split(" as ").collect();
         if parts.len() != 2 {
@@ -268,20 +331,45 @@ impl Parser {
 
         let body = self.parse_nodes()?;
 
-        // Expect @endforeach
-        if !matches!(
-            self.current(),
-            Some(Token::DirectiveEnd(DirectiveType::EndForEach))
-        ) {
-            return Err(ParseError::UnclosedDirective("@foreach".to_string()));
+        let fallback = if has_fallback {
+            if !matches!(
+                self.current(),
+                Some(Token::DirectiveEnd(DirectiveType::ForElseEmpty))
+            ) {
+                return Err(ParseError::UnclosedDirective("@forelse".to_owned()));
+            }
+            self.advance();
+            Some(self.parse_nodes()?)
+        } else {
+            None
+        };
+        let (end, opening) = if has_fallback {
+            (DirectiveType::EndForElse, "@forelse")
+        } else {
+            (DirectiveType::EndForEach, "@foreach")
+        };
+        if !matches!(self.current(), Some(Token::DirectiveEnd(token)) if *token == end) {
+            return Err(ParseError::UnclosedDirective(opening.to_owned()));
         }
         self.advance();
 
-        Ok(AstNode::ForEach {
-            collection,
+        let loop_node = AstNode::ForEach {
+            collection: collection.clone(),
             item_var,
             key_var,
             body,
+        };
+        Ok(match fallback {
+            Some(then_branch) => AstNode::If {
+                condition: Expr::UnaryOp {
+                    op: UnaryOperator::IterableEmpty,
+                    expr: Box::new(collection),
+                },
+                then_branch,
+                else_if_branches: Vec::new(),
+                else_branch: Some(vec![loop_node]),
+            },
+            None => loop_node,
         })
     }
 
@@ -450,14 +538,53 @@ impl Parser {
         Ok(AstNode::Dump { variable })
     }
 
-    /// Parse @error directive
+    /// Parse a field, an optional error bag, and the conditional block.
     fn parse_error(&mut self, args: String) -> ParseResult<AstNode> {
-        let field = args
-            .trim()
-            .trim_matches(|c| c == '\'' || c == '"')
-            .to_string();
+        fn literal(input: &str) -> Option<(&str, &str)> {
+            let input = input.trim();
+            let quote = input
+                .chars()
+                .next()
+                .filter(|quote| matches!(quote, '\'' | '"'))?;
+            input[1..].split_once(quote)
+        }
 
-        Ok(AstNode::Error { field })
+        let (field, remaining) =
+            literal(&args).ok_or_else(|| ParseError::InvalidArguments(args.clone()))?;
+        let remaining = remaining.trim();
+        let bag = if remaining.is_empty() {
+            None
+        } else {
+            let (bag, _) = remaining
+                .strip_prefix(',')
+                .and_then(literal)
+                .filter(|(_, trailing)| trailing.trim().is_empty())
+                .ok_or_else(|| ParseError::InvalidArguments(args.clone()))?;
+            Some(bag.to_owned())
+        };
+        let content = self.parse_nodes()?;
+        let fallback = if matches!(
+            self.current(),
+            Some(Token::DirectiveStart(DirectiveType::Else, _))
+        ) {
+            self.advance();
+            self.parse_nodes()?
+        } else {
+            Vec::new()
+        };
+        if !matches!(
+            self.current(),
+            Some(Token::DirectiveEnd(DirectiveType::EndError))
+        ) {
+            return Err(ParseError::UnclosedDirective("@error".to_owned()));
+        }
+        self.advance();
+        Ok(AstNode::Error {
+            field: field.to_owned(),
+            bag,
+            content,
+            fallback,
+        })
     }
 
     /// Parse component tag
@@ -494,6 +621,55 @@ impl Parser {
                     "Expected </x-{}>, got </x-{}>",
                     name, close_name
                 )));
+            }
+
+            if let Some(Token::ComponentStart {
+                name,
+                attributes,
+                self_closing,
+            }) = self.current()
+            {
+                let tag = name.clone();
+                let slot = tag.strip_prefix("slot:").map(str::to_owned).or_else(|| {
+                    (tag == "slot")
+                        .then(|| {
+                            attributes
+                                .iter()
+                                .find(|(key, _)| key == "name")
+                                .map(|(_, value)| value.clone())
+                        })
+                        .flatten()
+                });
+                if let Some(slot) = slot {
+                    if slot.is_empty()
+                        || !slot
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                    {
+                        return Err(ParseError::UnexpectedToken(format!(
+                            "Invalid slot name {slot:?}"
+                        )));
+                    }
+                    let self_closing = *self_closing;
+                    self.advance();
+                    let mut body = Vec::new();
+                    if !self_closing {
+                        while !matches!(self.current(), Some(Token::ComponentEnd(name)) if name == &tag)
+                        {
+                            if self.is_at_end() {
+                                return Err(ParseError::UnclosedDirective(format!("<x-{tag}>")));
+                            }
+                            body.push(self.parse_node()?);
+                        }
+                        self.advance();
+                    }
+                    if slots.insert(slot.clone(), body).is_some() {
+                        return Err(ParseError::UnexpectedToken(format!(
+                            "Duplicate slot {slot:?}"
+                        )));
+                    }
+                    continue;
+                }
             }
 
             // Check for @slot directive

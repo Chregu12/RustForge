@@ -12,7 +12,7 @@ mod entities;
 
 use entities::user::{self, Entity as User};
 use rf_orm::prelude::*;
-use sea_orm::{ActiveValue, ConnectionTrait, DbBackend, Schema};
+use sea_orm::{ActiveValue, ConnectionTrait, DbBackend, Schema, Statement};
 use time::OffsetDateTime;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
@@ -196,7 +196,11 @@ async fn create_table(db: &DatabaseConnection) -> anyhow::Result<()> {
     let schema = Schema::new(DbBackend::Sqlite);
     let stmt = schema.create_table_from_entity(User);
 
-    db.execute(&stmt).await?;
+    db.execute_raw(Statement::from_string(
+        DbBackend::Sqlite,
+        stmt.to_string(sea_orm::sea_query::SqliteQueryBuilder),
+    ))
+    .await?;
 
     Ok(())
 }

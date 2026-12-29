@@ -1,0 +1,38 @@
+use rf::data::validation::{rules::RequiredRule, Rule, ValidationErrors, Validator};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct @TYPE@ {
+    pub title: String,
+}
+
+impl @TYPE@ {
+    pub async fn validate(&self) -> Result<(), ValidationErrors> {
+        let mut validator = Validator::new(HashMap::from([(
+            "title".to_owned(), serde_json::json!(self.title.trim()),
+        )]));
+        let rules: Vec<Box<dyn Rule>> = vec![Box::new(RequiredRule)];
+        validator.rules(HashMap::from([("title", rules)]));
+        validator.validate().await.map(|_| ())
+    }
+
+    /// Replace this denial with the application's authorization check.
+    pub fn authorize(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn validates_the_title_before_submission() {
+        let request = @TYPE@ { title: " ".into() };
+        assert!(request.validate().await.is_err());
+        assert!(!request.authorize());
+        let request = @TYPE@ { title: "A note".into() };
+        request.validate().await.unwrap();
+    }
+}

@@ -19,8 +19,10 @@ Model!(Post {
 #[tokio::test]
 async fn test_crud_macros() {
     // Create tables for the in-memory SQLite DB.
-    rf::DB::statement("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)").unwrap();
-    rf::DB::statement("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)").unwrap();
+    rf::DB::statement("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, email TEXT)")
+        .unwrap();
+    rf::DB::statement("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
+        .unwrap();
 
     // Model! expansion sanity (struct shape, trait impl, consts).
     assert_eq!(<User as ModelTrait>::TABLE, "users");
@@ -35,7 +37,9 @@ async fn test_crud_macros() {
         .expect("create! should return Ok(Value)");
     assert_eq!(created["name"], "John");
     assert_eq!(created["email"], "john@example.com");
-    let id = created["id"].as_i64().expect("create! returns a real row id");
+    let id = created["id"]
+        .as_i64()
+        .expect("create! returns a real row id");
 
     // find! macro: retrieve the row we just created.
     let found: Option<serde_json::Value> = find!(User, id).expect("find! should return Ok");

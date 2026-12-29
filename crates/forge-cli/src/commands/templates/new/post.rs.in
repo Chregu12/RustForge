@@ -1,0 +1,87 @@
+use rf::data::sea_orm::{self, ConnectionTrait, DatabaseConnection, DbErr, FromQueryResult, Statement};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, FromQueryResult, Deserialize, Serialize)]
+pub struct @MODEL@ {
+    pub id: i64,
+    pub title: String,
+@TIMESTAMPS@}
+
+impl Default for @MODEL@ {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            title: String::new(),
+@DEFAULT_TIMESTAMPS@        }
+    }
+}
+
+impl @MODEL@ {
+    pub fn table_name() -> &'static str {
+        "@TABLE@"
+    }
+
+    pub async fn list(db: &DatabaseConnection) -> Result<Vec<Self>, DbErr> {
+        Self::page(db, 0, 100).await
+    }
+
+    pub async fn page(db: &DatabaseConnection, after: i64, limit: u32) -> Result<Vec<Self>, DbErr> {
+        Self::find_by_statement(Statement::from_sql_and_values(
+            ConnectionTrait::get_database_backend(db),
+            r#"SELECT id, title@FIELDS@ FROM "@TABLE@" WHERE id > $1@ACTIVE@ ORDER BY id LIMIT $2"#,
+            [after.into(), i64::from(limit).into()],
+        ))
+        .all(db)
+        .await
+    }
+
+    pub async fn find(db: &DatabaseConnection, id: i64) -> Result<Option<Self>, DbErr> {
+        Self::find_by_statement(Statement::from_sql_and_values(
+            ConnectionTrait::get_database_backend(db),
+            r#"SELECT id, title@FIELDS@ FROM "@TABLE@" WHERE id = $1@ACTIVE@"#,
+            [id.into()],
+        ))
+        .one(db)
+        .await
+    }
+
+    pub async fn create(db: &DatabaseConnection, title: String) -> Result<Self, DbErr> {
+        Self::find_by_statement(Statement::from_sql_and_values(
+            ConnectionTrait::get_database_backend(db),
+            r#"INSERT INTO "@TABLE@" (title) VALUES ($1) RETURNING id, title@FIELDS@"#,
+            [title.into()],
+        ))
+        .one(db)
+        .await?
+        .ok_or_else(|| DbErr::Custom("insert did not return the record".into()))
+    }
+
+    pub async fn update(db: &DatabaseConnection, id: i64, title: String) -> Result<Option<Self>, DbErr> {
+        Self::find_by_statement(Statement::from_sql_and_values(
+            ConnectionTrait::get_database_backend(db),
+            r#"UPDATE "@TABLE@" SET title = $1@SET_UPDATED@ WHERE id = $2@ACTIVE@ RETURNING id, title@FIELDS@"#,
+            [title.into(), id.into()],
+        ))
+        .one(db)
+        .await
+    }
+
+    pub async fn delete(db: &DatabaseConnection, id: i64) -> Result<bool, DbErr> {
+        Self::find_by_statement(Statement::from_sql_and_values(
+            ConnectionTrait::get_database_backend(db),
+            r#"@DELETE@ WHERE id = $1@ACTIVE@ RETURNING id, title@FIELDS@"#,
+            [id.into()],
+        ))
+        .one(db)
+        .await
+        .map(|row| row.is_some())
+    }
+@RESTORE@}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Create@MODEL@ {
+    pub title: String,
+}
+
+pub type Update@MODEL@ = Create@MODEL@;

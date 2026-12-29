@@ -8,14 +8,14 @@ publish = false
 description = "RustForge flagship reference application — exercises every stable-core surface end-to-end"
 
 [features]
-default = ["sqlite", "s3"]
+default = ["sqlite"]
 sqlite = ["rf/sqlite"]
 s3 = ["rf/s3"]
 
 [dependencies]
 # The rf umbrella: prelude with Model!, validate!, create!/find!/update!/delete!,
 # input(), json(), Cache (CacheFacade), Storage (StorageFacade), DB, Mail facade
-rf = { path = "../../crates/rf", default-features = false, features = ["redis-cache"] }
+rf = { path = "../../crates/rf", default-features = false, features = ["cache-redis"] }
 
 # Auth: JwtManager (JWT issue/verify), PasswordHasher (bcrypt), Claims
 rf-auth = { path = "../../crates/rf-auth" }
@@ -29,8 +29,9 @@ rf-metrics = { path = "../../crates/rf-metrics" }
 # Logging: init_logging, LogConfig (tracing-subscriber setup)
 rf-logging = { path = "../../crates/rf-logging" }
 
-# Queue job trait and worker
-rf-queue = { path = "../../crates/rf-queue" }
+# Queue: insert on the active DB transaction, consume through leased reservations
+rf-queue = { path = "../../crates/rf-queue", features = ["database", "after-commit"] }
+rf-ratelimit = { path = "../../crates/rf-ratelimit" }
 
 # Mail: Mailable, MailBuilder, Address, MailFacade (FileMailer default)
 rf-mail = { path = "../../crates/rf-mail" }

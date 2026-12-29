@@ -16,12 +16,15 @@ tokio.workspace = true
 jiff.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
+http = "1"
+bytes = "1"
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
 base64.workspace = true
 futures.workspace = true
 tracing.workspace = true
 
-# WebDriver protocol
-thirtyfour = { version = "0.38.3", default-features = false, features = ["reqwest", "rustls"] }
+# WebDriver protocol. The application or CI provisions the driver.
+thirtyfour = { version = "0.38.3", default-features = false }
 
 # Screenshot comparison
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

@@ -61,12 +61,20 @@ mod tests {
     #[tokio::test]
     async fn test_timeout_exceeded() {
         let app = Router::new()
-            .route("/slow", get(std::future::pending::<&'static str>))
-            .layer(timeout_layer(Duration::from_millis(20)));
+            .route(
+                "/slow",
+                get(|| async {
+                    std::future::pending::<()>().await;
+                    "Done"
+                }),
+            )
+            .layer(timeout_layer(Duration::from_millis(100)));
+
         let request = Request::builder().uri("/slow").body(Body::empty()).unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(5), app.oneshot(request))
+
+        let response = tokio::time::timeout(Duration::from_secs(3), app.oneshot(request))
             .await
-            .expect("timeout middleware did not respond")
+            .expect("timeout middleware never returned")
             .unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
     }

@@ -1,7 +1,7 @@
 # Getting started with RustForge
 
 Use the [installation instructions](wiki/Installation.md) to add `rf`
-to your project. The [complete application](../README.md#the-complete-application)
+to your project. The [complete application](../README.md#try-it)
 also ships as a runnable example. From the repository root, run
 `cargo run --locked -p blog-slice`, then try the [HTTP requests](wiki/Quick-Start.md).
 
@@ -30,7 +30,7 @@ route, use `Route::get("/posts/{id}", Posts::show).name("posts.show");`.
 A string like `"Posts@show"` only creates metadata. Pass a function to
 register an executable handler. Use
 `Route::get("/me", me).middleware(require_auth_with(jwt));` to apply a JWT guard.
-See the [complete setup](../README.md#protect-a-route) and
+See the [complete setup](FACADE_EXAMPLES.md#protect-a-route) and
 [route groups](wiki/Laravel-Syntax.md#protecting-routes).
 
 Call `rf::run("127.0.0.1:3000")?` from `main` to start listening. The router
@@ -137,20 +137,21 @@ startup. The [reference app](../examples/reference-app/README.md) reads
 For [PostgreSQL without SQLite](PRODUCTION_BACKENDS.md#configuration),
 disable default features and connect explicitly before the first query.
 
-For several writes that must succeed together, use a synchronous closure.
+For several writes that must succeed together, use an async transaction closure.
 
 ```rust
-let id = DB::transaction(|| {
+let id = DB::transaction(|| async {
     let id = DB::insert("INSERT INTO posts (title, body) VALUES (?, ?)",
                         &["Hello".into(), "World".into()])?;
     DB::insert("INSERT INTO audit (post_id) VALUES (?)", &[id.into()])?;
     Ok(id)
-})?;
+}).await?;
 ```
 
 This example assumes an additional `audit` table with `id` and `post_id`.
-Returning an error rolls back both writes. Unwinding a panic does the same.
-Nested transactions are rejected. Keep the closure synchronous.
+Returning an error or dropping the transaction future rolls back both writes.
+Use `DB::savepoint(|| async { /* ... */ Ok(()) }).await` for a nested unit
+of work. Await each savepoint before reusing the transaction.
 
 For a SQLite transaction that reads a value and then writes it, use
 `DB::write_transaction(|| { /* ... */ Ok(()) })` to reserve the writer before
@@ -163,10 +164,12 @@ To enqueue a job alongside the write, install the
 and use `TransactionalQueue::enqueue(job)?` in the closure. The worker
 sees the job after the commit.
 
-The DB facade performs blocking operations. For manual transactions, keep
-every operation on the same OS thread through commit or rollback. Never
-span an async suspension point with a facade transaction. For explicit
-state and asynchronous database access, see [typed-service](../examples/typed-service/src/main.rs).
+Synchronous DB facade calls block the current thread. `DB::transaction`
+keeps the same connection across awaits within its future. A separately
+spawned task uses its own connection. For manual `DB::begin_transaction`,
+`DB::commit` and `DB::rollback`, keep every operation on the same OS thread
+and finish before awaiting. For explicit state and asynchronous database
+access, see [typed-service](../examples/typed-service/src/main.rs).
 
 ---
 
@@ -272,7 +275,7 @@ Run the local application tests from the repository root.
 cargo test --locked -p blog-slice -p reference-app
 cargo test --locked -p rf -p rf-routing -p rf-orm -p rf-macros -p rf-validation -p rf-request
 bash scripts/reference-app-smoke.sh
-python3 scripts/reference-app-load.py target/release/reference-app
+python3 scripts/reference-app-load.py "${CARGO_TARGET_DIR:-target}/release/reference-app"
 ```
 
 ### Guide examples
@@ -332,20 +335,26 @@ That test creates its own schema for concurrency and rollback checks.
 
 To exercise both PostgreSQL connection paths, set `RF_PG_TEST_URL` to a
 **disposable test database** where the test role can create and drop tables.
-The database must be separate from production and development data.
+The database must be separate from production and development data. A
+disposable, plaintext server bound to loopback needs an explicit
+`?sslmode=disable`. For other TCP connections use verified TLS with a
+trusted CA and a server that supports pure ML-KEM-768.
 
 ```sh
 : "${RF_PG_TEST_URL:?set the URL of a disposable PostgreSQL database}"
 export RF_PG_TEST_URL
-cargo test --locked -p rf-orm --lib test_postgres_
+for test in test_postgres_integration_full_cycle test_postgres_transaction_atomicity; do
+  bash scripts/run-required-test.sh -p rf-orm --lib \
+    -- --nocapture --exact "facade::db_manager::tests::$test"
+done
 cargo test --locked -p rf-orm --test pooled_postgres -- --ignored
 cargo test --locked -p rf-orm --test facade_paging -- --ignored
 ```
 
-The first command tests CRUD, commit and rollback. The second checks abandoned
-transactions, isolation and lock release through the global facade. It also
-repeats the same query before and after changing columns on one connection.
-The third checks grouped and distinct totals, page boundaries and lazy reads
-inside a transaction with a temporary table.
+The first two tests cover CRUD, commit and rollback. The pooled test checks
+abandoned transactions, isolation and lock release through the global facade.
+It repeats the same query before and after changing columns on one connection.
+The paging test checks grouped and distinct totals, page boundaries and lazy
+reads inside a transaction with a temporary table.
 It fails if the URL is missing. Use [the deployment guide](../examples/reference-app/README.md)
 to configure readiness checks, storage and secrets.

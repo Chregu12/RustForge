@@ -20,9 +20,45 @@ pub struct Server {
     pub jump_host: Option<String>,
     /// Working directory on the server
     pub working_dir: Option<String>,
+    #[serde(skip)]
+    external_ssh: bool,
 }
 
 impl Server {
+    pub(crate) fn validate(&self) -> crate::EnvoyResult<()> {
+        if !self.external_ssh {
+            return Err(crate::EnvoyError::ConfigError(
+                "External OpenSSH cannot guarantee pure ML-KEM. Configure an HTTPS agent or explicitly opt in to external SSH.".into()
+            ));
+        }
+        let host_chars = |value: &str| {
+            !value.is_empty()
+                && !value.starts_with('-')
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-:@[]".contains(&byte))
+        };
+        if self.port == 0
+            || self.host.is_empty()
+            || self.host.contains('@')
+            || !host_chars(&self.ssh_host())
+            || self
+                .user
+                .as_ref()
+                .is_some_and(|user| user.is_empty() || user.contains(['@', ':']))
+            || self
+                .jump_host
+                .as_deref()
+                .is_some_and(|jump| !host_chars(jump))
+            || self.password.is_some()
+        {
+            return Err(crate::EnvoyError::ConfigError(
+                "invalid SSH destination or unsupported password authentication".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Create a new server from connection string
     pub fn new(connection: impl Into<String>) -> Self {
         let conn = connection.into();
@@ -36,6 +72,7 @@ impl Server {
             password: None,
             jump_host: None,
             working_dir: None,
+            external_ssh: false,
         }
     }
 
@@ -52,14 +89,28 @@ impl Server {
         }
 
         // Extract port
-        if let Some(colon_pos) = host.rfind(':') {
+        if let Some(colon_pos) = host
+            .rfind(':')
+            .filter(|_| host.matches(':').count() == 1 || host.contains("]:"))
+        {
             if let Ok(p) = host[colon_pos + 1..].parse() {
                 port = p;
                 host = host[..colon_pos].to_string();
             }
         }
+        if host.starts_with('[') && host.ends_with(']') {
+            host = host[1..host.len() - 1].to_owned();
+        }
 
         (user, host, port)
+    }
+
+    /// Authorize an external SSH client for this destination. Its key
+    /// exchange is outside the RustForge policy. Never loaded from TOML.
+    #[must_use]
+    pub fn allow_external_ssh(mut self) -> Self {
+        self.external_ssh = true;
+        self
     }
 
     /// Set SSH port
@@ -146,7 +197,9 @@ impl From<ServerConfig> for Server {
     fn from(config: ServerConfig) -> Self {
         let mut server = Server::new(&config.host);
         server.port = config.port;
-        server.user = config.user;
+        if config.user.is_some() {
+            server.user = config.user;
+        }
         server.identity_file = config.identity_file.map(PathBuf::from);
         server.jump_host = config.jump_host;
         server.working_dir = config.working_dir;

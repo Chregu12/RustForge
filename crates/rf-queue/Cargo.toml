@@ -6,6 +6,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+time.workspace = true
+rf-tls = { path = "../rf-tls", optional = true }
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -15,8 +17,9 @@ tokio = { workspace = true, features = ["sync", "time"] }
 # `FutureExt::catch_unwind` makes the worker panic-safe: a poison-pill job is
 # turned into a recoverable error instead of unwinding out of the drain loop.
 futures = { workspace = true }
-time.workspace = true
 uuid.workspace = true
+rf-core = { path = "../rf-core" }
+rf-cache = { path = "../rf-cache" }
 once_cell.workspace = true
 
 # Deadlock-safe sync-over-async bridge shared by the global dispatch facade
@@ -31,22 +34,32 @@ redis = { workspace = true, optional = true }
 deadpool-redis = { workspace = true, optional = true }
 
 # Database support (optional)
-sea-orm = { workspace = true, optional = true, features = ["sqlx-sqlite"] }
+sea-orm = { workspace = true, optional = true }
+rf-orm = { path = "../rf-orm", optional = true, default-features = false }
+rf-eloquent = { path = "../rf-eloquent", optional = true, default-features = false }
 
 # AWS SQS support (optional)
-aws-config = { version = "1.14.0", optional = true }
-aws-sdk-sqs = { version = "1.125.0", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-config = { version = "1.0", optional = true }
+aws-sdk-sqs = { version = "1.125", optional = true }
+tokio-rustls = { version = "0.26.4", default-features = false, optional = true }
 
 [dev-dependencies]
+rf-orm = { path = "../rf-orm", default-features = false, features = ["sqlite"] }
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 axum.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
+tracing-subscriber.workspace = true
 
 [features]
 default = []
-redis-backend = ["redis", "deadpool-redis"]
+redis-backend = ["redis", "deadpool-redis", "rf-tls/redis"]
+redis-tls = ["redis-backend"]
 database = ["sea-orm"]
-sqs = ["aws-config", "aws-sdk-sqs"]
-all-backends = ["redis-backend", "database", "sqs"]
+after-commit = ["dep:rf-orm"]
+eloquent = ["dep:rf-eloquent"]
+sqs = ["aws-config", "aws-sdk-sqs", "rf-tls/aws-smithy"]
+beanstalkd = ["dep:rf-tls", "dep:tokio-rustls", "tokio/net", "tokio/io-util"]
+all-backends = ["redis-backend", "database", "sqs", "beanstalkd"]
 
 [package.metadata.rustforge]
 tier = "stable"

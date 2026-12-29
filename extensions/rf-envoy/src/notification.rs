@@ -53,14 +53,22 @@ impl SlackNotifier {
     }
 
     async fn send(&self, message: &SlackMessage) -> EnvoyResult<()> {
-        let client = reqwest::Client::new();
+        let client = webhook_client(&self.webhook_url)?;
 
-        let _response = client
+        let response = client
             .post(&self.webhook_url)
             .json(message)
             .send()
             .await
-            .map_err(|e: reqwest::Error| EnvoyError::NotificationError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| {
+                EnvoyError::NotificationError(e.without_url().to_string())
+            })?;
+        if !response.status().is_success() {
+            return Err(EnvoyError::NotificationError(format!(
+                "webhook returned HTTP {}",
+                response.status()
+            )));
+        }
 
         Ok(())
     }
@@ -137,7 +145,11 @@ impl Notifier for SlackNotifier {
             .iter()
             .map(|r| SlackField {
                 title: r.server.clone(),
-                value: format!("❌ Exit code: {}\n{}", r.exit_code, r.stderr.chars().take(200).collect::<String>()),
+                value: format!(
+                    "❌ Exit code: {}\n{}",
+                    r.exit_code,
+                    r.stderr.chars().take(200).collect::<String>()
+                ),
                 short: false,
             })
             .collect();
@@ -171,19 +183,27 @@ impl DiscordNotifier {
     }
 
     async fn send(&self, content: &str, embeds: Option<Vec<DiscordEmbed>>) -> EnvoyResult<()> {
-        let client = reqwest::Client::new();
+        let client = webhook_client(&self.webhook_url)?;
 
         let body = serde_json::json!({
             "content": content,
             "embeds": embeds
         });
 
-        let _response = client
+        let response = client
             .post(&self.webhook_url)
             .json(&body)
             .send()
             .await
-            .map_err(|e: reqwest::Error| EnvoyError::NotificationError(e.to_string()))?;
+            .map_err(|e: reqwest::Error| {
+                EnvoyError::NotificationError(e.without_url().to_string())
+            })?;
+        if !response.status().is_success() {
+            return Err(EnvoyError::NotificationError(format!(
+                "webhook returned HTTP {}",
+                response.status()
+            )));
+        }
 
         Ok(())
     }
@@ -207,7 +227,8 @@ struct DiscordField {
 #[async_trait]
 impl Notifier for DiscordNotifier {
     async fn on_start(&self, task: &str) -> EnvoyResult<()> {
-        self.send(&format!("🚀 Starting task: {}", task), None).await
+        self.send(&format!("🚀 Starting task: {}", task), None)
+            .await
     }
 
     async fn on_success(&self, task: &str, results: &[TaskResult]) -> EnvoyResult<()> {
@@ -227,7 +248,8 @@ impl Notifier for DiscordNotifier {
             fields,
         }];
 
-        self.send(&format!("✅ Task completed: {}", task), Some(embeds)).await
+        self.send(&format!("✅ Task completed: {}", task), Some(embeds))
+            .await
     }
 
     async fn on_failure(&self, task: &str, results: &[TaskResult]) -> EnvoyResult<()> {
@@ -249,7 +271,8 @@ impl Notifier for DiscordNotifier {
             fields,
         }];
 
-        self.send(&format!("❌ Task failed: {}", task), Some(embeds)).await
+        self.send(&format!("❌ Task failed: {}", task), Some(embeds))
+            .await
     }
 }
 
@@ -295,5 +318,36 @@ mod tests {
     async fn test_console_notifier() {
         let notifier = ConsoleNotifier;
         assert!(notifier.on_start("test").await.is_ok());
+    }
+}
+
+fn webhook_client(url: &str) -> EnvoyResult<reqwest::Client> {
+    let endpoint = reqwest::Url::parse(url)
+        .map_err(|_| EnvoyError::NotificationError("invalid webhook endpoint".into()))?;
+    rf_tls::http_client_builder_for(&endpoint)
+        .map_err(|error| EnvoyError::NotificationError(error.to_string()))?
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|error| EnvoyError::NotificationError(error.without_url().to_string()))
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+
+    #[test]
+    fn webhooks_validate_the_endpoint_before_sending() {
+        assert!(webhook_client("https://example.test/private-token").is_ok());
+        assert!(webhook_client("http://127.0.0.1:9000/fixture").is_ok());
+        for url in [
+            "http://example.test/private-token",
+            "https://secret@example.test/path",
+            "https://example.test/#fragment",
+        ] {
+            let error = webhook_client(url).unwrap_err().to_string();
+            assert!(!error.contains("private-token"));
+            assert!(!error.contains("secret"));
+        }
     }
 }

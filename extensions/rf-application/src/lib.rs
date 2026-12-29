@@ -19,16 +19,17 @@ pub use rf_service_container::{
 
 use commands::BootstrapCommands;
 // Stub implementations for types from rf-infra
-use stubs::{
-    FileStorageAdapter, InMemoryCacheStore, InMemoryEventBus, InMemoryQueue,
-    SimpleValidationService, StorageConfig, StorageManager,
-};
 use rf_plugins::{
     ArtifactPort, CachePort, CommandContext, CommandResult, EventPort, ExecutionOptions,
     MigrationPort, QueuePort, ResponseFormat, SeedPort, StoragePort, ValidationPort,
 };
 use serde_json::Value;
 use std::sync::Arc;
+use stubs::{
+    FileStorageAdapter, InMemoryCacheStore, InMemoryEventBus, SimpleValidationService,
+    UnconfiguredQueue,
+};
+pub use stubs::{StorageConfig, StorageManager};
 
 use tracing::{info, instrument};
 
@@ -111,8 +112,20 @@ impl FoundryApp {
             .resolve(command)?
             .ok_or_else(|| ApplicationError::CommandNotFound(command.to_string()))?;
 
+        let ctx = self.command_context(command, args, format, options)?;
+        Ok(handle.execute(ctx).await?)
+    }
+
+    /// Build a context carrying the same application ports as normal dispatch.
+    pub fn command_context(
+        &self,
+        command: &str,
+        args: Vec<String>,
+        format: ResponseFormat,
+        options: ExecutionOptions,
+    ) -> Result<CommandContext, ApplicationError> {
         let catalog = self.registry.descriptors()?;
-        let args_snapshot = args.clone();
+        let args_snapshot = rf_plugins::audit_arguments(&args);
         let metadata = serde_json::json!({
             "invocation": {
                 "command": command,
@@ -123,7 +136,7 @@ impl FoundryApp {
             "catalog": catalog,
         });
 
-        let ctx = CommandContext {
+        Ok(CommandContext {
             args,
             format,
             metadata,
@@ -137,20 +150,32 @@ impl FoundryApp {
             cache: self.cache.clone(),
             queue: self.queue.clone(),
             events: self.events.clone(),
-        };
-
-        let result = handle.execute(ctx).await?;
-        Ok(result)
+        })
     }
 }
 
+/// Runtime services for Foundry console commands.
+#[derive(Default)]
+pub struct ConsoleRuntime {
+    /// Worker with its production queue backend, handlers and timeouts.
+    pub worker: Option<Arc<rf_queue::Worker>>,
+    /// Database queue used to inspect and atomically replay failed jobs.
+    pub failed_jobs: Option<Arc<rf_queue::DatabaseQueue>>,
+    /// Scheduler containing the application's registered tasks.
+    pub scheduler: Option<Arc<rf_scheduler::Scheduler>>,
+    /// Cache commands to execute in deployment order.
+    pub optimization_steps: Vec<rf_plugins::DynCommand>,
+}
+
 pub struct FoundryAppBuilder {
+    console: ConsoleRuntime,
     config: Value,
     artifacts: Arc<dyn ArtifactPort>,
     migrations: Arc<dyn MigrationPort>,
     seeds: Arc<dyn SeedPort>,
     validation: Option<Arc<dyn ValidationPort>>,
     storage: Option<Arc<dyn StoragePort>>,
+    storage_config: Option<StorageConfig>,
     cache: Option<Arc<dyn CachePort>>,
     queue: Option<Arc<dyn QueuePort>>,
     events: Option<Arc<dyn EventPort>>,
@@ -170,8 +195,10 @@ impl FoundryAppBuilder {
             artifacts,
             migrations,
             seeds,
+            console: ConsoleRuntime::default(),
             validation: None,
             storage: None,
+            storage_config: None,
             cache: None,
             queue: None,
             events: None,
@@ -180,8 +207,20 @@ impl FoundryAppBuilder {
         }
     }
 
+    pub fn with_console_runtime(mut self, console: ConsoleRuntime) -> Self {
+        self.console = console;
+        self
+    }
+
     pub fn with_validation_port(mut self, port: Arc<dyn ValidationPort>) -> Self {
         self.validation = Some(port);
+        self
+    }
+
+    /// Set the storage root and disk for this application instance. If omitted,
+    /// the manager uses STORAGE_PATH and STORAGE_DISK at build time.
+    pub fn with_storage_config(mut self, config: StorageConfig) -> Self {
+        self.storage_config = Some(config);
         self
     }
 
@@ -217,12 +256,14 @@ impl FoundryAppBuilder {
 
     pub fn build(self) -> Result<FoundryApp, ApplicationError> {
         let FoundryAppBuilder {
+            console,
             config,
             artifacts,
             migrations,
             seeds,
             validation,
             storage,
+            storage_config,
             cache,
             queue,
             events,
@@ -231,9 +272,9 @@ impl FoundryAppBuilder {
         } = self;
 
         let registry = CommandRegistry::default();
-        BootstrapCommands::register_all(&registry)?;
+        BootstrapCommands::register_with_runtime(&registry, console)?;
 
-        let storage_config = StorageConfig::from_env();
+        let storage_config = storage_config.unwrap_or_else(StorageConfig::from_env);
         let storage_manager = Arc::new(
             StorageManager::new(storage_config)
                 .map_err(|e| ApplicationError::StorageError(e.to_string()))?,
@@ -254,7 +295,7 @@ impl FoundryAppBuilder {
             storage: storage
                 .unwrap_or_else(|| Arc::new(FileStorageAdapter::new(storage_manager.clone()))),
             cache: cache.unwrap_or_else(|| Arc::new(InMemoryCacheStore::default())),
-            queue: queue.unwrap_or_else(|| Arc::new(InMemoryQueue::default())),
+            queue: queue.unwrap_or_else(|| Arc::new(UnconfiguredQueue)),
             events: events.unwrap_or_else(|| Arc::new(InMemoryEventBus::default())),
             container,
             providers,

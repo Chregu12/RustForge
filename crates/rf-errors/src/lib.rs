@@ -43,7 +43,9 @@ pub use dev_mode::DevErrorDisplay;
 pub use error::{DatabaseError, RustForgeError};
 pub use friendly::FriendlyError;
 pub use prod_mode::ProdErrorDisplay;
-pub use reporting::{ErrorReporter, SentryReporter};
+pub use reporting::ErrorReporter;
+#[cfg(feature = "sentry-integration")]
+pub use reporting::SentryReporter;
 
 #[cfg(feature = "error-pages")]
 pub use views::ErrorPages;

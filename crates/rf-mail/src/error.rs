@@ -16,6 +16,10 @@ pub enum MailError {
     #[error("Send failed: {0}")]
     SendFailed(String),
 
+    /// The delivery policy suppressed at least one envelope recipient.
+    #[error("Mail delivery suppressed for an envelope recipient")]
+    RecipientsSuppressed,
+
     /// Template rendering error (render)
     #[error("Template error: {0}")]
     TemplateRenderError(#[from] handlebars::RenderError),

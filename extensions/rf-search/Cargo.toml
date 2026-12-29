@@ -5,6 +5,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"], optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "1.0"
@@ -14,22 +15,33 @@ async-trait = "0.1"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "postgres"], optional = true }
 meilisearch-sdk = { version = "0.26", optional = true }
 reqwest = { workspace = true, optional = true }
+yaup = { version = "0.2", optional = true }
 tokio = { version = "1.0", features = ["rt"] }
 futures = "0.3"
 rf-metrics = { path = "../../crates/rf-metrics", optional = true }
+rf-ai = { path = "../rf-ai", optional = true }
+rf-vector = { path = "../rf-vector", optional = true }
+rf-orm = { path = "../../crates/rf-orm", optional = true, default-features = false }
 
 [features]
 default = ["in-memory"]
 in-memory = []
 postgres = ["dep:sqlx"]
-meilisearch = ["dep:meilisearch-sdk"]
-algolia = ["dep:reqwest"]
-all-drivers = ["postgres", "meilisearch", "algolia"]
+semantic = ["postgres", "dep:rf-ai", "dep:rf-vector"]
+semantic-orm = ["semantic", "dep:rf-orm"]
+scout-orm = ["dep:rf-orm", "tokio/sync", "tokio/time"]
+meilisearch = ["dep:meilisearch-sdk", "dep:reqwest", "dep:rf-tls", "dep:yaup"]
+algolia = ["dep:reqwest", "dep:rf-tls"]
+typesense = ["dep:reqwest", "dep:rf-tls"]
+turbopuffer = ["dep:reqwest", "dep:rf-tls"]
+all-drivers = ["postgres", "meilisearch", "algolia", "typesense", "turbopuffer"]
 metrics = ["rf-metrics"]
 
 [dev-dependencies]
+axum.workspace = true
 tokio = { version = "1.0", features = ["full", "test-util"] }
 dotenvy = "0.15"
+reqwest.workspace = true
 
 [package.metadata.rustforge]
 tier = "beta"

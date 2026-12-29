@@ -9,8 +9,8 @@ pub struct RateLimitConfig {
     /// Maximum number of requests
     pub max_requests: u64,
 
-    /// Time window serialized as a duration string such as "1m 30s".
-    #[serde(with = "awhile::serde")]
+    /// Time window
+    #[serde(with = "window_duration")]
     pub window: Duration,
 
     /// Key prefix for storage
@@ -67,9 +67,69 @@ impl Default for RateLimitConfig {
     }
 }
 
+// The serialized form stays a human-readable duration for TOML and JSON.
+mod window_duration {
+    use jiff::{SignedDuration, Span, SpanRelativeTo};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+    use std::time::Duration;
+
+    pub fn serialize<S: Serializer>(window: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+        let duration = SignedDuration::try_from(*window).map_err(serde::ser::Error::custom)?;
+        serializer.collect_str(&format_args!("{duration:#}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        // Keep the previous fixed-duration meaning for years, months and 'M'.
+        let normalized = if text.contains('M') && !text.starts_with('P') {
+            text.replace('M', "mo")
+        } else {
+            text
+        };
+        let span: Span = normalized.parse().map_err(D::Error::custom)?;
+        if span.is_negative() {
+            return Err(D::Error::custom("rate limit window must be positive"));
+        }
+        let calendar = u64::from(span.get_years().unsigned_abs()) * 31_557_600
+            + u64::from(span.get_months().unsigned_abs()) * 2_630_016;
+        let time = span
+            .years(0)
+            .months(0)
+            .to_duration(SpanRelativeTo::days_are_24_hours())
+            .map_err(D::Error::custom)?;
+        Duration::try_from(time)
+            .map_err(D::Error::custom)?
+            .checked_add(Duration::from_secs(calendar))
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| D::Error::custom("invalid rate limit window"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_config_round_trips_and_accepts_existing_durations() {
+        for (text, expected) in [
+            ("1m", Duration::from_secs(60)),
+            ("2days 3h 5m", Duration::from_secs(183_900)),
+            ("1y 1M", Duration::from_secs(31_557_600 + 2_630_016)),
+            ("2s 1ms 3us 4ns", Duration::new(2, 1_003_004)),
+        ] {
+            let json = serde_json::json!({"max_requests": 5, "key_prefix": "api", "window": text});
+            let config: RateLimitConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(config.window, expected);
+            let serialized = serde_json::to_string(&config).unwrap();
+            let decoded: RateLimitConfig = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(decoded.window, expected);
+        }
+        for invalid in ["0s", "-1s", "invalid"] {
+            let json =
+                serde_json::json!({"max_requests": 5, "key_prefix": "api", "window": invalid});
+            assert!(serde_json::from_value::<RateLimitConfig>(json).is_err());
+        }
+    }
 
     #[test]
     fn test_per_minute() {
@@ -87,22 +147,20 @@ mod tests {
 
     #[test]
     fn window_preserves_duration_strings() {
-        for (input, duration, canonical) in [
-            ("0s", Duration::ZERO, "0s"),
-            ("1h30min", Duration::from_secs(5400), "1h 30m"),
-            (
-                "1.5s 2µs 3ns",
-                Duration::new(1, 500_002_003),
-                "1s 500ms 2us 3ns",
-            ),
-            ("1M 1m", Duration::from_secs(2_630_076), "1month 1m"),
+        for (input, duration) in [
+            ("1h30min", Duration::from_secs(5400)),
+            ("1s 500ms 2us 3ns", Duration::new(1, 500_002_003)),
+            ("1M 1m", Duration::from_secs(2_630_076)),
         ] {
             let config: RateLimitConfig = serde_json::from_value(serde_json::json!({
                 "max_requests": 10, "window": input, "key_prefix": "api"
             }))
             .unwrap();
             assert_eq!(config.window, duration);
-            assert_eq!(serde_json::to_value(config).unwrap()["window"], canonical);
+            let encoded = serde_json::to_value(config).unwrap();
+            assert!(encoded["window"].is_string());
+            let decoded: RateLimitConfig = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded.window, duration);
         }
     }
 

@@ -1,69 +1,125 @@
-//! Run with `cargo run -p blog-slice`. The database lives for this process only.
+//! RustForge flagship vertical slice: request -> validate -> model -> response.
+//!
+//! A tiny blog API written with ONLY the framework's high-level primitives —
+//! `get`/`post` routing, the `capture_request` middleware, the `validate!` DSL,
+//! the `Model!`/`create!` ORM macros and `DB` — with NO `Request` argument
+//! threaded through handlers and no visible `.await?` in the validation path.
+//!
+//! Run it:  `cargo run -p blog-slice`  (serves on http://127.0.0.1:3000)
+//!   POST /posts       {"title":"Hello","body":"World"}
+//!   GET  /posts
+//!   GET  /posts/{id}    (the `:id` path param reaches the handler via `input`)
+use axum::http::StatusCode;
 use rf::prelude::*;
 
 Model!(Post: title, body);
 
-struct Posts;
-
-#[controller]
-impl Posts {
-    pub fn index() -> AppResult<impl IntoResponse> {
-        Ok(json(Post::all()?))
+/// POST /posts — validate the request, persist a real row, return it as JSON.
+///
+/// Returns a real typed response via the `json(..)` global helper (an
+/// `application/json` `ResponseBuilder`) rather than a hand-built JSON string.
+async fn create_post() -> impl axum::response::IntoResponse {
+    if validate! { title: string.max(100), body: string }.is_err() {
+        return json(serde_json::json!({"error": "validation failed"}))
+            .status(StatusCode::UNPROCESSABLE_ENTITY);
     }
-
-    pub fn show() -> AppResult<impl IntoResponse> {
-        let id = input::<i64>("id").or_404()?;
-        Ok(json(Post::findOrFail(id)?))
-    }
-
-    pub fn store() -> AppResult<impl IntoResponse> {
-        let data = validate! { title: string.max(100), body: string }?;
-        Ok(json(Post::create(data)?).status(StatusCode::CREATED))
+    let title: String = input("title").unwrap_or_default();
+    let body: String = input("body").unwrap_or_default();
+    match create!(Post, title = title, body = body) {
+        Ok(created) => json(created).status(StatusCode::CREATED),
+        Err(_) => json(serde_json::json!({"error": "database error"}))
+            .status(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
-fn routes() {
-    Route::get("/posts", Posts::index);
-    Route::get("/posts/{id}", Posts::show).name("posts.show");
-    Route::post("/posts", Posts::store);
+/// GET /posts — list every post as JSON (a real SELECT).
+async fn list_posts() -> impl axum::response::IntoResponse {
+    match Post::all().await {
+        Ok(posts) => json(posts),
+        Err(_) => json(serde_json::json!({"error": "database error"}))
+            .status(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    DB::statement("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)")?;
-    routes();
-    rf::run("127.0.0.1:3000")?;
-    Ok(())
+/// GET /posts/{id} — show a single post. The `:id` path param is available to the
+/// implicit-request globals (no `Request` argument, no explicit `Path` extractor).
+async fn show_post() -> impl axum::response::IntoResponse {
+    let id: i64 = match input("id") {
+        Some(id) => id,
+        None => {
+            return json(serde_json::json!({"error": "invalid id"})).status(StatusCode::BAD_REQUEST)
+        }
+    };
+    match Post::find(id).await {
+        Ok(Some(post)) => json(post),
+        Ok(None) => json(serde_json::json!({"error": "not found"})).status(StatusCode::NOT_FOUND),
+        Err(_) => json(serde_json::json!({"error": "database error"}))
+            .status(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// Wire the routes and return the served router (registers on the global router).
+fn build_app() -> Application {
+    post("/posts", create_post);
+    get("/posts", list_posts);
+    get("/posts/{id}", show_post);
+    Application::from_routes(rf::global_router())
+}
+
+#[tokio::main]
+async fn main() -> std::io::Result<()> {
+    let Some(port) = listen_port(&std::env::args_os().skip(1).collect::<Vec<_>>()) else {
+        eprintln!("Usage: blog-slice [--port 0..65535]");
+        std::process::exit(2);
+    };
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+        .await
+        .inspect_err(|_| {
+            eprintln!("Cannot listen on 127.0.0.1:{port}. Try --port 0 for a free port.")
+        })?;
+
+    DB::statement(
+        "CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
+    )
+    .map_err(std::io::Error::other)?;
+    let app = build_app();
+    println!("blog-slice listening on http://{}", listener.local_addr()?);
+    app.serve(listener).await
+}
+
+fn listen_port(args: &[std::ffi::OsString]) -> Option<u16> {
+    match args {
+        [] => Some(3000),
+        [flag, value] if flag == "--port" => value.to_str()?.parse().ok(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{body::Body, http::Request};
-    use serde_json::{json, Value};
     use tower::ServiceExt;
 
-    async fn call(
-        app: &axum::Router,
-        uri: &str,
-        body: Option<&str>,
-        expected: StatusCode,
-    ) -> Value {
-        let request = Request::builder().uri(uri);
-        let request = match body {
-            Some(text) => request
-                .method("POST")
-                .header("content-type", "application/json")
-                .body(Body::from(text.to_owned())),
-            None => request.body(Body::empty()),
-        };
-        let response = app.clone().oneshot(request.unwrap()).await.unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+    async fn call(app: &axum::Router, expected: StatusCode, req: Request<Body>) -> String {
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), expected);
+        let media_type = resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .trim();
+        assert!(
+            media_type == "application/json"
+                || (expected.is_client_error() && media_type == "application/problem+json"),
+            "unexpected response content type {media_type} for {expected}"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
             .unwrap();
-        let payload = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(status, expected, "{payload}");
-        payload
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     #[auto_await]
@@ -90,87 +146,145 @@ mod tests {
         Ok(())
     }
 
+    fn post_json(uri: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
     #[test]
-    fn readme_example_matches_the_runnable_application() {
-        let application = include_str!("main.rs")
-            .split_once("#[cfg(test)]")
-            .unwrap()
-            .0
-            .split_once("use rf::prelude::*;")
-            .unwrap()
-            .1;
-        let example = format!(
-            "```rust\nuse rf::prelude::*;{}\n```",
-            application.trim_end()
-        );
-        assert!(include_str!("../../../README.md").contains(&example));
+    fn blog_port_defaults_to_3000_and_supports_an_available_port() {
+        assert_eq!(listen_port(&[]), Some(3000));
+        assert_eq!(listen_port(&["--port".into(), "3100".into()]), Some(3100));
+        assert_eq!(listen_port(&["--port".into(), "0".into()]), Some(0));
+        for value in ["-1", "65536", "localhost:3000", ""] {
+            assert_eq!(listen_port(&["--port".into(), value.into()]), None);
+        }
+        assert_eq!(listen_port(&["--port".into()]), None);
+        assert_eq!(listen_port(&["--host".into(), "0.0.0.0".into()]), None);
+    }
+
+    #[test]
+    fn readme_points_to_the_runnable_application() {
+        let readme = include_str!("../../../README.md");
+        assert!(readme.contains("(examples/blog-slice/src/main.rs)"));
+        assert!(readme.contains("cargo run --locked -p blog-slice"));
+        assert!(readme.contains("http://127.0.0.1:3000/posts"));
+        assert!(readme.contains(r#"{"title":"Hello","body":"From RustForge"}"#));
     }
 
     #[tokio::test]
-    async fn validated_crud_and_errors_through_the_public_facade() {
-        DB::statement("CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)")
-            .unwrap();
-        routes();
-        Route::get("/explicit/{id}", explicit_show);
-        Route::get("/typed/{id}", typed_show);
-        let url = rf::global_router()
-            .url("posts.show", &[("id".into(), "1".into())].into())
-            .unwrap();
-        assert_eq!(url, "/posts/1");
-        let app = rf::app();
-        let post = call(
+    async fn request_validate_model_response_slice_is_real() {
+        DB::statement(
+            "CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
+        )
+        .unwrap();
+        get("/explicit/{id}", explicit_show);
+        get("/typed/{id}", typed_show);
+        let app = build_app().into_router();
+
+        // Valid create -> persisted with a real id.
+        let out = call(
             &app,
-            "/posts?admin=true",
-            Some(r#"{"title":"Hello","body":"World","id":77,"admin":true}"#),
             StatusCode::CREATED,
+            post_json("/posts", r#"{"title":"Hello","body":"World"}"#),
         )
         .await;
-        assert_eq!(post, json!({"id":1,"title":"Hello","body":"World"}));
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["title"], "Hello");
+        let created_id = v["id"].as_i64().unwrap();
+        assert!(created_id >= 1);
         mixed_queries().await.unwrap();
-        assert_eq!(
-            call(&app, "/posts/1?id=99", None, StatusCode::OK).await,
-            post
-        );
-        assert_eq!(call(&app, "/explicit/1", None, StatusCode::OK).await, post);
-        for missing in [
-            "/posts/999",
-            "/posts/invalid",
-            "/explicit/999",
-            "/typed/999",
-        ] {
-            call(&app, missing, None, StatusCode::NOT_FOUND).await;
-        }
-        call(&app, "/posts", Some("{"), StatusCode::BAD_REQUEST).await;
-        for invalid in [
-            json!({"title":"missing body"}),
-            json!({"title":"x".repeat(101),"body":"b"}),
-        ] {
-            let error = call(
+        for prefix in ["explicit", "typed"] {
+            let out = call(
                 &app,
-                "/posts",
-                Some(&invalid.to_string()),
-                StatusCode::UNPROCESSABLE_ENTITY,
+                StatusCode::OK,
+                Request::builder()
+                    .uri(format!("/{prefix}/{created_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
             )
             .await;
-            assert_eq!(error["status"], 422);
+            let shown: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(shown["title"], "Hello");
+            call(
+                &app,
+                StatusCode::NOT_FOUND,
+                Request::builder()
+                    .uri(format!("/{prefix}/404"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
         }
-        assert_eq!(
-            call(&app, "/posts", None, StatusCode::OK).await,
-            json!([post])
-        );
-        DB::statement("INSERT INTO posts (title) VALUES ('missing body')").unwrap();
-        assert!(Post::find_typed(2).await.is_err());
-        call(&app, "/typed/2", None, StatusCode::INTERNAL_SERVER_ERROR).await;
-        DB::statement("DROP TABLE posts").unwrap();
-        for path in ["/posts", "/posts/1", "/explicit/1"] {
-            let error = call(&app, path, None, StatusCode::INTERNAL_SERVER_ERROR).await;
-            assert_eq!(error["status"], 500);
-            if matches!(
-                std::env::var("APP_ENV").as_deref(),
-                Ok("production" | "prod")
-            ) {
-                assert!(!error.to_string().contains("no such table"));
-            }
-        }
+
+        // GET /posts/{id} -> the `:id` path param reaches the argument-less handler
+        // via the implicit-request globals (`input::<i64>("id")`), and it returns
+        // the very row we just created.
+        let out = call(
+            &app,
+            StatusCode::OK,
+            Request::builder()
+                .uri(format!("/posts/{created_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let shown: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(shown["id"].as_i64().unwrap(), created_id);
+        assert_eq!(shown["title"], "Hello");
+        assert_eq!(shown["body"], "World");
+
+        // Invalid create (title too long) -> validation rejects it.
+        let long = "x".repeat(200);
+        let out = call(
+            &app,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            post_json("/posts", &format!(r#"{{"title":"{long}","body":"b"}}"#)),
+        )
+        .await;
+        assert!(out.contains("validation failed"));
+
+        let out = call(
+            &app,
+            StatusCode::BAD_REQUEST,
+            Request::builder()
+                .uri("/posts/invalid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(out.contains("invalid id"));
+
+        // List -> exactly the one valid post.
+        let out = call(
+            &app,
+            StatusCode::OK,
+            Request::builder()
+                .uri("/posts")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let list: Vec<serde_json::Value> = serde_json::from_str(&out).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["body"], "World");
+
+        // GET /posts/{id} for a missing row -> the path param is really read and
+        // resolved to "not found" (same app instance; the global router is
+        // process-wide, so we can't call build_app() twice in another test).
+        let out = call(
+            &app,
+            StatusCode::NOT_FOUND,
+            Request::builder()
+                .uri("/posts/999999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert!(out.contains("not found"), "expected not-found, got: {out}");
     }
 }

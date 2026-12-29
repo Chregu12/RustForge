@@ -283,10 +283,7 @@ fn validate_sql_identifier(name: &str) -> Result<(), String> {
     if name.is_empty() {
         return Err("SQL identifier cannot be empty".to_string());
     }
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(format!(
             "SQL identifier '{}' contains invalid characters",
             name
@@ -351,8 +348,9 @@ impl Rule for SimpleExistsRule {
         let backend = self.db.get_database_backend();
         let placeholder = match backend {
             DbBackend::Postgres => "$1",
-            DbBackend::MySql | DbBackend::Sqlite => "?",
-            _ => return Err("Unsupported database backend".into()),
+            DbBackend::MySql => "?",
+            DbBackend::Sqlite => "?",
+            _ => return Err("Unsupported database backend".to_owned()),
         };
 
         let (query, value_param) = match value {
@@ -486,8 +484,9 @@ impl Rule for SimpleUniqueRule {
         let backend = self.db.get_database_backend();
         let (placeholder1, placeholder2) = match backend {
             DbBackend::Postgres => ("$1", "$2"),
-            DbBackend::MySql | DbBackend::Sqlite => ("?", "?"),
-            _ => return Err("Unsupported database backend".into()),
+            DbBackend::MySql => ("?", "?"),
+            DbBackend::Sqlite => ("?", "?"),
+            _ => return Err("Unsupported database backend".to_owned()),
         };
 
         let (query, values) = match value {
@@ -691,7 +690,10 @@ impl Rule for DbUniqueRule {
     }
 
     fn message(&self) -> String {
-        format!("The {} has already been taken", self.column.replace('_', " "))
+        format!(
+            "The {} has already been taken",
+            self.column.replace('_', " ")
+        )
     }
 }
 

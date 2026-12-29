@@ -1,0 +1,67 @@
+use anyhow::Context;
+mod console;
+@CONTROL_MODULE@
+mod project_commands;
+mod schedule_runner;
+mod worker;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<std::process::ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|mode| mode == "--forge-command") {
+        let status = app::commands::call(&args[1..]).await?;
+        return Ok(status.into());
+    }
+    run(args).await?;
+    Ok(std::process::ExitCode::SUCCESS)
+}
+
+async fn run(args: Vec<String>) -> anyhow::Result<()> {
+    if args.first().is_some_and(|mode| mode == "--forge-console") {
+        return console::run(&args[1..]).await;
+    }
+@OCTANE@    match args.split_first() {
+        Some((mode, args)) if mode == "--forge-migrate" => {
+            let db = app::configured_database().await?;
+            return app::migrations::run(&db, std::path::Path::new("src/migrations"), args).await;
+        }
+        Some(_) => anyhow::bail!("unexpected application arguments"),
+        None => {}
+    }
+
+@TRANSPORT@    let settings = app::settings::load()?;
+    let host = std::env::var("HOST").unwrap_or(settings.host);
+    let port = match std::env::var("PORT") {
+        Ok(raw) => raw
+            .parse::<u16>()
+            .context("PORT must be a number from 0 to 65535")?,
+        Err(std::env::VarError::NotPresent) => settings.port,
+        Err(error) => return Err(error.into()),
+    };
+    let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
+    let require_auth = app::settings::production()? || !listener.local_addr()?.ip().is_loopback();
+    let router = make_router(require_auth).await?;
+    println!("Listening on {scheme}://{}", listener.local_addr()?);
+    @SERVE@.await?;
+    Ok(())
+}
+
+async fn make_router(require_auth: bool) -> anyhow::Result<axum::Router> {
+    let db = app::configured_database().await?;
+    let has_api = app::routes()
+        .iter()
+        .any(|(_, path, _)| path.starts_with("/api/"));
+    let router = match std::env::var("JWT_SECRET") {
+        Err(std::env::VarError::NotPresent) if !has_api || !require_auth => app::router(db),
+        Ok(key)
+            if key.len() == 64
+                && key.bytes().all(|b| b.is_ascii_hexdigit())
+                && !key.bytes().all(|b| b == key.as_bytes()[0]) =>
+        {
+            let jwt = rf::services::auth::JwtManager::new(&key)?;
+            app::protected_router(db, std::sync::Arc::new(jwt))
+        }
+        _ => anyhow::bail!("Set JWT_SECRET to 32 random bytes in hexadecimal for the API"),
+    };
+    Ok(router)
+}

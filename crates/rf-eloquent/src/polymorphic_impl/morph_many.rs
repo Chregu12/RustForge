@@ -35,10 +35,12 @@
 //! assert_eq!(rel.morph_id_column(), "commentable_id");
 //! ```
 
-use super::polymorphic::{PolymorphicError, PolymorphicResult};
+use super::polymorphic::{
+    count_matches, first_match, matches_exist, parent_condition, PolymorphicResult,
+};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult,
-    QueryFilter,
+    ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
+    QueryFilter, QueryTrait,
 };
 use std::marker::PhantomData;
 
@@ -109,7 +111,8 @@ impl<T> MorphMany<T> {
 impl<T> MorphMany<T> {
     /// Create a where condition for this morph relationship
     ///
-    /// This creates: WHERE {name}_type = parent_type AND {name}_id = parent_id
+    /// This uses the database column's comparison rules. For an exact
+    /// morph-type comparison use [`Self::where_condition_for`].
     pub fn where_condition<C>(&self, type_column: C, id_column: C) -> Condition
     where
         C: ColumnTrait,
@@ -117,6 +120,23 @@ impl<T> MorphMany<T> {
         Condition::all()
             .add(type_column.eq(&self.parent_type))
             .add(id_column.eq(self.parent_id))
+    }
+
+    /// Build a condition with exact morph-type matching for the given backend.
+    /// Use this when composing a query against a case-insensitive database column.
+    pub fn where_condition_for<C: ColumnTrait>(
+        &self,
+        backend: DbBackend,
+        type_column: C,
+        id_column: C,
+    ) -> Condition {
+        parent_condition(
+            backend,
+            &self.parent_type,
+            self.parent_id,
+            type_column,
+            id_column,
+        )
     }
 }
 
@@ -167,15 +187,34 @@ where
         T: FromQueryResult,
         E::Column: ColumnTrait,
     {
-        let results = E::find()
-            .filter(type_column.eq(&self.parent_type))
-            .filter(id_column.eq(self.parent_id))
+        Ok(crate::scopes::scoped_select::<E>()
+            .filter(self.where_condition_for(db.get_database_backend(), type_column, id_column))
             .into_model::<T>()
             .all(db)
-            .await
-            .map_err(PolymorphicError::DatabaseError)?;
+            .await?)
+    }
 
-        Ok(results)
+    /// Get the first matching related model in primary-key order.
+    pub async fn first<E>(
+        &self,
+        db: &DatabaseConnection,
+        _entity: E,
+        type_column: E::Column,
+        id_column: E::Column,
+    ) -> PolymorphicResult<Option<T>>
+    where
+        E: EntityTrait,
+        T: FromQueryResult,
+    {
+        first_match(
+            db,
+            crate::scopes::scoped_select::<E>().filter(self.where_condition_for(
+                db.get_database_backend(),
+                type_column,
+                id_column,
+            )),
+        )
+        .await
     }
 
     /// Count related models
@@ -217,25 +256,20 @@ where
         E: EntityTrait,
         E::Column: ColumnTrait,
     {
-        // Count by fetching all and getting the length
-        // TODO: This is inefficient, should use COUNT(*) query
-        let results = E::find()
-            .filter(type_column.eq(&self.parent_type))
-            .filter(id_column.eq(self.parent_id))
-            .all(db)
-            .await
-            .map_err(PolymorphicError::DatabaseError)?;
-
-        let count = results.len() as u64;
-
-        Ok(count)
+        count_matches(
+            db,
+            crate::scopes::scoped_select::<E>()
+                .filter(self.where_condition_for(db.get_database_backend(), type_column, id_column))
+                .into_query(),
+        )
+        .await
     }
 
     /// Check if any related models exist
     pub async fn exists<E>(
         &self,
         db: &DatabaseConnection,
-        entity: E,
+        _entity: E,
         type_column: E::Column,
         id_column: E::Column,
     ) -> PolymorphicResult<bool>
@@ -243,8 +277,13 @@ where
         E: EntityTrait,
         E::Column: ColumnTrait,
     {
-        let count = self.count(db, entity, type_column, id_column).await?;
-        Ok(count > 0)
+        matches_exist(
+            db,
+            crate::scopes::scoped_select::<E>()
+                .filter(self.where_condition_for(db.get_database_backend(), type_column, id_column))
+                .into_query(),
+        )
+        .await
     }
 }
 

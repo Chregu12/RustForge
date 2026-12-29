@@ -1,19 +1,21 @@
 //! Real-time metrics collection for queue monitoring
 
-use crate::metrics::{JobHistoryEntry, QueueMetrics, WorkerInfo};
+use crate::metrics::{JobHistoryEntry, JobHistoryStatus, QueueMetrics, WorkerInfo};
 use jiff::Timestamp;
 use rf_jobs::QueueManager;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::{interval, Duration};
+
+pub(crate) const HISTORY_LIMIT: usize = 1000;
 
 /// Metrics collector that periodically gathers queue statistics
 #[derive(Clone)]
 pub struct MetricsCollector {
     queue_manager: QueueManager,
     metrics: Arc<RwLock<HashMap<String, QueueMetrics>>>,
-    job_history: Arc<RwLock<Vec<JobHistoryEntry>>>,
+    job_history: Arc<RwLock<VecDeque<JobHistoryEntry>>>,
     workers: Arc<RwLock<Vec<WorkerInfo>>>,
     monitored_queues: Vec<String>,
 }
@@ -24,7 +26,7 @@ impl MetricsCollector {
         Self {
             queue_manager,
             metrics: Arc::new(RwLock::new(HashMap::new())),
-            job_history: Arc::new(RwLock::new(Vec::new())),
+            job_history: Arc::new(RwLock::new(VecDeque::new())),
             workers: Arc::new(RwLock::new(Vec::new())),
             monitored_queues,
         }
@@ -45,26 +47,18 @@ impl MetricsCollector {
     }
 
     /// Collect metrics for all monitored queues
-    async fn collect(&self) -> anyhow::Result<()> {
-        let mut metrics_map = self.metrics.write().await;
-
-        for queue_name in &self.monitored_queues {
-            // Get queue size
-            let pending = self.queue_manager.size(queue_name).await.unwrap_or(0);
-
-            // Update or create metrics
-            let metrics = metrics_map
-                .entry(queue_name.clone())
-                .or_insert_with(|| QueueMetrics::new(queue_name));
-
-            metrics.set_pending(pending);
+    pub(crate) async fn collect(&self) -> anyhow::Result<()> {
+        let mut ready = Vec::with_capacity(self.monitored_queues.len());
+        for queue in &self.monitored_queues {
+            ready.push((queue, self.queue_manager.size(queue).await?));
         }
 
-        // Cleanup old job history (keep last 1000 entries)
-        let mut history = self.job_history.write().await;
-        if history.len() > 1000 {
-            let len = history.len();
-            history.drain(0..len - 1000);
+        let mut metrics_map = self.metrics.write().await;
+        for (queue, pending) in ready {
+            metrics_map
+                .entry(queue.clone())
+                .or_insert_with(|| QueueMetrics::new(queue))
+                .set_pending(pending);
         }
 
         Ok(())
@@ -72,13 +66,54 @@ impl MetricsCollector {
 
     /// Get current metrics snapshot
     pub async fn get_metrics(&self) -> HashMap<String, QueueMetrics> {
-        self.metrics.read().await.clone()
+        let mut metrics = self.metrics.read().await.clone();
+        let workers = self.workers.read().await;
+        let history = self.job_history.read().await;
+        let cutoff = Timestamp::now() - jiff::SignedDuration::from_mins(1);
+
+        for worker in workers.iter() {
+            if matches!(worker.status, crate::WorkerStatus::Processing { .. })
+                && self.monitored_queues.contains(&worker.queue)
+            {
+                metrics
+                    .entry(worker.queue.clone())
+                    .or_insert_with(|| QueueMetrics::new(&worker.queue))
+                    .jobs_processing += 1;
+            }
+        }
+        for job in history.iter() {
+            if job.status == JobHistoryStatus::Completed
+                && job
+                    .completed_at
+                    .is_some_and(|completed| completed >= cutoff)
+            {
+                if let Some(metric) = metrics.get_mut(&job.queue) {
+                    metric.throughput_per_minute += 1.0;
+                }
+            }
+        }
+        metrics
     }
 
     /// Get job history
     pub async fn get_job_history(&self, limit: usize) -> Vec<JobHistoryEntry> {
         let history = self.job_history.read().await;
         history.iter().rev().take(limit).cloned().collect()
+    }
+
+    /// Find the newest retained record for an ID visible to the caller.
+    pub(crate) async fn get_job(
+        &self,
+        id: &str,
+        visible_queues: &[String],
+    ) -> Option<JobHistoryEntry> {
+        self.job_history
+            .read()
+            .await
+            .iter()
+            .rev()
+            .find(|entry| entry.id == id && visible_queues.contains(&entry.queue))
+            .cloned()
     }
 
     /// Get worker information
@@ -93,21 +128,33 @@ impl MetricsCollector {
         queue: impl Into<String>,
         job_name: impl Into<String>,
     ) {
+        let mut entry = JobHistoryEntry::new(job_id, queue, job_name);
+        entry.status = JobHistoryStatus::Processing;
         let mut history = self.job_history.write().await;
-        history.push(JobHistoryEntry::new(job_id, queue, job_name));
+        if history.len() == HISTORY_LIMIT {
+            history.pop_front();
+        }
+        history.push_back(entry);
     }
 
     /// Record a job success
     pub async fn record_job_success(&self, job_id: &str, queue: &str, processing_time_ms: f64) {
         // Update metrics
-        let mut metrics_map = self.metrics.write().await;
-        if let Some(metrics) = metrics_map.get_mut(queue) {
-            metrics.record_success(processing_time_ms);
+        if self.monitored_queues.iter().any(|name| name == queue) {
+            self.metrics
+                .write()
+                .await
+                .entry(queue.to_owned())
+                .or_insert_with(|| QueueMetrics::new(queue))
+                .record_success(processing_time_ms);
         }
 
-        // Update job history
         let mut history = self.job_history.write().await;
-        if let Some(entry) = history.iter_mut().find(|e| e.id == job_id) {
+        if let Some(entry) = history.iter_mut().rev().find(|entry| {
+            entry.id == job_id
+                && entry.queue == queue
+                && entry.status == JobHistoryStatus::Processing
+        }) {
             entry.complete();
         }
     }
@@ -115,14 +162,21 @@ impl MetricsCollector {
     /// Record a job failure
     pub async fn record_job_failure(&self, job_id: &str, queue: &str, error: impl Into<String>) {
         // Update metrics
-        let mut metrics_map = self.metrics.write().await;
-        if let Some(metrics) = metrics_map.get_mut(queue) {
-            metrics.record_failure();
+        if self.monitored_queues.iter().any(|name| name == queue) {
+            self.metrics
+                .write()
+                .await
+                .entry(queue.to_owned())
+                .or_insert_with(|| QueueMetrics::new(queue))
+                .record_failure();
         }
 
-        // Update job history
         let mut history = self.job_history.write().await;
-        if let Some(entry) = history.iter_mut().find(|e| e.id == job_id) {
+        if let Some(entry) = history.iter_mut().rev().find(|entry| {
+            entry.id == job_id
+                && entry.queue == queue
+                && entry.status == JobHistoryStatus::Processing
+        }) {
             entry.fail(error);
         }
     }
@@ -154,12 +208,12 @@ impl MetricsCollector {
 
     /// Get metrics for a specific queue
     pub async fn get_queue_metrics(&self, queue_name: &str) -> Option<QueueMetrics> {
-        self.metrics.read().await.get(queue_name).cloned()
+        self.get_metrics().await.remove(queue_name)
     }
 
     /// Calculate aggregate statistics
     pub async fn get_aggregate_stats(&self) -> AggregateStats {
-        let metrics_map = self.metrics.read().await;
+        let metrics_map = self.get_metrics().await;
         let history = self.job_history.read().await;
 
         let mut total_processed = 0u64;
@@ -203,11 +257,18 @@ mod tests {
     use super::*;
     use crate::JobHistoryStatus;
 
-    #[tokio::test]
-    async fn test_metrics_collector_creation() {
-        let queue_manager = QueueManager::new("redis://localhost:6379")
+    async fn test_queue_manager() -> QueueManager {
+        let url = std::env::var("RF_HORIZON_TEST_REDIS_URL")
+            .expect("RF_HORIZON_TEST_REDIS_URL must point to a disposable Redis");
+        QueueManager::new(&url)
             .await
-            .expect("Failed to create queue manager");
+            .expect("Failed to connect to the test Redis")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RF_HORIZON_TEST_REDIS_URL"]
+    async fn test_metrics_collector_creation() {
+        let queue_manager = test_queue_manager().await;
         let collector = MetricsCollector::new(
             queue_manager,
             vec!["default".to_string(), "emails".to_string()],
@@ -218,10 +279,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_HORIZON_TEST_REDIS_URL"]
     async fn test_record_job_lifecycle() {
-        let queue_manager = QueueManager::new("redis://localhost:6379")
-            .await
-            .expect("Failed to create queue manager");
+        let queue_manager = test_queue_manager().await;
         let collector = MetricsCollector::new(queue_manager, vec!["default".to_string()]);
 
         // Record job start
@@ -241,10 +301,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_HORIZON_TEST_REDIS_URL"]
     async fn test_record_job_failure() {
-        let queue_manager = QueueManager::new("redis://localhost:6379")
-            .await
-            .expect("Failed to create queue manager");
+        let queue_manager = test_queue_manager().await;
         let collector = MetricsCollector::new(queue_manager, vec!["default".to_string()]);
 
         collector
@@ -262,10 +321,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_HORIZON_TEST_REDIS_URL"]
     async fn test_worker_registration() {
-        let queue_manager = QueueManager::new("redis://localhost:6379")
-            .await
-            .expect("Failed to create queue manager");
+        let queue_manager = test_queue_manager().await;
         let collector = MetricsCollector::new(queue_manager, vec!["default".to_string()]);
 
         collector.register_worker("worker-1", "default").await;
@@ -276,10 +334,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires RF_HORIZON_TEST_REDIS_URL"]
     async fn test_aggregate_stats() {
-        let queue_manager = QueueManager::new("redis://localhost:6379")
-            .await
-            .expect("Failed to create queue manager");
+        let queue_manager = test_queue_manager().await;
         let collector = MetricsCollector::new(
             queue_manager,
             vec!["default".to_string(), "emails".to_string()],

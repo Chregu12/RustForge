@@ -47,6 +47,43 @@ impl ResourceBuilder {
         self
     }
 
+    /// Add a field and propagate a serialization failure to the handler.
+    pub fn try_add(
+        mut self,
+        key: impl Into<String>,
+        value: impl Serialize,
+    ) -> serde_json::Result<Self> {
+        self.data.insert(key.into(), serde_json::to_value(value)?);
+        Ok(self)
+    }
+
+    /// Compute a field lazily only when the current request may see it.
+    pub fn attribute_when<T: Serialize>(
+        self,
+        condition: bool,
+        key: impl Into<String>,
+        read: impl FnOnce() -> T,
+    ) -> serde_json::Result<Self> {
+        if condition {
+            self.try_add(key, read())
+        } else {
+            Ok(self)
+        }
+    }
+
+    /// Include a field when the keyed aggregate or attribute was selected.
+    /// Use `Some(None::<T>)` to serialize a loaded SQL null.
+    pub fn when_present<T: Serialize>(
+        self,
+        key: impl Into<String>,
+        value: Option<T>,
+    ) -> serde_json::Result<Self> {
+        match value {
+            Some(value) => self.try_add(key, value),
+            None => Ok(self),
+        }
+    }
+
     /// Conditionally add a field
     pub fn when<F>(self, condition: bool, f: F) -> Self
     where
@@ -95,6 +132,19 @@ impl ResourceBuilder {
         } else {
             self
         }
+    }
+
+    /// Emit a relation from an explicit load state. A loaded empty slice emits
+    /// an empty array and a loaded to-one `None` emits a JSON null.
+    pub fn loaded_relation<T: ?Sized + Serialize>(
+        mut self,
+        name: impl Into<String>,
+        relation: Option<&T>,
+    ) -> serde_json::Result<Self> {
+        let name = name.into();
+        self.loaded_relations
+            .insert(name.clone(), relation.is_some());
+        self.when_present(name, relation)
     }
 
     /// Merge additional data into resource

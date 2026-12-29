@@ -231,11 +231,15 @@ pub mod eager_loading;
 pub mod eager_loading_impl;
 pub mod eager_loading_optimized;
 pub mod events;
+mod keys;
+pub mod model_collection;
+pub mod model_references;
 pub mod observer;
 pub mod polymorphic_impl;
 pub mod query_helpers;
 pub mod relationships;
 pub mod scopes;
+pub mod serialization;
 pub mod soft_deletes;
 
 // Phase 19: Automatic eager loading detection
@@ -262,6 +266,8 @@ pub use events::{
     EventContext, EventDispatcher, EventError, EventListener, EventObserver, EventResult,
     ModelEvent, ModelEvents,
 };
+pub use model_collection::ModelCollection;
+pub use model_references::{ModelReferences, RestoreModelsError};
 pub use observer::{dispatch_observers, observe, Observer, ObserverRegistry, GLOBAL_OBSERVERS};
 pub use query_helpers::{
     attach, belongs_to, belongs_to_many, detach, has_many, has_many_through, has_one, sync,
@@ -274,9 +280,10 @@ pub use relationships::{
 };
 pub use scopes::{
     add_global_scope, apply_global_scopes, remove_global_scope, without_global_scopes,
-    CommonScopes, GlobalScopeRegistry, HasScopes, ScopeBuilder, ScopeError, ScopeResult,
-    ScopedQuery,
+    without_global_scopes_async, CommonScopes, GlobalScopeRegistry, HasScopes, ScopeBuilder,
+    ScopeError, ScopeResult, ScopedCondition, ScopedQuery,
 };
+pub use serialization::{ModelSerialization, ModelView, SerializationError};
 pub use soft_deletes::{
     clear_deleted_at, set_deleted_at, ForceDelete, SoftDeleteEntity, SoftDeleteScope, SoftDeletes,
 };
@@ -333,12 +340,16 @@ pub mod prelude {
     };
     pub use super::scopes::{
         add_global_scope, apply_global_scopes, remove_global_scope, without_global_scopes,
-        CommonScopes, GlobalScopeRegistry, HasScopes, ScopeBuilder, ScopeError, ScopeResult,
-        ScopedQuery,
+        without_global_scopes_async, CommonScopes, GlobalScopeRegistry, HasScopes, ScopeBuilder,
+        ScopeError, ScopeResult, ScopedCondition, ScopedQuery,
     };
     pub use super::soft_deletes::{
         clear_deleted_at, set_deleted_at, ForceDelete, SoftDeleteEntity, SoftDeleteScope,
         SoftDeletes,
+    };
+    pub use super::{
+        ModelCollection, ModelReferences, ModelSerialization, ModelView, RestoreModelsError,
+        SerializationError,
     };
 
     // Polymorphic relationships
@@ -372,3 +383,8 @@ mod tests {
         let _stats = EagerLoadStats::new();
     }
 }
+
+#[cfg(feature = "mongodb")]
+pub mod mongo;
+#[cfg(feature = "sqlserver")]
+pub mod sqlserver;

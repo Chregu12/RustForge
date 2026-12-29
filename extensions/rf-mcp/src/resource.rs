@@ -21,6 +21,7 @@ pub struct ResourceContent {
     /// URI of the resource
     pub uri: String,
     /// MIME type
+    #[serde(rename = "mimeType", alias = "mime_type")]
     pub mime_type: String,
     /// Text content (for text resources)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -106,20 +107,29 @@ impl Resource {
 
     /// Check if this resource matches a URI
     pub fn matches(&self, uri: &str) -> bool {
-        // Simple template matching (e.g., "user://{id}" matches "user://123")
-        let template_parts: Vec<&str> = self.uri_template.split("://").collect();
-        let uri_parts: Vec<&str> = uri.split("://").collect();
-
-        if template_parts.len() != uri_parts.len() {
-            return false;
+        if self.uri_template == uri {
+            return true;
         }
-
-        // Check scheme matches
-        if template_parts.first() != uri_parts.first() {
-            return false;
+        let mut template = self.uri_template.as_str();
+        let mut pattern = String::from(r"\A");
+        while let Some((prefix, rest)) = template.split_once('{') {
+            let Some((name, tail)) = rest.split_once('}') else {
+                return false;
+            };
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return false;
+            }
+            pattern.push_str(&regex::escape(prefix));
+            pattern.push_str(r"[^/?#{}]+");
+            template = tail;
         }
-
-        true // Simple match for now
+        pattern.push_str(&regex::escape(template));
+        pattern.push_str(r"\z");
+        regex::Regex::new(&pattern).is_ok_and(|regex| regex.is_match(uri))
     }
 }
 
@@ -176,22 +186,29 @@ impl ResourceBuilder {
         Fut: Future<Output = McpResult<ResourceContent>> + Send + 'static,
     {
         self.handler = Some(Arc::new(move |uri| {
-            Box::pin(handler(uri)) as Pin<Box<dyn Future<Output = McpResult<ResourceContent>> + Send>>
+            Box::pin(handler(uri))
+                as Pin<Box<dyn Future<Output = McpResult<ResourceContent>> + Send>>
         }));
         self
     }
 
-    /// Register the resource
-    pub fn register(self) {
-        if let Some(handler) = self.handler {
-            let resource = Resource {
-                uri_template: self.uri_template.clone(),
-                name: self.name.unwrap_or_else(|| "resource".to_string()),
-                description: self.description,
-                mime_type: self.mime_type,
-                handler,
-            };
+    /// Build a resource for an explicitly scoped server.
+    pub fn build(self) -> McpResult<Resource> {
+        let handler = self
+            .handler
+            .ok_or_else(|| McpError::InvalidInput("missing resource handler".into()))?;
+        Ok(Resource {
+            uri_template: self.uri_template,
+            name: self.name.unwrap_or_else(|| "resource".to_string()),
+            description: self.description,
+            mime_type: self.mime_type,
+            handler,
+        })
+    }
 
+    /// Register the resource in the global registry.
+    pub fn register(self) {
+        if let Ok(resource) = self.build() {
             ResourceRegistry::global().register(resource);
         }
     }
@@ -226,7 +243,13 @@ impl ResourceRegistry {
     /// Find a resource by URI
     pub fn find(&self, uri: &str) -> Option<Resource> {
         let resources = self.resources.read().unwrap();
-        resources.values().find(|r| r.matches(uri)).cloned()
+        resources.get(uri).cloned().or_else(|| {
+            resources
+                .values()
+                .filter(|resource| resource.matches(uri))
+                .min_by_key(|resource| &resource.uri_template)
+                .cloned()
+        })
     }
 
     /// List all resources

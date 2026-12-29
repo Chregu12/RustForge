@@ -1,117 +1,43 @@
-//! # rf-sanctum
+//! Laravel Sanctum-style bearer and browser-session authentication.
 //!
-//! Laravel Sanctum-style API token authentication with per-token abilities.
+//! Implement [`Tokenable`] for an account that can issue tokens and
+//! [`LoadFromToken`] to load its authenticated identity. Install a SeaORM
+//! connection in route extensions. [`SanctumAuth`] requires a bearer token,
+//! and [`SanctumGuard`] also accepts a session from the `spa-session` feature.
+//! See [the SPA module](spa) for browser setup.
 //!
-//! ## Features
+//! Issue a token with only the abilities the client needs:
 //!
-//! - **Personal Access Tokens (PAT)** with SHA-256 hashing
-//! - **Token Abilities/Scopes** with granular permission control
-//! - **Token Expiration** with automatic cleanup
-//! - **Device Tracking** - User agent and IP address tracking
-//! - **Token Pruning** - Clean up old and expired tokens
-//! - **SPA Cookie Authentication** - Support for session-based auth
-//! - **Transient Tokens** - In-memory tokens for testing
-//! - **SanctumGuard** - Unified authentication interface
-//! - **Token Statistics** - Analytics on token usage
-//! - **Database persistence** with SeaORM
+//! ```no_run
+//! use rf_sanctum::{DatabaseConnection, SanctumError, Tokenable};
 //!
-//! ## Usage
-//!
-//! ### Basic Token Authentication
-//!
-//! ```rust,ignore
-//! use rf_sanctum::{Tokenable, SanctumAuth, LoadFromToken};
-//!
-//! // Implement Tokenable for your user model
-//! #[async_trait]
-//! impl Tokenable for User {
-//!     fn tokenable_type() -> &'static str {
-//!         "User"
-//!     }
-//!
-//!     fn tokenable_id(&self) -> i64 {
-//!         self.id
-//!     }
-//! }
-//!
-//! // Implement LoadFromToken
-//! #[async_trait]
-//! impl LoadFromToken for User {
-//!     async fn load_from_token(
-//!         tokenable_id: i64,
-//!         db: &DatabaseConnection,
-//!     ) -> Result<Self, SanctumError> {
-//!         // Load user from database
-//!     }
-//! }
-//!
-//! // Create a token for a user
-//! let new_token = user.create_token("mobile-app", vec!["read:posts", "write:posts"], None, &db).await?;
-//! println!("Token: {}", new_token.access_token); // Show once to user
-//!
-//! // Use in routes with SanctumAuth
-//! async fn protected(SanctumAuth(user, token): SanctumAuth<User>) -> Json<User> {
-//!     Json(user)
-//! }
-//!
-//! // Or use SanctumGuard for more flexibility
-//! async fn protected(guard: SanctumGuard<User>) -> Json<User> {
-//!     if guard.can("admin") {
-//!         // Admin-only logic
-//!     }
-//!     Json(guard.user)
+//! async fn issue(
+//!     user: &impl Tokenable,
+//!     db: &DatabaseConnection,
+//! ) -> Result<String, SanctumError> {
+//!     let token = user.create_token("mobile", vec!["read:posts"], None, db).await?;
+//!     Ok(token.bearer_token())
 //! }
 //! ```
 //!
-//! ### Token Pruning
+//! Schedule [`TokenRepository::prune_expired_tokens`] for expired rows,
+//! and configure retention for unused tokens. The authentication extractor
+//! validates expiry even when cleanup has not run.
 //!
-//! ```rust,ignore
-//! use rf_sanctum::TokenRepository;
+//! Transient credentials are available for isolated tests:
 //!
-//! let repo = TokenRepository::new(&db);
-//!
-//! // Prune expired tokens
-//! let deleted = repo.prune_expired_tokens().await?;
-//!
-//! // Prune tokens older than 90 days
-//! let deleted = repo.prune_tokens_older_than(90).await?;
-//!
-//! // Prune unused tokens (not used in 30 days)
-//! let deleted = repo.prune_unused_tokens(30).await?;
 //! ```
-//!
-//! ### Device Tracking
-//!
-//! ```rust,ignore
-//! // Create token with device info
-//! let new_token = user.create_token_with_device(
-//!     "mobile-app",
-//!     vec!["*"],
-//!     None,
-//!     Some("Mozilla/5.0...".to_string()),
-//!     Some("192.168.1.1".to_string()),
-//!     &db
-//! ).await?;
-//!
-//! // Check device info
-//! if let Some(device) = token.device_name() {
-//!     println!("Device: {}", device); // "Mobile Device", "Desktop", etc.
-//! }
-//! ```
-//!
-//! ### Transient Tokens
-//!
-//! ```rust,ignore
-//! use rf_sanctum::{TransientTokenStore, TransientTokenBuilder};
+//! use rf_sanctum::{TransientTokenBuilder, TransientTokenStore};
 //!
 //! let store = TransientTokenStore::new();
-//!
-//! // Create transient token
-//! let (plain, token) = TransientTokenBuilder::new("User", 1, "test-token")
-//!     .with_abilities(vec!["read:posts".to_string()])
+//! let (plain, token) = TransientTokenBuilder::new("User", 1, "fixture")
+//!     .with_abilities(vec!["read:posts".to_owned()])
 //!     .build();
-//!
+//! let lookup = token.token.clone();
 //! store.store(token)?;
+//! assert!(store.find(&lookup)?.unwrap().can("read:posts"));
+//! assert!(!plain.is_empty());
+//! # Ok::<(), rf_sanctum::SanctumError>(())
 //! ```
 
 pub mod abilities;
@@ -149,8 +75,8 @@ pub use facade::{
 // Callers implementing LoadFromToken or custom extractors can use:
 //   rf_sanctum::DatabaseConnection  (sea_orm::DatabaseConnection)
 //   rf_sanctum::FromRequestParts    (axum::extract::FromRequestParts)
-pub use sea_orm::DatabaseConnection;
 pub use axum::extract::FromRequestParts;
+pub use sea_orm::DatabaseConnection;
 
 /// Prelude module for convenient imports
 pub mod prelude {

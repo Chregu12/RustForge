@@ -6,6 +6,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
+use opentelemetry::trace::TraceContextExt;
 use opentelemetry::{
     propagation::{Extractor, Injector, TextMapPropagator},
     Context,
@@ -74,30 +75,38 @@ impl TracingMiddleware {
         let start = Instant::now();
         let method = request.method().clone();
         let method = match method.as_str() {
-            standard @ ("GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS"
+            standard @ ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
             | "CONNECT" | "TRACE") => standard,
             _ => "OTHER",
         };
-        let route = request.extensions().get::<MatchedPath>().cloned();
-        let path = route.as_ref().map_or("unmatched", MatchedPath::as_str);
+        // Route templates keep identifiers and query strings out of metrics and spans.
+        let path = request
+            .extensions()
+            .get::<MatchedPath>()
+            .map(|matched| matched.as_str().to_owned())
+            .unwrap_or_else(|| "<unmatched>".to_owned());
+        let parent = Self::extract_trace_context(request.headers());
         let span = tracing::info_span!(
-            "http.server",
+            "http.request",
             otel.kind = "server",
-            http.request.method = method,
-            http.route = path,
-            http.response.status_code = tracing::field::Empty,
+            http.request.method = %method,
+            http.route = %path,
+            http.response.status_code = tracing::field::Empty
         );
-        // The middleware can also run with only the metrics registry installed.
-        let _ = span.set_parent(Self::extract_trace_context(request.headers()));
+        if parent.span().span_context().is_valid() {
+            // Without an OpenTelemetry layer this middleware still records metrics.
+            let _ = span.set_parent(parent);
+        }
+
         METRICS.http_requests_in_flight.inc();
         let _in_flight = InFlight;
         let response = next.run(request).instrument(span.clone()).await;
         let status = response.status().as_u16();
-        span.record("http.response.status_code", i64::from(status));
+        span.record("http.response.status_code", status);
         if response.status().is_server_error() {
             span.set_status(opentelemetry::trace::Status::error("HTTP server error"));
         }
-        METRICS.record_http_request(method, path, status, start.elapsed());
+        METRICS.record_http_request(method, &path, status, start.elapsed());
         response
     }
 }
@@ -110,9 +119,6 @@ impl TracingMiddleware {
 /// span or when no OTel layer is wired, which is the honest fail-open
 /// behaviour rather than fabricating an id.
 pub fn current_trace_id() -> Option<String> {
-    use opentelemetry::trace::TraceContextExt;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
-
     let ctx = tracing::Span::current().context();
     let sc = ctx.span().span_context().clone();
     if sc.is_valid() {
@@ -127,9 +133,6 @@ pub fn current_trace_id() -> Option<String> {
 /// Returns `Some(hex_span_id)` when there is an active OTel-instrumented span
 /// on the current thread, `None` otherwise.
 pub fn current_span_id() -> Option<String> {
-    use opentelemetry::trace::TraceContextExt;
-    use tracing_opentelemetry::OpenTelemetrySpanExt;
-
     let ctx = tracing::Span::current().context();
     let sc = ctx.span().span_context().clone();
     if sc.is_valid() {
@@ -143,7 +146,6 @@ pub fn current_span_id() -> Option<String> {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
-    use opentelemetry::trace::TraceContextExt;
 
     /// Verify that `current_trace_id` / `current_span_id` return a real hex id
     /// when the current thread is inside a span backed by an OTel tracer, and

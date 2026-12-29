@@ -3,7 +3,7 @@
 use crate::channels::NotificationChannel;
 use crate::{Notifiable, Notification, NotificationError, NotificationResult};
 use async_trait::async_trait;
-use rf_mail::{Address, MailBuilder, Mailer};
+use rf_mail::{Address, Mail, MailBuilder, Mailer};
 use std::sync::Arc;
 
 /// Mail channel that integrates with rf-mail
@@ -29,36 +29,37 @@ impl NotificationChannel for MailChannel {
         notification: &dyn Notification,
         notifiable: &dyn Notifiable,
     ) -> NotificationResult<()> {
-        // Get mail message from notification
-        let mail_message = notification.to_mail().await.ok_or_else(|| {
-            NotificationError::ChannelError("No mail message provided".to_string())
-        })?;
-
-        // Get recipient email
-        let to_email = if !mail_message.to.is_empty() {
-            mail_message.to[0].clone()
-        } else {
-            notifiable.route_notification_for_mail().ok_or_else(|| {
-                NotificationError::RoutingError("No email address found".to_string())
-            })?
-        };
-
-        // Build rf-mail message. `Mailer::send` consumes the `Mail` by value.
-        let message = MailBuilder::new()
-            .from(Address::new(
-                mail_message.from.as_ref().unwrap_or(&self.default_from),
-            ))
-            .to(Address::new(&to_email))
-            .subject(&mail_message.subject)
-            .html(mail_message.to_html())
-            .text(mail_message.to_text())
-            .build()?;
-
-        // Send via mailer (delivers for real: FileMailer writes an .eml, etc.)
+        let message = prepare_mail(notification, notifiable, &self.default_from).await?;
         self.mailer.send(message).await?;
-
         Ok(())
     }
+}
+
+pub(crate) async fn prepare_mail(
+    notification: &dyn Notification,
+    notifiable: &dyn Notifiable,
+    default_from: &str,
+) -> NotificationResult<Mail> {
+    let mail_message = notification
+        .to_mail()
+        .await
+        .ok_or_else(|| NotificationError::ChannelError("No mail message provided".to_string()))?;
+    let recipients = if mail_message.to.is_empty() {
+        let address = notifiable
+            .route_notification_for_mail()
+            .ok_or_else(|| NotificationError::RoutingError("No email address found".to_string()))?;
+        vec![Address::new(address)]
+    } else {
+        mail_message.to.iter().map(Address::new).collect()
+    };
+
+    Ok(MailBuilder::new()
+        .from(mail_message.from.as_deref().unwrap_or(default_from))
+        .to_many(recipients)
+        .subject(&mail_message.subject)
+        .html(mail_message.to_html())
+        .text(mail_message.to_text())
+        .build()?)
 }
 
 #[cfg(test)]

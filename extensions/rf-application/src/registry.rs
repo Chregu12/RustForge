@@ -2,7 +2,7 @@ use crate::ApplicationError;
 use rf_domain::CommandDescriptor;
 use rf_plugins::DynCommand;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tracing::{debug, instrument};
 
 #[derive(Clone, Default)]
@@ -16,7 +16,19 @@ struct RegistryState {
     lookup: HashMap<String, usize>,
 }
 
+pub(crate) struct WeakRegistry(Weak<Mutex<RegistryState>>);
+
+impl WeakRegistry {
+    pub(crate) fn upgrade(&self) -> Option<CommandRegistry> {
+        self.0.upgrade().map(|inner| CommandRegistry { inner })
+    }
+}
+
 impl CommandRegistry {
+    pub(crate) fn downgrade(&self) -> WeakRegistry {
+        WeakRegistry(Arc::downgrade(&self.inner))
+    }
+
     #[instrument(skip(self, command), fields(command_name = %command.descriptor().name))]
     pub fn register(&self, command: DynCommand) -> Result<(), ApplicationError> {
         let descriptor = command.descriptor().clone();

@@ -1,73 +1,124 @@
-# Security Policy
+# Security policy
 
-## Threat Model
+## Responsibilities
 
-### Trust boundaries
+Treat HTTP headers, cookies, query strings, bodies, uploaded files, webhooks
+and job payloads as untrusted. Choose limits and authorization rules for each
+application. Operators control the running code, configuration, credentials,
+trusted proxy list and storage permissions. A request ID identifies a
+request for tracing. It grants no authority.
 
-| Boundary | Trust level |
-|---|---|
-| Framework code running in the process | Fully trusted |
-| Environment variables / `.env` file | Trusted (operator-controlled) |
-| HTTP request headers, body, cookies | **Untrusted** — validated and sanitised by the framework |
-| Session data stored server-side | Trusted once authenticated; keyed by a cryptographically random ID |
-| Session cookie sent by the browser | Untrusted — treated as an opaque ID that must exist in the server-side store |
+## Browser applications
 
-### What RustForge protects against
+| Control | Configuration and limits |
+| --- | --- |
+| Session identity | [Session middleware](crates/rf-web/src/session_facade.rs) resolves the browser's opaque cookie against server-side state. The default scope uses process-local memory. Use `session_scope_with` and [SQLite or PostgreSQL storage](crates/rf-web/src/session/middleware.rs) for persistence. Multi-instance deployments need a shared database and namespace. |
+| Cookie transport | The default `session_scope` enables Secure with `APP_ENV=production` or `SESSION_SECURE=true`. Set secure, HTTP-only and SameSite options explicitly for custom [SessionConfig](crates/rf-web/src/session/middleware.rs). Test HTTPS through the actual proxy. |
+| Cross-site request forgery | Mount [CsrfLayer](crates/rf-web/src/csrf.rs) on state-changing browser routes. The token can be sent in a header or a supported form body. Default lifetime is two hours. A standalone token store lives in one process. Use session-bound tokens with shared sessions across nodes. |
+| Trusted origins | Configure the canonical origin in `CsrfOriginPolicy`. Matching requests can bypass token validation. Otherwise the policy falls back to token verification or denies the request in origin-only mode. Do not derive trusted origins from arbitrary forwarding headers. |
+| Security headers | [SecurityHeadersLayer](crates/rf-web/src/middleware/headers.rs) supports frame, content-type and referrer protections. Configure HSTS and a content security policy for the actual HTTPS deployment. |
+| Login and recovery | The [browser starter](extensions/rf-auth-scaffolding/README.md) uses persistent accounts, session rotation, verification and password reset. A worker must handle pending delivery and recovery. Configure a separate encryption key before enabling two-factor enrollment. |
 
-| Threat | Mechanism | Status |
-|---|---|---|
-| **CSRF** | Synchronizer-token pattern (`rf_web::CsrfLayer` / `CsrfTokenStore`). Tokens are 256-bit random, single-use, expire after 2 h, and compared in constant time (`subtle::ConstantTimeEq`). | Implemented (`crates/rf-web/src/csrf.rs`). Opt-in per-router. |
-| **Session fixation** | `session_scope` rejects any session ID received from a client that is not present in the server-side store. Attackers cannot plant their own ID before a victim logs in. | Implemented (`crates/rf-web/src/session_facade.rs`). |
-| **Session replay / cross-client bleed** | Sessions are server-side maps keyed by a 256-bit random ID. The cookie carries only the ID; session data never travels to the client. | Implemented and integration-tested (`tests/probe-sweep/tests/session_per_client.rs`). |
-| **Missing APP_KEY in production** | `ApplicationServiceProvider::boot()` returns a hard error if `APP_ENV=production` and `APP_KEY` is empty or a placeholder. The server refuses to start. | Implemented (`crates/rf-service-container/src/providers/application.rs`). |
-| **Clickjacking / MIME sniffing / referrer leaks** | `rf_web::SecurityHeadersLayer` adds `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer` by default. HSTS and CSP are opt-in. | Implemented (`crates/rf-web/src/middleware/headers.rs`). |
-| **Timing attacks on CSRF tokens** | Token comparison uses `subtle::ConstantTimeEq`. | Implemented (`csrf.rs:42`). |
-| **DB credential logging** | `rf-orm` masks the password component of connection URLs before logging. | `crates/rf-orm/src/manager.rs:68` — `mask_password()`. |
+Check revocation, expiry, concurrent updates and session regeneration in
+staging. A stolen live session can be replayed until it expires or is revoked.
+Review the [OWASP session guidance](https://cheatsheetseries.owasp.org/cheatsheets/Session_Management_Cheat_Sheet.html)
+and [CSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+when selecting cookie, origin and proxy settings.
 
-### What RustForge does NOT protect against (residual risk)
+## Service and administrative access
 
-- ~~**CSRF via form-body tokens**~~ — Resolved: the CSRF middleware parses the `_token` field from both `application/x-www-form-urlencoded` (cycle 6) and `multipart/form-data` (cycle 10) bodies — buffered and re-inserted so the downstream handler (including file uploads) still receives the payload — in addition to the `X-CSRF-TOKEN` header. Traditional HTML form and file-upload submissions are protected without JavaScript.
-- **TLS / certificate management** — The framework does not terminate TLS. Deploy behind a TLS-terminating reverse proxy (nginx, Caddy, AWS ALB) or use `rustls` directly in the application.
-- **Secure cookie in development** — Session cookies are set with `Secure` only when `APP_ENV=production` or `SESSION_SECURE=true`. Local development runs without `Secure` so plaintext `localhost` works. Set `SESSION_SECURE=true` if your staging environment uses HTTPS.
-- **In-memory session store** — The default `session_scope` stores sessions in a process-local `RwLock<HashMap>`. Multi-process / multi-pod deployments will not share sessions. Use `rf-cache` (Redis) as the backing store for horizontal scaling.
-- **CSRF token store is in-memory** — `CsrfTokenStore` is also in-process memory. Multi-process deployments need a shared store (Redis). This is the same constraint as the session store.
-- **Input validation depth** — `rf-validation` covers common rules (required, min/max, email, regex). Domain-specific business rules (e.g., SQL injection beyond parameterised queries) are the application's responsibility.
-- **Supply-chain / dependency vulnerabilities** — Run `cargo deny check advisories` in CI. The workspace includes `deny.toml` for this purpose.
+- The [generated posts API](crates/forge-cli/src/commands/templates/new/api_usage.md.in)
+  permits anonymous loopback access in development without a key. Set
+  `APP_ENV=production` even behind a loopback reverse proxy and provision
+  `JWT_SECRET` as 32 random bytes encoded as 64 hexadecimal characters.
+  Use a trusted issuer and short-lived tokens. Authenticated positive user IDs
+  can read the shared posts and `editor` can write. Enforce ownership and
+  tenancy in the application before storing private records.
+- Gate every [Horizon](extensions/rf-horizon/README.md) dashboard and
+  WebSocket route with an authenticated operator policy. Configure the
+  public origin. Mutations require `X-RustForge-Horizon-Intent: write` in
+  addition to the authorization decision.
+- For [Sanctum SPA sessions](crates/rf-sanctum/README.md), install the trusted
+  session middleware, scope allowed domains and apply CSRF protection. For
+  API tokens enforce abilities and resource ownership in the handler.
+- [Passport](extensions/rf-passport/README.md) expects authenticated consent
+  from the host application before issuing a code. Apply CSRF protection on
+  the approval route. Validate state and redirect URIs. Review
+  [OAuth 2.0 security best practices](https://www.rfc-editor.org/rfc/rfc9700.html)
+  before exposing clients.
+- [Foundry HTTP](extensions/rf-api/src/http.rs) exposes only `/health` at
+  initialization. The CLI enables privileged command and upload endpoints on
+  loopback when `FOUNDRY_HTTP_TOKEN` is set. Use at least 32 random printable
+  ASCII bytes without spaces. Anyone with this token can invoke administrative
+  commands. Keep the listener off public networks.
+- [Cashier webhooks](extensions/rf-cashier/README.md) require original signed
+  bytes and a dedicated endpoint secret. Limit request sizes. Keep the endpoint
+  separate from application forms and test redelivery.
+- Validate uploaded data using file and decoded image limits. Use a private
+  directory outside the web root. Authorize downloads against the record
+  owner. Review [upload behavior](extensions/rf-upload/README.md) before
+  accepting client filenames or serving transformed files.
+- Bind all SQL data as parameters. Select table names, columns, expressions
+  and order directions in application code. Keep connection URLs, credentials,
+  token values, form bodies and signed links out of logs, traces and errors.
 
-## Security-relevant defaults
+## Key exchange and transport boundaries
 
-| Setting | Default | Override |
-|---|---|---|
-| Session cookie `HttpOnly` | `true` | Not configurable (always on) |
-| Session cookie `SameSite` | `Lax` | Not currently configurable in `session_scope` |
-| Session cookie `Secure` | `false` in dev, `true` when `APP_ENV=production` | `SESSION_SECURE=true` env var |
-| CSRF token lifetime | 2 hours | `CsrfConfig::lifetime_hours(n)` |
-| APP_KEY validation at boot | Warn in dev, **error** in production | n/a |
-| Security response headers | `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy` (opt-in layer) | `SecurityHeadersConfig` builder |
-| HSTS | Off | `SecurityHeadersConfig::hsts(HstsConfig::default())` |
-| CSP | Off | `SecurityHeadersConfig::content_security_policy("...")` |
+RustForge TLS uses TLS 1.3 and pure ML-KEM-768 by default. Explicit
+ML-KEM-1024 selection requires support at both ends. See the
+[transport implementation and tests](crates/rf-tls/README.md). Verified
+connections fail when the peer offers only a hybrid group or classical
+exchange. Verify certificate names, usage, lifetime, trust chain and
+revocation policy independently of the key exchange.
 
-## Generating a secure APP_KEY
+Keep [database patches](crates/forge-cli/README.md#verify-an-existing-project)
+at the root of the final application's Cargo workspace. Test provider and
+proxy compatibility from that build before deployment. A provider that
+cannot negotiate the selected group requires a compatible service endpoint.
+Check client-facing browsers, CDN termination, third-party SDKs and each
+upstream independently. Reverse proxies and tools that run outside the
+RustForge process select their own crypto settings. OpenSSH's current
+[post-quantum choices](https://www.openssh.org/pq.html) use hybrid groups.
+The [deployment agent](extensions/rf-envoy/README.md) supports named tasks
+through pinned mutual TLS without requiring OpenSSH.
 
-```sh
-openssl rand -base64 32
-```
+Use direct loopback HTTP and plaintext Unix sockets only in controlled local
+contexts. A local HTTP URL provides no transport encryption. The
+[staging guide](docs/LINUX_STAGING.md) covers private CA handling, identity
+rotation, negative handshake probes and recovery. Never export the
+`.rustforge/` directory as part of a release archive or Docker build.
 
-Copy the output and prefix it with `base64:` in `.env`:
+## Secrets and deployment
 
-```env
-APP_KEY=base64:<output-of-command-above>
-```
+The optional [ApplicationServiceProvider](extensions/rf-service-container/src/providers/application.rs)
+checks for missing and placeholder `APP_KEY` values during production boot.
+Applications that do not install this provider must enforce their own
+startup checks. The [reference app](examples/reference-app/README.md)
+has separate production requirements for PostgreSQL, storage and JWT signing.
+The [application JWT service](extensions/rf-application/src/auth/jwt.rs)
+provides `JwtService::try_new` for fallible startup.
 
-Never commit `.env` to version control.
+Generate separate secrets for each environment and purpose. Generate a new
+base64 application key with `openssl rand -base64 32` and prefix its value
+with `base64:` when the consumer expects that format. Use a secret manager
+for distribution, auditing and rotation. Never commit secret files. Keep
+previous encryption keys available only as long as data recovery requires
+them. Rehearse credential rotation and data restoration before cutover.
+See the [OWASP secrets guidance](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html).
+
+Use a TLS endpoint and trusted reverse proxy configuration. Confirm that
+the deployed artifact, feature set and native dependencies match the
+[release verification](docs/RELEASE_VERIFICATION.md). Run `cargo audit` and
+`cargo deny --locked check` with a current advisory database. Track maintenance
+warnings and revisit exceptions before each release.
 
 ## Reporting a vulnerability
 
 If you discover a security vulnerability in RustForge, **do not open a public GitHub issue**.
 
-**Please use GitHub's private vulnerability reporting:** navigate to the repository's **Security** tab and click **"Report a vulnerability"** to open a GitHub Security Advisory. This keeps disclosure private until a patch is ready.
+Use **GitHub's private vulnerability reporting**. Navigate to the repository's **Security** tab and click **"Report a vulnerability"** to open a GitHub Security Advisory. This keeps disclosure private until a patch is ready.
 
-Please include:
+Please include the following information.
 - A description of the vulnerability and its impact
 - Steps to reproduce or a proof-of-concept
 - The version / commit hash affected

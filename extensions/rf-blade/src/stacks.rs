@@ -52,19 +52,13 @@ impl StackManager {
     /// Push content onto a stack
     pub fn push(&self, name: &str, content: String) {
         let mut stacks = self.stacks.lock().unwrap();
-        stacks
-            .entry(name.to_string())
-            .or_default()
-            .push(content);
+        stacks.entry(name.to_string()).or_default().push(content);
     }
 
     /// Prepend content to a stack
     pub fn prepend(&self, name: &str, content: String) {
         let mut stacks = self.prepend_stacks.lock().unwrap();
-        stacks
-            .entry(name.to_string())
-            .or_default()
-            .push(content);
+        stacks.entry(name.to_string()).or_default().push(content);
     }
 
     /// Render a stack's contents

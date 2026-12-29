@@ -1,0 +1,18 @@
+use rf::services::mail::{MailBuilder, Mailable};
+
+pub struct @TYPE@ {
+    pub from: String,
+    pub to: String,
+    pub subject: String,
+    pub body: String,
+}
+
+impl Mailable for @TYPE@ {
+    fn build(&self) -> MailBuilder {
+        MailBuilder::new()
+            .from(self.from.clone())
+            .to(self.to.clone())
+            .subject(self.subject.clone())
+            .@FORMAT@(self.body.clone())
+    }
+}

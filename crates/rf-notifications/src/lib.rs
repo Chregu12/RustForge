@@ -62,12 +62,17 @@ pub mod notifier;
 #[cfg(feature = "database")]
 pub mod entities;
 
+#[cfg(feature = "queue")]
+pub mod queue;
+
 pub mod examples;
 
 use async_trait::async_trait;
 pub use channels::*;
 pub use messages::*;
 pub use notifier::*;
+#[cfg(feature = "queue")]
+pub use queue::{NotificationQueue, QueueRecipient, QueuedDelivery};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -125,6 +130,14 @@ pub trait Notification: Send + Sync {
         None
     }
 
+    /// Name stored with database notifications.
+    ///
+    /// Override this with a stable application name when clients depend on it across
+    /// deployments. The default identifies the concrete Rust notification type.
+    fn database_type(&self) -> &str {
+        std::any::type_name::<Self>()
+    }
+
     /// Convert to database notification
     async fn to_database(&self) -> Option<DatabaseNotification> {
         None
@@ -143,13 +156,9 @@ pub trait Notification: Send + Sync {
     /// Whether this notification prefers background (queued) delivery.
     ///
     /// NOTE: This is currently an **advisory flag only**. [`Notifier::send`]
-    /// always delivers synchronously regardless of this value — there is no
-    /// queued-notification worker wired yet. Notifications are dispatched as
-    /// `&dyn Notification` trait objects, which are not serializable across a
-    /// queue boundary without a type registry, so a real `ShouldQueue` path is a
-    /// larger build that is deliberately not implemented here. Returning `true`
-    /// does not change delivery behavior today; callers who need background
-    /// delivery should enqueue their own job (e.g. via `rf_queue`).
+    /// awaits the configured channels regardless of this value. Enable the `queue`
+    /// feature and explicitly enqueue through `NotificationQueue` to deliver the
+    /// supported channels in an `rf_queue` worker.
     fn should_queue(&self) -> bool {
         false
     }
@@ -208,4 +217,7 @@ pub mod prelude {
 
     #[cfg(feature = "database")]
     pub use crate::entities;
+
+    #[cfg(feature = "queue")]
+    pub use crate::queue::{NotificationQueue, QueueRecipient, QueuedDelivery};
 }

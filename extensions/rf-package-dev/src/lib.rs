@@ -30,9 +30,16 @@
 //! ```
 
 mod discovery;
+mod manifest;
 mod package;
 mod publishing;
+#[cfg(feature = "runtime")]
+mod runtime;
+#[cfg(feature = "runtime")]
+pub use runtime::{Module, PackageEvent, Runtime};
 
 pub use discovery::{Discovery, DiscoveryConfig};
 pub use package::{Package, PackageBuilder, PackageError, PackageResult};
-pub use publishing::{AssetType, PublishConfig, Publisher};
+pub use publishing::{
+    AssetType, PublishAction, PublishConfig, PublishEntry, PublishPlan, Publisher,
+};

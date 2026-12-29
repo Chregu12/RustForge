@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-
 /// Job status
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -29,7 +28,7 @@ pub struct RecentJob {
     pub payload: serde_json::Value,
     pub started_at: Timestamp,
     pub completed_at: Option<Timestamp>,
-    pub runtime: Option<f64>,     // Seconds
+    pub runtime: Option<f64>, // Seconds
     pub attempt: u32,
     pub max_attempts: u32,
     pub error: Option<String>,
@@ -37,11 +36,7 @@ pub struct RecentJob {
 
 impl RecentJob {
     /// Create a new recent job
-    pub fn new(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        queue: impl Into<String>,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, queue: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
@@ -112,7 +107,8 @@ impl RecentJob {
     /// Calculate runtime
     fn calculate_runtime(&mut self) {
         if let Some(completed) = self.completed_at {
-            self.runtime = Some(completed.duration_since(self.started_at).as_millis() as f64 / 1000.0);
+            self.runtime =
+                Some(completed.duration_since(self.started_at).as_millis() as f64 / 1000.0);
         }
     }
 
@@ -273,11 +269,7 @@ impl RecentJobsStore {
     }
 
     /// Get jobs within time range
-    pub async fn range(
-        &self,
-        from: Timestamp,
-        to: Timestamp,
-    ) -> Vec<RecentJob> {
+    pub async fn range(&self, from: Timestamp, to: Timestamp) -> Vec<RecentJob> {
         self.jobs
             .read()
             .await
@@ -502,9 +494,15 @@ mod tests {
     async fn test_recent_jobs_store_by_queue() {
         let store = RecentJobsStore::new(100);
 
-        store.add(RecentJob::new("job-1", "SendEmail", "emails")).await;
-        store.add(RecentJob::new("job-2", "ProcessOrder", "default")).await;
-        store.add(RecentJob::new("job-3", "SendEmail", "emails")).await;
+        store
+            .add(RecentJob::new("job-1", "SendEmail", "emails"))
+            .await;
+        store
+            .add(RecentJob::new("job-2", "ProcessOrder", "default"))
+            .await;
+        store
+            .add(RecentJob::new("job-3", "SendEmail", "emails"))
+            .await;
 
         let email_jobs = store.by_queue("emails").await;
         assert_eq!(email_jobs.len(), 2);
@@ -514,18 +512,15 @@ mod tests {
     async fn test_recent_jobs_store_by_tag() {
         let store = RecentJobsStore::new(100);
 
-        store.add(
-            RecentJob::new("job-1", "SendEmail", "emails")
-                .with_tag("user:123")
-        ).await;
-        store.add(
-            RecentJob::new("job-2", "SendEmail", "emails")
-                .with_tag("user:456")
-        ).await;
-        store.add(
-            RecentJob::new("job-3", "SendEmail", "emails")
-                .with_tag("user:123")
-        ).await;
+        store
+            .add(RecentJob::new("job-1", "SendEmail", "emails").with_tag("user:123"))
+            .await;
+        store
+            .add(RecentJob::new("job-2", "SendEmail", "emails").with_tag("user:456"))
+            .await;
+        store
+            .add(RecentJob::new("job-3", "SendEmail", "emails").with_tag("user:123"))
+            .await;
 
         let jobs = store.by_tag("user:123").await;
         assert_eq!(jobs.len(), 2);
@@ -536,7 +531,9 @@ mod tests {
         let store = RecentJobsStore::new(100);
 
         for i in 0..10 {
-            store.add(RecentJob::new(format!("job-{}", i), "SendEmail", "emails")).await;
+            store
+                .add(RecentJob::new(format!("job-{}", i), "SendEmail", "emails"))
+                .await;
         }
 
         let latest = store.latest(3).await;

@@ -139,7 +139,9 @@ impl Histogram {
     /// Get the minimum value
     pub fn min(&self) -> Option<f64> {
         let values = self.values.read().unwrap();
-        values.iter().cloned()
+        values
+            .iter()
+            .cloned()
             .filter(|v| !v.is_nan())
             .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     }
@@ -147,7 +149,9 @@ impl Histogram {
     /// Get the maximum value
     pub fn max(&self) -> Option<f64> {
         let values = self.values.read().unwrap();
-        values.iter().cloned()
+        values
+            .iter()
+            .cloned()
             .filter(|v| !v.is_nan())
             .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     }

@@ -86,6 +86,11 @@ pub trait SearchableOrmModel: Send + Sync {
     /// Columns included in full-text search.
     fn searchable_fields() -> Vec<&'static str>;
 
+    /// Whether this saved record should be exposed in search.
+    fn should_be_searchable(&self) -> bool {
+        true
+    }
+
     /// Columns available for filtering (optional override).
     fn filterable_fields() -> Vec<&'static str> {
         Vec::new()
@@ -127,6 +132,10 @@ impl<'a, M: SearchableOrmModel> Searchable for OrmModelAdapter<'a, M> {
         M::index_name()
     }
 
+    fn should_be_searchable(&self) -> bool {
+        self.0.should_be_searchable()
+    }
+
     fn filterable_fields() -> Vec<&'static str> {
         M::filterable_fields()
     }
@@ -158,15 +167,20 @@ impl OrmSearchHelper {
         D: SearchDriver,
         M: SearchableOrmModel,
     {
-        let adapters: Vec<OrmModelAdapter<'_, M>> =
-            models.iter().map(OrmModelAdapter).collect();
+        let adapters: Vec<OrmModelAdapter<'_, M>> = models.iter().map(OrmModelAdapter).collect();
 
-        // Index each model individually (the Searchable trait uses a single
-        // concrete type for batch operations, so we iterate here).
-        for adapter in &adapters {
-            driver.index(adapter).await?;
-        }
-        Ok(())
+        driver.index_many(adapters.iter().collect()).await
+    }
+
+    /// Synchronize a saved record after its source transaction has committed.
+    pub async fn sync_model<D, M>(driver: &D, model: &M) -> Result<()>
+    where
+        D: SearchDriver,
+        M: SearchableOrmModel,
+    {
+        crate::Scout::new(driver)
+            .sync(&OrmModelAdapter(model))
+            .await
     }
 
     /// Remove a single document from the index by its ID.
@@ -201,11 +215,7 @@ impl OrmSearchHelper {
     {
         // Clear the index using the adapter type.
         driver.clear_index::<OrmModelAdapter<M>>().await?;
-        // Then index every model.
-        for model in models {
-            driver.index(&OrmModelAdapter(model)).await?;
-        }
-        Ok(())
+        Self::index_models(driver, models).await
     }
 }
 
@@ -288,19 +298,28 @@ mod tests {
 
     #[test]
     fn test_adapter_search_id() {
-        let post = MockPost { id: 42, title: "Hello".to_string() };
+        let post = MockPost {
+            id: 42,
+            title: "Hello".to_string(),
+        };
         let adapter = OrmModelAdapter(&post);
         assert_eq!(adapter.search_id(), "42");
     }
 
     #[test]
     fn test_adapter_index_name() {
-        assert_eq!(<OrmModelAdapter<MockPost> as Searchable>::index_name(), "posts");
+        assert_eq!(
+            <OrmModelAdapter<MockPost> as Searchable>::index_name(),
+            "posts"
+        );
     }
 
     #[test]
     fn test_adapter_to_searchable() {
-        let post = MockPost { id: 1, title: "Rust".to_string() };
+        let post = MockPost {
+            id: 1,
+            title: "Rust".to_string(),
+        };
         let adapter = OrmModelAdapter(&post);
         let doc = adapter.to_searchable();
         assert_eq!(doc.title, "Rust");

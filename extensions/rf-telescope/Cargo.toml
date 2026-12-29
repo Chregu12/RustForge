@@ -6,11 +6,35 @@ license.workspace = true
 authors.workspace = true
 description = "EXPERIMENTAL — not part of the RustForge 1.0 supported surface; API may change without a SemVer bump. Laravel Telescope-equivalent debugging dashboard for RustForge."
 
+[features]
+default = []
+distributed-pulse = ["sqlx/postgres", "sqlx/tls-rustls", "dep:sysinfo"]
+redis-pulse = ["distributed-pulse", "dep:redis", "dep:rf-tls"]
+runtime-watchers = [
+    "dep:rf-events",
+    "dep:rf-jobs",
+    "dep:rf-notifications",
+    "dep:rf-orm",
+    "dep:rf-view",
+    "dep:tracing",
+    "dep:tracing-subscriber",
+]
+
 [dependencies]
+jiff.workspace = true
+rf-events = { path = "../../crates/rf-events", optional = true }
+rf-jobs = { path = "../../crates/rf-jobs", optional = true }
+rf-notifications = { path = "../../crates/rf-notifications", optional = true }
+rf-orm = { path = "../../crates/rf-orm", optional = true }
+rf-view = { path = "../../crates/rf-view", optional = true }
+tracing = { workspace = true, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+redis = { workspace = true, optional = true }
+rf-tls = { path = "../../crates/rf-tls", features = ["redis"], optional = true }
+sysinfo = { version = "0.31", optional = true }
 tokio = { workspace = true, features = ["sync"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-jiff.workspace = true
 tower = { workspace = true }
 axum = { workspace = true }
 async-trait = { workspace = true }
@@ -18,9 +42,11 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 regex = { workspace = true }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+reqwest = { workspace = true }
+tokio = { workspace = true, features = ["test-util", "process"] }
 
 # [[example]]
 # name = "basic_usage_rf_telescope"

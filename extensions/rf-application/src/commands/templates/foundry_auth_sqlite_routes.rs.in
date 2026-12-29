@@ -1,0 +1,55 @@
+//! Install the generated SQLite backend after building the Foundry HTTP kernel.
+//! Clients fetch GET /auth/csrf before mutating requests and send the token in
+//! X-CSRF-TOKEN with the cookie. Fetch a new token after login or logout.
+
+use axum::{
+    extract::Request,
+    http::{header, HeaderValue},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Extension, Router,
+};
+use rf_api::{app_router, AppRouter};
+use rf_web::{session_scope_with, CsrfLayer};
+
+pub use crate::app::http::controllers::auth_backend::AuthBackend;
+use crate::app::http::controllers::{auth_backend::auth_error, auth_controller};
+
+pub fn with_backend(router: Router, backend: AuthBackend) -> Router {
+    router
+        .layer(middleware::from_fn_with_state(
+            backend.sessions(),
+            session_scope_with,
+        ))
+        .layer(Extension(backend))
+}
+
+pub fn routes() -> AppRouter {
+    app_router()
+        .route("/auth/csrf", get(auth_controller::csrf_token))
+        .route("/auth/register", post(auth_controller::register))
+        .route("/auth/login", post(auth_controller::login))
+        .route("/auth/logout", post(auth_controller::logout))
+        .route("/auth/me", get(auth_controller::current_account))
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024))
+        .layer(CsrfLayer::new().bind_to_session())
+        .layer(middleware::from_fn(auth_configuration))
+}
+
+async fn auth_configuration(request: Request, next: Next) -> Response {
+    let mut response = if request.extensions().get::<AuthBackend>().is_some() {
+        next.run(request).await
+    } else {
+        auth_error(
+            501,
+            "AUTH_NOT_CONFIGURED",
+            "Install the SQLite authentication backend before using this endpoint.",
+        )
+        .into_response()
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}

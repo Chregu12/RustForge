@@ -79,10 +79,14 @@ mod redis;
 // Phase 19: Pusher driver
 #[cfg(feature = "pusher")]
 pub mod pusher;
+#[cfg(feature = "encrypted-channels")]
+pub mod pusher_crypto;
+#[cfg(feature = "pusher")]
+mod pusher_signature;
+#[cfg(feature = "pusher")]
+pub mod reverb;
 
-pub use api::{
-    broadcast, channel, connections, presence, subscribe, unsubscribe, BroadcastFacade,
-};
+pub use api::{broadcast, channel, connections, presence, subscribe, unsubscribe, BroadcastFacade};
 pub use auth::{AllowAllAuthorizer, ChannelAuthorizer, PublicOnlyAuthorizer, WebSocketAuth};
 pub use broadcaster::{Broadcaster, ConnectionId, PresenceInfo, UserId};
 pub use channel::Channel;
@@ -91,10 +95,17 @@ pub use event::{Event, SimpleEvent};
 pub use facade::{default_broadcaster, Broadcast, PendingBroadcast};
 pub use memory::{BroadcastMessage, MemoryBroadcaster};
 pub use room_registry::RoomRegistry;
-pub use websocket::{websocket_router, websocket_router_default, WsMessage, WsState};
+pub use websocket::{
+    authenticated_websocket_router, websocket_router, websocket_router_default, WsMessage, WsState,
+};
 
 #[cfg(feature = "redis-backend")]
 pub use redis::RedisBroadcaster;
+#[cfg(feature = "redis-backend")]
+pub use websocket::authenticated_redis_websocket_router;
 
 #[cfg(feature = "pusher")]
-pub use pusher::{PusherBatchResponse, PusherBroadcaster, PusherConfig, PusherEvent};
+pub use pusher::{
+    PusherBatchResponse, PusherBroadcaster, PusherChannelInfo, PusherChannelListing, PusherConfig,
+    PusherEvent,
+};

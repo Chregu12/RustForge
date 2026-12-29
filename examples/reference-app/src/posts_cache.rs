@@ -1,5 +1,5 @@
-use rf::data::cache::Cache as _;
-use rf::prelude::{Cache, RedisCache, DB};
+use rf::data::cache::{Cache as _, RedisCache};
+use rf::prelude::{Cache, DB};
 use serde_json::Value;
 use std::{env, sync::OnceLock, time::Duration};
 use tokio::{sync::OnceCell, time::timeout};
@@ -19,8 +19,7 @@ static REDIS_CACHE: OnceCell<RedisCache> = OnceCell::const_new();
 
 /// Install triggers and rotate the key namespace before accepting traffic.
 /// Restored databases must run this startup migration before serving requests.
-pub(crate) fn migrate() -> Result<(), String> {
-    let postgres = DB::connection_name().starts_with("postgres");
+pub(crate) fn migrate(postgres: bool) -> Result<(), String> {
     DB::statement(
         "CREATE TABLE IF NOT EXISTS rf_posts_cache_state (
             id INTEGER PRIMARY KEY CHECK (id = 1),

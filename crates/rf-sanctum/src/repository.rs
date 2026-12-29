@@ -1,11 +1,11 @@
 //! Repository for managing Personal Access Tokens
 
 use crate::{models, NewToken, PersonalAccessToken, SanctumError};
-use time::{OffsetDateTime, Duration};
-use sea_orm::sea_query::ExprTrait;
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use time::{Duration, OffsetDateTime};
 
 /// Repository for Personal Access Token operations
 pub struct TokenRepository<'a> {
@@ -18,7 +18,7 @@ pub struct TokenStats {
     pub total: usize,
     pub active: usize,
     pub expired: usize,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default)]
     pub last_used_at: Option<OffsetDateTime>,
 }
 
@@ -36,8 +36,16 @@ impl<'a> TokenRepository<'a> {
         abilities: Vec<String>,
         expires_at: Option<OffsetDateTime>,
     ) -> Result<NewToken, SanctumError> {
-        self.create_with_device(tokenable_type, tokenable_id, name, abilities, expires_at, None, None)
-            .await
+        self.create_with_device(
+            tokenable_type,
+            tokenable_id,
+            name,
+            abilities,
+            expires_at,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Create a new personal access token with device information
@@ -87,6 +95,47 @@ impl<'a> TokenRepository<'a> {
         Ok(token)
     }
 
+    pub(crate) async fn find_id_and_token(
+        &self,
+        id: i64,
+        hashed_token: &str,
+    ) -> Result<Option<models::Model>, SanctumError> {
+        Ok(models::Entity::find_by_id(id)
+            .filter(models::Column::Token.eq(hashed_token))
+            .one(self.db)
+            .await?)
+    }
+
+    pub(crate) async fn touch_active(
+        &self,
+        token: &PersonalAccessToken,
+        cutoff: Option<OffsetDateTime>,
+        ip: Option<String>,
+    ) -> Result<OffsetDateTime, SanctumError> {
+        let now = OffsetDateTime::now_utc();
+        let mut update = models::Entity::update_many()
+            .filter(models::Column::Id.eq(token.id))
+            .filter(models::Column::Token.eq(&token.token))
+            .filter(models::Column::TokenableType.eq(&token.tokenable_type))
+            .filter(models::Column::TokenableId.eq(token.tokenable_id))
+            .filter(
+                models::Column::ExpiresAt
+                    .is_null()
+                    .or(models::Column::ExpiresAt.gt(now)),
+            )
+            .col_expr(models::Column::LastUsedAt, Expr::value(now));
+        if let Some(cutoff) = cutoff {
+            update = update.filter(models::Column::CreatedAt.gt(cutoff));
+        }
+        if let Some(ip) = ip {
+            update = update.col_expr(models::Column::LastUsedIp, Expr::value(ip));
+        }
+        if update.exec(self.db).await?.rows_affected != 1 {
+            return Err(SanctumError::InvalidToken);
+        }
+        Ok(now)
+    }
+
     /// Find all tokens for a tokenable
     pub async fn find_by_tokenable(
         &self,
@@ -105,6 +154,21 @@ impl<'a> TokenRepository<'a> {
     /// Revoke a token by ID
     pub async fn revoke(&self, token_id: i64) -> Result<(), SanctumError> {
         models::Entity::delete_by_id(token_id).exec(self.db).await?;
+        Ok(())
+    }
+
+    /// Revoke one token only when it belongs to the named owner.
+    pub async fn revoke_for(
+        &self,
+        tokenable_type: &str,
+        tokenable_id: i64,
+        token_id: i64,
+    ) -> Result<(), SanctumError> {
+        models::Entity::delete_by_id(token_id)
+            .filter(models::Column::TokenableType.eq(tokenable_type))
+            .filter(models::Column::TokenableId.eq(tokenable_id))
+            .exec(self.db)
+            .await?;
         Ok(())
     }
 
@@ -137,7 +201,11 @@ impl<'a> TokenRepository<'a> {
     }
 
     /// Update last_used_at timestamp and IP address
-    pub async fn touch_with_ip(&self, token_id: i64, ip: Option<String>) -> Result<(), SanctumError> {
+    pub async fn touch_with_ip(
+        &self,
+        token_id: i64,
+        ip: Option<String>,
+    ) -> Result<(), SanctumError> {
         let token = models::Entity::find_by_id(token_id)
             .one(self.db)
             .await?
@@ -166,9 +234,40 @@ impl<'a> TokenRepository<'a> {
         self.cleanup_expired().await
     }
 
+    /// Prune tokens after their effective expiry and the configured retention grace.
+    /// This includes tokens expired by the router's maximum token age.
+    pub async fn prune_expired_with_config(
+        &self,
+        config: &crate::SanctumConfig,
+        grace: Duration,
+    ) -> Result<u64, SanctumError> {
+        if !config.enable_pruning {
+            return Ok(0);
+        }
+        let cutoff = OffsetDateTime::now_utc()
+            .checked_sub(grace)
+            .filter(|_| grace >= Duration::ZERO)
+            .ok_or(SanctumError::InvalidToken)?;
+        let mut expired = models::Column::ExpiresAt.lte(cutoff);
+        if let Some(age) = config.default_expiration {
+            let by_age = cutoff
+                .checked_sub(age)
+                .filter(|_| age > Duration::ZERO)
+                .ok_or(SanctumError::InvalidToken)?;
+            expired = expired.or(models::Column::CreatedAt.lte(by_age));
+        }
+        Ok(models::Entity::delete_many()
+            .filter(expired)
+            .exec(self.db)
+            .await?
+            .rows_affected)
+    }
+
     /// Prune tokens older than specified days
     pub async fn prune_tokens_older_than(&self, days: u32) -> Result<u64, SanctumError> {
-        let cutoff = OffsetDateTime::now_utc() - Duration::days(days as i64);
+        let cutoff = OffsetDateTime::now_utc()
+            .checked_sub(Duration::days(i64::from(days)))
+            .ok_or(SanctumError::InvalidToken)?;
 
         let result = models::Entity::delete_many()
             .filter(models::Column::CreatedAt.lt(cutoff))
@@ -180,13 +279,17 @@ impl<'a> TokenRepository<'a> {
 
     /// Prune tokens not used in the last N days
     pub async fn prune_unused_tokens(&self, days: u32) -> Result<u64, SanctumError> {
-        let cutoff = OffsetDateTime::now_utc() - Duration::days(days as i64);
+        let cutoff = OffsetDateTime::now_utc()
+            .checked_sub(Duration::days(i64::from(days)))
+            .ok_or(SanctumError::InvalidToken)?;
 
         let result = models::Entity::delete_many()
             .filter(
                 models::Column::LastUsedAt
-                    .is_null()
-                    .or(models::Column::LastUsedAt.lt(cutoff))
+                    .lt(cutoff)
+                    .or(models::Column::LastUsedAt
+                        .is_null()
+                        .and(models::Column::CreatedAt.lt(cutoff))),
             )
             .exec(self.db)
             .await?;
@@ -216,10 +319,7 @@ impl<'a> TokenRepository<'a> {
         let expired = all_tokens.iter().filter(|t| t.is_expired()).count();
         let active = total - expired;
 
-        let last_used = all_tokens
-            .iter()
-            .filter_map(|t| t.last_used_at)
-            .max();
+        let last_used = all_tokens.iter().filter_map(|t| t.last_used_at).max();
 
         Ok(TokenStats {
             total,

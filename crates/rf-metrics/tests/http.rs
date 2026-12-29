@@ -59,7 +59,7 @@ async fn scrape_uses_bounded_labels_and_releases_cancelled_handlers() {
         String::from_utf8(to_bytes(scrape.into_body(), 65536).await.unwrap().to_vec()).unwrap();
     for line in [
         r#"http_requests_total{method="GET",path="/post/{id}",status="200"} 2"#,
-        r#"http_requests_total{method="GET",path="unmatched",status="404"} 2"#,
+        r#"http_requests_total{method="GET",path="<unmatched>",status="404"} 2"#,
         r#"http_requests_total{method="OTHER",path="/post/{id}",status="405"} 1"#,
         r#"http_request_duration_seconds_count{method="GET",path="/post/{id}",status="200"} 2"#,
         "active_connections 0",

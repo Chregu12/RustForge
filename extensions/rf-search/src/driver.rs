@@ -114,7 +114,7 @@ mod tests {
 
     #[test]
     fn test_error_variants() {
-        let errors = vec![
+        let errors = [
             SearchError::IndexError("idx".to_string()),
             SearchError::SearchError("search".to_string()),
             SearchError::ConnectionError("conn".to_string()),

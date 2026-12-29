@@ -1,0 +1,19 @@
+<label>Window <select id="hours">
+  <option value="1">1 hour</option><option value="6">6 hours</option>
+  <option value="24">24 hours</option><option value="168">7 days</option>
+</select></label>
+<button id="refresh">Refresh</button>
+<p id="pulse-health" role="status" hidden></p>
+<table>
+  <caption>Recorder totals</caption>
+  <thead><tr><th>Category</th><th>Count</th><th>Failures</th><th>Slow</th><th>Average time (ms)</th></tr></thead>
+  <tbody id="pulse"></tbody>
+</table>
+<section id="distributed-pulse" hidden>
+  <div id="pulse-cards"></div>
+  <h3>Servers</h3>
+  <table>
+    <thead><tr><th>Server</th><th>Last sample</th><th>CPU</th><th>Used memory</th></tr></thead>
+    <tbody id="servers"></tbody>
+  </table>
+</section>

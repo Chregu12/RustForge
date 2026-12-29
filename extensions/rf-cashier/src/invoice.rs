@@ -1,7 +1,11 @@
 //! Invoice management
 
-use crate::errors::{CashierError, CashierResult};
+use crate::errors::{validate_stripe_id, CashierError, CashierResult};
 use serde::{Deserialize, Serialize};
+use stripe_billing::invoice::{CreateInvoice, CreateInvoiceAutomaticTax, UpdateInvoice};
+use stripe_billing::invoice_item::CreateInvoiceItem;
+use stripe_billing::{Invoice as StripeInvoice, InvoiceCollectionMethod};
+use stripe_types::Currency;
 
 /// Invoice
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -15,8 +19,8 @@ pub struct Invoice {
     pub hosted_invoice_url: Option<String>,
 }
 
-impl From<stripe_billing::Invoice> for Invoice {
-    fn from(invoice: stripe_billing::Invoice) -> Self {
+impl From<StripeInvoice> for Invoice {
+    fn from(invoice: StripeInvoice) -> Self {
         Self {
             id: invoice.id.map(|id| id.to_string()).unwrap_or_default(),
             number: invoice.number,
@@ -24,7 +28,7 @@ impl From<stripe_billing::Invoice> for Invoice {
             amount_paid: invoice.amount_paid,
             status: invoice
                 .status
-                .map(|s| format!("{:?}", s))
+                .map(|status| crate::stripe_variant_name(status.as_str()))
                 .unwrap_or_default(),
             pdf_url: invoice.invoice_pdf,
             hosted_invoice_url: invoice.hosted_invoice_url,
@@ -40,6 +44,8 @@ pub struct InvoiceBuilder {
     description: String,
     auto_advance: bool,
     collection_method: CollectionMethod,
+    days_until_due: u32,
+    automatic_tax: bool,
 }
 
 /// Collection method for invoices
@@ -58,6 +64,8 @@ impl InvoiceBuilder {
             description: description.to_string(),
             auto_advance: true,
             collection_method: CollectionMethod::ChargeAutomatically,
+            days_until_due: 30,
+            automatic_tax: false,
         }
     }
 
@@ -73,53 +81,72 @@ impl InvoiceBuilder {
         self
     }
 
+    /// Set payment terms for an invoice sent to the customer.
+    pub fn days_until_due(mut self, days: u32) -> Self {
+        self.days_until_due = days;
+        self
+    }
+
+    /// Calculate tax with Stripe Tax.
+    pub fn automatic_tax(mut self, enabled: bool) -> Self {
+        self.automatic_tax = enabled;
+        self
+    }
+
     /// Create and send the invoice
     pub async fn create(self, customer_id: &str) -> CashierResult<Invoice> {
-        self.create_with(&crate::config::get_config().stripe_client(), customer_id)
+        let config = crate::config::get_config();
+        self.create_with_client(&config.try_stripe_client()?, customer_id, &config.currency)
             .await
     }
 
-    async fn create_with(
+    async fn create_with_client(
         self,
         client: &stripe::Client,
         customer_id: &str,
+        currency: &str,
     ) -> CashierResult<Invoice> {
-        use stripe_billing::invoice::{
-            AddLinesInvoice, AddLinesInvoiceLines, CreateInvoice,
-            CreateInvoicePendingInvoiceItemsBehavior, UpdateInvoice,
-        };
-        use stripe_billing::InvoiceCollectionMethod;
-        let customer: stripe_core::CustomerId = crate::errors::parse_id(customer_id)?;
+        let currency = currency
+            .parse::<Currency>()
+            .unwrap_or_else(|never| match never {});
+        if matches!(currency, Currency::Unknown(_)) {
+            return Err(CashierError::ConfigError("Invalid invoice currency".into()));
+        }
+        let customer_id = validate_stripe_id(customer_id, &["cus_"])?;
         let collection = match self.collection_method {
             CollectionMethod::ChargeAutomatically => InvoiceCollectionMethod::ChargeAutomatically,
             CollectionMethod::SendInvoice => InvoiceCollectionMethod::SendInvoice,
         };
-
-        // Keep the draft isolated from pending items on other invoices and
-        // enable automatic collection only after Stripe has accepted the line.
-        let draft = CreateInvoice::new()
-            .customer(customer.to_string())
-            .currency(stripe_types::Currency::USD)
+        let mut draft = CreateInvoice::new()
+            .customer(customer_id)
+            .currency(currency.clone())
             .auto_advance(false)
-            .pending_invoice_items_behavior(CreateInvoicePendingInvoiceItemsBehavior::Exclude)
-            .collection_method(collection)
-            .send(client)
-            .await?;
-        let id = draft
-            .id
-            .ok_or_else(|| CashierError::StripeError("Missing draft invoice ID".into()))?;
-        let mut line = AddLinesInvoiceLines::new();
-        line.amount = Some(self.amount);
-        line.description = Some(self.description);
-        let mut invoice = AddLinesInvoice::new(id.clone(), vec![line])
-            .send(client)
-            .await?;
-        if self.auto_advance {
-            invoice = UpdateInvoice::new(id)
-                .auto_advance(true)
-                .send(client)
-                .await?;
+            .collection_method(collection);
+        if matches!(self.collection_method, CollectionMethod::SendInvoice) {
+            draft = draft.days_until_due(self.days_until_due);
         }
+        if self.automatic_tax {
+            draft = draft.automatic_tax(CreateInvoiceAutomaticTax::new(true));
+        }
+        let draft = draft.send(client).await?;
+        let invoice_id = draft.id.ok_or_else(|| {
+            CashierError::StripeError("Stripe returned a draft invoice without an ID".into())
+        })?;
+
+        // Attach the item directly so another invoice cannot pick it up as pending.
+        CreateInvoiceItem::new()
+            .customer(customer_id)
+            .invoice(invoice_id.as_str())
+            .amount(self.amount)
+            .currency(currency)
+            .description(self.description)
+            .send(client)
+            .await?;
+        let invoice = UpdateInvoice::new(invoice_id)
+            .auto_advance(self.auto_advance)
+            .send(client)
+            .await?;
+
         Ok(Invoice::from(invoice))
     }
 }
@@ -127,76 +154,66 @@ impl InvoiceBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::{http::StatusCode, routing::post, Form, Json, Router};
     use serde_json::json;
-    use std::{
-        collections::HashMap,
-        sync::{Arc, Mutex},
+    use wiremock::{
+        matchers::{body_string_contains, method, path},
+        Mock, MockServer, ResponseTemplate,
     };
 
-    fn invoice(amount: i64) -> serde_json::Value {
-        json!({
-            "object":"invoice","id":"in_test","amount_due":amount,"amount_overpaid":0,
-            "amount_paid":0,"amount_remaining":amount,"amount_shipping":0,
-            "attempt_count":0,"attempted":false,"automatic_tax":{"enabled":false},
-            "collection_method":"charge_automatically","created":123,"currency":"usd",
-            "default_tax_rates":[],"discounts":[],"issuer":{"type":"self"},
-            "lines":{"object":"list","data":[],"has_more":false,"url":"/v1/invoices/in_test/lines"},
-            "livemode":false,"payment_settings":{},"period_start":123,"period_end":234,
-            "post_payment_credit_notes_amount":0,"pre_payment_credit_notes_amount":0,
-            "starting_balance":0,"status":"draft","status_transitions":{},"subtotal":amount,"total":amount
-        })
-    }
-
     #[tokio::test]
-    async fn advance_only_after_this_drafts_line_has_been_confirmed() {
-        type Fields = Form<HashMap<String, String>>;
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let draft = calls.clone();
-        let line = calls.clone();
-        let advance = calls.clone();
-        let routes = Router::new()
-            .route("/v1/invoices", post(move |Form(fields): Fields| async move {
-                draft.lock().unwrap().push("draft");
-                assert_eq!(fields["pending_invoice_items_behavior"], "exclude");
-                assert_eq!(fields["customer"], "cus_test");
-                assert_eq!(fields["auto_advance"], "false");
-                Json(invoice(0))
-            }))
-            .route("/v1/invoices/in_test/add_lines", post(move |Form(fields): Fields| async move {
-                line.lock().unwrap().push("line");
-                assert_eq!(fields["lines[0][description]"], "Consulting");
-                if fields["lines[0][amount]"] == "500" {
-                    (StatusCode::OK, Json(invoice(500)))
-                } else {
-                    (StatusCode::BAD_REQUEST,Json(json!({"error":{"type":"invalid_request_error","message":"invalid line"}})))
-                }
-            }))
-            .route("/v1/invoices/in_test", post(move |Form(fields): Fields| async move {
-                advance.lock().unwrap().push("advance");
-                assert_eq!(fields["auto_advance"], "true");
-                Json(invoice(500))
-            }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}/", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        let client = stripe::ClientBuilder::new("sk_test_local_fixture")
-            .url(base)
-            .build()
-            .unwrap();
-        let invoice = InvoiceBuilder::new(1, 500, "Consulting")
-            .create_with(&client, "cus_test")
+    async fn stripe_invoice_applies_tax_currency_and_payment_terms() {
+        let provider = MockServer::start().await;
+        let invoice = json!({
+            "id":"in_fixture","object":"invoice","amount_due":250,"amount_overpaid":0,
+            "amount_paid":0,"amount_remaining":250,"amount_shipping":0,"attempt_count":0,
+            "attempted":false,"automatic_tax":{"enabled":true},"collection_method":"send_invoice",
+            "created":1700000000,"currency":"chf","default_tax_rates":[],"discounts":[],
+            "issuer":{"type":"self"},"lines":{"object":"list","has_more":false,"url":"/lines","data":[]},
+            "livemode":false,"payment_settings":{},"period_end":1700000000,"period_start":1700000000,
+            "post_payment_credit_notes_amount":0,"pre_payment_credit_notes_amount":0,
+            "starting_balance":0,"status_transitions":{},"subtotal":250,"total":250
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1/invoices"))
+            .and(body_string_contains("automatic_tax[enabled]=true"))
+            .and(body_string_contains("days_until_due=14"))
+            .and(body_string_contains("currency=chf"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(invoice.clone()))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/invoiceitems"))
+            .and(body_string_contains("invoice=in_fixture"))
+            .and(body_string_contains("currency=chf"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"ii_fixture","object":"invoiceitem","amount":250,"currency":"chf",
+                "customer":"cus_fixture","date":1700000000,"discountable":true,
+                "livemode":false,"period":{"start":1700000000,"end":1700000001},
+                "proration":false,"quantity":1,"quantity_decimal":"1"
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/invoices/in_fixture"))
+            .and(body_string_contains("auto_advance=true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(invoice))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        let result = InvoiceBuilder::new(42, 250, "local fixture")
+            .send_invoice()
+            .days_until_due(14)
+            .automatic_tax(true)
+            .create_with_client(
+                &crate::test_fixtures::client(&provider),
+                "cus_fixture",
+                "chf",
+            )
             .await
             .unwrap();
-        assert_eq!(invoice.amount_due, 500);
-        assert_eq!(invoice.id, "in_test");
-        assert!(InvoiceBuilder::new(1, 400, "Consulting")
-            .create_with(&client, "cus_test")
-            .await
-            .is_err());
-        assert_eq!(
-            *calls.lock().unwrap(),
-            ["draft", "line", "advance", "draft", "line"]
-        );
+        assert_eq!(result.id, "in_fixture");
+        provider.verify().await;
     }
 }

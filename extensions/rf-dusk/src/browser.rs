@@ -3,14 +3,15 @@
 
 use crate::{DuskError, DuskResult};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use std::sync::Arc;
 use std::time::Duration;
-use thirtyfour::{By, WebDriver};
+use thirtyfour::{error::WebDriverErrorInner, By, WebDriver};
 use tokio::sync::RwLock;
 use tokio::time::sleep;
 
 /// Browser types supported
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum BrowserType {
     #[default]
     Chrome,
@@ -110,40 +111,39 @@ impl Browser {
 
     /// Create a new browser with custom configuration
     pub async fn with_config(config: BrowserConfig) -> DuskResult<Self> {
-        let (browser_name, options) = match config.browser_type {
-            BrowserType::Chrome => ("chrome", Some("goog:chromeOptions")),
-            BrowserType::Firefox => ("firefox", Some("moz:firefoxOptions")),
-            BrowserType::Safari => ("safari", None),
-            BrowserType::Edge => ("MicrosoftEdge", Some("ms:edgeOptions")),
-        };
-        let mut caps = serde_json::Map::new();
-        caps.insert("browserName".into(), browser_name.into());
-        if let Some(options) = options {
-            let mut args = Vec::new();
-            match config.browser_type {
-                BrowserType::Chrome => {
-                    if config.headless {
-                        args.extend(["--headless", "--disable-gpu"]);
-                    }
-                    args.extend(["--no-sandbox", "--disable-dev-shm-usage"]);
-                }
-                BrowserType::Firefox if config.headless => args.push("-headless"),
-                BrowserType::Edge if config.headless => args.push("--headless"),
-                _ => {}
-            }
-            caps.insert(options.into(), serde_json::json!({ "args": args }));
-        }
+        Self::with_options(config, Map::new()).await
+    }
 
-        let mut webdriver_url = reqwest::Url::parse(&config.webdriver_url)
-            .map_err(|e| DuskError::WebDriverError(e.to_string()))?;
-        if !webdriver_url.path().ends_with('/') {
-            // WebDriver joins command paths relative to the configured endpoint.
-            let path = format!("{}/", webdriver_url.path());
-            webdriver_url.set_path(&path);
+    /// Merge browser-specific W3C options into the generated capabilities.
+    /// The caller owns their isolated profile and any proxy preferences.
+    pub async fn with_options(
+        config: BrowserConfig,
+        options: Map<String, Value>,
+    ) -> DuskResult<Self> {
+        let mut caps = browser_capabilities(&config);
+        let key = match config.browser_type {
+            BrowserType::Chrome => "goog:chromeOptions",
+            BrowserType::Firefox => "moz:firefoxOptions",
+            BrowserType::Edge => "ms:edgeOptions",
+            BrowserType::Safari => "safari:options",
+        };
+        let existing = caps.entry(key).or_insert_with(|| Value::Object(Map::new()));
+        if let Some(existing) = existing.as_object_mut() {
+            existing.extend(options);
         }
-        let client = WebDriver::new(webdriver_url.as_str(), caps)
+        caps.insert(
+            "timeouts".into(),
+            json!({
+                "implicit": 0,
+                "pageLoad": u64::try_from(config.timeout.as_millis()).unwrap_or(u64::MAX),
+                "script": u64::try_from(config.timeout.as_millis()).unwrap_or(u64::MAX),
+            }),
+        );
+        let transport = crate::transport::DriverTransport::connect(&config.webdriver_url)?;
+        let client = WebDriver::builder(transport.base_url(), caps)
+            .client(transport)
             .await
-            .map_err(|e| DuskError::WebDriverError(e.to_string()))?;
+            .map_err(|_| DuskError::WebDriverError("Could not start WebDriver session".into()))?;
 
         Ok(Self {
             client: Arc::new(RwLock::new(Some(client))),
@@ -153,11 +153,19 @@ impl Browser {
 
     /// Navigate to a URL
     pub async fn visit(&self, url: &str) -> DuskResult<&Self> {
-        let full_url = if url.starts_with("http") {
-            url.to_string()
-        } else {
-            format!("{}{}", self.config.base_url, url)
-        };
+        let base = reqwest::Url::parse(&self.config.base_url)
+            .map_err(|_| DuskError::BrowserError("Invalid browser base URL".into()))?;
+        let full_url = base
+            .join(url)
+            .map_err(|_| DuskError::BrowserError("Invalid navigation URL".into()))?;
+        if !rf_tls::allows_http_endpoint(&full_url)
+            || !full_url.username().is_empty()
+            || full_url.password().is_some()
+        {
+            return Err(DuskError::BrowserError(
+                "Expected HTTPS or loopback HTTP navigation without credentials".into(),
+            ));
+        }
 
         let guard = self.client.read().await;
         let client = guard
@@ -165,9 +173,9 @@ impl Browser {
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         client
-            .goto(&full_url)
+            .goto(full_url.as_str())
             .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+            .map_err(|_| driver_error())?;
 
         Ok(self)
     }
@@ -182,12 +190,9 @@ impl Browser {
         let element = client
             .find(By::Css(selector))
             .await
-            .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
+            .map_err(|_| DuskError::ElementNotFound("Requested element".into()))?;
 
-        element
-            .click()
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+        element.click().await.map_err(|_| driver_error())?;
 
         Ok(self)
     }
@@ -202,12 +207,9 @@ impl Browser {
         let element = client
             .find(By::Css(selector))
             .await
-            .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
+            .map_err(|_| DuskError::ElementNotFound("Requested element".into()))?;
 
-        element
-            .send_keys(text)
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+        element.send_keys(text).await.map_err(|_| driver_error())?;
 
         Ok(self)
     }
@@ -222,17 +224,11 @@ impl Browser {
         let element = client
             .find(By::Css(selector))
             .await
-            .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
+            .map_err(|_| DuskError::ElementNotFound("Requested element".into()))?;
 
-        element
-            .clear()
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+        element.clear().await.map_err(|_| driver_error())?;
 
-        element
-            .send_keys(text)
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+        element.send_keys(text).await.map_err(|_| driver_error())?;
 
         Ok(self)
     }
@@ -255,20 +251,12 @@ impl Browser {
         let element = client
             .find(By::Css(selector))
             .await
-            .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
+            .map_err(|_| DuskError::ElementNotFound("Requested element".into()))?;
 
-        let is_checked = element
-            .prop("checked")
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?
-            .map(|v| v == "true")
-            .unwrap_or(false);
+        let is_checked = element.is_selected().await.map_err(|_| driver_error())?;
 
         if !is_checked {
-            element
-                .click()
-                .await
-                .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+            element.click().await.map_err(|_| driver_error())?;
         }
 
         Ok(self)
@@ -284,20 +272,12 @@ impl Browser {
         let element = client
             .find(By::Css(selector))
             .await
-            .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
+            .map_err(|_| DuskError::ElementNotFound("Requested element".into()))?;
 
-        let is_checked = element
-            .prop("checked")
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?
-            .map(|v| v == "true")
-            .unwrap_or(false);
+        let is_checked = element.is_selected().await.map_err(|_| driver_error())?;
 
         if is_checked {
-            element
-                .click()
-                .await
-                .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+            element.click().await.map_err(|_| driver_error())?;
         }
 
         Ok(self)
@@ -328,18 +308,20 @@ impl Browser {
                 .as_ref()
                 .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-            if client.find(By::Css(selector)).await.is_ok() {
-                return Ok(self);
+            match client.find(By::Css(selector)).await {
+                Ok(_) => return Ok(self),
+                Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchElement(_)) => {
+                }
+                Err(_) => return Err(driver_error()),
             }
 
             drop(guard);
             sleep(Duration::from_millis(100)).await;
         }
 
-        Err(DuskError::Timeout(format!(
-            "Element '{}' not found after {:?}",
-            selector, timeout
-        )))
+        Err(DuskError::Timeout(
+            "Element was not found before the deadline".into(),
+        ))
     }
 
     /// Wait for text to appear on the page
@@ -353,9 +335,12 @@ impl Browser {
                 .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
             let source = client
-                .source()
+                .find(By::Tag("body"))
                 .await
-                .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+                .map_err(|_| driver_error())?
+                .text()
+                .await
+                .map_err(|_| driver_error())?;
 
             if source.contains(text) {
                 return Ok(self);
@@ -365,10 +350,9 @@ impl Browser {
             sleep(Duration::from_millis(100)).await;
         }
 
-        Err(DuskError::Timeout(format!(
-            "Text '{}' not found after {:?}",
-            text, self.config.timeout
-        )))
+        Err(DuskError::Timeout(
+            "Visible text did not appear before the deadline".into(),
+        ))
     }
 
     /// Pause execution for a duration
@@ -388,7 +372,7 @@ impl Browser {
             .current_url()
             .await
             .map(|u| u.to_string())
-            .map_err(|e| DuskError::BrowserError(e.to_string()))
+            .map_err(|_| driver_error())
     }
 
     /// Get the page title
@@ -398,10 +382,7 @@ impl Browser {
             .as_ref()
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-        client
-            .title()
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))
+        client.title().await.map_err(|_| driver_error())
     }
 
     /// Get the page source
@@ -411,10 +392,125 @@ impl Browser {
             .as_ref()
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-        client
-            .source()
+        client.source().await.map_err(|_| driver_error())
+    }
+
+    async fn driver(&self) -> DuskResult<WebDriver> {
+        self.client
+            .read()
             .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))
+            .clone()
+            .ok_or_else(|| DuskError::BrowserError("Browser closed".into()))
+    }
+
+    pub(crate) async fn select_in_component(&self, scope: &str, value: &str) -> DuskResult<()> {
+        let root = self
+            .driver()
+            .await?
+            .find(By::Css(scope))
+            .await
+            .map_err(|_| driver_error())?;
+        for entry in root
+            .find_all(By::Css("[data-value], li"))
+            .await
+            .map_err(|_| driver_error())?
+        {
+            let key = entry.attr("data-value").await.map_err(|_| driver_error())?;
+            if key.as_deref() == Some(value)
+                || (key.is_none() && entry.text().await.map_err(|_| driver_error())? == value)
+            {
+                return entry.click().await.map_err(|_| driver_error());
+            }
+        }
+        Err(DuskError::ElementNotFound(
+            "Requested component option".into(),
+        ))
+    }
+
+    pub async fn wait_for_visible(&self, selector: &str) -> DuskResult<&Self> {
+        let client = self.driver().await?;
+        tokio::time::timeout(self.config.timeout, async {
+            loop {
+                match client.find(By::Css(selector)).await {
+                    Ok(element) => match element.is_displayed().await {
+                        Ok(true) => return Ok(self),
+                        Ok(false) => {}
+                        Err(error)
+                            if matches!(
+                                error.as_inner(),
+                                WebDriverErrorInner::StaleElementReference(_)
+                            ) => {}
+                        Err(_) => return Err(driver_error()),
+                    },
+                    Err(error)
+                        if matches!(error.as_inner(), WebDriverErrorInner::NoSuchElement(_)) => {}
+                    Err(_) => return Err(driver_error()),
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| DuskError::Timeout("Element did not become visible".into()))?
+    }
+
+    pub async fn visible_text(&self) -> DuskResult<String> {
+        self.driver()
+            .await?
+            .find(By::Tag("body"))
+            .await
+            .map_err(|_| driver_error())?
+            .text()
+            .await
+            .map_err(|_| driver_error())
+    }
+
+    /// Upload a local file with a driver running on the same host.
+    pub async fn attach(
+        &self,
+        selector: &str,
+        path: impl AsRef<std::path::Path>,
+    ) -> DuskResult<&Self> {
+        let path = std::fs::canonicalize(path)?;
+        if !std::fs::metadata(&path)?.is_file() {
+            return Err(DuskError::BrowserError(
+                "Upload must be a regular file".into(),
+            ));
+        }
+        let path = path
+            .to_str()
+            .filter(|path| !path.contains(['\r', '\n']))
+            .ok_or_else(|| {
+                DuskError::BrowserError("Upload path is not supported by WebDriver".into())
+            })?;
+        #[cfg(windows)]
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        self.type_text(selector, path).await
+    }
+
+    pub async fn add_cookie(&self, cookie: thirtyfour::Cookie) -> DuskResult<&Self> {
+        self.driver()
+            .await?
+            .add_cookie(cookie)
+            .await
+            .map_err(|_| driver_error())?;
+        Ok(self)
+    }
+
+    pub async fn cookie(&self, name: &str) -> DuskResult<thirtyfour::Cookie> {
+        self.driver()
+            .await?
+            .get_named_cookie(name)
+            .await
+            .map_err(|_| driver_error())
+    }
+
+    pub async fn delete_cookie(&self, name: &str) -> DuskResult<&Self> {
+        self.driver()
+            .await?
+            .delete_cookie(name)
+            .await
+            .map_err(|_| driver_error())?;
+        Ok(self)
     }
 
     /// Take a screenshot
@@ -427,11 +523,20 @@ impl Browser {
         let screenshot = client
             .screenshot_as_png()
             .await
-            .map_err(|e| DuskError::ScreenshotError(e.to_string()))?;
+            .map_err(|_| DuskError::ScreenshotError("Could not capture screenshot".into()))?;
 
         // Optionally save to file
-        let path = format!("{}/{}.png", self.config.screenshot_dir, name);
-        if let Some(parent) = std::path::Path::new(&path).parent() {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(DuskError::ScreenshotError(
+                "Expected a single screenshot name".into(),
+            ));
+        }
+        let path = std::path::Path::new(&self.config.screenshot_dir).join(format!("{name}.png"));
+        if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&path, &screenshot)?;
@@ -441,24 +546,28 @@ impl Browser {
 
     /// Execute JavaScript
     pub async fn execute_script(&self, script: &str) -> DuskResult<serde_json::Value> {
+        self.execute_script_with_args(script, Vec::new()).await
+    }
+
+    async fn execute_script_with_args(&self, script: &str, args: Vec<Value>) -> DuskResult<Value> {
         let guard = self.client.read().await;
         let client = guard
             .as_ref()
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
         client
-            .execute(script, vec![])
+            .execute(script, args)
             .await
             .map(|result| result.json().clone())
-            .map_err(|e| DuskError::BrowserError(e.to_string()))
+            .map_err(|_| driver_error())
     }
 
     /// Scroll to an element
     pub async fn scroll_to(&self, selector: &str) -> DuskResult<&Self> {
-        self.execute_script(&format!(
-            "document.querySelector('{}').scrollIntoView({{behavior: 'smooth', block: 'center'}})",
-            selector
-        ))
+        self.execute_script_with_args(
+            "document.querySelector(arguments[0]).scrollIntoView({behavior: 'smooth', block: 'center'})",
+            vec![Value::String(selector.to_owned())],
+        )
         .await?;
         Ok(self)
     }
@@ -483,10 +592,7 @@ impl Browser {
             .as_ref()
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-        client
-            .back()
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+        client.back().await.map_err(|_| driver_error())?;
 
         Ok(self)
     }
@@ -498,10 +604,7 @@ impl Browser {
             .as_ref()
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-        client
-            .forward()
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+        client.forward().await.map_err(|_| driver_error())?;
 
         Ok(self)
     }
@@ -513,31 +616,19 @@ impl Browser {
             .as_ref()
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-        client
-            .refresh()
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+        client.refresh().await.map_err(|_| driver_error())?;
 
         Ok(self)
     }
 
     /// Assert that the current path matches
     pub async fn assert_path_is(&self, path: &str) -> DuskResult<&Self> {
-        let url = self.current_url().await?;
-        // Extract path from URL
-        let current_path = url
-            .split('?')
-            .next()
-            .and_then(|s| s.split("://").nth(1))
-            .and_then(|s| s.find('/').map(|i| &s[i..]))
-            .unwrap_or("/")
-            .to_string();
-
-        if current_path != path {
-            return Err(DuskError::AssertionFailed(format!(
-                "Expected path '{}', got '{}'",
-                path, current_path
-            )));
+        let url = reqwest::Url::parse(&self.current_url().await?)
+            .map_err(|_| DuskError::AssertionFailed("Browser URL could not be parsed".into()))?;
+        if url.path() != path {
+            return Err(DuskError::AssertionFailed(
+                "Browser URL path did not match".into(),
+            ));
         }
 
         Ok(self)
@@ -545,24 +636,62 @@ impl Browser {
 
     /// Assert that text is visible on the page
     pub async fn assert_see(&self, text: &str) -> DuskResult<&Self> {
-        let source = self.source().await?;
+        let source = self.visible_text().await?;
         if !source.contains(text) {
-            return Err(DuskError::AssertionFailed(format!(
-                "Text '{}' not found on page",
-                text
-            )));
+            return Err(DuskError::AssertionFailed(
+                "Expected visible text was not found".into(),
+            ));
         }
         Ok(self)
     }
 
     /// Assert that text is NOT visible on the page
     pub async fn assert_dont_see(&self, text: &str) -> DuskResult<&Self> {
-        let source = self.source().await?;
+        let source = self.visible_text().await?;
         if source.contains(text) {
-            return Err(DuskError::AssertionFailed(format!(
-                "Text '{}' was found on page but should not be",
-                text
-            )));
+            return Err(DuskError::AssertionFailed(
+                "Unexpected text was visible".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Assert that the current URL has a decoded query parameter.
+    /// When a value is supplied, at least one occurrence must match it.
+    pub async fn assert_query_string_has(
+        &self,
+        name: &str,
+        expected: Option<&str>,
+    ) -> DuskResult<&Self> {
+        let matched = self
+            .execute_script_with_args(
+                "const query = new URLSearchParams(location.search);
+             return arguments[1] === null
+               ? query.has(arguments[0])
+               : query.getAll(arguments[0]).includes(arguments[1]);",
+                vec![json!(name), json!(expected)],
+            )
+            .await?;
+        if matched != json!(true) {
+            return Err(DuskError::AssertionFailed(
+                "Expected query parameter did not match".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Assert that the current URL does not contain the decoded query key.
+    pub async fn assert_query_string_missing(&self, name: &str) -> DuskResult<&Self> {
+        let matched = self
+            .execute_script_with_args(
+                "return new URLSearchParams(location.search).has(arguments[0]);",
+                vec![json!(name)],
+            )
+            .await?;
+        if matched != json!(false) {
+            return Err(DuskError::AssertionFailed(
+                "Unexpected query parameter was present".into(),
+            ));
         }
         Ok(self)
     }
@@ -577,21 +706,29 @@ impl Browser {
         let element = client
             .find(By::Css(selector))
             .await
-            .map_err(|_| DuskError::AssertionFailed(format!("Element '{}' not found", selector)))?;
+            .map_err(|_| DuskError::AssertionFailed("Requested element was not found".into()))?;
 
-        let is_displayed = element
-            .is_displayed()
-            .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+        let is_displayed = element.is_displayed().await.map_err(|_| driver_error())?;
 
         if !is_displayed {
-            return Err(DuskError::AssertionFailed(format!(
-                "Element '{}' is not visible",
-                selector
-            )));
+            return Err(DuskError::AssertionFailed(
+                "Requested element is not visible".into(),
+            ));
         }
 
         Ok(self)
+    }
+
+    /// Assert that an element is absent or not displayed.
+    pub async fn assert_not_visible(&self, selector: &str) -> DuskResult<&Self> {
+        match self.driver().await?.find(By::Css(selector)).await {
+            Ok(element) if !element.is_displayed().await.map_err(|_| driver_error())? => Ok(self),
+            Ok(_) => Err(DuskError::AssertionFailed("Element is displayed".into())),
+            Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchElement(_)) => {
+                Ok(self)
+            }
+            Err(_) => Err(driver_error()),
+        }
     }
 
     /// Assert that an element is NOT present
@@ -601,14 +738,15 @@ impl Browser {
             .as_ref()
             .ok_or_else(|| DuskError::BrowserError("Browser closed".to_string()))?;
 
-        if client.find(By::Css(selector)).await.is_ok() {
-            return Err(DuskError::AssertionFailed(format!(
-                "Element '{}' is present but should not be",
-                selector
-            )));
+        match client.find(By::Css(selector)).await {
+            Ok(_) => Err(DuskError::AssertionFailed(
+                "Unexpected element is present".into(),
+            )),
+            Err(error) if matches!(error.as_inner(), WebDriverErrorInner::NoSuchElement(_)) => {
+                Ok(self)
+            }
+            Err(_) => Err(driver_error()),
         }
-
-        Ok(self)
     }
 
     /// Assert input has a value
@@ -621,32 +759,81 @@ impl Browser {
         let element = client
             .find(By::Css(selector))
             .await
-            .map_err(|_| DuskError::ElementNotFound(selector.to_string()))?;
+            .map_err(|_| DuskError::ElementNotFound("Requested element".into()))?;
 
         let value = element
             .prop("value")
             .await
-            .map_err(|e| DuskError::BrowserError(e.to_string()))?
+            .map_err(|_| driver_error())?
             .unwrap_or_default();
 
         if value != expected {
-            return Err(DuskError::AssertionFailed(format!(
-                "Expected input value '{}', got '{}'",
-                expected, value
-            )));
+            return Err(DuskError::AssertionFailed(
+                "Input value did not match".into(),
+            ));
         }
 
         Ok(self)
+    }
+
+    /// Assert a DOM attribute's exact value. Use `None` to check absence.
+    pub async fn assert_attribute(
+        &self,
+        selector: &str,
+        attribute: &str,
+        expected: Option<&str>,
+    ) -> DuskResult<&Self> {
+        let actual = self
+            .assertion_element(selector)
+            .await?
+            .attr(attribute)
+            .await
+            .map_err(|_| driver_error())?;
+        if actual.as_deref() != expected {
+            return Err(DuskError::AssertionFailed(
+                "Element attribute did not match".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    /// Assert the current checked state, including changes made by the browser.
+    pub async fn assert_checked(&self, selector: &str, expected: bool) -> DuskResult<&Self> {
+        let selected = self
+            .assertion_element(selector)
+            .await?
+            .is_selected()
+            .await
+            .map_err(|_| driver_error())?;
+        if selected != expected {
+            return Err(DuskError::AssertionFailed(
+                "Element selection did not match".into(),
+            ));
+        }
+        Ok(self)
+    }
+
+    async fn assertion_element(&self, selector: &str) -> DuskResult<thirtyfour::WebElement> {
+        let guard = self.client.read().await;
+        let client = guard
+            .as_ref()
+            .ok_or_else(|| DuskError::BrowserError("Browser closed".into()))?;
+        client.find(By::Css(selector)).await.map_err(|error| {
+            if matches!(error.as_inner(), WebDriverErrorInner::NoSuchElement(_)) {
+                DuskError::ElementNotFound("Requested element".into())
+            } else {
+                driver_error()
+            }
+        })
     }
 
     /// Assert title matches
     pub async fn assert_title(&self, expected: &str) -> DuskResult<&Self> {
         let title = self.title().await?;
         if title != expected {
-            return Err(DuskError::AssertionFailed(format!(
-                "Expected title '{}', got '{}'",
-                expected, title
-            )));
+            return Err(DuskError::AssertionFailed(
+                "Page title did not match".into(),
+            ));
         }
         Ok(self)
     }
@@ -655,10 +842,9 @@ impl Browser {
     pub async fn assert_title_contains(&self, text: &str) -> DuskResult<&Self> {
         let title = self.title().await?;
         if !title.contains(text) {
-            return Err(DuskError::AssertionFailed(format!(
-                "Title '{}' does not contain '{}'",
-                title, text
-            )));
+            return Err(DuskError::AssertionFailed(
+                "Page title did not contain expected text".into(),
+            ));
         }
         Ok(self)
     }
@@ -667,17 +853,50 @@ impl Browser {
     pub async fn quit(&self) -> DuskResult<()> {
         let mut guard = self.client.write().await;
         if let Some(client) = guard.take() {
-            client
-                .quit()
-                .await
-                .map_err(|e| DuskError::BrowserError(e.to_string()))?;
+            client.quit().await.map_err(|_| driver_error())?;
         }
         Ok(())
     }
 }
 
-impl Drop for Browser {
-    fn drop(&mut self) {
-        // Note: Async drop not supported, user should call quit() explicitly
+fn driver_error() -> DuskError {
+    DuskError::BrowserError("WebDriver command failed".into())
+}
+
+fn browser_capabilities(config: &BrowserConfig) -> Map<String, Value> {
+    let mut caps = Map::new();
+    match config.browser_type {
+        BrowserType::Chrome | BrowserType::Edge => {
+            let (browser, options) = if config.browser_type == BrowserType::Chrome {
+                ("chrome", "goog:chromeOptions")
+            } else {
+                ("MicrosoftEdge", "ms:edgeOptions")
+            };
+            let mut args = vec![
+                "--disable-dev-shm-usage".to_owned(),
+                format!(
+                    "--window-size={},{}",
+                    config.window_width, config.window_height
+                ),
+            ];
+            if config.headless {
+                args.push("--headless".to_owned());
+            }
+            caps.insert("browserName".to_owned(), json!(browser));
+            caps.insert(options.to_owned(), json!({ "args": args }));
+        }
+        BrowserType::Firefox => {
+            caps.insert("browserName".to_owned(), json!("firefox"));
+            if config.headless {
+                caps.insert(
+                    "moz:firefoxOptions".to_owned(),
+                    json!({ "args": ["-headless"] }),
+                );
+            }
+        }
+        BrowserType::Safari => {
+            caps.insert("browserName".to_owned(), json!("safari"));
+        }
     }
+    caps
 }

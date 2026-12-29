@@ -2,16 +2,25 @@
 
 use super::model::{self, Entity as OAuthClient};
 use crate::errors::{PassportError, PassportResult};
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QuerySelect, Set,
+};
 use serde_json::json;
 
 /// Repository for OAuth Client operations
-pub struct ClientRepository<'a> {
-    db: &'a DatabaseConnection,
+pub struct ClientRepository<'a, C = DatabaseConnection> {
+    db: &'a C,
 }
 
 impl<'a> ClientRepository<'a> {
     pub fn new(db: &'a DatabaseConnection) -> Self {
+        Self { db }
+    }
+}
+
+impl<'a, C: ConnectionTrait> ClientRepository<'a, C> {
+    pub(crate) fn from_connection(db: &'a C) -> Self {
         Self { db }
     }
 
@@ -69,6 +78,35 @@ impl<'a> ClientRepository<'a> {
         }
 
         Ok(client)
+    }
+
+    /// Serialize token operations for a client. Call only within a database transaction.
+    pub(crate) async fn lock(&self, client_id: i64) -> PassportResult<Option<model::Model>> {
+        Ok(OAuthClient::find_by_id(client_id)
+            .lock_exclusive()
+            .one(self.db)
+            .await?)
+    }
+
+    pub(crate) async fn authenticate_locked(
+        &self,
+        client_id: i64,
+        secret: Option<&str>,
+    ) -> PassportResult<model::Model> {
+        let client = self.lock(client_id).await?.filter(|client| !client.revoked);
+        match client {
+            Some(client)
+                if match secret {
+                    Some(secret) => client.verify_secret(secret),
+                    None => client.is_public(),
+                } =>
+            {
+                Ok(client)
+            }
+            _ => Err(PassportError::InvalidClient(
+                "Invalid client credentials".into(),
+            )),
+        }
     }
 
     /// Find all clients for a user

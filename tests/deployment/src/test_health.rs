@@ -2,10 +2,8 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_health::{
-        HealthChecker, HealthCheck, HealthStatus, HealthResponse, CheckResult,
-    };
-    use rf_health::checks::{AlwaysHealthyCheck, MemoryCheck, DiskCheck, UptimeCheck};
+    use rf_health::checks::{AlwaysHealthyCheck, DiskCheck, MemoryCheck, UptimeCheck};
+    use rf_health::{CheckResult, HealthCheck, HealthChecker, HealthResponse, HealthStatus};
 
     // ── HealthStatus ─────────────────────────────────────────────
 
@@ -141,8 +139,7 @@ mod tests {
 
     #[tokio::test]
     async fn health_checker_liveness() {
-        let checker = HealthChecker::new()
-            .add_check(AlwaysHealthyCheck::new("basic"));
+        let checker = HealthChecker::new().add_check(AlwaysHealthyCheck::new("basic"));
 
         let response = checker.check_liveness().await;
         assert!(response.status.is_healthy());
@@ -162,8 +159,7 @@ mod tests {
 
     #[test]
     fn health_router_builds() {
-        let checker = HealthChecker::new()
-            .add_check(AlwaysHealthyCheck::new("test"));
+        let checker = HealthChecker::new().add_check(AlwaysHealthyCheck::new("test"));
         let router = rf_health::health_router(checker);
         let _ = router; // verify it compiles and builds
     }

@@ -7,8 +7,14 @@ authors.workspace = true
 
 [dependencies]
 once_cell.workspace = true
+rf-orm = { path = "../rf-orm" }
+rf-cache = { path = "../rf-cache" }
+rf-config = { path = "../rf-config" }
+rf-logging = { path = "../rf-logging" }
+serde_json.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [package.metadata.rustforge]
 tier = "stable"

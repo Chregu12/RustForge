@@ -121,8 +121,7 @@ impl JobPayload {
 
     /// Calculate next available time after failure
     pub fn next_available_at(&self) -> jiff::Timestamp {
-        let backoff = jiff::SignedDuration::from_secs(self.backoff_seconds as i64);
-        jiff::Timestamp::now() + backoff
+        crate::serialization::retry_at(jiff::Timestamp::now(), self.backoff_seconds, 0)
     }
 
     /// Check if job has more attempts

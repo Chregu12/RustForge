@@ -1,6 +1,8 @@
 //! SPA (Single Page Application) authentication support
 //!
-//! Provides CSRF-protected cookie authentication for SPAs
+//! Provides CSRF-protected cookie authentication for SPAs.
+//!
+//! Enable `spa-session` and use `SpaSession` for server-backed authentication.
 
 use axum::{
     http::{header, StatusCode},
@@ -8,6 +10,13 @@ use axum::{
 };
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use rand::Rng;
+
+#[cfg(feature = "spa-session")]
+mod session;
+#[cfg(feature = "spa-session")]
+pub(crate) use session::VerifiedSessionIdentity;
+#[cfg(feature = "spa-session")]
+pub use session::{session_csrf_cookie, InvalidSpaOrigin, SpaSession, SpaSessionUnavailable};
 
 /// Generate CSRF token for SPA authentication
 pub fn generate_csrf_token() -> String {
@@ -19,16 +28,19 @@ pub fn generate_csrf_token() -> String {
         .collect()
 }
 
-/// Handler to set CSRF cookie for SPA
+/// Legacy double-submit cookie helper.
+///
+/// Use `session_csrf_cookie` for a token bound to the server-side SPA session.
 ///
 /// Laravel equivalent: `/sanctum/csrf-cookie`
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```
+/// use axum::{routing::get, Router};
 /// use rf_sanctum::spa::sanctum_csrf_cookie;
 ///
-/// let app = Router::new()
+/// let app: Router = Router::new()
 ///     .route("/sanctum/csrf-cookie", get(sanctum_csrf_cookie));
 /// ```
 pub async fn sanctum_csrf_cookie() -> impl IntoResponse {
@@ -45,7 +57,8 @@ pub async fn sanctum_csrf_cookie() -> impl IntoResponse {
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)])
 }
 
-/// Middleware to verify CSRF token for SPA requests
+/// Legacy double-submit CSRF check. The session-backed SPA middleware supplies
+/// its own CSRF check against the server-side session.
 pub async fn verify_csrf_token(
     cookies: axum_extra::extract::CookieJar,
     headers: axum::http::HeaderMap,

@@ -30,7 +30,13 @@ pub async fn request_id_middleware(mut request: Request, next: Next) -> Response
     request.extensions_mut().insert(ctx);
 
     // Process request
-    let mut response = next.run(request).await;
+    // Scope only the generated UUID. Never copy request headers, cookies,
+    // query strings or authentication state into a queued handler.
+    let mut response = rf_core::scope_trace_id(
+        trace_id.parse().ok(),
+        rf_core::Context::scope(next.run(request)),
+    )
+    .await;
 
     // Add trace ID to response headers
     if let Ok(header_value) = trace_id.parse() {

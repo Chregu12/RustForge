@@ -1,12 +1,10 @@
 //! Stripe webhook handling
 
 use crate::{SparkError, SparkResult};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 use serde::{Deserialize, Serialize};
 
 /// Webhook event
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WebhookEvent {
     pub id: String,
     pub event_type: String,
@@ -14,83 +12,27 @@ pub struct WebhookEvent {
     pub created: i64,
 }
 
-/// Verify webhook signature
-pub fn verify_signature(
-    payload: &str,
-    signature: &str,
-    secret: &str,
-) -> SparkResult<WebhookEvent> {
-    // Parse the signature header
-    let parts: std::collections::HashMap<String, String> = signature
-        .split(',')
-        .filter_map(|part| {
-            let mut split = part.split('=');
-            Some((split.next()?.to_string(), split.next()?.to_string()))
-        })
-        .collect();
-
-    let timestamp = parts
-        .get("t")
-        .ok_or_else(|| SparkError::WebhookError("Missing timestamp".to_string()))?;
-
-    let signature_v1 = parts
-        .get("v1")
-        .ok_or_else(|| SparkError::WebhookError("Missing v1 signature".to_string()))?;
-
-    // Compute expected signature
-    let signed_payload = format!("{}.{}", timestamp, payload);
-
-    type HmacSha256 = Hmac<Sha256>;
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .map_err(|e| SparkError::WebhookError(e.to_string()))?;
-    mac.update(signed_payload.as_bytes());
-
-    let expected = hex::encode(mac.finalize().into_bytes());
-
-    // Constant-time comparison
-    if !constant_time_compare(&expected, signature_v1) {
-        return Err(SparkError::WebhookError(
-            "Invalid signature".to_string(),
-        ));
+impl std::fmt::Debug for WebhookEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebhookEvent")
+            .field("id", &self.id)
+            .field("event_type", &self.event_type)
+            .finish_non_exhaustive()
     }
+}
 
-    // Parse the payload
-    let event: StripeWebhookEvent = serde_json::from_str(payload)
-        .map_err(|e| SparkError::WebhookError(e.to_string()))?;
-
+/// Verify webhook signature
+pub fn verify_signature(payload: &str, signature: &str, secret: &str) -> SparkResult<WebhookEvent> {
+    let event = rf_stripe_webhooks::verify(payload.as_bytes(), signature, secret)
+        .map_err(|error| SparkError::WebhookError(error.to_string()))?;
     Ok(WebhookEvent {
         id: event.id,
-        event_type: event.type_field,
-        data: event.data.object,
-        created: event.created,
+        event_type: event.event_type,
+        data: event.object,
+        created: event
+            .created
+            .ok_or_else(|| SparkError::WebhookError("Missing event creation time".into()))?,
     })
-}
-
-/// Constant-time string comparison
-fn constant_time_compare(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-
-    let mut result = 0u8;
-    for (x, y) in a.bytes().zip(b.bytes()) {
-        result |= x ^ y;
-    }
-    result == 0
-}
-
-#[derive(Deserialize)]
-struct StripeWebhookEvent {
-    id: String,
-    #[serde(rename = "type")]
-    type_field: String,
-    data: StripeEventData,
-    created: i64,
-}
-
-#[derive(Deserialize)]
-struct StripeEventData {
-    object: serde_json::Value,
 }
 
 /// Webhook handler
@@ -218,16 +160,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_constant_time_compare() {
-        assert!(constant_time_compare("hello", "hello"));
-        assert!(!constant_time_compare("hello", "world"));
-        assert!(!constant_time_compare("hello", "hell"));
+    fn unsigned_payload_never_reaches_the_app() {
+        let handler = WebhookHandler::new(String::new()).on(events::INVOICE_PAID, |_| {
+            panic!("unverified event delivered")
+        });
+        assert!(handler.handle("{}", "").is_err());
     }
 
     #[test]
     fn test_webhook_handler() {
-        let handler = WebhookHandler::new("secret".to_string())
-            .on(events::INVOICE_PAID, |_event| {
+        let handler =
+            WebhookHandler::new("secret".to_string()).on(events::INVOICE_PAID, |_event| {
                 println!("Invoice paid!");
             });
 

@@ -1,81 +1,117 @@
-#![allow(dead_code)] // command scaffolding defined for upcoming subcommands, not all wired into the dispatcher yet
-use anyhow::{Context, Result};
-use colored::*;
-use fs_extra::dir::{self, CopyOptions};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-// Only startup differs between the two generated applications. Keep controllers
-// and routes in the runnable blog example so they cannot drift independently.
-const POSTGRES_MAIN: &str = r#"fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let url = std::env::var("DATABASE_URL").map_err(|_| "Set DATABASE_URL to a PostgreSQL URL")?;
+use anyhow::{Context, Result};
+use clap::ValueEnum;
+
+use super::is_windows_device_name;
+
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+pub enum Template {
+    #[default]
+    Web,
+    Api,
+}
+
+const SQLITE_SETUP: &str = r#"    DB::connection(":memory:")?;
+    DB::statement(
+        "CREATE TABLE IF NOT EXISTS posts (id INTEGER PRIMARY KEY, title TEXT, body TEXT)",
+    )?;"#;
+
+const POSTGRES_SETUP: &str = r#"    let url = std::env::var("DATABASE_URL").map_err(|_| "Set DATABASE_URL to a PostgreSQL URL")?;
+    if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+        return Err("DATABASE_URL must be a PostgreSQL URL".into());
+    }
     DB::connection(&url).map_err(|_| "Cannot connect to PostgreSQL using DATABASE_URL")?;
     DB::statement(
         "CREATE TABLE IF NOT EXISTS posts (id BIGSERIAL PRIMARY KEY, title TEXT, body TEXT)",
-    )?;
-    routes();
-    rf::run("127.0.0.1:3000")?;
-    Ok(())
-}"#;
+    )
+    .map_err(|_| "Cannot create the posts table in PostgreSQL")?;"#;
 
-/// Generate the README application from a checkout. The user may keep
-/// both directories together and move them without editing the dependency.
+/// Generate the facade blog API with a local framework dependency.
 pub fn minimal(destination: &Path, framework: Option<&Path>, postgres: bool) -> Result<()> {
     let name = destination
         .file_name()
-        .and_then(|s| s.to_str())
+        .and_then(|name| name.to_str())
         .context("Expected a new directory with a valid Cargo package name")?;
     anyhow::ensure!(
-        name.starts_with(|c: char| c.is_ascii_lowercase())
-            && is_valid_project_name(name)
+        valid_project_name(name)
             && !matches!(name, "test" | "build" | "deps" | "examples" | "incremental"),
-        "Use a lowercase project name starting with a letter. Digits, hyphens and underscores are allowed."
+        "Use a portable Cargo package name starting with a lowercase letter. Digits, hyphens and underscores are allowed."
     );
 
-    let default_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = framework.unwrap_or(&default_root);
-    let rf = root
-        .join("crates/rf")
-        .canonicalize()
-        .context("Cannot find crates/rf. Pass --framework <RustForge checkout>")?;
-    anyhow::ensure!(
-        rf.join("Cargo.toml").is_file(),
-        "Missing crates/rf/Cargo.toml"
-    );
-    let source = fs::read_to_string(root.join("examples/blog-slice/src/main.rs"))
-        .context("Missing blog-slice application in the RustForge checkout")?;
-    let (application, _) = source
-        .split_once("#[cfg(test)]")
-        .context("Cannot separate blog-slice from its test module")?;
-    // Skip the example's workspace-specific cargo run command.
-    let start = application
-        .find("use rf::prelude::*;")
+    let default_checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let environment = std::env::var_os("RF_FRAMEWORK_PATH").map(PathBuf::from);
+    let package = resolve_framework(
+        framework
+            .or(environment.as_deref())
+            .unwrap_or(&default_checkout),
+    )?;
+    let checkout = package
+        .parent()
+        .and_then(Path::parent)
+        .context("Expected /crates/rf under the workspace")?;
+    let source = fs::read_to_string(checkout.join("examples/blog-slice/src/main.rs"))
+        .context("Missing blog-slice application in the RustForge checkout")?
+        .replace("\r\n", "\n");
+    let (_, source) = source
+        .split_once("use rf::prelude::*;")
         .context("Missing RF prelude in the blog-slice example")?;
-    let application = application[start..].trim_end();
-    let (application, features) = if postgres {
-        let (shared, _) = application
-            .split_once("\nfn main()")
-            .context("Missing blog-slice entry point")?;
-        (
-            format!("{shared}\n{POSTGRES_MAIN}"),
-            ", default-features = false",
+    let (shared, _) = source
+        .split_once("\n#[tokio::main]")
+        .or_else(|| source.split_once("\nfn main()"))
+        .context("Missing blog-slice entry point")?;
+    let shared = shared
+        .replace("axum::response::IntoResponse", "IntoResponse")
+        .replace(
+            "/// Wire the routes and return the served router (registers on the global router).",
+            "/// Register the blog routes.",
         )
+        .replace("fn build_app() -> Application {", "fn routes() {")
+        .replace("    Application::from_routes(rf::global_router())\n", "");
+    anyhow::ensure!(
+        shared.contains("fn routes() {"),
+        "Missing route registration in the blog-slice example"
+    );
+
+    let (database_setup, features) = if postgres {
+        (POSTGRES_SETUP, "")
     } else {
-        (application.to_owned(), "")
+        (SQLITE_SETUP, ", features = [\"sqlite\"]")
     };
-    let toolchain = fs::read(root.join("rust-toolchain.toml"))?;
-    // Seed dependency resolution from the tested workspace. Cargo will prune
-    // unrelated packages and add the new application on the first build.
-    let lockfile = fs::read(root.join("Cargo.lock"))?;
+    let application = format!(
+        r#"use rf::prelude::*;{}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {{
+{database_setup}
+    let port = std::env::var("PORT").map_or(Ok(3000), |port| port.parse::<u16>())?;
+    routes();
+    rf::run(("127.0.0.1", port))?;
+    Ok(())
+}}
+"#,
+        shared.trim_end()
+    );
+    let toolchain = fs::read(checkout.join("rust-toolchain.toml"))?;
+    // Cargo prunes the workspace lock and adds the generated application on its first build.
+    let lockfile = fs::read(checkout.join("Cargo.lock"))?;
     let parent = destination
         .parent()
-        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .canonicalize()
         .context("Parent directory must exist")?;
-    let path = pathdiff::diff_paths(&rf, parent.join(name))
-        .context("Create the application on the same volume as RustForge")?;
-    let path = toml::Value::String(path.to_str().context("Expected a UTF-8 path")?.into());
+    let project = parent.join(name);
+    let dependency_path = starter_dependency(&package, &project)?;
+    if dependency_path
+        .as_str()
+        .is_some_and(|value| Path::new(value).is_absolute())
+    {
+        eprintln!(
+            "RustForge and the app are on different volumes. Cargo.toml will use absolute paths."
+        );
+    }
+    let patches = transport_patches_from(&package, Some(&project))?;
     let manifest = format!(
         r#"[package]
 name = "{name}"
@@ -84,10 +120,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
-rf = {{ path = {path}{features} }}
+rf = {{ path = {dependency_path}, default-features = false{features} }}
 
-# Keep the build-time SQLx macro loadable on macOS even when debug
-# information is disabled or the application binary is stripped.
+# Keep the build-time SQLx macros loadable when stripping the application.
 [profile.dev.package.sqlx-macros]
 strip = "none"
 
@@ -95,18 +130,17 @@ strip = "none"
 strip = "none"
 
 [workspace]
-"#
+{patches}"#
     );
 
-    // Claim only a new directory. Never reuse or overwrite existing files.
-    fs::create_dir(destination)
+    fs::create_dir(&project)
         .with_context(|| format!("Cannot create new directory {}", destination.display()))?;
-    fs::create_dir(destination.join("src"))?;
-    fs::write(destination.join("src/main.rs"), format!("{application}\n"))?;
-    fs::write(destination.join("Cargo.toml"), manifest)?;
-    fs::write(destination.join("Cargo.lock"), lockfile)?;
-    fs::write(destination.join("rust-toolchain.toml"), toolchain)?;
-    fs::write(destination.join(".gitignore"), "/target/\n.env\n")?;
+    fs::create_dir(project.join("src"))?;
+    fs::write(project.join("src/main.rs"), application)?;
+    fs::write(project.join("Cargo.toml"), manifest)?;
+    fs::write(project.join("Cargo.lock"), lockfile)?;
+    fs::write(project.join("rust-toolchain.toml"), toolchain)?;
+    fs::write(project.join(".gitignore"), "/target/\n.env\n")?;
     if postgres {
         println!("Created {} with PostgreSQL.", destination.display());
         println!(
@@ -119,388 +153,507 @@ strip = "none"
     Ok(())
 }
 
-pub async fn run(name: &str) -> Result<()> {
-    println!(
-        "{}",
-        "╔══════════════════════════════════════════════════════╗".cyan()
-    );
-    println!(
-        "{}",
-        "║                                                      ║".cyan()
-    );
-    println!(
-        "{}",
-        format!("║   🔥 Creating new RustForge project: {:<15}║", name)
-            .cyan()
-            .bold()
-    );
-    println!(
-        "{}",
-        "║                                                      ║".cyan()
-    );
-    println!(
-        "{}",
-        "╚══════════════════════════════════════════════════════╝".cyan()
-    );
-    println!();
-
-    // Validate project name
-    if !is_valid_project_name(name) {
-        anyhow::bail!(
-            "Invalid project name. Use lowercase letters, numbers, hyphens, and underscores only."
-        );
-    }
-
-    // Check if directory already exists
-    if Path::new(name).exists() {
-        anyhow::bail!("Directory '{}' already exists", name);
-    }
-
-    // Find the rustforge-starter template directory
-    let starter_template = find_starter_template()?;
-
-    if starter_template.exists() {
-        // Copy from rustforge-starter template
-        copy_starter_template(&starter_template, name)?;
-    } else {
-        // Fallback: create basic structure
-        println!(
-            "{}",
-            "  ⚠ Starter template not found, creating basic structure...".yellow()
-        );
-        create_project_directory(name)?;
-        create_basic_structure(name)?;
-    }
-
-    // Customize the project
-    customize_project(name)?;
-
-    // Initialize git repository
-    init_git_repo(name)?;
-
-    println!();
-    println!(
-        "{}",
-        "╔══════════════════════════════════════════════════════╗".green()
-    );
-    println!(
-        "{}",
-        "║                                                      ║".green()
-    );
-    println!(
-        "{}",
-        "║   ✓ Project created successfully!                   ║"
-            .green()
-            .bold()
-    );
-    println!(
-        "{}",
-        "║                                                      ║".green()
-    );
-    println!(
-        "{}",
-        "╚══════════════════════════════════════════════════════╝".green()
-    );
-    println!();
-    println!("{}", "Next steps:".yellow().bold());
-    println!("  cd {}", name);
-    println!("  cp .env.example .env");
-    println!("  forge migrate");
-    println!("  cargo run");
-    println!();
-    println!(
-        "{}",
-        "Visit http://localhost:3000 to see your app! 🚀".cyan()
-    );
-    println!();
-
-    Ok(())
-}
-
-fn is_valid_project_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
-}
-
-fn find_starter_template() -> Result<PathBuf> {
-    // Try to find the rustforge-starter directory
-    let current_dir = std::env::current_dir()?;
-
-    // Check in current directory
-    let local_starter = current_dir.join("rustforge-starter");
-    if local_starter.exists() {
-        return Ok(local_starter);
-    }
-
-    // Check one level up (if we're in the framework repo)
-    let parent_starter = current_dir.parent().map(|p| p.join("rustforge-starter"));
-    if let Some(path) = parent_starter {
-        if path.exists() {
-            return Ok(path);
+fn starter_dependency(path: &Path, project: &Path) -> Result<toml::Value> {
+    use std::path::Component;
+    // Relative paths cannot cross Windows drive letters or UNC shares.
+    // Both inputs are based on canonical directories at this point.
+    if let (Some(Component::Prefix(dependency)), Some(Component::Prefix(app))) =
+        (path.components().next(), project.components().next())
+    {
+        if dependency != app {
+            return Ok(toml::Value::String(
+                path.to_str().context("Expected a UTF-8 path")?.to_owned(),
+            ));
         }
     }
-
-    // Return a non-existent path (will trigger fallback)
-    Ok(PathBuf::from("rustforge-starter"))
+    let path = pathdiff::diff_paths(path, project)
+        .filter(|path| path.is_relative())
+        .context("Cannot make the RustForge dependency path relative")?;
+    Ok(toml::Value::String(
+        path.to_str().context("Expected a UTF-8 path")?.to_owned(),
+    ))
 }
 
-fn copy_starter_template(template_path: &Path, project_name: &str) -> Result<()> {
-    println!("  {} Copying starter template...", "•".cyan());
-
-    let options = CopyOptions::new();
-    dir::copy(template_path, project_name, &options).context("Failed to copy starter template")?;
-
-    // Remove git directory from template
-    let git_dir = Path::new(project_name).join(".git");
-    if git_dir.exists() {
-        fs::remove_dir_all(git_dir).ok();
+#[cfg(all(test, windows))]
+#[test]
+fn manifest_paths_cross_windows_volumes_without_losing_the_drive() {
+    let project = Path::new(r"C:\work\my app");
+    for package in [
+        r"D:\framework\crates\rf",
+        r"\\server\share\vendor\sqlx-core",
+    ] {
+        let literal = starter_dependency(Path::new(package), project).unwrap();
+        let manifest: toml::Value = toml::from_str(&format!("path = {literal}")).unwrap();
+        assert_eq!(manifest["path"].as_str(), Some(package));
     }
-
-    println!("  {} Starter template copied successfully", "✓".green());
-    Ok(())
+    let sibling = starter_dependency(Path::new(r"C:\work\framework\crates\rf"), project).unwrap();
+    assert_eq!(sibling.as_str(), Some(r"..\framework\crates\rf"));
 }
 
-fn create_project_directory(name: &str) -> Result<()> {
-    fs::create_dir(name).context(format!("Failed to create directory '{}'", name))?;
-    Ok(())
-}
-
-fn create_basic_structure(name: &str) -> Result<()> {
-    let base = Path::new(name);
-
-    // Create directory structure
-    println!("  {} Creating directory structure...", "•".cyan());
-    fs::create_dir_all(base.join("src"))?;
-    fs::create_dir_all(base.join("app/Http/Controllers"))?;
-    fs::create_dir_all(base.join("app/Http/Middleware"))?;
-    fs::create_dir_all(base.join("app/Models"))?;
-    fs::create_dir_all(base.join("app/Services"))?;
-    fs::create_dir_all(base.join("config"))?;
-    fs::create_dir_all(base.join("database/migrations"))?;
-    fs::create_dir_all(base.join("database/seeders"))?;
-    fs::create_dir_all(base.join("routes"))?;
-    fs::create_dir_all(base.join("resources/views"))?;
-    fs::create_dir_all(base.join("public"))?;
-    fs::create_dir_all(base.join("storage/logs"))?;
-    fs::create_dir_all(base.join("tests"))?;
-
-    // Create Cargo.toml
-    println!("  {} Generating Cargo.toml...", "•".cyan());
-    let cargo_toml = generate_cargo_toml(name);
-    fs::write(base.join("Cargo.toml"), cargo_toml)?;
-
-    // Create .env.example
-    println!("  {} Generating .env.example...", "•".cyan());
-    let env_content = generate_env_file(name);
-    fs::write(base.join(".env.example"), env_content)?;
-
-    // Create .gitignore
-    println!("  {} Generating .gitignore...", "•".cyan());
-    let gitignore = generate_gitignore();
-    fs::write(base.join(".gitignore"), gitignore)?;
-
-    // Create main.rs
-    println!("  {} Generating src/main.rs...", "•".cyan());
-    let main_rs = generate_main_rs(name);
-    fs::write(base.join("src/main.rs"), main_rs)?;
-
-    // Create README.md
-    println!("  {} Generating README.md...", "•".cyan());
-    let readme = generate_readme(name);
-    fs::write(base.join("README.md"), readme)?;
-
-    Ok(())
-}
-
-fn customize_project(name: &str) -> Result<()> {
-    println!("  {} Customizing project...", "•".cyan());
-    let base = Path::new(name);
-
-    // Update Cargo.toml with project name
-    let cargo_path = base.join("Cargo.toml");
-    if cargo_path.exists() {
-        let content = fs::read_to_string(&cargo_path)?;
-        let updated = content.replace("my-rustforge-app", name);
-        fs::write(&cargo_path, updated)?;
-    }
-
-    println!("  {} Project customized", "✓".green());
-    Ok(())
-}
-
-fn init_git_repo(name: &str) -> Result<()> {
-    use std::process::Command;
-
-    println!("  {} Initializing git repository...", "•".cyan());
-
-    let output = Command::new("git").args(["init", name]).output();
-
-    if output.is_ok() {
-        println!("  {} Git repository initialized", "✓".green());
+pub fn run_with_template(
+    name: &str,
+    framework: Option<&Path>,
+    template: Template,
+    legacy: bool,
+) -> Result<()> {
+    anyhow::ensure!(
+        valid_project_name(name),
+        "Use a lowercase letter first, followed by lowercase letters, numbers, hyphens or underscores. Choose a portable directory name."
+    );
+    let environment = std::env::var_os("RF_FRAMEWORK_PATH").map(PathBuf::from);
+    let framework = if legacy {
+        anyhow::ensure!(
+            framework.is_none(),
+            "Choose either the checkout or the legacy tag"
+        );
+        None
     } else {
-        println!("  {} Could not initialize git repository", "⚠".yellow());
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        Some(resolve_framework(
+            framework.or(environment.as_deref()).unwrap_or(&checkout),
+        )?)
+    };
+    let project = Path::new(name);
+    fs::create_dir(project)
+        .with_context(|| format!("could not create project directory {name}"))?;
+
+    scaffold(project, name, framework.as_deref(), template)?;
+
+    if !std::process::Command::new("git")
+        .args(["init", "--", name])
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        eprintln!("Git initialization skipped. The application files are ready.");
     }
 
+    println!("Created {name}");
+    if framework.is_none() {
+        eprintln!("  Legacy tag v1.0.0-rc.2 has no RustForge ML-KEM policy. Use only for legacy compatibility tests.");
+    }
+    println!("  cd {name}");
+    if matches!(template, Template::Api) {
+        println!("  forge migrate run");
+    }
+    println!("  forge serve --host 127.0.0.1");
+    println!("  cargo test");
     Ok(())
 }
 
-fn generate_cargo_toml(name: &str) -> String {
-    format!(
-        r#"[package]
-name = "{}"
-version = "0.1.0"
-edition = "2021"
-
-[dependencies]
-# RustForge Framework (adjust path as needed)
-rf-core = {{ path = "../../crates/rf-core" }}
-rf-web = {{ path = "../../crates/rf-web" }}
-rf-orm = {{ path = "../../crates/rf-orm" }}
-rf-auth = {{ path = "../../crates/rf-auth" }}
-rf-validation = {{ path = "../../crates/rf-validation" }}
-rf-cache = {{ path = "../../crates/rf-cache" }}
-rf-queue = {{ path = "../../crates/rf-queue" }}
-
-# Core dependencies
-tokio = {{ version = "1.0", features = ["full"] }}
-axum = "0.7"
-serde = {{ version = "1.0", features = ["derive"] }}
-serde_json = "1.0"
-sqlx = {{ version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "sqlite", "time"] }}
-time = {{ version = "0.3", features = ["serde-well-known"] }}
-jiff = {{ version = "0.2", features = ["serde"] }}
-anyhow = "1.0"
-tracing = "0.1"
-tracing-subscriber = "0.3"
-dotenv = "0.15"
-"#,
-        name
-    )
+fn valid_project_name(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_".contains(&byte))
+        && !is_windows_device_name(name)
 }
 
-fn generate_env_file(name: &str) -> String {
-    format!(
-        r#"APP_NAME={}
-APP_ENV=local
-APP_DEBUG=true
-APP_URL=http://localhost:8000
-
-# Database
-DATABASE_URL=sqlite:./{}.db
-
-# Redis (optional)
-REDIS_URL=redis://127.0.0.1:6379
-
-# Cache
-CACHE_DRIVER=memory
-CACHE_PREFIX={}_cache_
-
-# Queue
-QUEUE_DRIVER=memory
-"#,
-        name, name, name
-    )
+pub(super) fn resolve_framework(checkout: &Path) -> Result<PathBuf> {
+    let package = checkout.canonicalize()?.join("crates/rf");
+    anyhow::ensure!(
+        package.join("Cargo.toml").is_file(),
+        "RustForge checkout missing. Set RF_FRAMEWORK_PATH or pass --framework-path"
+    );
+    let _ = transport_patches(&package)?;
+    Ok(package)
 }
 
-fn generate_gitignore() -> String {
-    r#"/target
-**/*.rs.bk
-Cargo.lock
-.env
-*.db
-*.db-shm
-*.db-wal
-.DS_Store
+/// Cargo ignores `[patch]` in dependency manifests. Repeat the exact pins in
+/// the new application, even when the only selected database is SQLite.
+pub fn transport_patches(package: &Path) -> Result<String> {
+    transport_patches_from(package, None)
+}
+
+fn transport_patches_from(package: &Path, project: Option<&Path>) -> Result<String> {
+    use std::fmt::Write;
+    let vendor = package
+        .parent()
+        .and_then(Path::parent)
+        .context("Expected /crates/rf under the workspace")?
+        .join("vendor");
+    let mut section = String::from("\n[patch.crates-io]\n");
+    for name in [
+        "sqlx-core",
+        "sqlx-postgres",
+        "sqlx-mysql",
+        "mongodb",
+        "tiberius",
+    ] {
+        let path = vendor.join(name);
+        anyhow::ensure!(path.join("Cargo.toml").is_file(),
+            "Missing ML-KEM transport in {}. Point --framework-path at a complete RustForge checkout.", path.display());
+        let path = match project {
+            Some(project) => starter_dependency(&path, project)?.to_string(),
+            None => serde_json::to_string(&path)?,
+        };
+        writeln!(section, "{name} = {{ path = {path} }}")?;
+    }
+    Ok(section)
+}
+
+fn scaffold(
+    project: &Path,
+    name: &str,
+    framework: Option<&Path>,
+    template: Template,
+) -> Result<()> {
+    let dependency = |package: &str| -> Result<String> {
+        Ok(match framework {
+            Some(path) => format!(
+                "path = {}",
+                toml::Value::String(
+                    path.with_file_name(package)
+                        .to_str()
+                        .context("RustForge path must be UTF-8")?
+                        .to_owned()
+                )
+            ),
+            None => {
+                r#"git = "https://github.com/Chregu12/RustForge", tag = "v1.0.0-rc.2""#.to_owned()
+            }
+        })
+    };
+    let scheduler_dependencies = match framework {
+        Some(path) => {
+            let scheduler = path
+                .parent()
+                .and_then(Path::parent)
+                .context("Expected /crates/rf under the workspace")?
+                .join("extensions/rf-scheduler");
+            format!(
+                "rf-scheduler = {{ path = {}, features = [\"process-tasks\"] }}\nasync-trait = \"0.1\"\nsha2 = \"0.10\"\ntracing-subscriber = \"0.3\"\n",
+                toml::Value::String(scheduler.to_str().context("Scheduler path must be UTF-8")?.to_owned()),
+            )
+        }
+        None => String::new(),
+    };
+    let api = matches!(template, Template::Api);
+    for directory in [
+        "config",
+        "src/models",
+        "src/controllers",
+        "src/migrations",
+        "database/seeders",
+        "tests",
+    ] {
+        fs::create_dir_all(project.join(directory))?;
+    }
+    // Link every generator to the application. A bad generated module must be
+    // caught by cargo test even before its first route is added.
+    for module in [
+        "commands",
+        "events",
+        "listeners",
+        "mail",
+        "middleware",
+        "notifications",
+        "policies",
+        "requests",
+        "resources",
+    ] {
+        let directory = project.join("src").join(module);
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("mod.rs"), "")?;
+    }
+    fs::write(
+        project.join("src/commands/mod.rs"),
+        include_str!("templates/new/commands.rs.in"),
+    )?;
+    fs::create_dir(project.join("src/jobs"))?;
+    fs::write(
+        project.join("src/jobs/mod.rs"),
+        include_str!("templates/new/register_jobs.rs.in").replace(
+            "@QUEUE_BUSY_HOOK@",
+            if framework.is_some() {
+                "/// Handle a depth threshold breach emitted by the queue monitor.\npub async fn queue_busy(_event: &rf::background::queue::QueueBusy) -> anyhow::Result<()> {\n    Ok(())\n}\n"
+            } else {
+                ""
+            },
+        ),
+    )?;
+    fs::write(
+        project.join("Cargo.toml"),
+        include_str!("templates/new/Cargo.toml.in")
+            .replace("@NAME@", name)
+            .replace(
+                "@TRANSPORT_PATCHES@",
+                &framework
+                    .map(transport_patches)
+                    .transpose()?
+                    .unwrap_or_default(),
+            )
+            .replace("@API@", if api { "true" } else { "false" })
+            .replace(
+                "@OCTANE_RUNNER@",
+                if framework.is_some() {
+                    "octane-runner = 1\n"
+                } else {
+                    ""
+                },
+            )
+            .replace(
+                "@SCHEDULE_RUNNER@",
+                if framework.is_some() {
+                    "schedule-runner = 1\n"
+                } else {
+                    ""
+                },
+            )
+            .replace("@DEPENDENCY@", &dependency("rf")?)
+            .replace("@CACHE_DEPENDENCY@", &dependency("rf-cache")?)
+            .replace("@SCHEDULER_DEPENDENCIES@", &scheduler_dependencies)
+            .replace(
+                "@LEGACY_TIME_DEPENDENCY@",
+                if framework.is_none() {
+                    "sea-orm = { version = \"1.1\", default-features = false, features = [\"with-time\"] }\n"
+                } else {
+                    ""
+                },
+            )
+            .replace(
+                "@SCHEDULER_FEATURES@",
+                if framework.is_some() {
+                    "[features]\nschedule-redis = [\"rf-scheduler/redis-locks\"]\nqueue-redis = [\"rf/queue-redis\"]\n\n"
+                } else {
+                    ""
+                },
+            )
+            .replace(
+                "@LOCAL_FEATURES@",
+                if framework.is_some() {
+                    r#", features = ["queue-database", "octane", "sqlite"], default-features = false"#
+                } else {
+                    ""
+                },
+            ),
+    )?;
+    fs::write(
+        project.join("config/app.json"),
+        "{\n  \"host\": \"127.0.0.1\",\n  \"port\": 3000\n}\n",
+    )?;
+    fs::write(
+        project.join("src/project_commands.rs"),
+        include_str!("project_commands.rs"),
+    )?;
+    fs::write(
+        project.join("src/console.rs"),
+        include_str!("templates/new/console.rs.in"),
+    )?;
+    fs::write(
+        project.join("src/settings.rs"),
+        include_str!("templates/new/settings.rs.in"),
+    )?;
+    // The published Git tag predates the database worker's lease support.
+    // Never start a consumer using an incompatible reservation protocol.
+    fs::write(
+        project.join("src/worker.rs"),
+        if framework.is_some() {
+            include_str!("templates/new/jobs.rs.in")
+        } else {
+            include_str!("templates/new/jobs_legacy.rs.in")
+        },
+    )?;
+    if framework.is_some() {
+        fs::write(
+            project.join("src/control.rs"),
+            include_str!("templates/new/control.rs.in"),
+        )?;
+        fs::write(
+            project.join("src/schedule.rs"),
+            include_str!("templates/new/register_schedule.rs.in"),
+        )?;
+    }
+    fs::write(
+        project.join("src/schedule_runner.rs"),
+        if framework.is_some() {
+            include_str!("templates/new/schedule_runner.rs.in")
+        } else {
+            include_str!("templates/new/schedule_legacy.rs.in")
+        },
+    )?;
+    let main = include_str!("templates/new/main.rs.in");
+    // The pre-release Git tag also predates rf::Application.
+    let server = if framework.is_some() {
+        "rf::Application::from_router(router).serve_configured(listener, tls)"
+    } else {
+        "axum::serve(listener, router)"
+    };
+    fs::write(
+        project.join("src/main.rs"),
+        main.replace("@SERVE@", server)
+            .replace(
+                "@CONTROL_MODULE@",
+                if framework.is_some() {
+                    "mod control;\n"
+                } else {
+                    ""
+                },
+            )
+            .replace(
+                "@TRANSPORT@",
+                if framework.is_some() {
+                    r#"    let tls = rf::tls::Https::from_env()?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
 "#
-    .to_string()
-}
+                } else {
+                    "    let scheme = \"http\";\n"
+                },
+            )
+            .replace(
+                "@OCTANE@",
+                if framework.is_some() {
+                    concat!("    ", include_str!("templates/new/octane.rs.in"))
+                } else {
+                    ""
+                },
+            ),
+    )?;
+    fs::write(
+        project.join("src/migrations.rs"),
+        include_str!("templates/new/migrations.rs.in"),
+    )?;
+    fs::write(
+        project.join("database/seeders/mod.rs"),
+        include_str!("templates/new/seeders.rs.in"),
+    )?;
+    let default_seeder = if api {
+        include_str!("templates/new/database_seeder.rs.in").to_owned()
+    } else {
+        include_str!("templates/new/seeder.rs.in").replace("@SEEDER@", "DatabaseSeeder")
+    };
+    fs::write(
+        project.join("database/seeders/database_seeder.rs"),
+        default_seeder,
+    )?;
+    let api_route = if api {
+        "routes.into_iter().chain(controllers::posts::PostController::routes()).collect()"
+    } else {
+        "routes"
+    };
+    fs::write(
+        project.join("src/lib.rs"),
+        include_str!("templates/new/lib.rs.in")
+            .replace("@NAME@", name)
+            .replace(
+                "@READY_SQL@",
+                if api {
+                    "SELECT id, title FROM posts WHERE 1 = 0"
+                } else {
+                    "SELECT 1"
+                },
+            )
+            .replace("@API_ROUTE@", api_route)
+            .replace(
+                "@SCHEDULE_MODULE@",
+                if framework.is_some() {
+                    "pub mod schedule;\n"
+                } else {
+                    ""
+                },
+            ),
+    )?;
+    fs::write(
+        project.join("src/models/mod.rs"),
+        if api {
+            "pub mod post;\npub use post::Post;\n"
+        } else {
+            ""
+        },
+    )?;
+    fs::write(
+        project.join("src/controllers/mod.rs"),
+        if api { "pub mod posts;\n" } else { "" },
+    )?;
+    fs::write(
+        project.join("tests/http.rs"),
+        include_str!("templates/new/http.rs.in").replace(
+            "@API_TEST@",
+            if api {
+                include_str!("templates/new/api_test.rs.in")
+            } else {
+                ""
+            },
+        ),
+    )?;
+    fs::write(
+        project.join("tests/file_cache.rs"),
+        include_str!("templates/new/file_cache.rs.in").replace("@NAME@", name),
+    )?;
+    if api {
+        fs::write(
+            project.join("src/models/post.rs"),
+            super::make::render_record("Post", "posts", false)?,
+        )?;
+        fs::write(
+            project.join("src/controllers/posts.rs"),
+            super::make::render_api_controller(
+                "PostController",
+                "posts",
+                "use crate::models::post::{CreatePost as Input, Post as Record};",
+            ),
+        )?;
+        let migration = project.join("src/migrations/20000101000000_create_posts_table");
+        fs::create_dir(&migration)?;
+        fs::write(
+            migration.join("up.sql"),
+            "CREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);\n",
+        )?;
+        fs::write(
+            migration.join("up.postgres.sql"),
+            "CREATE TABLE posts (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, title TEXT NOT NULL);\n",
+        )?;
+        fs::write(migration.join("down.sql"), "DROP TABLE posts;\n")?;
+    }
 
-fn generate_main_rs(name: &str) -> String {
-    format!("mod db;\n\nuse anyhow::Result;\nuse axum::{{Router, routing::get}};\nuse std::net::SocketAddr;\n\n#[tokio::main]\nasync fn main() -> Result<()> {{\n    // Initialize tracing\n    tracing_subscriber::fmt::init();\n\n    // Load environment variables\n    dotenv::dotenv().ok();\n\n    // Initialize database\n    let pool = db::get_pool().await?;\n    db::run_migrations(&pool).await?;\n\n    // Create router\n    let app = Router::new()\n        .route(\"/\", get(|| async {{ \"Welcome to {}!\" }}));\n\n    // Start server\n    let addr = SocketAddr::from(([0, 0, 0, 0], 8000));\n    println!(\"🚀 Server listening on http://{{}}\", addr);\n\n    let listener = tokio::net::TcpListener::bind(&addr).await?;\n    axum::serve(listener, app).await?;\n\n    Ok(())\n}}\n", name)
-}
-
-fn generate_lib_rs() -> String {
-    r#"pub mod db;
-
-// Re-export commonly used types
-pub use anyhow::Result;
-"#
-    .to_string()
-}
-
-fn generate_db_rs() -> String {
-    r#"use anyhow::Result;
-use sqlx::sqlite::SqlitePool;
-use std::env;
-
-pub async fn get_pool() -> Result<SqlitePool> {
-    let database_url = env::var("DATABASE_URL")
-        .expect("DATABASE_URL must be set in .env");
-
-    let pool = SqlitePool::connect(&database_url).await?;
-    Ok(pool)
-}
-
-pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
-    println!("✓ Running migrations...");
-
-    // Add your migrations here
-    // Example:
-    // sqlx::query("CREATE TABLE IF NOT EXISTS users (...)").execute(pool).await?;
-
-    println!("✓ Migrations completed");
+    fs::write(
+        project.join(".gitignore"),
+        "/target\n.env\n/database/*.sqlite*\n/bootstrap/cache/\n/storage/\n",
+    )?;
+    fs::write(
+        project.join(".env.example"),
+        "# Export these variables before starting the application.\nAPP_ENV=local\nHOST=127.0.0.1\nPORT=3000\nDATABASE_URL=sqlite://database/app.sqlite?mode=rwc\n# For the API in production, supply JWT_SECRET from a secret manager.\n",
+    )?;
+    fs::write(
+        project.join("README.md"),
+        include_str!("templates/new/README.md.in")
+            .replace("@NAME@", name)
+            .replace(
+                "@OCTANE_USAGE@", if framework.is_some() {
+                    "## Persistent HTTP workers\n\nRun `forge octane:install` once for `config/octane.json`. Start the server with `forge octane:start --workers 2` and check its address using `forge octane:status --json`. Each slot owns an independent database pool. Budget for the replacement pools when using `forge octane:reload`. For development, add `--watch` to rebuild when source files change. Use `forge octane:stop` to drain connections.\n\n"
+                } else { "" },
+            )
+            .replace(
+                "@STORAGE_USAGE@",
+                if framework.is_some() {
+                    "The default file storage uses no AWS SDK. Add `storage-s3` to the `rf` feature list in `Cargo.toml` for S3 support. Rebuild and commit the updated lockfile before deploying."
+                } else {
+                    ""
+                },
+            )
+            .replace(
+                "@API_USAGE@",
+                if api {
+                    include_str!("templates/new/api_usage.md.in")
+                } else {
+                    ""
+                },
+            )
+            .replace(
+                "@SCHEDULE_USAGE@",
+                if framework.is_some() {
+                    include_str!("templates/new/schedule_usage.md.in")
+                } else {
+                    ""
+                },
+            )
+            .replace(
+                "@QUEUE_USAGE@",
+                if framework.is_some() {
+                    include_str!("templates/new/queue_usage.md.in")
+                } else {
+                    "This project uses the published Git tag `v1.0.0-rc.2`. It serves HTTP via Axum directly and cannot run the database queue commands. To use the newer server middleware and worker, create a project with `forge new ... --framework-path /path/to/RustForge`."
+                },
+            ),
+    )?;
     Ok(())
-}
-"#
-    .to_string()
-}
-
-fn generate_readme(name: &str) -> String {
-    format!(
-        r#"# {}
-
-A RustForge web application.
-
-## Getting Started
-
-1. Install dependencies:
-```bash
-cargo build
-```
-
-2. Run migrations:
-```bash
-forge migrate
-```
-
-3. Start the server:
-```bash
-forge serve
-```
-
-## Development
-
-Generate a model:
-```bash
-forge make:model User --migration
-```
-
-Generate a controller:
-```bash
-forge make:controller UserController --api
-```
-
-## Built with RustForge
-
-RustForge is a Laravel-inspired Rust web framework with:
-- Eloquent-like ORM
-- Authentication & Authorization
-- Queue system
-- Real-time broadcasting
-- And much more!
-"#,
-        name
-    )
 }

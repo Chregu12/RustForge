@@ -94,8 +94,7 @@ impl Mailer for MemoryMailer {
         self.sent.lock().unwrap().push(mail.clone());
 
         tracing::info!(
-            to = ?mail.to,
-            subject = %mail.subject,
+            recipients = mail.recipient_count(),
             "Email stored in memory"
         );
 

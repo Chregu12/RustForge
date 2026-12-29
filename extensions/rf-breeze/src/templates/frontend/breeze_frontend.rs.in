@@ -1,0 +1,12 @@
+//! Opt-in production assets for the generated dashboard and profile.
+
+use crate::controllers::dashboard::FrontendTags;
+use axum::{Extension, Router};
+use rf_vite::{ProductionAssets, ViteResult};
+use std::path::Path;
+
+pub async fn mount(router: Router, build_dir: impl AsRef<Path>) -> ViteResult<Router> {
+    let assets = ProductionAssets::load(build_dir, "resources/breeze/app.js").await?;
+    let (tags, asset_routes) = assets.into_parts();
+    Ok(router.layer(Extension(FrontendTags(tags.into()))).merge(asset_routes))
+}

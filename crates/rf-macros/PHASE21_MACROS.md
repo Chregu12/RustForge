@@ -6,7 +6,7 @@ This document describes the 4 high-priority macros implemented for RustForge fra
 
 **Purpose**: Solves the German keyboard || problem by providing clean routing syntax without pipes.
 
-**Location**: `/Users/christian/Developer/Github_Projekte/Rust_DX-Framework/crates/rf-macros/src/laravel_macros.rs`
+**Location**: `src/laravel_macros.rs`
 
 ### Basic Usage
 
@@ -295,8 +295,8 @@ All 4 macros are implemented and compile successfully:
 
 ## Files Modified
 
-1. `/Users/christian/Developer/Github_Projekte/Rust_DX-Framework/crates/rf-macros/src/laravel_macros.rs` - New file with all macro implementations
-2. `/Users/christian/Developer/Github_Projekte/Rust_DX-Framework/crates/rf-macros/src/lib.rs` - Added module import and macro exports
+1. `src/laravel_macros.rs` - New file with all macro implementations
+2. `src/lib.rs` - Added module import and macro exports
 
 ## Compilation
 

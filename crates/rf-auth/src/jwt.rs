@@ -8,6 +8,9 @@ use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+const ACCESS_TYPE: &str = "rf-access+jwt";
+const REFRESH_TYPE: &str = "rf-refresh+jwt";
+
 /// JWT Claims structure
 ///
 /// Contains standard JWT claims plus custom user data.
@@ -44,9 +47,14 @@ impl Claims {
     /// * `expiry_hours` - Token expiry in hours
     pub fn new(user_id: i32, email: String, roles: Vec<String>, expiry_hours: u64) -> Self {
         let now = Timestamp::now();
+        let expiry = expiry_hours
+            .checked_mul(3600)
+            .and_then(|seconds| i64::try_from(seconds).ok())
+            .and_then(|seconds| now.checked_add(SignedDuration::from_secs(seconds)).ok())
+            .unwrap_or(Timestamp::UNIX_EPOCH);
         Self {
             sub: email,
-            exp: (now + SignedDuration::from_hours(expiry_hours as i64)).as_second(),
+            exp: expiry.as_second(),
             iat: now.as_second(),
             jti: Some(Uuid::new_v4().to_string()),
             user_id,
@@ -160,9 +168,7 @@ impl JwtManager {
     ///
     /// Returns `AuthError::JwtError` if token generation fails
     pub fn generate_token(&self, claims: &Claims) -> AuthResult<String> {
-        let header = Header::new(Algorithm::HS256);
-        let token = encode(&header, claims, &self.encoding_key)?;
-        Ok(token)
+        self.encode_token(claims, ACCESS_TYPE)
     }
 
     /// Generate a refresh token
@@ -178,10 +184,15 @@ impl JwtManager {
     /// JWT refresh token string
     pub fn generate_refresh_token(&self, claims: &Claims) -> AuthResult<String> {
         let mut refresh_claims = claims.clone();
-        refresh_claims.exp = (Timestamp::now() + SignedDuration::from_hours(168)).as_second();
+        let now = Timestamp::now();
+        refresh_claims.iat = now.as_second();
+        refresh_claims.exp = now
+            .checked_add(SignedDuration::from_hours(168))
+            .map_err(|error| AuthError::TokenGeneration(error.to_string()))?
+            .as_second();
         refresh_claims.jti = Some(Uuid::new_v4().to_string()); // New JTI for refresh token
 
-        self.generate_token(&refresh_claims)
+        self.encode_token(&refresh_claims, REFRESH_TYPE)
     }
 
     /// Validate and decode a token
@@ -198,8 +209,7 @@ impl JwtManager {
     ///
     /// Returns `AuthError::JwtError` if token is invalid or expired
     pub fn validate_token(&self, token: &str) -> AuthResult<Claims> {
-        let token_data = decode::<Claims>(token, &self.decoding_key, &self.validation)?;
-        Ok(token_data.claims)
+        self.decode_token(token, ACCESS_TYPE)
     }
 
     /// Validate a refresh token
@@ -216,8 +226,21 @@ impl JwtManager {
     ///
     /// Returns `AuthError::JwtError` if token is invalid or expired
     pub fn validate_refresh_token(&self, token: &str) -> AuthResult<Claims> {
-        // Same validation as regular token
-        self.validate_token(token)
+        self.decode_token(token, REFRESH_TYPE)
+    }
+
+    fn encode_token(&self, claims: &Claims, token_type: &str) -> AuthResult<String> {
+        let mut header = Header::new(Algorithm::HS256);
+        header.typ = Some(token_type.to_owned());
+        Ok(encode(&header, claims, &self.encoding_key)?)
+    }
+
+    fn decode_token(&self, token: &str, expected_type: &str) -> AuthResult<Claims> {
+        let token_data = decode::<Claims>(token, &self.decoding_key, &self.validation)?;
+        if token_data.header.typ.as_deref() != Some(expected_type) {
+            return Err(AuthError::InvalidCredentials);
+        }
+        Ok(token_data.claims)
     }
 
     /// Check if token is expired without full validation
@@ -237,6 +260,12 @@ impl JwtManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflowing_expiry_creates_expired_claims() {
+        let claims = Claims::new(1, "user@example.com".into(), vec![], u64::MAX);
+        assert!(claims.is_expired());
+    }
 
     const TEST_SECRET: &str = "test-secret-key-min-32-characters-long";
 
@@ -349,6 +378,14 @@ mod tests {
         assert_eq!(decoded.user_id, 1);
         // Refresh token JTI should be different
         assert_ne!(decoded.jti, claims.jti);
+        assert!(jwt.validate_token(&refresh_token).is_err());
+
+        let access_token = jwt.generate_token(&claims).unwrap();
+        assert!(jwt.validate_refresh_token(&access_token).is_err());
+
+        let legacy = encode(&Header::new(Algorithm::HS256), &claims, &jwt.encoding_key).unwrap();
+        assert!(jwt.validate_token(&legacy).is_err());
+        assert!(jwt.validate_refresh_token(&legacy).is_err());
     }
 
     #[test]

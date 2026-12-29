@@ -8,6 +8,9 @@ pub enum CashierError {
     #[error("Stripe API error: {0}")]
     StripeError(String),
 
+    #[error("Paddle API error: {0}")]
+    PaddleError(String),
+
     #[error("Customer not found: {0}")]
     CustomerNotFound(String),
 
@@ -49,8 +52,15 @@ pub enum CashierError {
 }
 
 impl From<stripe::StripeError> for CashierError {
-    fn from(err: stripe::StripeError) -> Self {
-        CashierError::StripeError(err.to_string())
+    fn from(error: stripe::StripeError) -> Self {
+        let message = match error {
+            stripe::StripeError::Stripe(_, status) => format!("HTTP {status}"),
+            stripe::StripeError::JSONDeserialize(_) => "invalid Stripe response".into(),
+            stripe::StripeError::ClientError(_) => "Stripe transport failed".into(),
+            stripe::StripeError::ConfigError(_) => "invalid Stripe configuration".into(),
+            stripe::StripeError::Timeout => "Stripe request timed out".into(),
+        };
+        Self::StripeError(message)
     }
 }
 
@@ -63,7 +73,14 @@ impl From<sea_orm::DbErr> for CashierError {
 /// Result type for Cashier operations
 pub type CashierResult<T> = Result<T, CashierError>;
 
-pub(crate) fn parse_id<T: std::str::FromStr>(id: &str) -> CashierResult<T> {
-    id.parse()
-        .map_err(|_| CashierError::StripeError("Invalid Stripe ID format".into()))
+pub(crate) fn validate_stripe_id<'a>(id: &'a str, prefixes: &[&str]) -> CashierResult<&'a str> {
+    if prefixes.iter().any(|prefix| id.starts_with(prefix))
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        Ok(id)
+    } else {
+        Err(CashierError::StripeError("Invalid Stripe ID format".into()))
+    }
 }

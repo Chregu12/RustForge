@@ -2,6 +2,7 @@
 
 use crate::ast::{AstNode, BinaryOperator, Expr, UnaryOperator};
 use crate::components::{AttributeBag, ComponentProps, ComponentRegistry};
+use crate::BladeTemplates;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -68,30 +69,15 @@ impl RenderContext {
 
     /// Get variable value from data
     pub fn get_var(&self, name: &str) -> Option<&Value> {
-        // Remove $ prefix if present
+        let name = name.trim();
         let name = name.strip_prefix('$').unwrap_or(name);
-
-        // Support dot notation: user.name
-        if name.contains('.') {
-            let parts: Vec<&str> = name.split('.').collect();
-            let mut current = &self.data;
-
-            for part in parts {
-                match current {
-                    Value::Object(map) => {
-                        current = map.get(part)?;
-                    }
-                    _ => return None,
-                }
-            }
-
-            Some(current)
-        } else {
-            match &self.data {
-                Value::Object(map) => map.get(name),
+        name.split('.')
+            .flat_map(|part| part.split("->"))
+            .try_fold(&self.data, |value, part| match value {
+                Value::Object(map) => map.get(part),
+                Value::Array(array) => array.get(part.parse::<usize>().ok()?),
                 _ => None,
-            }
-        }
+            })
     }
 
     /// Set authenticated state
@@ -122,8 +108,72 @@ impl Compiler {
         Self { escape_html: true }
     }
 
-    /// Compile and execute AST nodes to HTML
+    /// Compile and execute AST nodes to HTML.
     pub fn compile(&self, nodes: &[AstNode], context: &mut RenderContext) -> CompileResult<String> {
+        RenderSession::new(self.escape_html).compile(nodes, context)
+    }
+
+    pub(crate) fn render_named(
+        &self,
+        templates: &BladeTemplates,
+        name: &str,
+        context: &mut RenderContext,
+    ) -> CompileResult<String> {
+        RenderSession {
+            templates: Some(templates),
+            ..RenderSession::new(self.escape_html)
+        }
+        .render_named_template(name, context)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RenderSession<'a> {
+    templates: Option<&'a BladeTemplates>,
+    trusted_html: Option<&'a HashMap<String, String>>,
+    depth: usize,
+    escape_html: bool,
+}
+
+impl RenderSession<'_> {
+    fn new(escape_html: bool) -> Self {
+        Self {
+            templates: None,
+            trusted_html: None,
+            depth: 0,
+            escape_html,
+        }
+    }
+
+    fn render_named_template(
+        &self,
+        name: &str,
+        context: &mut RenderContext,
+    ) -> CompileResult<String> {
+        if !BladeTemplates::within_depth(self.depth) {
+            return Err(CompileError::EvaluationError(
+                "Blade template nesting limit exceeded".into(),
+            ));
+        }
+        let nodes = self
+            .templates
+            .and_then(|templates| templates.get(name))
+            .ok_or_else(|| {
+                CompileError::EvaluationError(format!("Blade template {name:?} is not registered"))
+            })?;
+        let nested = Self {
+            depth: self.depth + 1,
+            ..*self
+        };
+        context.parent = None;
+        let html = nested.compile(nodes, context)?;
+        match context.parent.take() {
+            Some(parent) => nested.render_named_template(&parent, context),
+            None => Ok(html),
+        }
+    }
+
+    fn compile(&self, nodes: &[AstNode], context: &mut RenderContext) -> CompileResult<String> {
         let mut output = String::new();
 
         for node in nodes {
@@ -196,9 +246,7 @@ impl Compiler {
             }
 
             AstNode::Include { template, data: _ } => {
-                // For now, just output a placeholder
-                // In full implementation, this would load and render the included template
-                Ok(format!("<!-- include: {} -->", template))
+                self.render_named_template(template, &mut context.clone())
             }
 
             AstNode::Auth { content } => {
@@ -218,45 +266,71 @@ impl Compiler {
             }
 
             AstNode::Csrf => {
-                Ok(r#"<input type="hidden" name="_token" value="__CSRF_TOKEN__">"#.to_string())
+                let token = context
+                    .get_var("csrf_token")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Ok(format!(
+                    r#"<input type="hidden" name="_token" value="{}">"#,
+                    html_escape(token)
+                ))
             }
 
             AstNode::Method { method } => Ok(format!(
                 r#"<input type="hidden" name="_method" value="{}">"#,
-                method
+                html_escape(method)
             )),
 
             AstNode::Json { variable } => {
-                if let Some(value) = context.get_var(variable) {
-                    Ok(serde_json::to_string(value).unwrap_or_default())
-                } else {
-                    Ok("null".to_string())
-                }
+                let value = context.get_var(variable).unwrap_or(&Value::Null);
+                let json = serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned());
+                // JSON strings must not terminate the surrounding script element.
+                Ok(json.replace('<', r"\u003c"))
             }
 
             AstNode::Dump { variable } => {
-                if let Some(value) = context.get_var(variable) {
-                    Ok(format!(
-                        "<pre>{}</pre>",
-                        serde_json::to_string_pretty(value).unwrap_or_default()
-                    ))
-                } else {
-                    Ok("<pre>null</pre>".to_string())
-                }
+                let value = context.get_var(variable).unwrap_or(&Value::Null);
+                let json =
+                    serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".to_owned());
+                Ok(format!("<pre>{}</pre>", html_escape(&json)))
             }
 
-            AstNode::Error { field } => {
-                // Render validation error messages for the specified field
-                Ok(format!(
-                    r#"{{{{ if let Some(errors) = $errors.get("{}") }}}}
-    <div class="validation-error text-red-600 text-sm mt-1">
-        {{{{ for error in errors }}}}
-            <div>{{{{ error }}}}</div>
-        {{{{ endfor }}}}
-    </div>
-{{{{ endif }}}}"#,
-                    field
-                ))
+            AstNode::Error {
+                field,
+                bag,
+                content,
+                fallback,
+            } => {
+                let errors = match bag {
+                    None => context.data.get("errors"),
+                    Some(bag) => context
+                        .data
+                        .get("error_bags")
+                        .and_then(|bags| bags.get(bag)),
+                };
+                let message = errors
+                    .and_then(|errors| errors.get(field))
+                    .and_then(Value::as_array)
+                    .and_then(|messages| messages.first())
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let Some(message) = message else {
+                    return self.compile(fallback, context);
+                };
+                // A message can only be present when the root data is an object.
+                let old = context
+                    .data
+                    .as_object_mut()
+                    .and_then(|data| data.insert("message".to_owned(), Value::String(message)));
+                let rendered = self.compile(content, context);
+                if let Some(data) = context.data.as_object_mut() {
+                    if let Some(old) = old {
+                        data.insert("message".to_owned(), old);
+                    } else {
+                        data.remove("message");
+                    }
+                }
+                rendered
             }
 
             AstNode::Custom { name, args } => {
@@ -305,40 +379,111 @@ impl Compiler {
         children: &[AstNode],
         context: &mut RenderContext,
     ) -> CompileResult<String> {
-        // Clone the registry Arc to avoid borrow checker issues
-        let registry = context
-            .component_registry
-            .as_ref()
-            .ok_or_else(|| {
-                CompileError::EvaluationError("Component registry not available".to_string())
-            })?
-            .clone();
+        let mut props = ComponentProps::new();
+        let mut attr_bag = AttributeBag::new();
+        for (key, source) in attributes {
+            // Double colons escape server-side evaluation (for client syntax).
+            let (key, value) = match key.strip_prefix("::") {
+                Some(key) => (format!(":{key}"), Value::String(source.clone())),
+                None => match key.strip_prefix(':') {
+                    Some(key) => (
+                        key.to_owned(),
+                        context.get_var(source).cloned().unwrap_or_default(),
+                    ),
+                    None => (key.clone(), Value::String(source.clone())),
+                },
+            };
+            if value.is_string() || value.is_number() || value == Value::Bool(true) {
+                let html_value = if value == Value::Bool(true) {
+                    String::new()
+                } else {
+                    self.value_to_string(&value)
+                };
+                attr_bag.set(key.clone(), html_value);
+            }
+            props.set(key, value);
+        }
 
-        // Build props from attributes
-        let props = ComponentProps::from_attributes(attributes);
+        let name = if name == "dynamic-component" {
+            let selected = props
+                .get("component")
+                .and_then(Value::as_str)
+                .filter(|name| valid_component_name(name))
+                .ok_or_else(|| {
+                    CompileError::EvaluationError("Invalid dynamic component name".into())
+                })?;
+            attr_bag.remove("component");
+            selected.to_owned()
+        } else {
+            name.to_owned()
+        };
+        if !valid_component_name(&name) {
+            return Err(CompileError::EvaluationError(
+                "Invalid component name".into(),
+            ));
+        }
 
-        // Build attribute bag
-        let attr_bag = AttributeBag::from_pairs(attributes.to_vec());
-
-        // Compile slots
         let mut compiled_slots = HashMap::new();
-
-        // Compile named slots
         for (slot_name, slot_nodes) in slots {
             let slot_html = self.compile(slot_nodes, context)?;
             compiled_slots.insert(slot_name.clone(), slot_html);
         }
-
-        // Compile default slot from children
+        let default = self.compile(children, context)?;
         if !children.is_empty() {
-            let default_slot_html = self.compile(children, context)?;
-            compiled_slots.insert("default".to_string(), default_slot_html);
+            compiled_slots.insert("default".to_owned(), default.clone());
         }
 
-        // Render component
-        registry
-            .render_component(name, &props, &attr_bag, &compiled_slots)
-            .map_err(|e| CompileError::EvaluationError(format!("Component render error: {}", e)))
+        if let Some(registry) = context
+            .component_registry
+            .as_ref()
+            .filter(|registry| registry.has(&name))
+        {
+            return registry
+                .render_component(&name, &props, &attr_bag, &compiled_slots)
+                .map_err(|error| {
+                    CompileError::EvaluationError(format!("Component render error: {error}"))
+                });
+        }
+
+        let template = format!("components.{name}");
+        let mut data: serde_json::Map<String, Value> = props.all().into_iter().collect();
+        data.remove("component");
+        let attributes = attr_bag.to_html();
+        let mut trusted_html = HashMap::from([
+            ("slot".to_owned(), default.clone()),
+            ("attributes".to_owned(), attributes.clone()),
+            ("attributes.all".to_owned(), attributes.clone()),
+        ]);
+        data.insert("slot".to_owned(), Value::String(default));
+        data.insert(
+            "attributes".to_owned(),
+            serde_json::json!({
+                "all": attributes,
+                "class": attr_bag.get("class"),
+            }),
+        );
+        let mut named = serde_json::Map::new();
+        for (slot, html) in compiled_slots {
+            if slot == "default" {
+                continue;
+            }
+            // Named slots are direct variables and also available via `slots`.
+            if !matches!(slot.as_str(), "slot" | "slots" | "attributes") {
+                data.insert(slot.clone(), Value::String(html.clone()));
+                trusted_html.insert(slot.clone(), html.clone());
+            }
+            named.insert(slot.clone(), Value::String(html.clone()));
+            trusted_html.insert(format!("slots.{slot}"), html);
+        }
+        data.insert("slots".to_owned(), Value::Object(named));
+        let mut component_context = RenderContext::new(Value::Object(data));
+        component_context.component_registry = context.component_registry.clone();
+        component_context.is_authenticated = context.is_authenticated;
+        RenderSession {
+            trusted_html: Some(&trusted_html),
+            ..*self
+        }
+        .render_named_template(&template, &mut component_context)
     }
 
     /// Compile variable interpolation
@@ -348,30 +493,11 @@ impl Compiler {
         context: &RenderContext,
         escape: bool,
     ) -> CompileResult<String> {
-        // Remove $ and whitespace
         let var_name = var.trim().strip_prefix('$').unwrap_or(var.trim());
-
-        // Check if it's a member access (contains dot)
-        let value = if var_name.contains('.') {
-            // Handle member access: user.name -> get "user" then access "name"
-            let parts: Vec<&str> = var_name.split('.').collect();
-            let mut current = context.get_var(parts[0]);
-
-            // Navigate through the member access chain
-            for part in parts.iter().skip(1) {
-                if let Some(Value::Object(map)) = current {
-                    current = map.get(*part);
-                } else {
-                    current = None;
-                    break;
-                }
-            }
-
-            current
-        } else {
-            context.get_var(var_name)
-        };
-
+        if let Some(html) = self.trusted_html.and_then(|values| values.get(var_name)) {
+            return Ok(html.clone());
+        }
+        let value = context.get_var(var_name);
         if let Some(val) = value {
             let text = self.value_to_string(val);
             if escape && self.escape_html {
@@ -743,19 +869,36 @@ impl Compiler {
                 }
             }
 
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => Ok(self.evaluate_expr(left, context)? && self.evaluate_expr(right, context)?),
+            Expr::BinaryOp {
+                left,
+                op: BinaryOperator::Or,
+                right,
+            } => Ok(self.evaluate_expr(left, context)? || self.evaluate_expr(right, context)?),
             Expr::BinaryOp { left, op, right } => {
                 let left_val = self.resolve_expr(left, context)?;
                 let right_val = self.resolve_expr(right, context)?;
                 self.evaluate_binary_op(&left_val, op, &right_val)
             }
 
-            Expr::UnaryOp { op, expr } => {
-                let val = self.resolve_expr(expr, context)?;
-                match op {
-                    UnaryOperator::Not => Ok(!self.is_truthy(&val)),
-                    UnaryOperator::Negate => Ok(false), // Doesn't make sense for boolean context
+            Expr::UnaryOp { op, expr } => match op {
+                UnaryOperator::Not => Ok(!self.evaluate_expr(expr, context)?),
+                UnaryOperator::Negate => Ok(false),
+                UnaryOperator::Isset => Ok(!self.resolve_expr(expr, context)?.is_null()),
+                UnaryOperator::Empty => {
+                    let value = self.resolve_expr(expr, context)?;
+                    Ok(value.as_str() == Some("0") || !self.is_truthy(&value))
                 }
-            }
+                UnaryOperator::IterableEmpty => match self.resolve_expr(expr, context)? {
+                    Value::Array(values) => Ok(values.is_empty()),
+                    Value::Object(values) => Ok(values.is_empty()),
+                    _ => Ok(true),
+                },
+            },
 
             Expr::Raw(s) => {
                 // For raw expressions, try to get as variable
@@ -823,8 +966,15 @@ impl Compiler {
         right: &Value,
     ) -> CompileResult<bool> {
         match op {
-            BinaryOperator::Equal => Ok(left == right),
-            BinaryOperator::NotEqual => Ok(left != right),
+            BinaryOperator::Equal | BinaryOperator::NotEqual => {
+                let equal = match (left, right) {
+                    (Value::Number(a), Value::Number(b)) if a.is_f64() || b.is_f64() => {
+                        a.as_f64() == b.as_f64()
+                    }
+                    _ => left == right,
+                };
+                Ok(equal == matches!(op, BinaryOperator::Equal))
+            }
 
             BinaryOperator::LessThan => {
                 if let (Some(l), Some(r)) = (left.as_f64(), right.as_f64()) {
@@ -896,6 +1046,16 @@ impl Default for Compiler {
     }
 }
 
+fn valid_component_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.split('.').all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+}
+
 /// HTML escape for safe output
 fn html_escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -910,6 +1070,16 @@ mod tests {
     use super::*;
     use crate::parser_new::Parser;
     use serde_json::json;
+
+    #[test]
+    fn json_data_cannot_end_the_surrounding_script_element() {
+        let data = json!({"description": "A </ScRiPt> B < C", "children": ["<nested>"]});
+        let nodes = Parser::parse("@json($item)").unwrap();
+        let mut context = RenderContext::new(json!({"item": data.clone()}));
+        let html = Compiler::new().compile(&nodes, &mut context).unwrap();
+        assert!(!html.contains('<'), "{html}");
+        assert_eq!(serde_json::from_str::<Value>(&html).unwrap(), data);
+    }
 
     #[test]
     fn test_compile_text() {
@@ -949,6 +1119,50 @@ mod tests {
 
         let html = compiler.compile(&nodes, &mut context).unwrap();
         assert_eq!(html, "<b>Bold</b>");
+    }
+
+    #[test]
+    fn nested_else_and_comparison_conditions_keep_following_content() {
+        let nodes = Parser::parse(
+            "@if($enabled && ($count >= 2 && $count == 2))@if($title == 'a || b')match@else wrong@endif tail@else outer@endif done",
+        ).unwrap();
+        let compiler = Compiler::new();
+        let mut context =
+            RenderContext::new(json!({"enabled": true, "count": 2, "title": "a || b"}));
+        assert_eq!(
+            compiler.compile(&nodes, &mut context).unwrap(),
+            "match tail done"
+        );
+        assert!(Parser::parse("@if($enabled)yes@else no").is_err());
+    }
+
+    #[test]
+    fn conditional_shorthands_distinguish_presence_and_empty_values() {
+        let template = "@isset($a.value)present@else missing@endisset @empty($a.value)empty@endempty @unless($enabled)hidden@endunless @isset($absent)unexpected@endisset @empty($absent)missing@endempty";
+        let nodes = Parser::parse(template).unwrap();
+        let compiler = Compiler::new();
+        let mut context = RenderContext::new(json!({"a": {"value": "0"}, "enabled": false}));
+        assert_eq!(
+            compiler.compile(&nodes, &mut context).unwrap(),
+            "present empty hidden  missing"
+        );
+        assert!(Parser::parse("@unless($enabled)body@endif").is_err());
+    }
+
+    #[test]
+    fn forelse_supports_empty_fallbacks_and_nested_empty_directives() {
+        let template = "@forelse($items as $key => $item)@empty($item)blank@endempty{{ $key }}={{ $item }}@empty none@endforelse!";
+        let nodes = Parser::parse(template).unwrap();
+        let compiler = Compiler::new();
+        let mut filled = RenderContext::new(json!({"items": {"a": "<p>", "b": ""}}));
+        assert_eq!(
+            compiler.compile(&nodes, &mut filled).unwrap(),
+            "a=&lt;p&gt;blankb=!"
+        );
+        let mut empty = RenderContext::new(json!({"items": []}));
+        assert_eq!(compiler.compile(&nodes, &mut empty).unwrap(), " none!");
+        assert!(Parser::parse("before@endforelse after").is_err());
+        assert!(Parser::parse("@forelse($items as $item) no fallback@endforelse").is_err());
     }
 
     #[test]
@@ -1048,6 +1262,23 @@ mod tests {
 
         let html = compiler.compile(&nodes, &mut context).unwrap();
         assert!(html.contains("PUT"));
+    }
+
+    #[test]
+    fn validation_errors_render_named_bags_and_scope_nested_messages() {
+        let template = r#"{{ $message }}|@error("items.0.name"){{ $message }}|@error('email', 'signup'){{ $message }}@enderror|{{ $message }}@enderror|{{ $message }}|@error('valid')bad@else valid@enderror"#;
+        let nodes = Parser::parse(template).unwrap();
+        let mut context = RenderContext::new(json!({
+            "message": "outside",
+            "errors": { "items.0.name": ["<invalid>", "secondary"], "valid": [] },
+            "error_bags": { "signup": { "email": ["required"] } },
+        }));
+        assert_eq!(
+            Compiler::new().compile(&nodes, &mut context).unwrap(),
+            "outside|&lt;invalid&gt;|required|&lt;invalid&gt;|outside| valid"
+        );
+        assert!(Parser::parse("@error('email')unclosed").is_err());
+        assert!(Parser::parse("@error('email', 'bag', 'extra')ignored@enderror").is_err());
     }
 
     #[test]

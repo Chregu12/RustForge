@@ -4,7 +4,7 @@ use crate::{Address, Attachment, Message};
 use serde::{Deserialize, Serialize};
 
 /// A complete mail representation with typed body
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Mail {
     /// Unique mail ID
     pub id: String,
@@ -76,7 +76,7 @@ impl Mail {
         if self.to.is_empty() {
             return Err("At least one To address is required".into());
         }
-        if self.subject.is_empty() {
+        if self.subject.trim().is_empty() {
             return Err("Subject is required".into());
         }
 
@@ -94,6 +94,7 @@ impl Mail {
             _ => {}
         }
 
+        crate::mime::validate_headers(self)?;
         Ok(())
     }
 
@@ -133,6 +134,15 @@ impl Mail {
             MailBody::Both { text, .. } => Some(text),
             _ => None,
         }
+    }
+}
+
+impl std::fmt::Debug for Mail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Mail")
+            .field("recipients", &self.recipient_count())
+            .field("attachments", &self.attachments.len())
+            .finish_non_exhaustive()
     }
 }
 

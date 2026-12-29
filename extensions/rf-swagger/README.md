@@ -1,9 +1,15 @@
 # rf-swagger
 
-This experimental extension serves a utoipa 6 OpenAPI document through
-Swagger UI and ReDoc on an Axum 0.8 router. It can be merged into
-`rf::app()` before calling `rf::serve`. Describe each operation explicitly
-with `#[utoipa::path]` and include it in `#[openapi(paths(...))]`.
+OpenAPI, Swagger UI and ReDoc integration for RustForge on Axum 0.8.
+[utoipa 6](https://crates.io/crates/utoipa)
+
+## API
+
+- A convenience re-export of `utoipa` and `utoipa::ToSchema`
+- `OpenApiBuilder` — a metadata builder (`title`, `version`, `description`, `contact`, `license`)
+  that produces a `utoipa::openapi::OpenApi` via `build()`
+- `swagger_ui(openapi)` — wraps the passed spec in a `SwaggerUi` router (Swagger UI + JSON endpoint)
+- `redoc(openapi)` — wraps the passed spec in a `Redoc` router
 
 ## Quick start
 
@@ -12,15 +18,14 @@ to update their annotations and spec types to utoipa 6.
 
 ```toml
 [dependencies]
-rf-swagger = { path = "../RustForge/extensions/rf-swagger" }
-utoipa = "6"
+rf-swagger = { path = "../rf-swagger" }
+utoipa = { version = "6", features = ["axum_extras"] }
 axum = "0.8"
 ```
 
 ```rust
-use axum::{Router, routing::get};
 use rf_swagger::{redoc, swagger_ui};
-use utoipa::OpenApi;
+use utoipa::OpenApi as UtoipaOpenApi;
 
 #[utoipa::path(get, path = "/health", responses((status = 200, description = "OK")))]
 async fn health() -> &'static str { "ok" }
@@ -29,9 +34,10 @@ async fn health() -> &'static str { "ok" }
 #[openapi(paths(health))]
 struct ApiDoc;
 
+// 3. Mount the documented API and its documentation
 let spec = ApiDoc::openapi();
-let app: Router = Router::new()
-    .route("/health", get(health))
+let app = axum::Router::<()>::new()
+    .route("/users", axum::routing::get(list_users))
     .merge(swagger_ui(spec.clone()))
     .merge(redoc(spec));
 ```
@@ -53,11 +59,6 @@ Use `OpenApiBuilder::new("Posts", "1.0").description("Post API").build()`
 for a metadata-only document. For endpoint descriptions, use the derived
 document in the example above.
 
-## Verification
+## License
 
-Run `cargo test --locked -p rf-swagger` from the workspace root. The
-[router test](src/lib.rs) checks HTML and CSS responses and compares the
-JSON response with the supplied specification. The crate example also
-compiles as a documentation test.
-
-Licensed under MIT OR Apache-2.0.
+MIT OR Apache-2.0

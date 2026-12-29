@@ -3,14 +3,15 @@
 use crate::{
     client::ClientRepository,
     config::PassportConfig,
+    credential::expires_at,
     errors::{PassportError, PassportResult},
     grants::authorization_code::TokenResponse,
     scope::ScopeRepository,
     token::TokenRepository,
 };
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, TransactionTrait};
 use serde::Deserialize;
-use time::OffsetDateTime;
+use std::collections::HashSet;
 
 /// Client credentials grant token request
 #[derive(Debug, Deserialize)]
@@ -37,6 +38,14 @@ impl<'a> ClientCredentialsGrant<'a> {
         &self,
         request: ClientCredentialsRequest,
     ) -> PassportResult<TokenResponse> {
+        self.issue_scoped_token(request, None).await
+    }
+
+    pub(crate) async fn issue_scoped_token(
+        &self,
+        request: ClientCredentialsRequest,
+        allowed_scopes: Option<&HashSet<String>>,
+    ) -> PassportResult<TokenResponse> {
         // Validate grant is enabled
         if !self.config.enable_client_credentials_grant {
             return Err(PassportError::UnsupportedGrantType(
@@ -52,9 +61,10 @@ impl<'a> ClientCredentialsGrant<'a> {
         }
 
         // Verify client credentials
-        let client_repo = ClientRepository::new(self.db);
+        let tx = self.db.begin().await?;
+        let client_repo = ClientRepository::from_connection(&tx);
         let client = client_repo
-            .verify_credentials(request.client_id, &request.client_secret)
+            .authenticate_locked(request.client_id, Some(&request.client_secret))
             .await?;
 
         // Client credentials grant should use confidential clients
@@ -66,16 +76,25 @@ impl<'a> ClientCredentialsGrant<'a> {
 
         // Parse and validate scopes
         let scopes = self.parse_scopes(&request.scope)?;
+        if let Some(allowed) = allowed_scopes {
+            if scopes.iter().any(|scope| !allowed.contains(scope)) {
+                return Err(PassportError::InvalidScope(
+                    "Scope is not granted to this client".into(),
+                ));
+            }
+        }
 
         // Create access token (no user_id for client credentials)
-        let token_repo = TokenRepository::new(self.db);
-        let access_expires_at = OffsetDateTime::now_utc() + self.config.access_token_duration();
+        let token_repo = TokenRepository::from_connection(&tx);
+        let access_expires_at = expires_at(self.config.access_token_lifetime)?;
 
         let access_token = token_repo
             .create_access_token(None, client.id, scopes, access_expires_at, None)
             .await?;
 
-        // Client credentials grant typically does not issue refresh tokens
+        tx.commit().await?;
+
+        // Client credentials grant does not issue refresh tokens
         let scopes = access_token.get_scopes().join(" ");
         let token_id = access_token.id;
 
@@ -96,14 +115,11 @@ impl<'a> ClientCredentialsGrant<'a> {
             self.config.default_scopes.clone()
         };
 
-        // Validate scopes if scope repository is configured
-        if ScopeRepository::count() > 0 {
-            if let Err(invalid) = ScopeRepository::validate(&scopes) {
-                return Err(PassportError::InvalidScope(format!(
-                    "Invalid scopes: {}",
-                    invalid.join(", ")
-                )));
-            }
+        if let Err(invalid) = ScopeRepository::validate(&scopes) {
+            return Err(PassportError::InvalidScope(format!(
+                "Invalid scopes: {}",
+                invalid.join(", ")
+            )));
         }
 
         Ok(scopes)

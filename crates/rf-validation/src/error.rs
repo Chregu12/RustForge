@@ -23,10 +23,7 @@ impl ValidationErrors {
 
     /// Add an error for a specific field
     pub fn add(&mut self, field: impl Into<String>, error: FieldError) {
-        self.errors
-            .entry(field.into())
-            .or_default()
-            .push(error);
+        self.errors.entry(field.into()).or_default().push(error);
     }
 
     /// Check if there are any errors
@@ -49,10 +46,7 @@ impl ValidationErrors {
         let mut validation_errors = Self::new();
         for (field, messages) in errors {
             for message in messages {
-                validation_errors.add(
-                    field.clone(),
-                    FieldError::new("validation", message),
-                );
+                validation_errors.add(field.clone(), FieldError::new("validation", message));
             }
         }
         validation_errors
@@ -106,42 +100,52 @@ impl FieldError {
 /// Keep nested errors addressable by form clients, e.g. `contacts.1.email`.
 impl From<validator::ValidationErrors> for ValidationErrors {
     fn from(errors: validator::ValidationErrors) -> Self {
-        let mut result = Self::new();
-        result.collect_fields("", errors);
-        result
-    }
-}
-
-impl ValidationErrors {
-    fn collect_fields(&mut self, prefix: &str, errors: validator::ValidationErrors) {
-        use validator::ValidationErrorsKind::{Field, List, Struct};
-
-        for (name, kind) in errors.into_errors() {
-            let path = format!("{prefix}{name}");
-            match kind {
-                Struct(child) => self.collect_fields(&format!("{path}."), *child),
-                List(children) => {
-                    for (index, child) in children {
-                        self.collect_fields(&format!("{path}.{index}."), *child);
-                    }
-                }
-                Field(errors) => {
-                    let target = self.errors.entry(path.clone()).or_default();
-                    for error in errors {
-                        let message = error.message.map(|m| m.into_owned()).unwrap_or_else(|| {
-                            format!("Validation failed for field '{path}'")
-                        });
-                        let mut field = FieldError::new(error.code, message);
-                        if !error.params.is_empty() {
-                            field.params = Some(
-                                error.params.into_iter().map(|(k, v)| (k.into_owned(), v)).collect(),
-                            );
+        fn collect(
+            target: &mut ValidationErrors,
+            prefix: &str,
+            source: validator::ValidationErrors,
+        ) {
+            use validator::ValidationErrorsKind;
+            for (name, kind) in source.0 {
+                let field = if prefix.is_empty() {
+                    name.into_owned()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                match kind {
+                    ValidationErrorsKind::Struct(child) => collect(target, &field, *child),
+                    ValidationErrorsKind::List(children) => {
+                        for (index, child) in children {
+                            collect(target, &format!("{field}.{index}"), *child);
                         }
-                        target.push(field);
+                    }
+                    ValidationErrorsKind::Field(errors) => {
+                        for error in errors {
+                            let mut detail = FieldError::new(
+                                error.code,
+                                error.message.map(|m| m.into_owned()).unwrap_or_else(|| {
+                                    format!("Validation failed for field '{field}'")
+                                }),
+                            );
+                            // Framework validators include submitted values, including secrets.
+                            let params: HashMap<_, _> = error
+                                .params
+                                .into_iter()
+                                .filter(|(key, _)| key.as_ref() != "value")
+                                .map(|(key, value)| (key.into_owned(), value))
+                                .collect();
+                            if !params.is_empty() {
+                                detail.params = Some(params);
+                            }
+                            target.add(&field, detail);
+                        }
                     }
                 }
             }
         }
+        let mut validation_errors = ValidationErrors::new();
+        collect(&mut validation_errors, "", errors);
+        validation_errors
     }
 }
 
@@ -189,6 +193,25 @@ mod tests {
         let params = error.params.unwrap();
         assert_eq!(params.get("min").unwrap(), &serde_json::json!(8));
         assert_eq!(params.get("actual").unwrap(), &serde_json::json!(5));
+    }
+
+    #[test]
+    fn validator_retains_multiple_errors_without_echoing_the_submitted_value() {
+        let mut source = validator::ValidationErrors::new();
+        for code in ["length", "format"] {
+            let mut error = validator::ValidationError::new(code);
+            error.add_param("value".into(), &"secret-password");
+            error.add_param("min".into(), &12);
+            source.add("password", error);
+        }
+        let converted = ValidationErrors::from(source);
+        let errors = converted.get("password").unwrap();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].params.as_ref().unwrap()["min"], 12);
+        let AppError::ValidationFailed { errors } = AppError::from(converted) else {
+            panic!("expected structured validation errors");
+        };
+        assert!(!errors.to_string().contains("secret-password"));
     }
 
     #[test]

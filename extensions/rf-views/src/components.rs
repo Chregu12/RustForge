@@ -149,7 +149,10 @@ pub fn alert_component() -> ComponentRenderer {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        let mut html = format!(r#"<div class="alert alert-{}" role="alert">"#, escape_html(alert_type));
+        let mut html = format!(
+            r#"<div class="alert alert-{}" role="alert">"#,
+            escape_html(alert_type)
+        );
 
         if dismissible {
             html.push_str(
@@ -184,10 +187,16 @@ pub fn card_component() -> ComponentRenderer {
             ));
         }
 
-        html.push_str(&format!(r#"<div class="card-body">{}</div>"#, escape_html(content)));
+        html.push_str(&format!(
+            r#"<div class="card-body">{}</div>"#,
+            escape_html(content)
+        ));
 
         if let Some(footer) = footer {
-            html.push_str(&format!(r#"<div class="card-footer">{}</div>"#, escape_html(footer)));
+            html.push_str(&format!(
+                r#"<div class="card-footer">{}</div>"#,
+                escape_html(footer)
+            ));
         }
 
         html.push_str("</div>");
@@ -263,12 +272,18 @@ pub fn input_component() -> ComponentRenderer {
         let mut html = String::from(r#"<div class="form-group">"#);
 
         if let Some(label_text) = label {
-            html.push_str(&format!(r#"<label for="{}">{}</label>"#, escape_html(name), escape_html(label_text)));
+            html.push_str(&format!(
+                r#"<label for="{}">{}</label>"#,
+                escape_html(name),
+                escape_html(label_text)
+            ));
         }
 
         html.push_str(&format!(
             r#"<input type="{}" name="{}" id="{}" class="form-control"#,
-            escape_html(input_type), escape_html(name), escape_html(name)
+            escape_html(input_type),
+            escape_html(name),
+            escape_html(name)
         ));
 
         if !value.is_empty() {
@@ -283,10 +298,13 @@ pub fn input_component() -> ComponentRenderer {
             html.push_str(r#" required"#);
         }
 
-        html.push_str(">");
+        html.push('>');
 
         if let Some(err) = error {
-            html.push_str(&format!(r#"<span class="error-message">{}</span>"#, escape_html(err)));
+            html.push_str(&format!(
+                r#"<span class="error-message">{}</span>"#,
+                escape_html(err)
+            ));
         }
 
         html.push_str("</div>");

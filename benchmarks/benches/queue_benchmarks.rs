@@ -1,170 +1,170 @@
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use tokio::runtime::Runtime;
+//! Dispatch and Worker throughput using rf-queue's in-process MemoryQueue.
 
-// # Queue Performance Benchmarks
-//
-// Benchmarks for job queue operations:
-// - Job dispatch rate
-// - Job processing throughput
-// - Queue operations (push/pop)
-// - Batch job performance
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use rf_queue::{Job, MemoryQueue, Queue, Worker};
+use serde::{Deserialize, Serialize};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+use tokio::{runtime::Runtime, task::JoinSet};
 
-struct MockJob {
-    id: u64,
+const QUEUE: &str = "default";
+const PAYLOAD_BYTES: usize = 100;
+
+#[derive(Serialize, Deserialize, Job)]
+struct BenchJob {
+    sequence: usize,
     payload: Vec<u8>,
 }
 
-struct MockQueue {
-    counter: Arc<AtomicU64>,
-}
-
-impl MockQueue {
-    fn new() -> Self {
-        Self {
-            counter: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    async fn push(&self, _job: MockJob) {
-        // Simulate queue push (Redis: ~200μs)
-        tokio::time::sleep(tokio::time::Duration::from_micros(200)).await;
-        self.counter.fetch_add(1, Ordering::Relaxed);
-    }
-
-    async fn pop(&self) -> Option<MockJob> {
-        // Simulate queue pop
-        tokio::time::sleep(tokio::time::Duration::from_micros(200)).await;
-        if self.counter.load(Ordering::Relaxed) > 0 {
-            self.counter.fetch_sub(1, Ordering::Relaxed);
-            Some(MockJob {
-                id: 1,
-                payload: vec![0; 100],
-            })
-        } else {
-            None
-        }
-    }
-
-    async fn process_job(&self, _job: MockJob) {
-        // Simulate job processing
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    }
-}
-
-fn benchmark_job_dispatch(c: &mut Criterion) {
-    let mut group = c.benchmark_group("queue/dispatch");
-    let runtime = Runtime::new().unwrap();
-
-    for count in [10, 100, 1000].iter() {
-        group.bench_with_input(BenchmarkId::from_parameter(count), count, |b, &count| {
-            let queue = MockQueue::new();
-
-            b.to_async(&runtime).iter(|| async {
-                for i in 0..count {
-                    queue
-                        .push(MockJob {
-                            id: i,
-                            payload: vec![0; 100],
-                        })
-                        .await;
-                }
-            });
-        });
-    }
-
-    group.finish();
-}
-
-fn benchmark_job_processing(c: &mut Criterion) {
-    let mut group = c.benchmark_group("queue/process");
-    let runtime = Runtime::new().unwrap();
-
-    for count in [10, 50, 100].iter() {
-        group.bench_with_input(BenchmarkId::from_parameter(count), count, |b, &count| {
-            let queue = Arc::new(MockQueue::new());
-
-            b.to_async(&runtime).iter(|| {
-                let queue = queue.clone();
-                async move {
-                    // Pre-populate queue
-                    for i in 0..count {
-                        queue
-                            .push(MockJob {
-                                id: i,
-                                payload: vec![0; 100],
-                            })
-                            .await;
-                    }
-
-                    // Process jobs
-                    for _ in 0..count {
-                        if let Some(job) = queue.pop().await {
-                            queue.process_job(job).await;
-                        }
-                    }
-                }
-            });
-        });
-    }
-
-    group.finish();
-}
-
-fn benchmark_concurrent_workers(c: &mut Criterion) {
-    let mut group = c.benchmark_group("queue/workers");
-    let runtime = Runtime::new().unwrap();
-
-    for workers in [1, 4, 8].iter() {
-        group.bench_with_input(
-            BenchmarkId::from_parameter(workers),
-            workers,
-            |b, &workers| {
-                let queue = Arc::new(MockQueue::new());
-
-                b.to_async(&runtime).iter(|| {
-                    let queue = queue.clone();
-                    async move {
-                        // Pre-populate with 100 jobs
-                        for i in 0..100 {
-                            queue
-                                .push(MockJob {
-                                    id: i,
-                                    payload: vec![0; 100],
-                                })
-                                .await;
-                        }
-
-                        // Spawn workers
-                        let mut handles = Vec::new();
-                        for _ in 0..workers {
-                            let q = queue.clone();
-                            handles.push(tokio::spawn(async move {
-                                for _ in 0..100 / workers {
-                                    if let Some(job) = q.pop().await {
-                                        q.process_job(job).await;
-                                    }
-                                }
-                            }));
-                        }
-
-                        for handle in handles {
-                            let _ = handle.await;
-                        }
-                    }
-                });
-            },
+#[rf_queue::async_trait::async_trait]
+impl rf_queue::JobHandler for BenchJob {
+    async fn handle(&self) -> Result<(), rf_queue::QueueError> {
+        assert_eq!(
+            self.payload.as_slice(),
+            [self.sequence as u8; PAYLOAD_BYTES]
         );
+        Ok(())
     }
+}
 
+fn jobs(count: usize) -> Vec<BenchJob> {
+    (0..count)
+        .map(|sequence| BenchJob {
+            sequence,
+            payload: vec![sequence as u8; PAYLOAD_BYTES],
+        })
+        .collect()
+}
+
+async fn dispatch_all(queue: &Arc<dyn Queue>, jobs: &[BenchJob]) {
+    for job in jobs {
+        job.dispatch(queue).await.unwrap();
+    }
+}
+
+fn benchmark_dispatch(c: &mut Criterion, runtime: &Runtime) {
+    let mut group = c.benchmark_group("queue/dispatch");
+
+    for count in [10, 100, 1000] {
+        group.throughput(Throughput::Elements(count as u64));
+        group.bench_with_input(BenchmarkId::new("memory", count), &count, |b, &count| {
+            let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
+            let batch = jobs(count);
+            b.to_async(runtime).iter_custom(|iterations| {
+                let (queue, batch) = (&queue, &batch);
+                async move {
+                    let mut elapsed = Duration::ZERO;
+                    for _ in 0..iterations {
+                        let start = Instant::now();
+                        dispatch_all(queue, batch).await;
+                        elapsed += start.elapsed();
+
+                        assert_eq!(queue.size(QUEUE).await.unwrap(), count);
+                        queue.clear(QUEUE).await.unwrap();
+                        assert_eq!(queue.size(QUEUE).await.unwrap(), 0);
+                    }
+                    elapsed
+                }
+            });
+        });
+    }
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    benchmark_job_dispatch,
-    benchmark_job_processing,
-    benchmark_concurrent_workers
-);
+async fn process_jobs(worker: &Worker, count: usize) {
+    for _ in 0..count {
+        assert!(worker.work_once().await.unwrap());
+    }
+}
+
+async fn process_concurrently(worker: &Arc<Worker>, count: usize, workers: usize) {
+    let mut tasks = JoinSet::new();
+    for index in 0..workers {
+        let worker = Arc::clone(worker);
+        let jobs_for_worker = count / workers + usize::from(index < count % workers);
+        tasks.spawn(async move { process_jobs(&worker, jobs_for_worker).await });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+}
+
+async fn measure_processing(
+    iterations: u64,
+    queue: &Arc<dyn Queue>,
+    worker: &Arc<Worker>,
+    batch: &[BenchJob],
+    processed: &[AtomicBool],
+    workers: Option<usize>,
+) -> Duration {
+    let mut elapsed = Duration::ZERO;
+    for _ in 0..iterations {
+        dispatch_all(queue, batch).await;
+
+        let start = Instant::now();
+        if let Some(workers) = workers {
+            process_concurrently(worker, batch.len(), workers).await;
+        } else {
+            process_jobs(worker, batch.len()).await;
+        }
+        elapsed += start.elapsed();
+
+        assert_eq!(queue.size(QUEUE).await.unwrap(), 0);
+        assert!(queue.failed().await.unwrap().is_empty());
+        for flag in processed {
+            assert!(flag.swap(false, Ordering::Relaxed));
+        }
+    }
+    elapsed
+}
+
+fn benchmark_queue(c: &mut Criterion) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    benchmark_dispatch(c, &runtime);
+
+    for (group_name, scenarios) in [
+        ("queue/process", vec![(10, None), (50, None), (100, None)]),
+        (
+            "queue/workers",
+            vec![(100, Some(1)), (100, Some(4)), (100, Some(8))],
+        ),
+    ] {
+        let mut group = c.benchmark_group(group_name);
+        for (count, workers) in scenarios {
+            group.throughput(Throughput::Elements(count as u64));
+            group.bench_function(BenchmarkId::new("memory", workers.unwrap_or(count)), |b| {
+                let queue: Arc<dyn Queue> = Arc::new(MemoryQueue::new());
+                let batch = jobs(count);
+                let processed: Arc<[AtomicBool]> =
+                    (0..count).map(|_| AtomicBool::new(false)).collect();
+                let handled = Arc::clone(&processed);
+                let worker = Arc::new(Worker::new(Arc::clone(&queue)).handle::<BenchJob>(
+                    move |job| {
+                        let handled = Arc::clone(&handled);
+                        Box::pin(async move {
+                            rf_queue::JobHandler::handle(&job).await?;
+                            assert!(!handled[job.sequence].swap(true, Ordering::Relaxed));
+                            Ok(())
+                        })
+                    },
+                ));
+
+                b.to_async(&runtime).iter_custom(|iterations| {
+                    measure_processing(iterations, &queue, &worker, &batch, &processed, workers)
+                });
+            });
+        }
+        group.finish();
+    }
+}
+
+criterion_group!(benches, benchmark_queue);
 criterion_main!(benches);

@@ -2,8 +2,10 @@
 
 use crate::{EntryType, Telescope};
 use axum::{
-    extract::{Query, State},
-    response::{Html, IntoResponse},
+    extract::{OriginalUri, Path, Query, Request, State},
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -15,30 +17,104 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct Dashboard {
     telescope: Telescope,
+    allowed: Option<Vec<EntryType>>,
 }
 
 impl Dashboard {
     /// Create a new dashboard
     pub fn new(telescope: Telescope) -> Self {
-        Self { telescope }
+        Self {
+            telescope,
+            allowed: None,
+        }
     }
 
-    /// Build the router
+    /// Mount behind your own authentication and authorization middleware.
     pub fn router(self) -> Router {
+        if !self.telescope.is_enabled() {
+            return Router::new();
+        }
         let state = Arc::new(self);
 
         Router::new()
             .route("/", get(index_handler))
             .route("/api/stats", get(stats_handler))
-            .route("/api/entries", get(entries_handler))
-            .route("/api/requests", get(requests_handler))
-            .route("/api/queries", get(queries_handler))
-            .route("/api/exceptions", get(exceptions_handler))
-            .route("/api/cache", get(cache_handler))
-            .route("/api/jobs", get(jobs_handler))
-            .route("/api/mail", get(mail_handler))
+            .route("/api/entry/{id}", get(detail_handler))
+            .route("/api/pulse", get(pulse_handler))
+            .route(
+                "/dashboard.js",
+                get(|| async { javascript(include_str!("dashboard.js")) }),
+            )
+            .route(
+                "/pulse-panel.js",
+                get(|| async { javascript(include_str!("pulse/panel.js")) }),
+            )
+            .route("/api/{kind}", get(entries_handler))
+            .layer(axum::middleware::map_response(no_cache))
             .with_state(state)
     }
+
+    /// Mount an operator dashboard restricted to explicit watcher types. The
+    /// same scope protects lists, totals, and direct links to individual entries.
+    pub fn authorized_types(
+        mut self,
+        allowed: Vec<EntryType>,
+        check: impl Fn(&Request) -> bool + Clone + Send + Sync + 'static,
+    ) -> Router {
+        self.allowed = Some(allowed);
+        self.authorized(check)
+    }
+
+    fn allows(&self, kind: &EntryType) -> bool {
+        self.allowed
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(kind))
+    }
+
+    /// Check the application's authenticated operator identity on every request.
+    pub fn authorized(
+        self,
+        check: impl Fn(&Request) -> bool + Clone + Send + Sync + 'static,
+    ) -> Router {
+        if !self.telescope.is_enabled() {
+            return Router::new();
+        }
+        authorize(self.router(), check)
+    }
+}
+
+pub(crate) fn authorize(
+    router: Router,
+    check: impl Fn(&Request) -> bool + Clone + Send + Sync + 'static,
+) -> Router {
+    router.route_layer(middleware::from_fn(move |request: Request, next: Next| {
+        let allowed = check(&request);
+        async move {
+            if allowed {
+                next.run(request).await
+            } else {
+                no_cache(StatusCode::FORBIDDEN.into_response()).await
+            }
+        }
+    }))
+}
+
+pub(crate) async fn no_cache(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
 }
 
 /// Query parameters for filtering entries
@@ -48,6 +124,7 @@ struct EntryQuery {
     page: usize,
     #[serde(default = "default_per_page")]
     per_page: usize,
+    tag: Option<String>,
 }
 
 fn default_per_page() -> usize {
@@ -56,675 +133,351 @@ fn default_per_page() -> usize {
 
 /// Start the dashboard server
 pub async fn serve(telescope: Telescope, addr: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        telescope.is_enabled(),
+        "Telescope is disabled in this environment"
+    );
+    let bind_addr = tokio::net::lookup_host(addr)
+        .await?
+        .find(|address| address.ip().is_loopback())
+        .ok_or_else(|| {
+            anyhow::anyhow!("The standalone Telescope dashboard requires a loopback address")
+        })?;
     let dashboard = Dashboard::new(telescope);
     let app = dashboard.router();
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("Telescope dashboard running on http://{}", addr);
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    println!(
+        "Telescope dashboard running on http://{}",
+        listener.local_addr()?
+    );
 
     axum::serve(listener, app).await?;
     Ok(())
 }
 
 /// Index page handler
-async fn index_handler() -> impl IntoResponse {
-    Html(DASHBOARD_HTML)
+async fn index_handler(
+    State(dashboard): State<Arc<Dashboard>>,
+    OriginalUri(uri): OriginalUri,
+) -> impl IntoResponse {
+    let options = EntryType::all_types()
+        .iter()
+        .filter(|kind| dashboard.allows(kind))
+        .map(EntryType::section)
+        .map(|section| format!("<option>{section}</option>"))
+        .collect::<String>();
+    let pulse = dashboard.allowed.is_none();
+    let template = include_str!("dashboard.html")
+        .replace("{{watcher-types}}", &options)
+        .replace(
+            "{{pulse-heading}}",
+            if pulse { "<h2>Pulse</h2>" } else { "" },
+        );
+    dashboard_page_with_pulse(uri.path(), &template, pulse)
 }
 
-/// Stats API handler
+pub(crate) fn javascript(source: &'static str) -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+        source,
+    )
+}
+
+#[cfg(feature = "distributed-pulse")]
+pub(crate) fn dashboard_page(path: &str, template: &str) -> impl IntoResponse {
+    dashboard_page_with_pulse(path, template, true)
+}
+
+fn dashboard_page_with_pulse(path: &str, template: &str, pulse: bool) -> impl IntoResponse {
+    let path = path
+        .trim_end_matches('/')
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let html = template
+        .replace(
+            "{{pulse-panel}}",
+            if pulse {
+                include_str!("pulse/panel.html")
+            } else {
+                ""
+            },
+        )
+        .replace("./dashboard.js", &format!("{path}/dashboard.js"));
+    (
+        [(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        )],
+        Html(html),
+    )
+}
+
+/// Return counts from one consistent snapshot, even while requests arrive.
 async fn stats_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let storage = dashboard.telescope.storage();
-
-    let total_entries = storage.count(None).await;
-    let requests = storage.count(Some(EntryType::Request)).await;
-    let queries = storage.count(Some(EntryType::Query)).await;
-    let exceptions = storage.count(Some(EntryType::Exception)).await;
-    let cache = storage.count(Some(EntryType::Cache)).await;
-    let jobs = storage.count(Some(EntryType::Job)).await;
-    let mail = storage.count(Some(EntryType::Mail)).await;
-
-    Json(json!({
-        "total_entries": total_entries,
-        "requests": requests,
-        "queries": queries,
-        "exceptions": exceptions,
-        "cache": cache,
-        "jobs": jobs,
-        "mail": mail,
-    }))
+    match dashboard
+        .telescope
+        .storage()
+        .stats(dashboard.allowed.as_deref())
+        .await
+    {
+        Ok(stats) => Json(stats).into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
-/// Entries API handler
+/// Apply the same bounds to each tab and to the combined history.
 async fn entries_handler(
     State(dashboard): State<Arc<Dashboard>>,
+    Path(kind): Path<String>,
     Query(params): Query<EntryQuery>,
-) -> impl IntoResponse {
-    let storage = dashboard.telescope.storage();
-    let (entries, total) = storage.paginate(None, params.page, params.per_page).await;
-
+) -> Response {
+    let entry_type = if kind == "entries" {
+        None
+    } else {
+        let Some(entry_type) = EntryType::all_types()
+            .into_iter()
+            .find(|entry| entry.section() == kind)
+        else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !dashboard.allows(&entry_type) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Some(entry_type)
+    };
+    let per_page = params.per_page.clamp(1, 200);
+    if params.tag.as_ref().is_some_and(|tag| tag.len() > 128) {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let Ok((entries, total)) = dashboard
+        .telescope
+        .storage()
+        .try_paginate_visible(
+            entry_type,
+            dashboard.allowed.as_deref(),
+            params.tag.as_deref(),
+            params.page,
+            per_page,
+        )
+        .await
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     Json(json!({
-        "entries": entries,
+        (kind): entries,
         "total": total,
         "page": params.page,
-        "per_page": params.per_page,
+        "per_page": per_page,
     }))
+    .into_response()
 }
 
-/// Requests API handler
-async fn requests_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let storage = dashboard.telescope.storage();
-    let entries = storage.by_type(EntryType::Request).await;
-
-    Json(json!({
-        "requests": entries,
-    }))
+async fn detail_handler(
+    State(dashboard): State<Arc<Dashboard>>,
+    Path(id): Path<String>,
+) -> Response {
+    match dashboard.telescope.storage().try_get(&id).await {
+        Ok(Some(entry)) if dashboard.allows(&entry.entry_type) => Json(entry).into_response(),
+        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
-/// Queries API handler
-async fn queries_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let storage = dashboard.telescope.storage();
-    let entries = storage.by_type(EntryType::Query).await;
-
-    Json(json!({
-        "queries": entries,
-    }))
+#[derive(Deserialize)]
+pub(crate) struct PulseQuery {
+    hours: Option<i64>,
 }
 
-/// Exceptions API handler
-async fn exceptions_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let storage = dashboard.telescope.storage();
-    let entries = storage.by_type(EntryType::Exception).await;
-
-    Json(json!({
-        "exceptions": entries,
-    }))
+impl PulseQuery {
+    pub(crate) fn hours(self) -> Result<i64, StatusCode> {
+        let hours = self.hours.unwrap_or(1);
+        if !matches!(hours, 1 | 6 | 24 | 168) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(hours)
+    }
 }
 
-/// Cache API handler
-async fn cache_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let storage = dashboard.telescope.storage();
-    let entries = storage.by_type(EntryType::Cache).await;
-
-    Json(json!({
-        "cache": entries,
-    }))
+#[derive(Default, serde::Serialize)]
+struct PulseGroup {
+    count: u64,
+    failures: u64,
+    slow: u64,
+    measured: u64,
+    total_duration_ms: f64,
 }
 
-/// Jobs API handler
-async fn jobs_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let storage = dashboard.telescope.storage();
-    let entries = storage.by_type(EntryType::Job).await;
-
-    Json(json!({
-        "jobs": entries,
-    }))
+async fn pulse_handler(
+    State(dashboard): State<Arc<Dashboard>>,
+    Query(query): Query<PulseQuery>,
+) -> Response {
+    if dashboard.allowed.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let hours = match query.hours() {
+        Ok(hours) => hours,
+        Err(status) => return status.into_response(),
+    };
+    #[cfg(feature = "distributed-pulse")]
+    if let Some(pulse) = &dashboard.telescope.pulse {
+        return crate::pulse::dashboard::snapshot_response(pulse, hours).await;
+    }
+    let Ok((entries, _)) = dashboard
+        .telescope
+        .storage()
+        .try_paginate(None, None, 0, 10_000)
+        .await
+    else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let since = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(hours);
+    let mut groups = std::collections::BTreeMap::<&str, PulseGroup>::new();
+    for entry in entries
+        .into_iter()
+        .take_while(|entry| entry.created_at >= since)
+    {
+        let kind = entry.entry_type.section();
+        let group = groups.entry(kind).or_default();
+        group.count += 1;
+        let duration = entry.content["duration_ms"]
+            .as_f64()
+            .filter(|value| *value >= 0.0);
+        let failed = entry.entry_type == EntryType::Exception
+            || entry.content["status"]
+                .as_u64()
+                .is_some_and(|value| value >= 500)
+            || entry.content["status"] == "failed";
+        group.failures += u64::from(failed);
+        if let Some(duration) = duration {
+            group.measured += 1;
+            group.total_duration_ms += duration;
+            group.slow += u64::from(duration >= 1000.0 || entry.content["is_slow"] == true);
+        }
+    }
+    Json(json!({"hours":hours, "groups":groups})).into_response()
 }
-
-/// Mail API handler
-async fn mail_handler(State(dashboard): State<Arc<Dashboard>>) -> impl IntoResponse {
-    let storage = dashboard.telescope.storage();
-    let entries = storage.by_type(EntryType::Mail).await;
-
-    Json(json!({
-        "mail": entries,
-    }))
-}
-
-/// Dashboard HTML template
-const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Telescope - Debugging Dashboard</title>
-    <style>
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-
-        body {
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: #f7fafc;
-            min-height: 100vh;
-        }
-
-        .header {
-            background: linear-gradient(135deg, #4c51bf 0%, #667eea 100%);
-            color: white;
-            padding: 2rem;
-            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
-        }
-
-        .header h1 {
-            font-size: 2rem;
-            margin-bottom: 0.5rem;
-        }
-
-        .header p {
-            opacity: 0.9;
-        }
-
-        .container {
-            max-width: 1400px;
-            margin: 0 auto;
-            padding: 2rem;
-        }
-
-        .stats-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 1rem;
-            margin-bottom: 2rem;
-        }
-
-        .stat-card {
-            background: white;
-            border-radius: 8px;
-            padding: 1.5rem;
-            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-        }
-
-        .stat-card h3 {
-            color: #718096;
-            font-size: 0.875rem;
-            text-transform: uppercase;
-            letter-spacing: 0.05em;
-            margin-bottom: 0.5rem;
-        }
-
-        .stat-card .value {
-            font-size: 2rem;
-            font-weight: bold;
-            color: #2d3748;
-        }
-
-        .tabs {
-            display: flex;
-            gap: 0.5rem;
-            margin-bottom: 2rem;
-            border-bottom: 2px solid #e2e8f0;
-        }
-
-        .tab {
-            background: none;
-            border: none;
-            padding: 1rem 1.5rem;
-            cursor: pointer;
-            color: #718096;
-            font-weight: 600;
-            border-bottom: 2px solid transparent;
-            margin-bottom: -2px;
-            transition: all 0.2s;
-        }
-
-        .tab:hover {
-            color: #4c51bf;
-        }
-
-        .tab.active {
-            color: #4c51bf;
-            border-bottom-color: #4c51bf;
-        }
-
-        .panel {
-            background: white;
-            border-radius: 8px;
-            box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-            display: none;
-        }
-
-        .panel.active {
-            display: block;
-        }
-
-        .entry-list {
-            list-style: none;
-        }
-
-        .entry-item {
-            padding: 1.5rem;
-            border-bottom: 1px solid #e2e8f0;
-        }
-
-        .entry-item:last-child {
-            border-bottom: none;
-        }
-
-        .entry-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: start;
-            margin-bottom: 0.5rem;
-        }
-
-        .entry-title {
-            font-weight: 600;
-            color: #2d3748;
-            font-size: 1rem;
-        }
-
-        .entry-time {
-            color: #a0aec0;
-            font-size: 0.875rem;
-        }
-
-        .entry-content {
-            color: #4a5568;
-            font-size: 0.875rem;
-            margin-top: 0.5rem;
-        }
-
-        .code-block {
-            background: #2d3748;
-            color: #e2e8f0;
-            padding: 1rem;
-            border-radius: 4px;
-            overflow-x: auto;
-            font-family: 'Monaco', 'Courier New', monospace;
-            font-size: 0.875rem;
-            margin-top: 0.5rem;
-        }
-
-        .badge {
-            display: inline-block;
-            padding: 0.25rem 0.75rem;
-            border-radius: 12px;
-            font-size: 0.75rem;
-            font-weight: 600;
-        }
-
-        .badge.success {
-            background: #c6f6d5;
-            color: #22543d;
-        }
-
-        .badge.error {
-            background: #fed7d7;
-            color: #742a2a;
-        }
-
-        .badge.warning {
-            background: #feebc8;
-            color: #7c2d12;
-        }
-
-        .badge.info {
-            background: #bee3f8;
-            color: #2c5282;
-        }
-
-        .empty-state {
-            text-align: center;
-            padding: 4rem 2rem;
-            color: #a0aec0;
-        }
-
-        .empty-state svg {
-            width: 64px;
-            height: 64px;
-            margin-bottom: 1rem;
-            opacity: 0.5;
-        }
-
-        .refresh-btn {
-            position: fixed;
-            bottom: 2rem;
-            right: 2rem;
-            background: #4c51bf;
-            color: white;
-            border: none;
-            padding: 1rem 1.5rem;
-            border-radius: 8px;
-            cursor: pointer;
-            font-weight: 600;
-            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
-            transition: all 0.2s;
-        }
-
-        .refresh-btn:hover {
-            background: #434190;
-            transform: translateY(-2px);
-            box-shadow: 0 6px 8px rgba(0, 0, 0, 0.15);
-        }
-
-        .duration {
-            color: #ed8936;
-            font-weight: 600;
-        }
-
-        .slow {
-            color: #e53e3e;
-        }
-    </style>
-</head>
-<body>
-    <div class="header">
-        <h1>🔭 Telescope</h1>
-        <p>Debugging Dashboard</p>
-    </div>
-
-    <div class="container">
-        <div class="stats-grid">
-            <div class="stat-card">
-                <h3>Total Entries</h3>
-                <div class="value" id="total-entries">0</div>
-            </div>
-            <div class="stat-card">
-                <h3>Requests</h3>
-                <div class="value" id="stat-requests">0</div>
-            </div>
-            <div class="stat-card">
-                <h3>Queries</h3>
-                <div class="value" id="stat-queries">0</div>
-            </div>
-            <div class="stat-card">
-                <h3>Exceptions</h3>
-                <div class="value" id="stat-exceptions">0</div>
-            </div>
-            <div class="stat-card">
-                <h3>Jobs</h3>
-                <div class="value" id="stat-jobs">0</div>
-            </div>
-            <div class="stat-card">
-                <h3>Mail</h3>
-                <div class="value" id="stat-mail">0</div>
-            </div>
-        </div>
-
-        <div class="tabs">
-            <button class="tab active" data-tab="all">All</button>
-            <button class="tab" data-tab="requests">Requests</button>
-            <button class="tab" data-tab="queries">Queries</button>
-            <button class="tab" data-tab="exceptions">Exceptions</button>
-            <button class="tab" data-tab="jobs">Jobs</button>
-            <button class="tab" data-tab="mail">Mail</button>
-        </div>
-
-        <div id="panel-all" class="panel active">
-            <ul class="entry-list" id="entries-all"></ul>
-        </div>
-
-        <div id="panel-requests" class="panel">
-            <ul class="entry-list" id="entries-requests"></ul>
-        </div>
-
-        <div id="panel-queries" class="panel">
-            <ul class="entry-list" id="entries-queries"></ul>
-        </div>
-
-        <div id="panel-exceptions" class="panel">
-            <ul class="entry-list" id="entries-exceptions"></ul>
-        </div>
-
-        <div id="panel-jobs" class="panel">
-            <ul class="entry-list" id="entries-jobs"></ul>
-        </div>
-
-        <div id="panel-mail" class="panel">
-            <ul class="entry-list" id="entries-mail"></ul>
-        </div>
-    </div>
-
-    <button class="refresh-btn" onclick="loadData()">Refresh</button>
-
-    <script>
-        // Tab switching
-        document.querySelectorAll('.tab').forEach(tab => {
-            tab.addEventListener('click', () => {
-                document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-                document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
-
-                tab.classList.add('active');
-                document.getElementById(`panel-${tab.dataset.tab}`).classList.add('active');
-            });
-        });
-
-        async function loadData() {
-            try {
-                // Load stats
-                const statsRes = await fetch('/api/stats');
-                const stats = await statsRes.json();
-
-                document.getElementById('total-entries').textContent = stats.total_entries;
-                document.getElementById('stat-requests').textContent = stats.requests;
-                document.getElementById('stat-queries').textContent = stats.queries;
-                document.getElementById('stat-exceptions').textContent = stats.exceptions;
-                document.getElementById('stat-jobs').textContent = stats.jobs;
-                document.getElementById('stat-mail').textContent = stats.mail;
-
-                // Load entries
-                await loadEntries();
-                await loadRequests();
-                await loadQueries();
-                await loadExceptions();
-                await loadJobs();
-                await loadMail();
-            } catch (error) {
-                console.error('Error loading data:', error);
-            }
-        }
-
-        function escapeHtml(str) {
-            if (str === null || str === undefined) return '';
-            return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#x27;');
-        }
-
-        async function loadEntries() {
-            const res = await fetch('/api/entries');
-            const data = await res.json();
-            const list = document.getElementById('entries-all');
-
-            if (data.entries.length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No entries yet</div></li>';
-                return;
-            }
-
-            list.innerHTML = data.entries.map(entry => `
-                <li class="entry-item">
-                    <div class="entry-header">
-                        <div class="entry-title">${escapeHtml(entry.entry_type)}</div>
-                        <div class="entry-time">${escapeHtml(new Date(entry.created_at).toLocaleString())}</div>
-                    </div>
-                    <div class="entry-content">${escapeHtml(JSON.stringify(entry.content, null, 2).substring(0, 200))}...</div>
-                </li>
-            `).join('');
-        }
-
-        async function loadRequests() {
-            const res = await fetch('/api/requests');
-            const data = await res.json();
-            const list = document.getElementById('entries-requests');
-
-            if (data.requests.length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No requests</div></li>';
-                return;
-            }
-
-            list.innerHTML = data.requests.map(entry => {
-                const req = entry.content;
-                const statusClass = req.status >= 500 ? 'error' : req.status >= 400 ? 'warning' : 'success';
-                return `
-                    <li class="entry-item">
-                        <div class="entry-header">
-                            <div>
-                                <span class="badge ${statusClass}">${escapeHtml(req.status)}</span>
-                                <strong>${escapeHtml(req.method)}</strong> ${escapeHtml(req.path)}
-                            </div>
-                            <div class="entry-time">
-                                <span class="duration">${escapeHtml(req.duration_ms)}ms</span> •
-                                ${escapeHtml(new Date(entry.created_at).toLocaleString())}
-                            </div>
-                        </div>
-                        <div class="entry-content">IP: ${escapeHtml(req.ip_address)}</div>
-                    </li>
-                `;
-            }).join('');
-        }
-
-        async function loadQueries() {
-            const res = await fetch('/api/queries');
-            const data = await res.json();
-            const list = document.getElementById('entries-queries');
-
-            if (data.queries.length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No queries</div></li>';
-                return;
-            }
-
-            list.innerHTML = data.queries.map(entry => {
-                const query = entry.content;
-                const slowClass = query.is_slow ? 'slow' : '';
-                return `
-                    <li class="entry-item">
-                        <div class="entry-header">
-                            <div class="entry-title">${escapeHtml(query.connection)}</div>
-                            <div class="entry-time">
-                                <span class="duration ${slowClass}">${escapeHtml(query.duration_ms.toFixed(2))}ms</span> •
-                                ${escapeHtml(new Date(entry.created_at).toLocaleString())}
-                            </div>
-                        </div>
-                        <div class="code-block">${escapeHtml(query.sql)}</div>
-                        ${query.bindings.length > 0 ? `<div class="entry-content">Bindings: ${escapeHtml(JSON.stringify(query.bindings))}</div>` : ''}
-                    </li>
-                `;
-            }).join('');
-        }
-
-        async function loadExceptions() {
-            const res = await fetch('/api/exceptions');
-            const data = await res.json();
-            const list = document.getElementById('entries-exceptions');
-
-            if (data.exceptions.length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No exceptions</div></li>';
-                return;
-            }
-
-            list.innerHTML = data.exceptions.map(entry => {
-                const exc = entry.content;
-                return `
-                    <li class="entry-item">
-                        <div class="entry-header">
-                            <div>
-                                <span class="badge error">${escapeHtml(exc.exception_type)}</span>
-                                <strong>${escapeHtml(exc.message)}</strong>
-                            </div>
-                            <div class="entry-time">${escapeHtml(new Date(entry.created_at).toLocaleString())}</div>
-                        </div>
-                        ${exc.file ? `<div class="entry-content">${escapeHtml(exc.file)}:${escapeHtml(exc.line)}</div>` : ''}
-                        ${exc.stack_trace && exc.stack_trace.length > 0 ? `<div class="code-block">${escapeHtml(exc.stack_trace.join('\n'))}</div>` : ''}
-                    </li>
-                `;
-            }).join('');
-        }
-
-        async function loadJobs() {
-            const res = await fetch('/api/jobs');
-            const data = await res.json();
-            const list = document.getElementById('entries-jobs');
-
-            if (data.jobs.length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No jobs</div></li>';
-                return;
-            }
-
-            list.innerHTML = data.jobs.map(entry => {
-                const job = entry.content;
-                const statusClass = job.status === 'completed' ? 'success' : job.status === 'failed' ? 'error' : 'info';
-                return `
-                    <li class="entry-item">
-                        <div class="entry-header">
-                            <div>
-                                <span class="badge ${statusClass}">${escapeHtml(job.status)}</span>
-                                <strong>${escapeHtml(job.job_name)}</strong>
-                            </div>
-                            <div class="entry-time">
-                                ${job.duration_ms ? `<span class="duration">${escapeHtml(job.duration_ms)}ms</span> •` : ''}
-                                ${escapeHtml(new Date(entry.created_at).toLocaleString())}
-                            </div>
-                        </div>
-                        <div class="entry-content">Queue: ${escapeHtml(job.queue)}</div>
-                        ${job.error ? `<div class="entry-content" style="color: #e53e3e;">Error: ${escapeHtml(job.error)}</div>` : ''}
-                    </li>
-                `;
-            }).join('');
-        }
-
-        async function loadMail() {
-            const res = await fetch('/api/mail');
-            const data = await res.json();
-            const list = document.getElementById('entries-mail');
-
-            if (data.mail.length === 0) {
-                list.innerHTML = '<li class="empty-state"><div>No mail</div></li>';
-                return;
-            }
-
-            list.innerHTML = data.mail.map(entry => {
-                const mail = entry.content;
-                return `
-                    <li class="entry-item">
-                        <div class="entry-header">
-                            <div>
-                                <strong>${escapeHtml(mail.subject)}</strong>
-                            </div>
-                            <div class="entry-time">${escapeHtml(new Date(entry.created_at).toLocaleString())}</div>
-                        </div>
-                        <div class="entry-content">
-                            From: ${escapeHtml(mail.from)}<br>
-                            To: ${escapeHtml(mail.to.join(', '))}<br>
-                            ${mail.attachments.length > 0 ? `Attachments: ${mail.attachments.length}` : ''}
-                        </div>
-                    </li>
-                `;
-            }).join('');
-        }
-
-        // Load data on page load
-        loadData();
-
-        // Auto-refresh every 10 seconds
-        setInterval(loadData, 10000);
-    </script>
-</body>
-</html>
-"#;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Telescope;
+    use crate::Entry;
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
 
-    #[tokio::test]
-    async fn test_dashboard_creation() {
-        let telescope = Telescope::new();
-        let dashboard = Dashboard::new(telescope);
-        let _router = dashboard.router();
+    async fn get(app: &Router, path: &str) -> Response {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn json(app: &Router, path: &str) -> serde_json::Value {
+        let response = get(app, path).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let bytes = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     #[tokio::test]
-    async fn test_stats_endpoint() {
-        let telescope = Telescope::new();
-        let dashboard = Arc::new(Dashboard::new(telescope));
+    async fn paginates_all_tabs_and_reports_consistent_counts() {
+        let telescope = Telescope::new().enabled_in_production(true);
+        for i in 0..230 {
+            telescope
+                .storage()
+                .store(Entry::new(EntryType::Request, json!({"i":i})))
+                .await;
+        }
+        telescope
+            .storage()
+            .store(Entry::new(EntryType::Job, json!({})))
+            .await;
+        let app = Dashboard::new(telescope).router();
 
-        let response = stats_handler(State(dashboard)).await;
-        // Response should be JSON
-        let _json = response.into_response();
+        let stats = json(&app, "/api/stats").await;
+        assert_eq!(stats["total_entries"], 231);
+        assert_eq!(stats["requests"], 230);
+        assert_eq!(stats["jobs"], 1);
+        let first = json(&app, "/api/requests?per_page=9999").await;
+        assert_eq!(first["requests"].as_array().unwrap().len(), 200);
+        assert_eq!(first["total"], 230);
+        let last = json(&app, "/api/requests?per_page=200&page=1").await;
+        assert_eq!(last["requests"].as_array().unwrap().len(), 30);
+        let empty = json(
+            &app,
+            &format!("/api/entries?page={}&per_page=200", usize::MAX),
+        )
+        .await;
+        assert_eq!(empty["entries"], json!([]));
+        let one = json(&app, "/api/entries?per_page=0").await;
+        assert_eq!(one["per_page"], 1);
+        assert_eq!(one["entries"].as_array().unwrap().len(), 1);
+        for kind in ["jobs", "mail", "exceptions", "queries", "cache"] {
+            let section = json(&app, &format!("/api/{kind}")).await;
+            assert_eq!(
+                section[kind].as_array().unwrap().len(),
+                usize::from(kind == "jobs")
+            );
+        }
+        assert_eq!(
+            get(&app, "/api/unknown").await.status(),
+            StatusCode::NOT_FOUND
+        );
     }
 
-    #[tokio::test]
-    async fn test_entries_endpoint() {
-        let telescope = Telescope::new();
-        let dashboard = Arc::new(Dashboard::new(telescope));
-
-        let params = EntryQuery {
-            page: 0,
-            per_page: 20,
-        };
-
-        let response = entries_handler(State(dashboard), Query(params)).await;
-        let _json = response.into_response();
+    #[test]
+    fn production_requires_opt_in() {
+        // Each environment is isolated from other parallel tests.
+        const CHILD: &str = "RF_TELESCOPE_ENV_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let telescope = Telescope::new().watch_requests();
+                assert!(!telescope.is_enabled());
+                let app = Dashboard::new(telescope.clone()).router();
+                for path in ["/", "/api/stats", "/api/entries"] {
+                    assert_eq!(get(&app, path).await.status(), StatusCode::NOT_FOUND);
+                }
+                assert!(telescope.clone().serve("127.0.0.1:0").await.is_err());
+                let opted_in = telescope.enabled_in_production(true);
+                assert!(opted_in.is_enabled());
+                assert!(opted_in.clone().serve("0.0.0.0:0").await.is_err());
+                assert_eq!(
+                    get(&Dashboard::new(opted_in).router(), "/").await.status(),
+                    StatusCode::OK
+                );
+            });
+            println!("telescope-env-probe-passed");
+            return;
+        }
+        for (app_env, rust_env) in [(" Production ", "testing"), ("local", "PROD")] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .env("APP_ENV", app_env)
+                .env("RUST_ENV", rust_env)
+                .args([
+                    "--exact",
+                    "dashboard::tests::production_requires_opt_in",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("telescope-env-probe-passed"));
+        }
     }
 }

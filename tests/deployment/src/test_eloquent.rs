@@ -2,7 +2,9 @@
 
 #[cfg(test)]
 mod tests {
-    use rf_eloquent::{AttributeBag, AttributeValue, CastRegistry, CastType, EventDispatcher, ModelEvent};
+    use rf_eloquent::{
+        AttributeBag, AttributeValue, CastRegistry, CastType, EventDispatcher, ModelEvent,
+    };
 
     // ── AttributeBag ─────────────────────────────────────────────
 
@@ -36,7 +38,7 @@ mod tests {
     fn attribute_value_variants() {
         let _ = AttributeValue::String("hello".into());
         let _ = AttributeValue::Integer(42);
-        let _ = AttributeValue::Float(3.14);
+        let _ = AttributeValue::Float(3.25);
         let _ = AttributeValue::Boolean(true);
         let _ = AttributeValue::Json(serde_json::json!({"key": "val"}));
         let _ = AttributeValue::Null;

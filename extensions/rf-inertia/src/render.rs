@@ -148,9 +148,10 @@ impl Inertia {
         version: &str,
         root_view: &str,
     ) -> Result<Response> {
-        // Evaluate lazy props if requested
+        // Evaluate lazy props if requested.
+        let partial = InertiaResponse::matches_partial_component(headers, &self.component);
         let mut props = self.props;
-        if InertiaResponse::is_partial_request(headers) {
+        if partial {
             if let Some(only_props) = InertiaResponse::get_partial_props(headers) {
                 for lazy_prop in &self.lazy_props {
                     if only_props.contains(&lazy_prop.key().to_string()) {
@@ -168,7 +169,7 @@ impl Inertia {
         }
 
         // For non-partial requests, exclude deferred props from initial response
-        if !InertiaResponse::is_partial_request(headers) && !self.deferred_keys.is_empty() {
+        if !partial && !self.deferred_keys.is_empty() {
             for key in &self.deferred_keys {
                 props.remove(key);
             }
@@ -188,8 +189,11 @@ impl Inertia {
             response
         };
 
-        // Apply partial filtering if needed
-        let response = response.filter_partial_props(headers);
+        let response = if partial {
+            response.filter_partial_props(headers)
+        } else {
+            response
+        };
 
         // Return JSON for Inertia requests, HTML for regular requests
         if InertiaResponse::is_inertia_request(headers) {

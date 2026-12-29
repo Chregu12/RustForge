@@ -63,16 +63,38 @@ pub enum FilterComponent {
 /// Filter condition that can be applied to queries
 #[derive(Debug, Clone)]
 pub enum FilterCondition {
-    Equals { field: String, value: String },
-    In { field: String, values: Vec<String> },
-    Between { field: String, start: String, end: String },
-    GreaterThan { field: String, value: String },
-    LessThan { field: String, value: String },
-    Like { field: String, pattern: String },
-    Custom { sql: String, bindings: Vec<Value> },
+    Equals {
+        field: String,
+        value: String,
+    },
+    In {
+        field: String,
+        values: Vec<String>,
+    },
+    Between {
+        field: String,
+        start: String,
+        end: String,
+    },
+    GreaterThan {
+        field: String,
+        value: String,
+    },
+    LessThan {
+        field: String,
+        value: String,
+    },
+    Like {
+        field: String,
+        pattern: String,
+    },
+    Custom {
+        sql: String,
+        bindings: Vec<Value>,
+    },
 }
 
-/// Standard filter implementations
+// Standard filter implementations
 
 /// Select filter - filter by specific values
 pub struct SelectFilter {
@@ -245,7 +267,7 @@ impl Filter for DateRangeFilter {
     }
 }
 
-/// Preset filters that can be applied quickly
+// Preset filters that can be applied quickly
 
 /// Active/Inactive filter
 pub struct ActiveFilter;

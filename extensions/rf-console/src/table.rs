@@ -1,4 +1,5 @@
 use crate::colors::Colorize;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone, Copy)]
 pub enum BorderStyle {
@@ -109,23 +110,18 @@ impl TableCell {
 
     fn render(&self, width: usize) -> String {
         let content = strip_ansi(&self.content);
-        let ansi_overhead = self.content.len() - content.len();
-
-        match self.align {
-            Alignment::Left => format!("{:<width$}", self.content, width = width + ansi_overhead),
-            Alignment::Center => {
-                let padding = width.saturating_sub(content.len());
-                let left_pad = padding / 2;
-                let right_pad = padding - left_pad;
-                format!(
-                    "{}{}{}",
-                    " ".repeat(left_pad),
-                    self.content,
-                    " ".repeat(right_pad)
-                )
-            }
-            Alignment::Right => format!("{:>width$}", self.content, width = width + ansi_overhead),
-        }
+        let padding = width.saturating_sub(content.width());
+        let left = match self.align {
+            Alignment::Left => 0,
+            Alignment::Right => padding,
+            Alignment::Center => padding / 2,
+        };
+        format!(
+            "{}{}{}",
+            " ".repeat(left),
+            self.content,
+            " ".repeat(padding - left)
+        )
     }
 }
 
@@ -200,7 +196,7 @@ impl Table {
         if let Some(title) = &self.title {
             let total_width: usize = col_widths.iter().sum::<usize>() + (col_count - 1) * 3 + 2;
             let title_stripped = strip_ansi(title);
-            let padding = total_width.saturating_sub(title_stripped.len() + 2);
+            let padding = total_width.saturating_sub(title_stripped.width() + 2);
             let left_pad = padding / 2;
             let right_pad = padding - left_pad;
 
@@ -251,7 +247,7 @@ impl Table {
         // Check headers
         if let Some(headers) = &self.headers {
             for (idx, cell) in headers.cells.iter().enumerate() {
-                widths[idx] = widths[idx].max(strip_ansi(&cell.content).len());
+                widths[idx] = widths[idx].max(strip_ansi(&cell.content).width());
             }
         }
 
@@ -259,7 +255,7 @@ impl Table {
         for row in &self.rows {
             for (idx, cell) in row.cells.iter().enumerate() {
                 if idx < widths.len() {
-                    widths[idx] = widths[idx].max(strip_ansi(&cell.content).len());
+                    widths[idx] = widths[idx].max(strip_ansi(&cell.content).width());
                 }
             }
         }
@@ -337,23 +333,7 @@ impl Default for Table {
 
 /// Strip ANSI escape codes from a string for length calculation
 fn strip_ansi(s: &str) -> String {
-    let mut result = String::new();
-    let mut chars = s.chars();
-
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            // Skip until 'm'
-            for c in chars.by_ref() {
-                if c == 'm' {
-                    break;
-                }
-            }
-        } else {
-            result.push(ch);
-        }
-    }
-
-    result
+    console::strip_ansi_codes(s).into_owned()
 }
 
 #[cfg(test)]

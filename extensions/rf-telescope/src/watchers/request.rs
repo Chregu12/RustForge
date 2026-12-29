@@ -55,7 +55,23 @@ impl RequestInfo {
     /// Set duration
     pub fn with_duration(mut self, duration_ms: u64) -> Self {
         self.duration_ms = duration_ms;
-        self.completed_at = self.started_at + jiff::SignedDuration::from_millis(duration_ms as i64);
+        self.completed_at = i64::try_from(duration_ms)
+            .ok()
+            .map(jiff::SignedDuration::from_millis)
+            .and_then(|duration| self.started_at.checked_add(duration).ok())
+            .unwrap_or(Timestamp::MAX);
+        self
+    }
+
+    // Requests may contain credentials in arbitrary headers and query fields.
+    // Keep them out of both in-flight state and persisted history.
+    fn without_credentials(mut self) -> Self {
+        if let Some(end) = self.path.find(['?', '#']) {
+            self.path.truncate(end);
+        }
+        self.headers.clear();
+        self.query_params.clear();
+        self.session_id = None;
         self
     }
 
@@ -109,44 +125,21 @@ impl RequestWatcher {
     /// Start tracking a request
     pub async fn start_request(&self, request_id: String, info: RequestInfo) {
         let mut requests = self.active_requests.write().await;
-        requests.insert(request_id, info);
+        requests.insert(request_id, info.without_credentials());
     }
 
     /// Complete a request and store it
     pub async fn complete_request(&self, request_id: String, status: u16, duration_ms: u64) {
-        let mut requests = self.active_requests.write().await;
-
-        if let Some(mut info) = requests.remove(&request_id) {
-            info.status = status;
-            info.duration_ms = duration_ms;
-            info.completed_at =
-                info.started_at + jiff::SignedDuration::from_millis(duration_ms as i64);
-
-            let entry = Entry::new(
-                EntryType::Request,
-                json!({
-                    "method": info.method,
-                    "path": info.path,
-                    "status": info.status,
-                    "duration_ms": info.duration_ms,
-                    "headers": info.headers,
-                    "query_params": info.query_params,
-                    "ip_address": info.ip_address,
-                    "user_id": info.user_id,
-                    "session_id": info.session_id,
-                    "started_at": info.started_at,
-                    "completed_at": info.completed_at,
-                }),
-            )
-            .with_tag(format!("status:{}", info.status))
-            .with_tag(format!("method:{}", info.method));
-
-            self.storage.store(entry).await;
+        let request = self.active_requests.write().await.remove(&request_id);
+        if let Some(info) = request {
+            self.record(info.with_status(status).with_duration(duration_ms))
+                .await;
         }
     }
 
     /// Record a complete request (for simple use cases)
     pub async fn record(&self, info: RequestInfo) {
+        let info = info.without_credentials();
         let entry = Entry::new(
             EntryType::Request,
             json!({
@@ -291,6 +284,6 @@ mod tests {
 
         let requests = watcher.all().await;
         assert_eq!(requests[0].content["user_id"], "user-123");
-        assert_eq!(requests[0].content["session_id"], "session-456");
+        assert!(requests[0].content["session_id"].is_null());
     }
 }

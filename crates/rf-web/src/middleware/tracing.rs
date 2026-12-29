@@ -1,15 +1,28 @@
 //! Tracing middleware for request/response logging
 
+use axum::{extract::MatchedPath, http::Request};
+use rf_core::RequestContext;
 use tower_http::classify::ServerErrorsAsFailures;
-use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
+
+type RequestSpan = fn(&Request<axum::body::Body>) -> tracing::Span;
+
+fn request_span(request: &Request<axum::body::Body>) -> tracing::Span {
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str);
+    let trace_id = request
+        .extensions()
+        .get::<RequestContext>()
+        .map(|ctx| ctx.trace_id());
+    tracing::info_span!("http.request", method = %request.method(), route, trace_id)
+}
 
 /// Create tracing middleware layer
 ///
-/// Logs all HTTP requests and responses with:
-/// - Request method, URI, version
-/// - Response status, latency
-/// - Request/response headers (in trace level)
+/// Logs the HTTP method, matched route, trace ID, response status and latency.
 ///
 /// # Example
 ///
@@ -20,19 +33,11 @@ use tracing::Level;
 /// let app: Router = Router::new()
 ///     .layer(tracing_layer());
 /// ```
-pub fn tracing_layer() -> TraceLayer<tower_http::classify::SharedClassifier<ServerErrorsAsFailures>>
-{
+pub fn tracing_layer(
+) -> TraceLayer<tower_http::classify::SharedClassifier<ServerErrorsAsFailures>, RequestSpan> {
     TraceLayer::new_for_http()
-        .make_span_with(
-            DefaultMakeSpan::new()
-                .level(Level::INFO)
-                .include_headers(true),
-        )
-        .on_response(
-            DefaultOnResponse::new()
-                .level(Level::INFO)
-                .include_headers(true),
-        )
+        .make_span_with(request_span as RequestSpan)
+        .on_response(DefaultOnResponse::new().level(Level::INFO))
 }
 
 #[cfg(test)]

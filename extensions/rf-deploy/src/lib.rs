@@ -13,9 +13,11 @@
 //! [`KubernetesBuilder::liveness_path`] / [`KubernetesBuilder::readiness_path`]
 //! to customise the paths if your app uses different endpoints.
 
-use noyalib::compat::serde_yaml as yaml;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+mod compose_starter;
+mod kubernetes_starter;
 
 /// Deployment errors
 #[derive(Debug, Error)]
@@ -32,126 +34,8 @@ pub enum DeployError {
 
 pub type DeployResult<T> = Result<T, DeployError>;
 
-/// Multi-stage build for a locked, standalone Rust package with sources in
-/// `src/`. Copy additional workspace members or build inputs as needed.
-pub struct DockerfileBuilder {
-    binary: String,
-    rust_version: String,
-    features: Vec<String>,
-    optimize_size: bool,
-    port: u16,
-}
-
-impl DockerfileBuilder {
-    /// Create a new Dockerfile builder
-    pub fn new() -> Self {
-        Self {
-            binary: "app".to_string(),
-            rust_version: "1.96.0-bookworm".to_string(),
-            features: Vec::new(),
-            optimize_size: false,
-            port: 8000,
-        }
-    }
-
-    /// Cargo binary target to build and install as `/app/app`.
-    pub fn binary(mut self, name: impl Into<String>) -> Self {
-        self.binary = name.into();
-        self
-    }
-
-    /// Set Rust version
-    pub fn rust_version(mut self, version: impl Into<String>) -> Self {
-        self.rust_version = version.into();
-        self
-    }
-
-    /// Add a feature
-    pub fn with_feature(mut self, feature: impl Into<String>) -> Self {
-        self.features.push(feature.into());
-        self
-    }
-
-    /// Optimize for binary size
-    pub fn optimize_for_size(mut self) -> Self {
-        self.optimize_size = true;
-        self
-    }
-
-    /// Set exposed port
-    pub fn port(mut self, port: u16) -> Self {
-        self.port = port;
-        self
-    }
-
-    /// Build the Dockerfile
-    pub fn build(&self) -> DeployResult<String> {
-        let valid = |s: &str| {
-            s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
-                && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        };
-        if !valid(&self.binary)
-            || !valid(&self.rust_version)
-            || self.features.iter().any(|feature| !feature.split('/').all(valid))
-        {
-            return Err(DeployError::InvalidConfig(
-                "Expected a Cargo binary name, Rust image tag and individual Cargo feature names".into(),
-            ));
-        }
-        let mut dockerfile = String::new();
-
-        // Build stage
-        dockerfile.push_str(&format!(
-            "# Build stage\nFROM rust:{} AS builder\n\n",
-            self.rust_version
-        ));
-        dockerfile.push_str("WORKDIR /app\n\n");
-        dockerfile.push_str("# Copy manifests\n");
-        dockerfile.push_str("COPY Cargo.toml Cargo.lock ./\n");
-        dockerfile.push_str("COPY src ./src\n\n");
-
-        dockerfile.push_str("# Build application\n");
-        let mut build_cmd = format!("RUN cargo build --locked --release --bin {}", self.binary);
-        if !self.features.is_empty() {
-            build_cmd.push_str(&format!(" --features {}", self.features.join(",")));
-        }
-        dockerfile.push_str(&build_cmd);
-        dockerfile.push_str("\n\n");
-
-        if self.optimize_size {
-            dockerfile.push_str("# Strip binary\n");
-            dockerfile.push_str(&format!("RUN strip target/release/{}\n\n", self.binary));
-        }
-
-        // Runtime stage
-        dockerfile.push_str("# Runtime stage\n");
-        dockerfile.push_str("FROM debian:bookworm-slim\n\n");
-        dockerfile.push_str("# Install runtime dependencies\n");
-        dockerfile.push_str("RUN apt-get update && apt-get install -y \\\n");
-        dockerfile.push_str("    ca-certificates \\\n");
-        dockerfile.push_str("    libssl3 \\\n");
-        dockerfile.push_str("    && rm -rf /var/lib/apt/lists/*\n\n");
-
-        dockerfile.push_str("WORKDIR /app\n\n");
-        dockerfile.push_str("# Copy binary from builder\n");
-        dockerfile.push_str(&format!(
-            "COPY --from=builder /app/target/release/{} /app/app\n\n",
-            self.binary
-        ));
-        dockerfile.push_str("USER 65532:65532\n");
-
-        dockerfile.push_str(&format!("EXPOSE {}\n\n", self.port));
-        dockerfile.push_str("CMD [\"/app/app\"]\n");
-
-        Ok(dockerfile)
-    }
-}
-
-impl Default for DockerfileBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+mod dockerfile;
+pub use dockerfile::DockerfileBuilder;
 
 /// Docker Compose service
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +69,9 @@ pub struct DockerCompose {
 pub struct DockerComposeBuilder {
     services: std::collections::HashMap<String, ComposeService>,
     app_name: String,
+    app_port: Option<u16>,
+    readiness_path: String,
+    starter: Option<compose_starter::Starter>,
 }
 
 impl DockerComposeBuilder {
@@ -193,12 +80,33 @@ impl DockerComposeBuilder {
         Self {
             services: std::collections::HashMap::new(),
             app_name: "app".to_string(),
+            app_port: None,
+            readiness_path: "/health/ready".to_owned(),
+            starter: None,
         }
     }
 
     /// Set application name
     pub fn app_name(mut self, name: impl Into<String>) -> Self {
         self.app_name = name.into();
+        self
+    }
+
+    /// Configure production-style services for a Forge-generated application.
+    ///
+    /// Use with [`Self::app_service`]. Local framework builds require the
+    /// checkout root in `RUSTFORGE_PATH` as the additional `rustforge` context.
+    pub fn forge_starter(mut self, api: bool, local_framework: bool) -> Self {
+        self.starter = Some(compose_starter::Starter {
+            api,
+            local_framework,
+        });
+        self
+    }
+
+    /// Set the path used by the Forge starter's Compose health check.
+    pub fn readiness_path(mut self, path: impl Into<String>) -> Self {
+        self.readiness_path = path.into();
         self
     }
 
@@ -212,11 +120,16 @@ impl DockerComposeBuilder {
         let name = name.into();
         // Keep app_name in sync so postgres_service / redis_service can find us.
         self.app_name = name.clone();
+        self.app_port = Some(port);
         let service = ComposeService {
             build: Some(".".to_string()),
             image: None,
-            ports: vec![format!("{}:{}", port, port)],
-            environment: vec!["RUST_LOG=info".to_string(), format!("PORT={}", port)],
+            ports: vec![format!("127.0.0.1:{port}:{port}")],
+            environment: vec![
+                "RUST_LOG=info".to_string(),
+                "HOST=0.0.0.0".to_string(),
+                format!("PORT={}", port),
+            ],
             depends_on: Vec::new(),
             volumes: None,
             command: None,
@@ -233,24 +146,22 @@ impl DockerComposeBuilder {
             build: None,
             ports: Vec::new(),
             environment: vec![
-                "POSTGRES_USER=postgres".to_string(),
-                "POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}".to_string(),
+                "POSTGRES_USER=forge".to_string(),
+                "POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Supply a database password}".to_string(),
                 "POSTGRES_DB=app".to_string(),
+                "PGDATA=/var/lib/postgresql/forge-data".to_string(),
             ],
             depends_on: Vec::new(),
-            volumes: Some(vec!["postgres_data:/var/lib/postgresql/data".to_string()]),
+            volumes: Some(vec![
+                "postgres_data:/var/lib/postgresql/forge-data".to_string()
+            ]),
             command: None,
         };
 
         self.services.insert("postgres".to_string(), service);
-
-        // Add postgres as dependency to app
         if let Some(app) = self.services.get_mut(&self.app_name) {
             app.depends_on.push("postgres".to_string());
-            app.environment
-                .push("DATABASE_URL=postgres://postgres:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/app".to_string());
         }
-
         self
     }
 
@@ -267,42 +178,27 @@ impl DockerComposeBuilder {
         };
 
         self.services.insert("redis".to_string(), service);
-
-        // Add redis as dependency to app
         if let Some(app) = self.services.get_mut(&self.app_name) {
             app.depends_on.push("redis".to_string());
-            app.environment
-                .push("REDIS_URL=redis://redis:6379".to_string());
         }
-
         self
     }
 
     /// Build the Docker Compose configuration
     pub fn build(&self) -> DeployResult<String> {
+        compose_starter::validate(self)?;
+        if self.starter.is_some()
+            || self.services.contains_key("postgres")
+            || self.services.contains_key("redis")
+        {
+            return compose_starter::build(self, self.starter);
+        }
         let compose = DockerCompose {
             version: String::new(),
             services: self.services.clone(),
         };
-
-        let mut yaml = yaml::to_string(&compose)
-            .map_err(|e| DeployError::SerializationError(e.to_string()))?;
-
-        // Add volumes section if needed
-        let has_postgres = self.services.contains_key("postgres");
-        let has_redis = self.services.contains_key("redis");
-
-        if has_postgres || has_redis {
-            yaml.push_str("\nvolumes:\n");
-            if has_postgres {
-                yaml.push_str("  postgres_data:\n");
-            }
-            if has_redis {
-                yaml.push_str("  redis_data:\n");
-            }
-        }
-
-        Ok(yaml)
+        noyalib::compat::serde_yaml::to_string(&compose)
+            .map_err(|e| DeployError::SerializationError(e.to_string()))
     }
 }
 
@@ -325,6 +221,7 @@ pub struct KubernetesBuilder {
     port: u16,
     liveness_path: String,
     readiness_path: String,
+    starter: Option<kubernetes_starter::Starter>,
 }
 
 impl KubernetesBuilder {
@@ -341,7 +238,17 @@ impl KubernetesBuilder {
             port: 8000,
             liveness_path: "/health/live".to_string(),
             readiness_path: "/health/ready".to_string(),
+            starter: None,
         }
+    }
+
+    /// Configure a Forge-generated application for Kubernetes.
+    ///
+    /// SQLite uses one replica with a persistent volume and a migration init
+    /// container. PostgreSQL uses an external database and a separate Job.
+    pub fn forge_starter(mut self, api: bool, postgres: bool) -> Self {
+        self.starter = Some(kubernetes_starter::Starter { api, postgres });
+        self
     }
 
     /// Override the liveness probe HTTP path (default: `/health/live`).
@@ -374,28 +281,51 @@ impl KubernetesBuilder {
         self
     }
 
-    /// Build the Kubernetes deployment manifest
+    /// Build the Kubernetes Job for migrations against an external PostgreSQL
+    /// database. Run the Job to completion before rolling out the Deployment.
+    pub fn build_migration_job(&self) -> DeployResult<String> {
+        kubernetes_starter::validate(self)?;
+        match self.starter {
+            Some(starter) if starter.postgres => Ok(kubernetes_starter::job(self, starter)),
+            _ => Err(DeployError::InvalidConfig(
+                "A separate migration Job requires a Forge starter with PostgreSQL".into(),
+            )),
+        }
+    }
+
+    /// Build the Kubernetes deployment manifest.
+    ///
+    /// For a Forge SQLite starter, the manifest also includes its PVC.
     pub fn build_deployment(&self) -> DeployResult<String> {
+        kubernetes_starter::validate(self)?;
+        if let Some(starter) = self.starter {
+            return Ok(kubernetes_starter::deployment(self, starter));
+        }
+        let app_name = kubernetes_starter::legacy_scalar(&self.app_name);
+        let namespace = kubernetes_starter::legacy_scalar(&self.namespace);
+        let image = kubernetes_starter::legacy_scalar(&self.image);
+        let liveness = kubernetes_starter::legacy_scalar(&self.liveness_path);
+        let readiness = kubernetes_starter::legacy_scalar(&self.readiness_path);
         let mut yaml = String::new();
 
         yaml.push_str("apiVersion: apps/v1\n");
         yaml.push_str("kind: Deployment\n");
         yaml.push_str("metadata:\n");
-        yaml.push_str(&format!("  name: {}\n", self.app_name));
-        yaml.push_str(&format!("  namespace: {}\n", self.namespace));
+        yaml.push_str(&format!("  name: {}\n", app_name));
+        yaml.push_str(&format!("  namespace: {}\n", namespace));
         yaml.push_str("spec:\n");
         yaml.push_str(&format!("  replicas: {}\n", self.replicas));
         yaml.push_str("  selector:\n");
         yaml.push_str("    matchLabels:\n");
-        yaml.push_str(&format!("      app: {}\n", self.app_name));
+        yaml.push_str(&format!("      app: {}\n", app_name));
         yaml.push_str("  template:\n");
         yaml.push_str("    metadata:\n");
         yaml.push_str("      labels:\n");
-        yaml.push_str(&format!("        app: {}\n", self.app_name));
+        yaml.push_str(&format!("        app: {}\n", app_name));
         yaml.push_str("    spec:\n");
         yaml.push_str("      containers:\n");
-        yaml.push_str(&format!("      - name: {}\n", self.app_name));
-        yaml.push_str(&format!("        image: {}\n", self.image));
+        yaml.push_str(&format!("      - name: {}\n", app_name));
+        yaml.push_str(&format!("        image: {}\n", image));
         yaml.push_str("        ports:\n");
         yaml.push_str(&format!("        - containerPort: {}\n", self.port));
         yaml.push_str("        env:\n");
@@ -403,13 +333,13 @@ impl KubernetesBuilder {
         yaml.push_str("          value: \"info\"\n");
         yaml.push_str("        livenessProbe:\n");
         yaml.push_str("          httpGet:\n");
-        yaml.push_str(&format!("            path: {}\n", self.liveness_path));
+        yaml.push_str(&format!("            path: {liveness}\n"));
         yaml.push_str(&format!("            port: {}\n", self.port));
         yaml.push_str("          initialDelaySeconds: 30\n");
         yaml.push_str("          periodSeconds: 10\n");
         yaml.push_str("        readinessProbe:\n");
         yaml.push_str("          httpGet:\n");
-        yaml.push_str(&format!("            path: {}\n", self.readiness_path));
+        yaml.push_str(&format!("            path: {readiness}\n"));
         yaml.push_str(&format!("            port: {}\n", self.port));
         yaml.push_str("          initialDelaySeconds: 5\n");
         yaml.push_str("          periodSeconds: 5\n");
@@ -419,21 +349,29 @@ impl KubernetesBuilder {
 
     /// Build the Kubernetes service manifest
     pub fn build_service(&self) -> DeployResult<String> {
+        kubernetes_starter::validate_service(self)?;
+        let app_name = kubernetes_starter::legacy_scalar(&self.app_name);
+        let namespace = kubernetes_starter::legacy_scalar(&self.namespace);
+        let service_type = if self.starter.is_some() {
+            "ClusterIP"
+        } else {
+            "LoadBalancer"
+        };
         let mut yaml = String::new();
 
         yaml.push_str("apiVersion: v1\n");
         yaml.push_str("kind: Service\n");
         yaml.push_str("metadata:\n");
-        yaml.push_str(&format!("  name: {}\n", self.app_name));
-        yaml.push_str(&format!("  namespace: {}\n", self.namespace));
+        yaml.push_str(&format!("  name: {}\n", app_name));
+        yaml.push_str(&format!("  namespace: {}\n", namespace));
         yaml.push_str("spec:\n");
         yaml.push_str("  selector:\n");
-        yaml.push_str(&format!("    app: {}\n", self.app_name));
+        yaml.push_str(&format!("    app: {}\n", app_name));
         yaml.push_str("  ports:\n");
         yaml.push_str("  - protocol: TCP\n");
         yaml.push_str(&format!("    port: {}\n", self.port));
         yaml.push_str(&format!("    targetPort: {}\n", self.port));
-        yaml.push_str("  type: LoadBalancer\n");
+        yaml.push_str(&format!("  type: {service_type}\n"));
 
         Ok(yaml)
     }
@@ -496,6 +434,7 @@ impl Default for EnvFileBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use noyalib::compat::serde_yaml as yaml;
 
     #[test]
     fn test_dockerfile_builder() {
@@ -533,14 +472,21 @@ mod tests {
         let document: yaml::Value = yaml::from_str(&compose).unwrap();
         assert!(document.get("version").is_none());
         let app = &document["services"]["my-app"];
-        assert_eq!(app["ports"][0].as_str(), Some("3000:3000"));
+        assert_eq!(app["ports"][0].as_str(), Some("127.0.0.1:3000:3000"));
         assert!(document["services"]["postgres"].get("ports").is_none());
         assert!(document["services"]["redis"].get("ports").is_none());
-        assert_eq!(compose.matches("${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}").count(), 2);
-        assert_eq!(app["depends_on"][0].as_str(), Some("postgres"));
-        assert_eq!(app["depends_on"][1].as_str(), Some("redis"));
-        assert!(document["volumes"].get("postgres_data").unwrap().is_null());
-        assert!(document["volumes"].get("redis_data").unwrap().is_null());
+        assert!(compose.contains("${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"));
+        for backend in ["postgres", "redis"] {
+            assert_eq!(
+                app["depends_on"][backend]["condition"].as_str(),
+                Some("service_healthy")
+            );
+            assert_eq!(
+                document["services"][backend]["network_mode"].as_str(),
+                Some("none")
+            );
+            assert!(document["volumes"].get(format!("{backend}_data")).is_some());
+        }
     }
 
     #[test]
@@ -596,7 +542,7 @@ mod tests {
         assert!(!dockerfile.contains("strip"));
         assert!(dockerfile.contains("FROM rust:1.96.0-bookworm"));
         assert!(dockerfile.contains("COPY src ./src"));
-        assert!(dockerfile.contains("USER 65532:65532"));
+        assert!(dockerfile.contains("USER 10001:10001"));
     }
 
     #[test]
@@ -606,9 +552,11 @@ mod tests {
             .optimize_for_size()
             .build()
             .unwrap();
-        assert!(dockerfile.contains("cargo build --locked --release --bin blog-server"));
+        assert!(dockerfile.contains("cargo build --release --locked --bin blog-server"));
         assert!(dockerfile.contains("strip target/release/blog-server"));
-        assert!(dockerfile.contains("COPY --from=builder /app/target/release/blog-server /app/app"));
+        assert!(dockerfile.contains(
+            "COPY --from=builder /build/target/release/blog-server /usr/local/bin/forge-app"
+        ));
         for name in ["", "..", "two words", "server\nRUN something", "--version"] {
             assert!(DockerfileBuilder::new().binary(name).build().is_err());
         }
@@ -637,9 +585,18 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(!compose.contains("null"), "YAML must not contain any null values; got:\n{compose}");
-        assert!(!compose.contains("build: ~"), "YAML must not contain null build field");
-        assert!(compose.contains("image: postgres:15"), "postgres image must be present");
+        assert!(
+            !compose.contains("null"),
+            "YAML must not contain any null values; got:\n{compose}"
+        );
+        assert!(
+            !compose.contains("build: ~"),
+            "YAML must not contain null build field"
+        );
+        assert!(
+            compose.contains("image: postgres:15"),
+            "postgres image must be present"
+        );
     }
 
     /// A service with only `build` set must NOT emit `image: null` in the YAML.
@@ -650,9 +607,18 @@ mod tests {
             .build()
             .unwrap();
 
-        assert!(!compose.contains("null"), "YAML must not contain any null values; got:\n{compose}");
-        assert!(!compose.contains("image: ~"), "YAML must not contain null image field");
-        assert!(compose.contains("build:"), "build field must be present for app service");
+        assert!(
+            !compose.contains("null"),
+            "YAML must not contain any null values; got:\n{compose}"
+        );
+        assert!(
+            !compose.contains("image: ~"),
+            "YAML must not contain null image field"
+        );
+        assert!(
+            compose.contains("build:"),
+            "build field must be present for app service"
+        );
     }
 
     /// K8s health paths can be overridden from the defaults.
@@ -664,10 +630,22 @@ mod tests {
 
         let deployment = k8s.build_deployment().unwrap();
 
-        assert!(deployment.contains("/healthz"), "custom liveness path must appear");
-        assert!(deployment.contains("/readyz"), "custom readiness path must appear");
-        assert!(!deployment.contains("/health/live"), "default liveness path must not appear");
-        assert!(!deployment.contains("/health/ready"), "default readiness path must not appear");
+        assert!(
+            deployment.contains("/healthz"),
+            "custom liveness path must appear"
+        );
+        assert!(
+            deployment.contains("/readyz"),
+            "custom readiness path must appear"
+        );
+        assert!(
+            !deployment.contains("/health/live"),
+            "default liveness path must not appear"
+        );
+        assert!(
+            !deployment.contains("/health/ready"),
+            "default readiness path must not appear"
+        );
     }
 
     /// Calling app_service with a non-default name then postgres_service must
@@ -681,7 +659,9 @@ mod tests {
             .unwrap();
 
         // The `web` service must declare a dependency on postgres
-        assert!(compose.contains("depends_on") || compose.contains("- postgres"),
-            "web service must depend on postgres; got:\n{compose}");
+        assert!(
+            compose.contains("depends_on") || compose.contains("- postgres"),
+            "web service must depend on postgres; got:\n{compose}"
+        );
     }
 }

@@ -61,6 +61,11 @@ impl<T> NestedResource<T> {
         matches!(self, Self::Loaded(_))
     }
 
+    /// Use with Serde's `skip_serializing_if` for an unloaded relation.
+    pub fn is_not_loaded(&self) -> bool {
+        !self.is_loaded()
+    }
+
     pub fn as_ref(&self) -> Option<&T> {
         match self {
             Self::Loaded(ref v) => Some(v),
@@ -125,8 +130,14 @@ impl ResourceTransformer {
 
     /// Check if a relation should be loaded
     pub fn should_load(&self, relation: &str) -> bool {
-        self.with_relations.contains(&relation.to_string())
-            || self.with_relations.contains(&"*".to_string())
+        !relation.is_empty()
+            && self.with_relations.iter().any(|path| {
+                path == "*"
+                    || path == relation
+                    || path
+                        .strip_prefix(relation)
+                        .is_some_and(|suffix| suffix.starts_with('.'))
+            })
     }
 }
 
@@ -161,12 +172,6 @@ mod tests {
         name: String,
         #[serde(skip_serializing_if = "NestedResource::is_not_loaded")]
         posts: NestedResource<Vec<Post>>,
-    }
-
-    impl NestedResource<Vec<Post>> {
-        fn is_not_loaded(&self) -> bool {
-            !self.is_loaded()
-        }
     }
 
     #[test]
@@ -224,10 +229,12 @@ mod tests {
 
     #[test]
     fn test_resource_transformer() {
-        let transformer = ResourceTransformer::new().with(vec!["posts", "comments"]);
+        let transformer = ResourceTransformer::new().with(vec!["posts.author", "comments"]);
 
         assert!(transformer.should_load("posts"));
         assert!(transformer.should_load("comments"));
+        assert!(transformer.should_load("posts.author"));
+        assert!(!transformer.should_load("post"));
         assert!(!transformer.should_load("likes"));
     }
 

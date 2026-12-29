@@ -13,6 +13,21 @@ pub struct Address {
 }
 
 impl Address {
+    /// Validate the mailbox and display name using the same checks as MIME
+    /// delivery. Errors never include the configured address.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.email.chars().any(char::is_control)
+            || self
+                .name
+                .as_deref()
+                .is_some_and(|name| name.chars().any(char::is_control))
+            || self.email.parse::<lettre::Address>().is_err()
+        {
+            return Err("Invalid mail address or display name".into());
+        }
+        Ok(())
+    }
+
     /// Create new address with email only
     ///
     /// # Example
@@ -73,6 +88,20 @@ impl From<String> for Address {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_checks_mailbox_and_display_name_without_disclosing_inputs() {
+        Address::with_name("valid@example.test", "Zürich")
+            .validate()
+            .unwrap();
+        for address in [
+            Address::new("secret"),
+            Address::new("secret@example.test\r\nBcc: user@example.test"),
+            Address::with_name("user@example.test", "secret\nheader"),
+        ] {
+            assert!(!address.validate().unwrap_err().contains("secret"));
+        }
+    }
 
     #[test]
     fn test_address_new() {

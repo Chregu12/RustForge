@@ -1,0 +1,32 @@
+// This executable mounts the generated starter router exactly as a consumer does.
+__FRONTEND_MODULE__
+mod controllers {
+    pub mod auth;
+    pub mod dashboard;
+}
+mod middleware;
+mod routes {
+    pub mod auth;
+}
+
+#[tokio::main]
+async fn main() {
+    let port = std::env::args()
+        .nth(1)
+        .expect("supply the loopback port")
+        .parse::<u16>()
+        .expect("a valid TCP port");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("bind the private test server");
+    let config = rf_auth_scaffolding::AuthConfig {
+        app_url: format!("http://{}", listener.local_addr().unwrap()),
+        ..Default::default()
+    };
+    let state = routes::auth::connect_state(config, "sqlite://browser.sqlite?mode=rwc", None)
+        .await
+        .expect("connect the generated starter to private SQLite");
+    __FRONTEND_MOUNT__
+    println!("BREEZE_READY={}", listener.local_addr().unwrap().port());
+    axum::serve(listener, app).await.expect("serve Breeze");
+}

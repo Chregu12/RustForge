@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
-from reference_app import Client, check_mail, databases, running_app
+from reference_app import Client, check_mail, databases, running_app, wait_for_mail
 
 
 def register(client):
@@ -102,6 +102,7 @@ def verify(args, work, source, target, recover):
         assert client.request("GET", "/posts", 200) == []
         credentials, accounts = zip(register(client), register(client))
         expected, p95 = workload(client, accounts, args.clients, args.rounds)
+        wait_for_mail(work, len(credentials))
         recover(client)
         marker = client.request("POST", "/posts", 201, {"title": "After backup", "body": "Original"},
                                 accounts[0]["token"])

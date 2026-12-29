@@ -41,6 +41,24 @@
 //!
 //! let app = router.layer(from_fn(capture_request));
 //! ```
+//!
+//! ## Precognition and multipart submissions
+//!
+//! Apply authentication, authorization and CSRF outside the Precognition
+//! layer. Preview requests carry JSON form fields. The write handler can
+//! extract this crate's `Request` on the same route to receive multipart fields
+//! and file bytes on submission. Check required files and validate their bytes
+//! before calling [`UploadedFile::store_as`] with a server-generated name in a
+//! trusted directory. The declared MIME type is client-provided metadata.
+//! Both storage methods return `AlreadyExists` if the destination is occupied.
+//! See [Laravel 13 Precognition uploads](https://laravel.com/docs/13.x/precognition#handling-file-uploads)
+//! and [Laravel 13 file validation](https://laravel.com/docs/13.x/validation#validating-files).
+//!
+//! JSON, form-encoded and multipart parsing use the Axum body limit (2 MiB by
+//! default), with a hard ceiling of 10 MiB. Install `DefaultBodyLimit::max`
+//! outside whichever layer first parses the body, including [`capture_request`]
+//! when installed, to allow a larger request or enforce a smaller limit.
+//! The limit counts multipart headers and any bytes after the ending boundary.
 
 pub mod context;
 pub mod error;
@@ -52,7 +70,7 @@ pub mod user;
 
 // Re-export main types
 pub use context::{
-    all, capture_path_params, capture_request, file, has, input, with_request_context,
+    all, capture_path_params, capture_request, file, has, input, request, with_request_context,
     RequestContext,
 };
 pub use error::{RequestError, RequestResult};

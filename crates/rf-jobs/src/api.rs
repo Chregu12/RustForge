@@ -5,129 +5,97 @@
 
 use crate::error::QueueError;
 use crate::job::Job;
-use crate::queue::{QueueManager, QueuePriority};
-use rf_core::runtime::block_on;
+use crate::queue::{queue_bridge, QueueManager, QueuePriority};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Dispatch a job to its default queue (synchronous API)
-///
-/// # Example
-///
-/// ```ignore
-/// use rf_jobs::{Job, dispatch};
-/// # use async_trait::async_trait;
-/// # use serde::{Serialize, Deserialize};
-/// # #[derive(Serialize, Deserialize)]
-/// # struct SendEmailJob { to: String }
-/// # #[async_trait]
-/// # impl Job for SendEmailJob {
-/// #     async fn handle(&self, _ctx: rf_jobs::JobContext) -> rf_jobs::JobResult { Ok(()) }
-/// # }
-///
-/// let job = SendEmailJob { to: "user@example.com".to_string() };
-/// let job_id = dispatch(job).expect("Failed to dispatch job");
-/// println!("Dispatched job: {}", job_id);
-/// ```
-pub fn dispatch<J: Job>(queue_manager: &QueueManager, job: J) -> Result<Uuid, QueueError> {
-    block_on(async { queue_manager.dispatch(job).await })
+fn dispatch_prepared<J: Job>(
+    manager: &QueueManager,
+    job: J,
+    queue: Option<&str>,
+    priority: Option<QueuePriority>,
+    delay: Option<Duration>,
+) -> Result<Uuid, QueueError> {
+    let dispatch = manager.prepare_dispatch(job, queue, priority)?;
+    queue_bridge().block_on(dispatch.enqueue(delay))
 }
 
-/// Dispatch a job to a specific queue (synchronous API)
-///
-/// # Example
-///
-/// ```ignore
-/// use rf_jobs::{Job, dispatch_to};
-///
-/// let job = SendEmailJob { to: "user@example.com".to_string() };
-/// let job_id = dispatch_to(job, "emails").expect("Failed to dispatch job");
-/// ```
+/// Dispatch a job using its class route and queue default (synchronous API).
+pub fn dispatch<J: Job>(manager: &QueueManager, job: J) -> Result<Uuid, QueueError> {
+    dispatch_prepared(manager, job, None, None, None)
+}
+
+/// Dispatch to an explicit queue on the selected or class-routed connection.
 pub fn dispatch_to<J: Job>(
-    queue_manager: &QueueManager,
+    manager: &QueueManager,
     job: J,
     queue: &str,
 ) -> Result<Uuid, QueueError> {
-    block_on(async { queue_manager.dispatch_to(job, queue).await })
+    dispatch_prepared(manager, job, Some(queue), None, None)
 }
 
-/// Dispatch a job with a delay (synchronous API)
-///
-/// # Example
-///
-/// ```ignore
-/// use rf_jobs::{Job, dispatch_later};
-/// use std::time::Duration;
-///
-/// let job = SendEmailJob { to: "user@example.com".to_string() };
-/// let job_id = dispatch_later(job, Duration::from_secs(300))
-///     .expect("Failed to dispatch delayed job");
-/// ```
+/// Dispatch a delayed job using its class route and queue default.
 pub fn dispatch_later<J: Job>(
-    queue_manager: &QueueManager,
+    manager: &QueueManager,
     job: J,
     delay: Duration,
 ) -> Result<Uuid, QueueError> {
-    block_on(async { queue_manager.dispatch_later(job, delay).await })
+    dispatch_prepared(manager, job, None, None, Some(delay))
 }
 
-/// Dispatch a job with priority (synchronous API)
-///
-/// # Example
-///
-/// ```ignore
-/// use rf_jobs::{Job, dispatch_with_priority, QueuePriority};
-///
-/// let job = SendEmailJob { to: "user@example.com".to_string() };
-/// let job_id = dispatch_with_priority(job, QueuePriority::High)
-///     .expect("Failed to dispatch job");
-/// ```
+/// Dispatch a delayed job to an explicit queue on the selected or class-routed connection.
+pub fn dispatch_later_to<J: Job>(
+    manager: &QueueManager,
+    job: J,
+    queue: &str,
+    delay: Duration,
+) -> Result<Uuid, QueueError> {
+    dispatch_prepared(manager, job, Some(queue), None, Some(delay))
+}
+
+/// Dispatch with the priority suffix on the job's routed or default queue.
 pub fn dispatch_with_priority<J: Job>(
-    queue_manager: &QueueManager,
+    manager: &QueueManager,
     job: J,
     priority: QueuePriority,
 ) -> Result<Uuid, QueueError> {
-    block_on(async { queue_manager.dispatch_with_priority(job, priority).await })
+    dispatch_prepared(manager, job, None, Some(priority), None)
 }
 
-/// Dispatch a job to a specific queue with priority (synchronous API)
-///
-/// # Example
-///
-/// ```ignore
-/// use rf_jobs::{Job, dispatch_on, QueuePriority};
-///
-/// let job = SendEmailJob { to: "user@example.com".to_string() };
-/// let job_id = dispatch_on(job, "emails", QueuePriority::High)
-///     .expect("Failed to dispatch job");
-/// ```
+/// Dispatch to an explicit queue with priority on the selected or class-routed connection.
 pub fn dispatch_on<J: Job>(
-    queue_manager: &QueueManager,
+    manager: &QueueManager,
     job: J,
     queue: &str,
     priority: QueuePriority,
 ) -> Result<Uuid, QueueError> {
-    block_on(async { queue_manager.dispatch_on(job, queue, priority).await })
+    dispatch_prepared(manager, job, Some(queue), Some(priority), None)
 }
 
 /// Get queue size (synchronous API)
 pub fn queue_size(queue_manager: &QueueManager, queue: &str) -> Result<u64, QueueError> {
-    block_on(async { queue_manager.size(queue).await })
+    let manager = queue_manager.clone();
+    let queue = queue.to_owned();
+    queue_bridge().block_on(async move { manager.size(&queue).await })
 }
 
 /// Clear a queue (synchronous API)
 pub fn clear_queue(queue_manager: &QueueManager, queue: &str) -> Result<(), QueueError> {
-    block_on(async { queue_manager.clear(queue).await })
+    let manager = queue_manager.clone();
+    let queue = queue.to_owned();
+    queue_bridge().block_on(async move { manager.clear(&queue).await })
 }
 
 /// Retry a failed job by ID (synchronous API)
 pub fn retry_failed(queue_manager: &QueueManager, job_id: Uuid) -> Result<(), QueueError> {
-    block_on(async { queue_manager.retry_failed(job_id).await })
+    let manager = queue_manager.clone();
+    queue_bridge().block_on(async move { manager.retry_failed(job_id).await })
 }
 
 /// Clear all failed jobs (synchronous API)
 pub fn clear_failed_jobs(queue_manager: &QueueManager) -> Result<(), QueueError> {
-    block_on(async { queue_manager.clear_failed().await })
+    let manager = queue_manager.clone();
+    queue_bridge().block_on(async move { manager.clear_failed().await })
 }
 
 /// Synchronous QueueManager wrapper
@@ -150,13 +118,24 @@ impl SyncQueueManager {
     ///     .expect("Failed to create queue manager");
     /// ```
     pub fn new(redis_url: &str) -> Result<Self, QueueError> {
-        let inner = block_on(async { QueueManager::new(redis_url).await })?;
+        let redis_url = redis_url.to_owned();
+        let inner = queue_bridge().block_on(async move { QueueManager::new(&redis_url).await })?;
         Ok(Self { inner })
     }
 
     /// Get reference to inner async queue manager
     pub fn inner(&self) -> &QueueManager {
         &self.inner
+    }
+
+    /// Register a named Redis connection shared with the underlying manager.
+    pub fn register_connection(&self, name: &str, redis_url: &str) -> Result<(), QueueError> {
+        self.inner.register_connection(name, redis_url)
+    }
+
+    /// Select a connection for all dispatch and direct operations on the returned wrapper.
+    pub fn for_connection(&self, name: &str) -> Result<Self, QueueError> {
+        Ok(Self::from(self.inner.for_connection(name)?))
     }
 
     /// Dispatch a job (synchronous API)
@@ -172,6 +151,26 @@ impl SyncQueueManager {
     /// Dispatch a job with delay (synchronous API)
     pub fn dispatch_later<J: Job>(&self, job: J, delay: Duration) -> Result<Uuid, QueueError> {
         dispatch_later(&self.inner, job, delay)
+    }
+
+    /// Dispatch a delayed job to an explicit queue (synchronous API).
+    pub fn dispatch_later_to<J: Job>(
+        &self,
+        job: J,
+        queue: &str,
+        delay: Duration,
+    ) -> Result<Uuid, QueueError> {
+        dispatch_later_to(&self.inner, job, queue, delay)
+    }
+
+    /// Dispatch to an explicit queue with priority (synchronous API).
+    pub fn dispatch_on<J: Job>(
+        &self,
+        job: J,
+        queue: &str,
+        priority: QueuePriority,
+    ) -> Result<Uuid, QueueError> {
+        dispatch_on(&self.inner, job, queue, priority)
     }
 
     /// Dispatch a job with priority (synchronous API)
@@ -194,6 +193,12 @@ impl SyncQueueManager {
     }
 }
 
+impl From<QueueManager> for SyncQueueManager {
+    fn from(inner: QueueManager) -> Self {
+        Self { inner }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,17 +215,6 @@ mod tests {
     impl Job for TestJob {
         async fn handle(&self, _ctx: JobContext) -> JobResult {
             Ok(())
-        }
-    }
-
-    /// Check if Redis is available for testing
-    async fn redis_available() -> bool {
-        match redis::Client::open("redis://localhost:6379") {
-            Ok(client) => match client.get_multiplexed_async_connection().await {
-                Ok(_) => true,
-                Err(_) => false,
-            },
-            Err(_) => false,
         }
     }
 
@@ -246,15 +240,17 @@ mod tests {
 
     #[tokio::test]
     async fn test_sync_dispatch() {
-        if !redis_available().await {
-            eprintln!("⏭️  Skipping test_sync_dispatch: Redis not available");
+        let Some(url) = crate::live_redis_url() else {
             return;
-        }
+        };
+        let manager = SyncQueueManager::new(&url).unwrap();
+        let queue = format!("test-sync-{}", Uuid::new_v4());
 
-        let manager = SyncQueueManager::new("redis://localhost:6379").unwrap();
-        let job = TestJob { value: 42 };
-
-        let result = manager.dispatch(job);
-        assert!(result.is_ok());
+        // Warm the pool from this current-thread runtime before the sync dispatch.
+        assert_eq!(manager.inner().size(&queue).await.unwrap(), 0);
+        let id = manager.dispatch_to(TestJob { value: 42 }, &queue).unwrap();
+        let payload = manager.inner().pop_nowait(&queue).await.unwrap().unwrap();
+        assert_eq!(payload.id, id);
+        assert_eq!(payload.queue, queue);
     }
 }

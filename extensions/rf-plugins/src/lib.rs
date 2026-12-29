@@ -29,13 +29,37 @@ pub struct CommandContext {
     pub events: Arc<dyn EventPort>,
 }
 
+/// Retain the shape of a command for diagnostics without copying values.
+/// Unknown flags and positional arguments can contain arbitrary application
+/// data. Only documented option names are safe to report.
+pub fn audit_arguments(args: &[String]) -> Vec<String> {
+    args.iter()
+        .map(|arg| {
+            let (option, value) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), false), |(key, _)| (key, true));
+            match option {
+                "--driver" | "--host" | "--port" | "--db-path" | "--db-name" | "--db-user"
+                | "--db-password" | "--root-user" | "--root-password" | "--password"
+                | "--token" | "--key" | "--existing" | "--validate-only" | "--dry-run"
+                | "--force" | "--show" | "--format" | "--verbose" => {
+                    if value {
+                        format!("{option}=[redacted]")
+                    } else {
+                        option.to_owned()
+                    }
+                }
+                _ => "[redacted]".into(),
+            }
+        })
+        .collect()
+}
+
 impl fmt::Debug for CommandContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CommandContext")
-            .field("args", &self.args)
+            .field("args", &audit_arguments(&self.args))
             .field("format", &self.format)
-            .field("metadata", &self.metadata)
-            .field("config", &self.config)
             .field("options", &self.options)
             .finish()
     }

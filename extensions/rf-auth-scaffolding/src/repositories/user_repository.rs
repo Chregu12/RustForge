@@ -4,7 +4,6 @@
 
 use crate::models::User;
 use async_trait::async_trait;
-use serde_json;
 use sqlx::{PgPool, Row};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -15,6 +14,9 @@ use uuid::Uuid;
 pub enum RepositoryError {
     #[error("Database error: {0}")]
     DatabaseError(String),
+
+    #[error("Invalid repository input: {0}")]
+    InvalidInput(&'static str),
 
     #[error("User not found")]
     NotFound,
@@ -38,6 +40,26 @@ pub trait UserRepository: Send + Sync {
     async fn delete(&self, id: Uuid) -> RepositoryResult<()>;
     async fn list(&self, limit: i64, offset: i64) -> RepositoryResult<Vec<User>>;
     async fn count(&self) -> RepositoryResult<i64>;
+}
+
+fn write_error(error: sqlx::Error) -> RepositoryError {
+    if error
+        .as_database_error()
+        .is_some_and(|db| db.is_unique_violation())
+    {
+        RepositoryError::AlreadyExists
+    } else {
+        RepositoryError::DatabaseError(error.to_string())
+    }
+}
+
+fn check_page(limit: i64, offset: i64) -> RepositoryResult<()> {
+    if limit < 0 || offset < 0 {
+        return Err(RepositoryError::InvalidInput(
+            "Limit and offset must be non-negative",
+        ));
+    }
+    Ok(())
 }
 
 /// PostgreSQL User Repository
@@ -136,11 +158,6 @@ impl UserRepository for PostgresUserRepository {
     }
 
     async fn create(&self, user: User) -> RepositoryResult<User> {
-        // Check if email already exists
-        if let Some(_) = self.find_by_email(&user.email).await? {
-            return Err(RepositoryError::AlreadyExists);
-        }
-
         let two_factor_recovery_codes_json = if let Some(codes) = &user.two_factor_recovery_codes {
             Some(
                 serde_json::to_string(codes)
@@ -166,12 +183,13 @@ impl UserRepository for PostgresUserRepository {
         .bind(user.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| RepositoryError::DatabaseError(format!("Failed to insert user: {}", e)))?;
+        .map_err(write_error)?;
 
         Ok(user)
     }
 
-    async fn update(&self, user: User) -> RepositoryResult<User> {
+    async fn update(&self, mut user: User) -> RepositoryResult<User> {
+        user.updated_at = OffsetDateTime::now_utc();
         let two_factor_recovery_codes_json = if let Some(codes) = &user.two_factor_recovery_codes {
             Some(
                 serde_json::to_string(codes)
@@ -194,10 +212,10 @@ impl UserRepository for PostgresUserRepository {
         .bind(&user.two_factor_secret)
         .bind(two_factor_recovery_codes_json)
         .bind(&user.remember_token)
-        .bind(OffsetDateTime::now_utc())
+        .bind(user.updated_at)
         .execute(&self.pool)
         .await
-        .map_err(|e| RepositoryError::DatabaseError(format!("Failed to update user: {}", e)))?;
+        .map_err(write_error)?;
 
         if result.rows_affected() == 0 {
             return Err(RepositoryError::NotFound);
@@ -221,10 +239,11 @@ impl UserRepository for PostgresUserRepository {
     }
 
     async fn list(&self, limit: i64, offset: i64) -> RepositoryResult<Vec<User>> {
+        check_page(limit, offset)?;
         let rows = sqlx::query(
             "SELECT id, name, email, password_hash, email_verified_at, two_factor_secret, two_factor_recovery_codes, remember_token, created_at, updated_at
              FROM users
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, id ASC
              LIMIT $1 OFFSET $2"
         )
         .bind(limit)
@@ -250,143 +269,99 @@ impl UserRepository for PostgresUserRepository {
     }
 }
 
-/// In-Memory User Repository (for testing/development)
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+#[derive(Default)]
+struct MemoryUsers {
+    users: HashMap<Uuid, User>,
+    emails: HashMap<String, Uuid>,
+}
+
+/// In-memory user repository. A single lock keeps both indexes consistent.
+#[derive(Default)]
 pub struct InMemoryUserRepository {
-    users: Arc<RwLock<HashMap<Uuid, User>>>,
-    emails: Arc<RwLock<HashMap<String, Uuid>>>, // email -> user_id mapping
+    state: RwLock<MemoryUsers>,
 }
 
 impl InMemoryUserRepository {
     pub fn new() -> Self {
-        Self {
-            users: Arc::new(RwLock::new(HashMap::new())),
-            emails: Arc::new(RwLock::new(HashMap::new())),
-        }
+        Self::default()
     }
-}
 
-impl Default for InMemoryUserRepository {
-    fn default() -> Self {
-        Self::new()
+    fn read(&self) -> RepositoryResult<RwLockReadGuard<'_, MemoryUsers>> {
+        self.state
+            .read()
+            .map_err(|_| RepositoryError::DatabaseError("User store lock poisoned".into()))
+    }
+
+    fn write(&self) -> RepositoryResult<RwLockWriteGuard<'_, MemoryUsers>> {
+        self.state
+            .write()
+            .map_err(|_| RepositoryError::DatabaseError("User store lock poisoned".into()))
     }
 }
 
 #[async_trait]
 impl UserRepository for InMemoryUserRepository {
     async fn find_by_id(&self, id: Uuid) -> RepositoryResult<Option<User>> {
-        let users = self
-            .users
-            .read()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-        Ok(users.get(&id).cloned())
+        Ok(self.read()?.users.get(&id).cloned())
     }
 
     async fn find_by_email(&self, email: &str) -> RepositoryResult<Option<User>> {
-        let emails = self
+        let state = self.read()?;
+        Ok(state
             .emails
-            .read()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-
-        if let Some(user_id) = emails.get(email) {
-            let users = self
-                .users
-                .read()
-                .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-            Ok(users.get(user_id).cloned())
-        } else {
-            Ok(None)
-        }
+            .get(email)
+            .and_then(|id| state.users.get(id))
+            .cloned())
     }
 
     async fn create(&self, user: User) -> RepositoryResult<User> {
-        // Check if email already exists
-        if let Some(_) = self.find_by_email(&user.email).await? {
+        let mut state = self.write()?;
+        if state.users.contains_key(&user.id) || state.emails.contains_key(&user.email) {
             return Err(RepositoryError::AlreadyExists);
         }
-
-        let mut users = self
-            .users
-            .write()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-        let mut emails = self
-            .emails
-            .write()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-
-        emails.insert(user.email.clone(), user.id);
-        users.insert(user.id, user.clone());
-
+        state.emails.insert(user.email.clone(), user.id);
+        state.users.insert(user.id, user.clone());
         Ok(user)
     }
 
-    async fn update(&self, user: User) -> RepositoryResult<User> {
-        let mut users = self
-            .users
-            .write()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-
-        if !users.contains_key(&user.id) {
-            return Err(RepositoryError::NotFound);
-        }
-
-        // Update email mapping if email changed
-        if let Some(existing) = users.get(&user.id) {
-            if existing.email != user.email {
-                let mut emails = self
-                    .emails
-                    .write()
-                    .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-                emails.remove(&existing.email);
-                emails.insert(user.email.clone(), user.id);
+    async fn update(&self, mut user: User) -> RepositoryResult<User> {
+        let mut state = self.write()?;
+        let existing = state.users.get(&user.id).ok_or(RepositoryError::NotFound)?;
+        if existing.email != user.email {
+            if state.emails.contains_key(&user.email) {
+                return Err(RepositoryError::AlreadyExists);
             }
+            let old_email = existing.email.clone();
+            state.emails.remove(&old_email);
+            state.emails.insert(user.email.clone(), user.id);
         }
-
-        users.insert(user.id, user.clone());
+        user.updated_at = OffsetDateTime::now_utc();
+        state.users.insert(user.id, user.clone());
         Ok(user)
     }
 
     async fn delete(&self, id: Uuid) -> RepositoryResult<()> {
-        let mut users = self
-            .users
-            .write()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-        let mut emails = self
-            .emails
-            .write()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-
-        if let Some(user) = users.remove(&id) {
-            emails.remove(&user.email);
-            Ok(())
-        } else {
-            Err(RepositoryError::NotFound)
-        }
+        let mut state = self.write()?;
+        let user = state.users.remove(&id).ok_or(RepositoryError::NotFound)?;
+        state.emails.remove(&user.email);
+        Ok(())
     }
 
     async fn list(&self, limit: i64, offset: i64) -> RepositoryResult<Vec<User>> {
-        let users = self
-            .users
-            .read()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-
-        let mut user_list: Vec<User> = users.values().cloned().collect();
-        user_list.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-
-        let start = offset as usize;
-        let end = std::cmp::min(start + limit as usize, user_list.len());
-
-        Ok(user_list[start..end].to_vec())
+        check_page(limit, offset)?;
+        let state = self.read()?;
+        let mut users: Vec<_> = state.users.values().collect();
+        users.sort_unstable_by_key(|entry| (std::cmp::Reverse(entry.created_at), entry.id));
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let count = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(users.into_iter().skip(start).take(count).cloned().collect())
     }
 
     async fn count(&self) -> RepositoryResult<i64> {
-        let users = self
-            .users
-            .read()
-            .map_err(|e| RepositoryError::DatabaseError(format!("Lock poisoned: {}", e)))?;
-        Ok(users.len() as i64)
+        Ok(self.read()?.users.len() as i64)
     }
 }
 

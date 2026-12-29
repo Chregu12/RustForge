@@ -30,11 +30,16 @@ pub trait ServiceProvider: Send + Sync {
         Vec::new()
     }
 
+    /// Typed services that trigger lazy registration.
+    fn provides_types(&self) -> Vec<std::any::TypeId> {
+        Vec::new()
+    }
+
     /// Whether this provider is deferred
     ///
     /// Deferred providers are only loaded when one of their services is requested.
     fn is_deferred(&self) -> bool {
-        !self.provides().is_empty()
+        !self.provides().is_empty() || !self.provides_types().is_empty()
     }
 }
 
@@ -53,9 +58,9 @@ macro_rules! service_provider {
     ($name:ident, register: $register:expr) => {
         struct $name;
 
-        #[async_trait::async_trait]
+        #[$crate::async_trait]
         impl $crate::ServiceProvider for $name {
-            async fn register(&self, app: &mut $crate::Application) -> anyhow::Result<()> {
+            async fn register(&self, app: &mut $crate::Application) -> $crate::Result<()> {
                 $register(app).await
             }
         }
@@ -64,13 +69,13 @@ macro_rules! service_provider {
     ($name:ident, register: $register:expr, boot: $boot:expr) => {
         struct $name;
 
-        #[async_trait::async_trait]
+        #[$crate::async_trait]
         impl $crate::ServiceProvider for $name {
-            async fn register(&self, app: &mut $crate::Application) -> anyhow::Result<()> {
+            async fn register(&self, app: &mut $crate::Application) -> $crate::Result<()> {
                 $register(app).await
             }
 
-            async fn boot(&self, app: &$crate::Application) -> anyhow::Result<()> {
+            async fn boot(&self, app: &$crate::Application) -> $crate::Result<()> {
                 $boot(app).await
             }
         }

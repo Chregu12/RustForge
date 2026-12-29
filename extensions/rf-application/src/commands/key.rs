@@ -1,9 +1,12 @@
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use rand::{rngs::OsRng, RngCore};
 use rf_domain::CommandDescriptor;
 use rf_plugins::{AppError, CommandContext, CommandError, CommandResult, FoundryCommand};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use tempfile::NamedTempFile;
 
 /// Command to generate application key
 pub struct KeyGenerateCommand {
@@ -34,85 +37,11 @@ impl FoundryCommand for KeyGenerateCommand {
     }
 
     async fn execute(&self, ctx: CommandContext) -> Result<CommandResult, CommandError> {
-        let force = ctx.args.contains(&"--force".to_string());
-        let show = ctx.args.contains(&"--show".to_string());
-
-        // Generate a new key (32 bytes random)
-        let key = generate_key();
-        let encoded_key = format!("base64:{}", base64_encode(&key));
-
-        if show {
-            return Ok(CommandResult::success(format!(
-                "Generated key: {}",
-                encoded_key
-            )));
-        }
-
-        // Check if .env file exists
-        let env_path = Path::new(".env");
-        if !env_path.exists() {
-            // Copy from .env.example if it exists
-            if Path::new(".env.example").exists() {
-                fs::copy(".env.example", ".env").map_err(|e| {
-                    CommandError::Message(format!("Failed to copy .env.example: {}", e))
-                })?;
-            } else {
-                // Create new .env file
-                let mut file = fs::File::create(".env")
-                    .map_err(|e| CommandError::Message(format!("Failed to create .env: {}", e)))?;
-                writeln!(file, "APP_KEY={}", encoded_key).map_err(|e| {
-                    CommandError::Message(format!("Failed to write to .env: {}", e))
-                })?;
-                return Ok(CommandResult::success(format!(
-                    "Application key set successfully.\nKey: {}",
-                    encoded_key
-                )));
-            }
-        }
-
-        // Read current .env content
-        let env_content = fs::read_to_string(env_path)
-            .map_err(|e| CommandError::Message(format!("Failed to read .env: {}", e)))?;
-
-        // Check if APP_KEY already exists and is not empty
-        let has_key = env_content.lines().any(|line| {
-            line.starts_with("APP_KEY=") && !line.trim_start_matches("APP_KEY=").is_empty()
-        });
-
-        if has_key && !force {
-            return Ok(CommandResult::failure(AppError::new(
-                "APP_KEY_EXISTS",
-                "Application key already exists. Use --force to overwrite.",
-            )));
-        }
-
-        // Update or add APP_KEY in .env
-        let new_content = if env_content.contains("APP_KEY=") {
-            // Replace existing APP_KEY
-            env_content
-                .lines()
-                .map(|line| {
-                    if line.starts_with("APP_KEY=") {
-                        format!("APP_KEY={}", encoded_key)
-                    } else {
-                        line.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            // Add APP_KEY at the end
-            format!("{}\nAPP_KEY={}", env_content.trim(), encoded_key)
-        };
-
-        // Write back to .env
-        fs::write(env_path, new_content)
-            .map_err(|e| CommandError::Message(format!("Failed to write .env: {}", e)))?;
-
-        Ok(CommandResult::success(format!(
-            "Application key set successfully.\nKey: {}",
-            encoded_key
-        )))
+        let flags = || ctx.args.iter().take_while(|arg| *arg != "--");
+        let force = ctx.options.force || flags().any(|arg| arg == "--force");
+        let show = flags().any(|arg| arg == "--show");
+        let dry_run = ctx.options.dry_run || flags().any(|arg| arg == "--dry-run");
+        generate_in(Path::new("."), force, show, dry_run)
     }
 }
 
@@ -162,105 +91,161 @@ impl FoundryCommand for KeyShowCommand {
     }
 }
 
-/// Generate a random 32-byte key
-fn generate_key() -> Vec<u8> {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    (0..32).map(|_| rng.gen()).collect()
+fn app_key(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let key = line.strip_prefix("export ").unwrap_or(line).trim_start();
+    let (name, value) = key.split_once('=')?;
+    (name.trim() == "APP_KEY").then(|| value.trim())
 }
 
-/// Base64 encode bytes
-fn base64_encode(bytes: &[u8]) -> String {
-    let mut buf = String::new();
-    let mut encoder = base64::write::EncoderStringWriter::new(
-        &mut buf,
-        &base64::engine::general_purpose::STANDARD,
-    );
-    encoder.write_all(bytes).unwrap();
-    drop(encoder);
-    buf
+fn io_error(error: std::io::Error) -> CommandError {
+    CommandError::Message(format!("Cannot update application key file: {error}"))
 }
 
-// Simple base64 encoding module
-mod base64 {
-    pub mod write {
-        use std::io::{self, Write};
-
-        pub struct EncoderStringWriter<'a> {
-            output: &'a mut String,
-            engine: &'a dyn Engine,
+/// Keep secret material out of normal command results. Only the explicit
+/// display mode returns a value. Prepare the complete replacement in the same
+/// directory before publishing it, so a partial write leaves the old file intact.
+fn generate_in(
+    dir: &Path,
+    force: bool,
+    show: bool,
+    dry_run: bool,
+) -> Result<CommandResult, CommandError> {
+    if dry_run {
+        return Ok(CommandResult::skipped(
+            "Dry run. No application key was generated.",
+        ));
+    }
+    let mut key = [0_u8; 32];
+    OsRng
+        .try_fill_bytes(&mut key)
+        .map_err(|_| CommandError::Message("Operating system randomness unavailable".into()))?;
+    let encoded = format!("base64:{}", STANDARD.encode(key));
+    if show {
+        return Ok(CommandResult::success(format!("Generated key: {encoded}")));
+    }
+    let path = dir.join(".env");
+    let (contents, existing) = match fs::symlink_metadata(&path) {
+        Ok(info) if !info.is_file() => {
+            return Err(CommandError::Message(
+                "The application environment must be a regular file".into(),
+            ))
         }
-
-        impl<'a> EncoderStringWriter<'a> {
-            pub fn new(output: &'a mut String, engine: &'a dyn Engine) -> Self {
-                Self { output, engine }
-            }
+        Ok(_) => (fs::read_to_string(&path).map_err(io_error)?, true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let example = match fs::read_to_string(dir.join(".env.example")) {
+                Ok(template) => template,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => return Err(io_error(error)),
+            };
+            (example, false)
         }
-
-        impl<'a> Write for EncoderStringWriter<'a> {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                let encoded = self.engine.encode(buf);
-                self.output.push_str(&encoded);
-                Ok(buf.len())
+        Err(error) => return Err(io_error(error)),
+    };
+    let newline = if contents.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut output = String::new();
+    let mut found = false;
+    for line in contents.lines() {
+        if let Some(value) = app_key(line) {
+            if existing && !force && !matches!(value, "" | "\"\"" | "''") {
+                return Ok(CommandResult::failure(AppError::new(
+                    "APP_KEY_EXISTS",
+                    "Application key already exists. Use --force to overwrite.",
+                )));
             }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
+            if found {
+                return Err(CommandError::Message(
+                    "Duplicate APP_KEY assignments in environment file".into(),
+                ));
             }
+            found = true;
+            output.push_str(&format!("APP_KEY={encoded}"));
+        } else {
+            output.push_str(line);
         }
+        output.push_str(newline);
+    }
+    if !found {
+        output.push_str(&format!("APP_KEY={encoded}{newline}"));
+    }
 
-        pub trait Engine {
-            fn encode(&self, input: &[u8]) -> String;
+    let mut staged = NamedTempFile::new_in(dir).map_err(io_error)?;
+    staged.write_all(output.as_bytes()).map_err(io_error)?;
+    staged.as_file().sync_all().map_err(io_error)?;
+    if existing {
+        staged
+            .persist(&path)
+            .map_err(|error| io_error(error.error))?;
+    } else {
+        staged
+            .persist_noclobber(&path)
+            .map_err(|error| io_error(error.error))?;
+    }
+    Ok(CommandResult::success("Application key set successfully."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installs_a_private_key_and_keeps_it_out_of_the_response() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        fs::write(
+            dir.path().join(".env.example"),
+            "# APP_KEY=comment\r\nOTHER=abc\r\nAPP_KEY=\r\n",
+        )
+        .unwrap();
+        let result = generate_in(dir.path(), false, false, false).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with("# APP_KEY=comment\r\nOTHER=abc\r\nAPP_KEY=base64:"));
+        let key = text.lines().find_map(app_key).unwrap();
+        assert_eq!(
+            STANDARD
+                .decode(key.strip_prefix("base64:").unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+        assert!(!serde_json::to_string(&result).unwrap().contains(key));
+        let denied = generate_in(dir.path(), false, false, false).unwrap();
+        assert_eq!(denied.error.unwrap().code, "APP_KEY_EXISTS");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        generate_in(dir.path(), true, false, false).unwrap();
+        assert_ne!(fs::read_to_string(&path).unwrap(), text);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
         }
     }
 
-    pub mod engine {
-        pub mod general_purpose {
-            use super::super::write::Engine;
+    #[test]
+    fn explicit_display_and_dry_run_leave_the_directory_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let preview = generate_in(dir.path(), false, true, false).unwrap();
+        assert!(preview.message.unwrap().contains("base64:"));
+        let dry_run = generate_in(dir.path(), true, true, true).unwrap();
+        assert!(!dry_run.message.unwrap().contains("base64:"));
+        assert!(!dir.path().join(".env").exists());
+    }
 
-            pub struct Standard;
-
-            pub const STANDARD: Standard = Standard;
-
-            impl Engine for Standard {
-                fn encode(&self, input: &[u8]) -> String {
-                    const CHARSET: &[u8] =
-                        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-                    let mut result = String::new();
-                    let mut i = 0;
-
-                    while i + 2 < input.len() {
-                        let b1 = input[i];
-                        let b2 = input[i + 1];
-                        let b3 = input[i + 2];
-
-                        result.push(CHARSET[(b1 >> 2) as usize] as char);
-                        result.push(CHARSET[(((b1 & 0x03) << 4) | (b2 >> 4)) as usize] as char);
-                        result.push(CHARSET[(((b2 & 0x0F) << 2) | (b3 >> 6)) as usize] as char);
-                        result.push(CHARSET[(b3 & 0x3F) as usize] as char);
-
-                        i += 3;
-                    }
-
-                    if i < input.len() {
-                        let b1 = input[i];
-                        result.push(CHARSET[(b1 >> 2) as usize] as char);
-
-                        if i + 1 < input.len() {
-                            let b2 = input[i + 1];
-                            result.push(CHARSET[(((b1 & 0x03) << 4) | (b2 >> 4)) as usize] as char);
-                            result.push(CHARSET[((b2 & 0x0F) << 2) as usize] as char);
-                            result.push('=');
-                        } else {
-                            result.push(CHARSET[((b1 & 0x03) << 4) as usize] as char);
-                            result.push('=');
-                            result.push('=');
-                        }
-                    }
-
-                    result
-                }
-            }
-        }
+    #[test]
+    fn protects_existing_quoted_keys_and_reports_ambiguous_assignments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        let content = "export APP_KEY = 'previous'\nAPP_KEY=\n";
+        fs::write(&path, content).unwrap();
+        assert!(generate_in(dir.path(), false, false, false)
+            .unwrap()
+            .error
+            .is_some());
+        assert!(generate_in(dir.path(), true, false, false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
     }
 }

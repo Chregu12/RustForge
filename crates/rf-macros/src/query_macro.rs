@@ -16,7 +16,7 @@
 //! ```
 
 use proc_macro::TokenStream;
-use proc_macro2::{TokenStream as TokenStream2, TokenTree, Ident};
+use proc_macro2::{Ident, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 
 pub fn query_impl(input: TokenStream) -> TokenStream {
@@ -31,18 +31,21 @@ pub fn query_impl(input: TokenStream) -> TokenStream {
 }
 
 fn transform_where(input: TokenStream2) -> TokenStream2 {
-    input.into_iter().map(|token| {
-        match token {
-            TokenTree::Ident(ident) if ident == "where" => {
-                // Replace `where` with `r#where`
-                TokenTree::Ident(Ident::new_raw("where", ident.span()))
+    input
+        .into_iter()
+        .map(|token| {
+            match token {
+                TokenTree::Ident(ident) if ident == "where" => {
+                    // Replace `where` with `r#where`
+                    TokenTree::Ident(Ident::new_raw("where", ident.span()))
+                }
+                TokenTree::Group(group) => {
+                    // Recursively transform groups (parentheses, braces, brackets)
+                    let transformed = transform_where(group.stream());
+                    TokenTree::Group(proc_macro2::Group::new(group.delimiter(), transformed))
+                }
+                other => other,
             }
-            TokenTree::Group(group) => {
-                // Recursively transform groups (parentheses, braces, brackets)
-                let transformed = transform_where(group.stream());
-                TokenTree::Group(proc_macro2::Group::new(group.delimiter(), transformed))
-            }
-            other => other
-        }
-    }).collect()
+        })
+        .collect()
 }

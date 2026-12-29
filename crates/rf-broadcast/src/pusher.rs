@@ -36,6 +36,7 @@
 //!     secret: "your-secret".to_string(),
 //!     cluster: "mt1".to_string(),
 //!     use_tls: true,
+//!     host: None,
 //! };
 //!
 //! let broadcaster = PusherBroadcaster::new(config);
@@ -51,17 +52,18 @@
 //! # }
 //! ```
 
+use crate::pusher_signature::{channel_input, rest_input, sign, verify};
 use crate::{
     BroadcastError, BroadcastResult, Broadcaster, Channel, ConnectionId, Event, PresenceInfo,
     UserId,
 };
 use async_trait::async_trait;
+use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
-use std::collections::HashMap;
+use std::{collections::BTreeMap, time::Duration};
 
 /// Pusher configuration
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PusherConfig {
     /// Pusher app ID
     pub app_id: String,
@@ -119,287 +121,378 @@ impl PusherConfig {
 pub struct PusherBroadcaster {
     config: PusherConfig,
     client: reqwest::Client,
+    #[cfg(feature = "encrypted-channels")]
+    encryption_key: Option<crate::pusher_crypto::EncryptedChannelsKey>,
+}
 
-    // In-memory tracking for presence (Pusher handles the actual presence)
-    // This is just for local queries
-    presence_cache: std::sync::Arc<tokio::sync::RwLock<HashMap<String, Vec<PresenceInfo>>>>,
+#[derive(Debug, Deserialize)]
+pub struct PusherChannelListing {
+    pub subscription_count: Option<u64>,
+    pub user_count: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PusherChannelInfo {
+    pub occupied: bool,
+    pub subscription_count: Option<u64>,
+    pub user_count: Option<u64>,
+}
+
+impl std::fmt::Debug for PusherConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PusherConfig")
+            .field("app_id", &self.app_id)
+            .field("cluster", &self.cluster)
+            .field("use_tls", &self.use_tls)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PusherBroadcaster {
-    /// Create new Pusher broadcaster
+    /// Create a Pusher broadcaster with a reusable HTTPS-capable pool.
     pub fn new(config: PusherConfig) -> Self {
-        let client = reqwest::Client::new();
-        Self {
+        Self::build(config, rf_tls::webpki_roots())
+            .expect("initialize Pusher pure ML-KEM transport")
+    }
+
+    /// Use a private CA with a self-hosted Pusher/Reverb endpoint.
+    pub fn with_private_roots(config: PusherConfig, pem: &[u8]) -> BroadcastResult<Self> {
+        let roots = rf_tls::roots_from_pem(pem).map_err(|_| {
+            BroadcastError::BackendError("Invalid Pusher private trust roots".into())
+        })?;
+        Self::build(config, roots)
+    }
+
+    fn build(config: PusherConfig, roots: rf_tls::rustls::RootCertStore) -> BroadcastResult<Self> {
+        let builder = rf_tls::http_client_builder_with_roots(roots)
+            .map_err(|_| {
+                BroadcastError::BackendError("Could not configure pure ML-KEM for Pusher".into())
+            })?
+            .timeout(Duration::from_secs(10))
+            .no_proxy()
+            .retry(reqwest::retry::never());
+        let client = builder.build().map_err(|_| {
+            BroadcastError::BackendError("Could not initialize the Pusher transport".into())
+        })?;
+        Ok(Self {
             config,
             client,
-            presence_cache: std::sync::Arc::new(tokio::sync::RwLock::new(HashMap::new())),
-        }
+            #[cfg(feature = "encrypted-channels")]
+            encryption_key: None,
+        })
     }
 
-    /// Build authentication signature for Pusher API
-    fn build_auth_signature(
-        &self,
-        method: &str,
-        path: &str,
-        query_params: &HashMap<String, String>,
-        body: &str,
-    ) -> String {
-        // Build query string
-        let mut params = query_params.clone();
-        params.insert("auth_key".to_string(), self.config.key.clone());
-        params.insert(
-            "auth_timestamp".to_string(),
-            jiff::Timestamp::now().as_second().to_string(),
-        );
-        params.insert("auth_version".to_string(), "1.0".to_string());
-        params.insert("body_md5".to_string(), format!("{:x}", md5::compute(body)));
+    /// Configure Pusher encrypted private channels with a base64 master key.
+    #[cfg(feature = "encrypted-channels")]
+    pub fn with_encryption_key(mut self, key: &str) -> BroadcastResult<Self> {
+        self.encryption_key = Some(crate::pusher_crypto::EncryptedChannelsKey::from_base64(
+            key,
+        )?);
+        Ok(self)
+    }
 
-        // Sort params
-        let mut sorted: Vec<_> = params.iter().collect();
-        sorted.sort_by_key(|(k, _)| k.as_str());
-
-        let query_string: String = sorted
+    fn prepare_data(&self, channels: &[&str], data: String) -> BroadcastResult<String> {
+        let Some(_channel) = channels
             .iter()
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect::<Vec<_>>()
-            .join("&");
+            .find(|channel| channel.starts_with("private-encrypted-"))
+        else {
+            return Ok(data);
+        };
+        if channels.len() != 1 {
+            return Err(BroadcastError::InvalidChannel(
+                "Encrypted events require exactly one channel".into(),
+            ));
+        }
 
-        // Build string to sign
-        let string_to_sign = format!("{}\n{}\n{}", method, path, query_string);
-
-        // HMAC-SHA256
-        use hmac::{Hmac, Mac};
-        type HmacSha256 = Hmac<Sha256>;
-
-        let mut mac = HmacSha256::new_from_slice(self.config.secret.as_bytes())
-            .expect("HMAC can take key of any size");
-        mac.update(string_to_sign.as_bytes());
-
-        hex::encode(mac.finalize().into_bytes())
+        #[cfg(feature = "encrypted-channels")]
+        if let Some(key) = &self.encryption_key {
+            return key.channel_key(_channel)?.encrypt(&data);
+        }
+        Err(BroadcastError::AuthorizationFailed(
+            "Encrypted Pusher publishing requires a channel key".into(),
+        ))
     }
 
-    /// Trigger events on Pusher
-    async fn trigger_event(
+    /// Sign an encrypted private channel after validating app access.
+    #[cfg(feature = "encrypted-channels")]
+    pub fn authorize_encrypted_channel(
         &self,
-        channel_name: &str,
-        event_name: &str,
-        data: &serde_json::Value,
-    ) -> BroadcastResult<()> {
-        let path = format!("/apps/{}/events", self.config.app_id);
-        let url = format!("{}{}", self.config.base_url(), path);
+        socket_id: &str,
+        channel: &str,
+    ) -> BroadcastResult<crate::reverb::ChannelAuthorization> {
+        let key = self
+            .encryption_key
+            .as_ref()
+            .ok_or_else(|| {
+                BroadcastError::AuthorizationFailed(
+                    "Encrypted Pusher authorization requires a channel key".into(),
+                )
+            })?
+            .channel_key(channel)?;
+        Ok(crate::reverb::ChannelAuthorization {
+            auth: self.authorize_channel_data(socket_id, channel, None),
+            channel_data: None,
+            shared_secret: Some(key.to_base64()),
+        })
+    }
 
-        // Build request body
-        let body = serde_json::json!({
-            "name": event_name,
-            "channel": channel_name,
-            "data": serde_json::to_string(data)
-                .map_err(|e| BroadcastError::SerializationError(e.to_string()))?,
-        });
-
-        let body_str = serde_json::to_string(&body)
-            .map_err(|e| BroadcastError::SerializationError(e.to_string()))?;
-
-        // Build auth
-        let mut query_params = HashMap::new();
-        let auth_signature = self.build_auth_signature("POST", &path, &query_params, &body_str);
-
-        query_params.insert("auth_key".to_string(), self.config.key.clone());
-        query_params.insert(
-            "auth_timestamp".to_string(),
+    async fn request<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &[&str],
+        mut params: BTreeMap<String, String>,
+        body: Option<String>,
+    ) -> BroadcastResult<T> {
+        let mut url = Url::parse(&self.config.base_url())
+            .map_err(|_| BroadcastError::BackendError("Invalid Pusher endpoint".into()))?;
+        if !rf_tls::allows_http_endpoint(&url)
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.query().is_some()
+        {
+            return Err(BroadcastError::BackendError(
+                "Pusher endpoint requires HTTPS".into(),
+            ));
+        }
+        url.path_segments_mut()
+            .map_err(|_| BroadcastError::BackendError("Invalid Pusher endpoint".into()))?
+            .pop_if_empty()
+            .extend(["apps", self.config.app_id.as_str()])
+            .extend(path.iter().copied());
+        params.insert("auth_key".into(), self.config.key.clone());
+        params.insert(
+            "auth_timestamp".into(),
             jiff::Timestamp::now().as_second().to_string(),
         );
-        query_params.insert("auth_version".to_string(), "1.0".to_string());
-        query_params.insert(
-            "body_md5".to_string(),
-            format!("{:x}", md5::compute(&body_str)),
+        params.insert("auth_version".into(), "1.0".into());
+        if let Some(body) = &body {
+            params.insert("body_md5".into(), format!("{:x}", md5::compute(body)));
+        }
+        let signature = sign(
+            &self.config.secret,
+            &rest_input(method.as_str(), url.path(), &params),
         );
-        query_params.insert("auth_signature".to_string(), auth_signature);
+        params.insert("auth_signature".into(), signature);
 
-        // Send request
-        let response = self
-            .client
-            .post(&url)
-            .query(&query_params)
-            .header("Content-Type", "application/json")
-            .body(body_str)
+        let mut request = self.client.request(method, url).query(&params);
+        if let Some(body) = body {
+            request = request
+                .header("Content-Type", "application/json")
+                .body(body);
+        }
+        let mut response = request
             .send()
             .await
-            .map_err(|e| BroadcastError::BackendError(e.to_string()))?;
-
-        let status = response.status();
-        if !status.is_success() {
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-
+            .map_err(|_| BroadcastError::BackendError("Pusher HTTP request failed".into()))?;
+        if !response.status().is_success() {
             return Err(BroadcastError::BackendError(format!(
-                "Pusher API error ({}): {}",
-                status, error_text
+                "Pusher HTTP status {}",
+                response.status()
             )));
         }
+        const LIMIT: usize = 1024 * 1024;
+        let mut body = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| BroadcastError::BackendError("Could not read Pusher response".into()))?
+        {
+            if chunk.len() > LIMIT - body.len() {
+                return Err(BroadcastError::BackendError(
+                    "Pusher response exceeds the size limit".into(),
+                ));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body)
+            .map_err(|_| BroadcastError::SerializationError("Invalid Pusher response".into()))
+    }
 
+    /// Trigger an event on one or more channels, optionally excluding a socket.
+    pub async fn trigger(
+        &self,
+        channels: &[&str],
+        event_name: &str,
+        data: &serde_json::Value,
+        except_socket: Option<&str>,
+    ) -> BroadcastResult<()> {
+        let mut body = serde_json::json!({
+            "name": event_name,
+            "channels": channels,
+            "data": self.prepare_data(channels, data.to_string())?,
+        });
+        if let Some(id) = except_socket {
+            body["socket_id"] = id.into();
+        }
+        self.request::<serde_json::Value>(
+            Method::POST,
+            &["events"],
+            BTreeMap::new(),
+            Some(body.to_string()),
+        )
+        .await?;
         Ok(())
     }
 
-    /// Trigger batch events (more efficient for multiple events)
+    /// Trigger batch events in order. When no event requests attributes,
+    /// the hosted API can return an empty object.
     pub async fn trigger_batch(
         &self,
-        events: Vec<PusherEvent>,
+        mut events: Vec<PusherEvent>,
     ) -> BroadcastResult<PusherBatchResponse> {
-        let path = format!("/apps/{}/batch_events", self.config.app_id);
-        let url = format!("{}{}", self.config.base_url(), path);
-
-        // Build request body
-        let body = serde_json::json!({
-            "batch": events,
-        });
-
-        let body_str = serde_json::to_string(&body)
-            .map_err(|e| BroadcastError::SerializationError(e.to_string()))?;
-
-        // Build auth
-        let mut query_params = HashMap::new();
-        let auth_signature = self.build_auth_signature("POST", &path, &query_params, &body_str);
-
-        query_params.insert("auth_key".to_string(), self.config.key.clone());
-        query_params.insert(
-            "auth_timestamp".to_string(),
-            jiff::Timestamp::now().as_second().to_string(),
-        );
-        query_params.insert("auth_version".to_string(), "1.0".to_string());
-        query_params.insert(
-            "body_md5".to_string(),
-            format!("{:x}", md5::compute(&body_str)),
-        );
-        query_params.insert("auth_signature".to_string(), auth_signature);
-
-        // Send request
-        let response = self
-            .client
-            .post(&url)
-            .query(&query_params)
-            .header("Content-Type", "application/json")
-            .body(body_str)
-            .send()
-            .await
-            .map_err(|e| BroadcastError::BackendError(e.to_string()))?;
-
-        let status = response.status();
-        let response_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Unknown error".to_string());
-
-        if !status.is_success() {
-            return Err(BroadcastError::BackendError(format!(
-                "Pusher API error ({}): {}",
-                status, response_text
-            )));
+        for event in &mut events {
+            event.data = self.prepare_data(&[&event.channel], std::mem::take(&mut event.data))?;
         }
-
-        let batch_response: PusherBatchResponse = serde_json::from_str(&response_text)
-            .map_err(|e| BroadcastError::SerializationError(e.to_string()))?;
-
-        Ok(batch_response)
+        let body = serde_json::json!({"batch": events});
+        self.request(
+            Method::POST,
+            &["batch_events"],
+            BTreeMap::new(),
+            Some(body.to_string()),
+        )
+        .await
     }
 
-    /// Authorize private/presence channel subscription
+    /// Inspect occupancy and, when requested, the provider's channel counters.
+    pub async fn channel_info(
+        &self,
+        channel: &Channel,
+        info: &[&str],
+    ) -> BroadcastResult<PusherChannelInfo> {
+        let mut params = BTreeMap::new();
+        if !info.is_empty() {
+            params.insert("info".into(), info.join(","));
+        }
+        self.request(
+            Method::GET,
+            &["channels", &wire_channel(channel)],
+            params,
+            None,
+        )
+        .await
+    }
+
+    /// List occupied channels, optionally restricted to a channel prefix.
+    pub async fn channel_list(
+        &self,
+        prefix: Option<&str>,
+        info: &[&str],
+    ) -> BroadcastResult<BTreeMap<String, PusherChannelListing>> {
+        #[derive(Deserialize)]
+        struct Response {
+            channels: BTreeMap<String, PusherChannelListing>,
+        }
+
+        let mut params = BTreeMap::new();
+        if let Some(prefix) = prefix {
+            params.insert("filter_by_prefix".into(), prefix.into());
+        }
+        if !info.is_empty() {
+            params.insert("info".into(), info.join(","));
+        }
+        let response: Response = self
+            .request(Method::GET, &["channels"], params, None)
+            .await?;
+        Ok(response.channels)
+    }
+
+    /// Count all connections using the Laravel Reverb connection endpoint.
+    pub async fn connection_count(&self) -> BroadcastResult<u64> {
+        #[derive(Deserialize)]
+        struct Response {
+            connections: u64,
+        }
+        let response: Response = self
+            .request(Method::GET, &["connections"], BTreeMap::new(), None)
+            .await?;
+        Ok(response.connections)
+    }
+
+    /// List socket IDs using the self-hosted RustForge Reverb extension.
+    /// Hosted Pusher Channels and upstream Laravel Reverb expose aggregate
+    /// counts, and reject this extension endpoint.
+    pub async fn socket_ids(&self, channel: &Channel) -> BroadcastResult<Vec<ConnectionId>> {
+        #[derive(Deserialize)]
+        struct Response {
+            sockets: Vec<ConnectionId>,
+        }
+        let response: Response = self
+            .request(
+                Method::GET,
+                &["channels", &wire_channel(channel), "sockets"],
+                BTreeMap::new(),
+                None,
+            )
+            .await?;
+        Ok(response.sockets)
+    }
+
+    /// Sign a private or presence channel authorization.
     pub fn authorize_channel(
         &self,
         socket_id: &str,
         channel_name: &str,
         user_data: Option<&serde_json::Value>,
     ) -> String {
-        let string_to_sign = if let Some(data) = user_data {
-            // Presence channel
-            let user_data_str = serde_json::to_string(data).unwrap_or_default();
-            format!("{}:{}:{}", socket_id, channel_name, user_data_str)
-        } else {
-            // Private channel
-            format!("{}:{}", socket_id, channel_name)
-        };
-
-        // HMAC-SHA256
-        use hmac::{Hmac, Mac};
-        type HmacSha256 = Hmac<Sha256>;
-
-        let mut mac = HmacSha256::new_from_slice(self.config.secret.as_bytes())
-            .expect("HMAC can take key of any size");
-        mac.update(string_to_sign.as_bytes());
-
-        format!(
-            "{}:{}",
-            self.config.key,
-            hex::encode(mac.finalize().into_bytes())
-        )
+        let data = user_data.map(serde_json::Value::to_string);
+        self.authorize_channel_data(socket_id, channel_name, data.as_deref())
     }
 
-    /// Verify webhook signature
+    /// Sign the exact channel_data string returned to a presence client.
+    pub fn authorize_channel_data(
+        &self,
+        socket_id: &str,
+        channel_name: &str,
+        data: Option<&str>,
+    ) -> String {
+        let signature = sign(
+            &self.config.secret,
+            &channel_input(socket_id, channel_name, data),
+        );
+        format!("{}:{signature}", self.config.key)
+    }
+
+    /// Verify a webhook signature against the unmodified request body.
     pub fn verify_webhook(&self, signature: &str, body: &str) -> bool {
-        use hmac::{Hmac, Mac};
-        type HmacSha256 = Hmac<Sha256>;
-
-        let mut mac = HmacSha256::new_from_slice(self.config.secret.as_bytes())
-            .expect("HMAC can take key of any size");
-        mac.update(body.as_bytes());
-
-        let computed = hex::encode(mac.finalize().into_bytes());
-
-        // Constant-time comparison to prevent timing attacks
-        let computed_bytes = computed.as_bytes();
-        let sig_bytes = signature.as_bytes();
-        if computed_bytes.len() != sig_bytes.len() {
-            return false;
-        }
-        let mut result = 0u8;
-        for (a, b) in computed_bytes.iter().zip(sig_bytes.iter()) {
-            result |= a ^ b;
-        }
-        result == 0
+        verify(&self.config.secret, body, signature)
     }
+}
+
+fn wire_channel(channel: &Channel) -> std::borrow::Cow<'_, str> {
+    match channel {
+        Channel::Private(name) if !name.starts_with("private-") => format!("private-{name}").into(),
+        Channel::Presence(name) if !name.starts_with("presence-") => {
+            format!("presence-{name}").into()
+        }
+        _ => channel.name().into(),
+    }
+}
+
+fn socket_query_unavailable() -> BroadcastError {
+    BroadcastError::BackendError("Pusher does not expose individual channel sockets".into())
 }
 
 #[async_trait]
 impl Broadcaster for PusherBroadcaster {
     async fn broadcast(&self, channel: &Channel, event: &dyn Event) -> BroadcastResult<()> {
-        let channel_name = channel.name().to_string();
-        let event_name = event.event_name().to_string();
-        // Serialize event data to JSON; treat serialisation error as backend error
-        let event_data: serde_json::Value = serde_json::from_str(
-            &event
-                .to_json()
-                .map_err(|e| BroadcastError::BackendError(e.to_string()))?,
-        )
-        .map_err(|e| BroadcastError::SerializationError(e.to_string()))?;
-
-        self.trigger_event(&channel_name, &event_name, &event_data)
+        let encoded = event
+            .to_json()
+            .map_err(|error| BroadcastError::SerializationError(error.to_string()))?;
+        let data = serde_json::from_str(&encoded)
+            .map_err(|error| BroadcastError::SerializationError(error.to_string()))?;
+        self.trigger(&[&wire_channel(channel)], event.event_name(), &data, None)
             .await
     }
 
     async fn subscribe(
         &self,
-        channel: &Channel,
+        _channel: &Channel,
         _connection_id: ConnectionId,
-        user_id: Option<UserId>,
+        _user_id: Option<UserId>,
     ) -> BroadcastResult<()> {
-        // Pusher handles subscriptions on the client side
-        // We just cache presence info if it's a presence channel
-        if channel.is_presence() {
-            if let Some(uid) = user_id {
-                let mut cache = self.presence_cache.write().await;
-                let presence_list = cache
-                    .entry(channel.name().to_string())
-                    .or_insert_with(Vec::new);
-
-                // Add or update presence
-                if !presence_list.iter().any(|p| p.user_id == uid) {
-                    presence_list.push(PresenceInfo::new(uid));
-                }
-            }
-        }
-
-        Ok(())
+        Err(socket_query_unavailable())
     }
 
     async fn unsubscribe(
@@ -407,36 +500,50 @@ impl Broadcaster for PusherBroadcaster {
         _channel: &Channel,
         _connection_id: &ConnectionId,
     ) -> BroadcastResult<()> {
-        // Pusher handles unsubscription on the client side
-        // Just clean up our local cache
-        Ok(())
+        Err(socket_query_unavailable())
     }
 
-    async fn connections(&self, _channel: &Channel) -> BroadcastResult<Vec<ConnectionId>> {
-        // Pusher API can query channel info
-        // For simplicity, returning empty list (would need to implement channel_info API call)
-        Ok(Vec::new())
+    async fn connections(&self, channel: &Channel) -> BroadcastResult<Vec<ConnectionId>> {
+        self.socket_ids(channel).await
     }
 
     async fn presence(&self, channel: &Channel) -> BroadcastResult<Vec<PresenceInfo>> {
         if !channel.is_presence() {
             return Err(BroadcastError::InvalidChannel(
-                "Channel is not a presence channel".to_string(),
+                "Channel is not a presence channel".into(),
             ));
         }
-
-        let cache = self.presence_cache.read().await;
-        Ok(cache.get(channel.name()).cloned().unwrap_or_default())
+        #[derive(Deserialize)]
+        struct User {
+            id: String,
+        }
+        #[derive(Deserialize)]
+        struct Users {
+            users: Vec<User>,
+        }
+        let users: Users = self
+            .request(
+                Method::GET,
+                &["channels", &wire_channel(channel), "users"],
+                BTreeMap::new(),
+                None,
+            )
+            .await?;
+        Ok(users
+            .users
+            .into_iter()
+            .map(|user| PresenceInfo::new(user.id))
+            .collect())
     }
 
     async fn is_subscribed(
         &self,
-        _channel: &Channel,
-        _connection_id: &ConnectionId,
+        channel: &Channel,
+        connection_id: &ConnectionId,
     ) -> BroadcastResult<bool> {
-        // Pusher handles subscription state
-        // Would need to query Pusher API for accurate result
-        Ok(false)
+        self.socket_ids(channel)
+            .await
+            .map(|sockets| sockets.contains(connection_id))
     }
 }
 
@@ -461,6 +568,7 @@ pub struct PusherEvent {
 #[derive(Debug, Deserialize)]
 pub struct PusherBatchResponse {
     /// Batch status
+    #[serde(default)]
     pub batch: Vec<PusherEventStatus>,
 }
 

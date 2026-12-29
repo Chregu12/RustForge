@@ -12,7 +12,7 @@ use std::sync::Arc;
 /// # Example
 ///
 /// ```rust,no_run
-/// use rf_storage::{StorageManager, LocalStorage};
+/// use rf_storage::{LocalStorage, MemoryStorage, StorageManager};
 /// use std::sync::Arc;
 ///
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -22,22 +22,9 @@ use std::sync::Arc;
 /// let local = LocalStorage::new("/var/storage", "http://localhost/storage").await?;
 /// manager.add_disk("local", Arc::new(local));
 ///
-/// // Optionally register an S3 disk and make it the default.
-/// #[cfg(feature = "s3")]
-/// {
-///     use rf_storage::{S3Storage, S3Config};
-///     let s3_config = S3Config {
-///         bucket: "my-bucket".to_string(),
-///         region: "us-east-1".to_string(),
-///         endpoint: None,
-///         access_key: std::env::var("AWS_ACCESS_KEY_ID")?,
-///         secret_key: std::env::var("AWS_SECRET_ACCESS_KEY")?,
-///         path_style: false,
-///     };
-///     let s3 = S3Storage::new(s3_config).await?;
-///     manager.add_disk("s3", Arc::new(s3));
-///     manager.set_default("s3");
-/// }
+/// // Register a temporary in-memory disk and select it as the default
+/// manager.add_disk("scratch", Arc::new(MemoryStorage::new()));
+/// manager.set_default("scratch");
 ///
 /// // Use default disk
 /// manager.disk_default()?.put("file.txt", b"Hello".to_vec()).await?;

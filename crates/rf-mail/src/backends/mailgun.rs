@@ -22,7 +22,7 @@
 //! # Usage
 //!
 //! ```no_run
-//! use rf_mail::{MailgunMailer, MailgunConfig, Mailer, MailBuilder, Address};
+//! use rf_mail::{MailgunMailer, MailgunConfig, MailgunRegion, Mailer, MailBuilder, Address};
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let config = MailgunConfig {
@@ -138,7 +138,13 @@ pub struct MailgunMailer {
 impl MailgunMailer {
     /// Create a new Mailgun mailer
     pub fn new(config: MailgunConfig) -> Self {
-        let client = reqwest::Client::new();
+        let client = rf_tls::http_client_builder()
+            .expect("initialize mail HTTPS policy")
+            .https_only(true)
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .expect("initialize mail HTTPS transport");
         Self { config, client }
     }
 
@@ -289,20 +295,9 @@ impl MailgunMailer {
             .multipart(multipart)
             .send()
             .await
-            .map_err(|e| MailError::SendFailed(e.to_string()))?;
+            .map_err(|_| MailError::SendFailed("Mailgun request failed".into()))?;
 
-        let status = response.status();
-        let response_text = response
-            .text()
-            .await
-            .unwrap_or_else(|_| "Failed to read response".to_string());
-
-        if !status.is_success() {
-            return Err(MailError::SendFailed(format!(
-                "Mailgun API error ({}): {}",
-                status, response_text
-            )));
-        }
+        let response_text = super::read_api_response("Mailgun", response).await?;
 
         let mailgun_response: MailgunResponse = serde_json::from_str(&response_text)
             .map_err(|e| MailError::SendFailed(format!("Failed to parse response: {}", e)))?;

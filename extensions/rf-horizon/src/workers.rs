@@ -24,6 +24,8 @@ pub struct CurrentJob {
     pub name: String,
     pub started_at: Timestamp,
     pub progress: Option<u8>, // 0-100
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
 }
 
 impl CurrentJob {
@@ -34,6 +36,7 @@ impl CurrentJob {
             name: name.into(),
             started_at: Timestamp::now(),
             progress: None,
+            queue: None,
         }
     }
 

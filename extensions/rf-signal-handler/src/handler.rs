@@ -4,19 +4,28 @@ use crate::callback::{CallbackCollection, SignalCallback};
 use crate::error::{SignalError, SignalResult};
 use crate::shutdown::{ShutdownManager, ShutdownPhase};
 use crate::signal_types::Signal;
+#[cfg(unix)]
 use futures::stream::StreamExt;
+#[cfg(unix)]
 use signal_hook::consts::signal::*;
-use signal_hook_tokio::Signals;
+#[cfg(unix)]
+use signal_hook_tokio::Signals as SignalListener;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, info, warn};
 
+#[cfg(windows)]
+struct SignalListener {
+    interrupt: tokio::signal::windows::CtrlC,
+    terminate: tokio::signal::windows::CtrlBreak,
+}
+
 /// Signal handler for managing signal callbacks
 pub struct SignalHandler {
     callbacks: Arc<RwLock<HashMap<Signal, CallbackCollection>>>,
     shutdown_manager: Arc<ShutdownManager>,
-    signals: Option<Signals>,
+    signals: Option<SignalListener>,
 }
 
 impl SignalHandler {
@@ -134,9 +143,7 @@ impl SignalHandler {
 
     /// Start listening for signals
     pub async fn listen(&mut self) -> SignalResult<()> {
-        let signal_nums: Vec<i32> = Signal::all_supported().iter().map(|s| s.as_raw()).collect();
-
-        let signals = Signals::new(&signal_nums)
+        let signals = Self::register_listener()
             .map_err(|e| SignalError::RegistrationFailed(e.to_string()))?;
 
         self.signals = Some(signals);
@@ -158,9 +165,8 @@ impl SignalHandler {
         let callbacks = self.callbacks.clone();
         let shutdown_manager = self.shutdown_manager.clone();
 
-        while let Some(signal_num) = signals.next().await {
-            let signal = Self::map_signal_num_static(signal_num);
-            info!("Received signal: {} ({})", signal, signal_num);
+        while let Some(signal) = Self::receive_signal(&mut signals).await {
+            info!("Received signal: {} ({})", signal, signal.as_raw());
 
             // Execute signal callbacks
             if let Some(collection) = callbacks.read().await.get(&signal) {
@@ -190,9 +196,8 @@ impl SignalHandler {
             .as_mut()
             .ok_or_else(|| SignalError::HandlingFailed("Signals not initialized".to_string()))?;
 
-        if let Some(signal_num) = signals.next().await {
-            let signal = Self::map_signal_num_static(signal_num);
-            info!("Received signal: {} ({})", signal, signal_num);
+        if let Some(signal) = Self::receive_signal(signals).await {
+            info!("Received signal: {} ({})", signal, signal.as_raw());
 
             // Execute callbacks
             if let Some(collection) = self.callbacks.read().await.get(&signal) {
@@ -209,23 +214,42 @@ impl SignalHandler {
         }
     }
 
-    /// Map signal number to Signal enum (static version for use without self)
-    fn map_signal_num_static(signal_num: i32) -> Signal {
-        match signal_num {
+    #[cfg(unix)]
+    fn register_listener() -> std::io::Result<SignalListener> {
+        let signals: Vec<i32> = Signal::all_supported().into_iter().map(i32::from).collect();
+        SignalListener::new(&signals)
+    }
+
+    #[cfg(windows)]
+    fn register_listener() -> std::io::Result<SignalListener> {
+        Ok(SignalListener {
+            interrupt: tokio::signal::windows::ctrl_c()?,
+            terminate: tokio::signal::windows::ctrl_break()?,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn receive_signal(signals: &mut SignalListener) -> Option<Signal> {
+        let number = signals.next().await?;
+        Some(match number {
             SIGTERM => Signal::SIGTERM,
             SIGINT => Signal::SIGINT,
-            #[cfg(unix)]
             SIGHUP => Signal::SIGHUP,
-            #[cfg(unix)]
             SIGQUIT => Signal::SIGQUIT,
-            #[cfg(unix)]
             SIGUSR1 => Signal::SIGUSR1,
-            #[cfg(unix)]
             SIGUSR2 => Signal::SIGUSR2,
             _ => {
-                warn!("Unknown signal: {}", signal_num);
+                warn!("Unknown signal: {}", number);
                 Signal::SIGTERM
             }
+        })
+    }
+
+    #[cfg(windows)]
+    async fn receive_signal(signals: &mut SignalListener) -> Option<Signal> {
+        tokio::select! {
+            interrupt = signals.interrupt.recv() => interrupt.map(|()| Signal::SIGINT),
+            terminate = signals.terminate.recv() => terminate.map(|()| Signal::SIGTERM),
         }
     }
 

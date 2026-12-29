@@ -190,14 +190,8 @@ fn bench_validation(c: &mut Criterion) {
     group.bench_function("dto_3_fields_passing", |b| {
         b.to_async(&rt).iter(|| async {
             let data: HashMap<String, serde_json::Value> = HashMap::from([
-                (
-                    "name".to_string(),
-                    serde_json::json!("Alice Smith"),
-                ),
-                (
-                    "email".to_string(),
-                    serde_json::json!("alice@example.com"),
-                ),
+                ("name".to_string(), serde_json::json!("Alice Smith")),
+                ("email".to_string(), serde_json::json!("alice@example.com")),
                 (
                     "password".to_string(),
                     serde_json::json!("securepassword123"),
@@ -215,10 +209,7 @@ fn bench_validation(c: &mut Criterion) {
                 ),
                 (
                     "email",
-                    vec![
-                        Box::new(RequiredRule) as Box<dyn Rule>,
-                        Box::new(EmailRule),
-                    ],
+                    vec![Box::new(RequiredRule) as Box<dyn Rule>, Box::new(EmailRule)],
                 ),
                 (
                     "password",
@@ -238,14 +229,8 @@ fn bench_validation(c: &mut Criterion) {
         b.to_async(&rt).iter(|| async {
             let data: HashMap<String, serde_json::Value> = HashMap::from([
                 ("name".to_string(), serde_json::json!("")), // fails required
-                (
-                    "email".to_string(),
-                    serde_json::json!("not-an-email"),
-                ),
-                (
-                    "password".to_string(),
-                    serde_json::json!("short"),
-                ),
+                ("email".to_string(), serde_json::json!("not-an-email")),
+                ("password".to_string(), serde_json::json!("short")),
             ]);
 
             let mut v = Validator::new(data);
@@ -259,10 +244,7 @@ fn bench_validation(c: &mut Criterion) {
                 ),
                 (
                     "email",
-                    vec![
-                        Box::new(RequiredRule) as Box<dyn Rule>,
-                        Box::new(EmailRule),
-                    ],
+                    vec![Box::new(RequiredRule) as Box<dyn Rule>, Box::new(EmailRule)],
                 ),
                 (
                     "password",

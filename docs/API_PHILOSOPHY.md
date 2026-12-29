@@ -38,7 +38,7 @@ impl Posts {
 }
 ```
 
-The [complete application](../README.md#the-complete-application) registers
+The [complete application](../README.md#try-it) registers
 the handler and starts the server with `rf::run`. See
 [Installation](wiki/Installation.md) for dependencies.
 

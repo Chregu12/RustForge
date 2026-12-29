@@ -1,8 +1,6 @@
 # rf-jobs - Background Jobs & Queue System
 
-Use `rf::background::Scheduler` and `QueueManager` for Redis-backed jobs,
-batches and chains. The [Jobs facade](../rf/src/jobs.rs) uses
-[rf-queue](../rf-queue/README.md) and its own job trait.
+Production-ready background job processing for RustForge with advanced features like job chaining, batching, rate limiting, and priority queues.
 
 ## Features
 
@@ -57,6 +55,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+### Named Redis Connections and Class Routes
+
+Register Redis URLs on the application queue manager at startup. Its original
+URL is named `default`. The registry is shared by manager clones.
+
+```rust
+use rf_jobs::{JobRouter, QueueManager, QueuePriority, WorkerConfig, WorkerPool};
+use std::time::Duration;
+
+let queues = QueueManager::new(default_redis_url).await?;
+queues.register_connection("tenant-b", tenant_b_redis_url)?;
+JobRouter::route_to::<SendEmailJob>("emails", "tenant-b");
+
+queues.dispatch(job.clone()).await?;                  // tenant-b, emails
+queues.dispatch_to(job.clone(), "transactional").await?; // tenant-b, transactional
+queues.dispatch_later(job.clone(), Duration::from_secs(30)).await?;
+queues.dispatch_with_priority(job, QueuePriority::High).await?;
+
+let tenant_b = queues.for_connection("tenant-b")?;
+let workers = WorkerConfig::default().queues(&["emails:high", "emails"]);
+let pool = WorkerPool::new(workers, tenant_b, registry).await?;
+```
+
+A class route supplies the connection and queue defaults. An explicit queue
+argument overrides the queue. A manager returned by `for_connection`
+explicitly selects the Redis connection for every operation, including typed
+dispatch. Use `for_connection("default")` to explicitly select the original
+connection. Unknown connection names and duplicate registrations return
+configuration errors. Use separate Redis URLs or Redis databases when queue
+names must be isolated. Jobs already stored in Redis stay on the backend
+where they were dispatched when a class route changes.
+
+### Failed jobs
+
+Select the same manager connection that owns the failed record. Call
+`retry_failed(id).await` to reset the attempt and append to the saved queue,
+or `forget_failed(id).await` to remove just that entry. A concurrent operator
+may already have consumed it, producing `QueueError::JobNotFound`. Ambiguous
+identifiers require operator reconciliation.
+
+Retry requires Redis 7 or later. The Lua script checks entry membership and
+the caller's permission to append and remove before making a change. A failed
+destination write leaves the original failed record available. Use a single
+Redis instance for each manager connection. Enforce idempotency for the job's
+business operation. The [Redis tests](tests/failed_jobs.rs) exercise competing
+operators, failure recovery and permission checks on disposable instances.
+
+A worker pool consumes one connection. Its delayed jobs, retries, failed jobs,
+and manual redrives stay on that backend. Include the priority-suffixed queues
+in worker configuration when dispatching with priority. The synchronous API
+uses the same routing rules, and `SyncQueueManager::from(manager)` shares an
+existing registry.
+
+Each batch or chain keeps its state and jobs on one Redis connection. Select
+its manager explicitly with `for_connection` when a member has a named route
+outside `default`. Group jobs keep their serialized queue names.
+
+The named-connection integration tests require
+`RF_JOBS_TEST_REDIS_URL` and `RF_JOBS_TEST_SECONDARY_REDIS_URL` pointing to two
+disposable Redis instances or separate databases.
 
 ### Job Chaining
 
@@ -352,7 +411,7 @@ rate_limit:{key}       → Sorted set (sliding window)
 
 ## Documentation
 
-- [Queue backend guide](../../docs/PRODUCTION_BACKENDS.md#queue-migration)
+- [Advanced Features Guide](../../docs/PRODUCTION_BACKENDS.md#durable-job-delivery)
 - [API Documentation](https://docs.rs/rf-jobs)
 
 ## Requirements
@@ -367,3 +426,15 @@ This crate is part of the RustForge framework and shares the same license.
 ## Contributing
 
 Contributions are welcome! Please see the main RustForge repository for contribution guidelines.
+
+`Scheduler::schedule_in` accepts an IANA timezone for cron evaluation and
+uses actual UTC occurrences for Redis coordination. Repeated local times
+during fall-back have separate occurrence keys. The Redis integration test
+schedules in `Asia/Kathmandu` to exercise both hour and minute offsets.
+
+
+## TLS transport
+
+The Redis job and scheduler pools use verified TLS 1.3 with pure ML-KEM768
+for `rediss://`. Supply trusted roots through the platform trust store or
+`SSL_CERT_FILE`. The plain TCP transport is limited to loopback services.

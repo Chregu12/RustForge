@@ -34,32 +34,32 @@ use std::sync::{Arc, RwLock};
 pub trait Policy<U, M>: Send + Sync {
     /// Check if user can view any instance of this model
     fn view_any(&self, _user: Option<&U>) -> bool {
-        true
+        false
     }
 
     /// Check if user can view this specific model instance
     fn view(&self, _user: Option<&U>, _model: &M) -> bool {
-        true
+        false
     }
 
     /// Check if user can create new instances
     fn create(&self, _user: &U) -> bool {
-        true
+        false
     }
 
     /// Check if user can update this model instance
     fn update(&self, _user: &U, _model: &M) -> bool {
-        true
+        false
     }
 
     /// Check if user can delete this model instance
     fn delete(&self, _user: &U, _model: &M) -> bool {
-        true
+        false
     }
 
     /// Check if user can restore this soft-deleted model
     fn restore(&self, _user: &U, _model: &M) -> bool {
-        true
+        false
     }
 
     /// Check if user can force delete this model (bypass soft delete)
@@ -70,8 +70,9 @@ pub trait Policy<U, M>: Send + Sync {
 
 /// Internal policy storage
 type PolicyBox = Box<dyn Any + Send + Sync>;
+type Policies = HashMap<(TypeId, TypeId), PolicyBox>;
 
-static POLICY_REGISTRY: Lazy<Arc<RwLock<HashMap<TypeId, PolicyBox>>>> =
+static POLICY_REGISTRY: Lazy<Arc<RwLock<Policies>>> =
     Lazy::new(|| Arc::new(RwLock::new(HashMap::new())));
 
 /// Policy service for managing and checking policies
@@ -92,7 +93,7 @@ impl PolicyService {
         let boxed = Box::new(Arc::new(policy) as Arc<dyn Policy<U, M>>);
 
         let mut registry = POLICY_REGISTRY.write().unwrap();
-        registry.insert(type_id, boxed);
+        registry.insert((type_id, TypeId::of::<U>()), boxed);
 
         tracing::debug!("Registered policy for model type: {:?}", type_id);
     }
@@ -119,15 +120,20 @@ impl PolicyService {
         let registry = POLICY_REGISTRY.read().unwrap();
 
         let policy_box = registry
-            .get(&type_id)
+            .get(&(type_id, TypeId::of::<U>()))
             .ok_or_else(|| AuthorizationError::PolicyNotFound(format!("{:?}", type_id)))?;
 
         // Downcast to the specific policy type
         let policy = policy_box
             .downcast_ref::<Arc<dyn Policy<U, M>>>()
+            .cloned()
             .ok_or_else(|| AuthorizationError::PolicyNotFound("Type mismatch".to_string()))?;
 
+        drop(registry);
         let result = match ability {
+            "create" => user
+                .map(|user| policy.create(user))
+                .ok_or_else(|| AuthorizationError::Unauthorized("No user".to_owned()))?,
             "viewAny" => policy.view_any(user),
             "view" => policy.view(user, model),
             "update" => user

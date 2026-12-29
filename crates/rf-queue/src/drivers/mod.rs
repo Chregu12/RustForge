@@ -18,3 +18,6 @@ pub use database::DatabaseQueue;
 pub use sqs::SqsQueue;
 
 pub use failover::FailoverQueue;
+
+#[cfg(feature = "beanstalkd")]
+pub mod beanstalkd;

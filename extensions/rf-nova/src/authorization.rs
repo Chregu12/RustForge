@@ -154,10 +154,8 @@ impl OwnerPolicy {
 
     fn is_owner(&self, user: Option<&Value>, model: &Value) -> bool {
         if let Some(user) = user {
-            if let (Some(user_id), Some(owner_id)) = (
-                user.get("id"),
-                model.get(&self.owner_field),
-            ) {
+            if let (Some(user_id), Some(owner_id)) = (user.get("id"), model.get(&self.owner_field))
+            {
                 return user_id == owner_id;
             }
         }

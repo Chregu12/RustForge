@@ -4,17 +4,20 @@
 
 use crate::error::{QueueError, QueueResult};
 use crate::queue::Queue;
-use crate::MemoryQueue;
+use crate::{MemoryQueue, NullQueue};
 use std::sync::Arc;
 
 #[cfg(feature = "redis-backend")]
 use crate::RedisQueue;
 
 /// Queue backend configuration
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum QueueConfig {
     /// In-memory queue (for development/testing)
     Memory,
+
+    /// Deliberately discard all dispatches to this connection.
+    Null,
 
     /// Redis queue (for production)
     #[cfg(feature = "redis-backend")]
@@ -26,10 +29,30 @@ pub enum QueueConfig {
     },
 }
 
+impl std::fmt::Debug for QueueConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Memory => formatter.write_str("Memory"),
+            Self::Null => formatter.write_str("Null"),
+            #[cfg(feature = "redis-backend")]
+            Self::Redis { prefix, .. } => formatter
+                .debug_struct("Redis")
+                .field("url", &"[redacted]")
+                .field("prefix", prefix)
+                .finish(),
+        }
+    }
+}
+
 impl QueueConfig {
     /// Create memory backend configuration
     pub fn memory() -> Self {
         Self::Memory
+    }
+
+    /// Explicitly select a backend that discards all dispatches.
+    pub fn discard_jobs() -> Self {
+        Self::Null
     }
 
     /// Create Redis backend configuration
@@ -75,6 +98,7 @@ impl QueueConfig {
     pub async fn build(self) -> QueueResult<Arc<dyn Queue>> {
         match self {
             Self::Memory => Ok(Arc::new(MemoryQueue::new())),
+            Self::Null => Ok(Arc::new(NullQueue::discard_jobs())),
 
             #[cfg(feature = "redis-backend")]
             Self::Redis { url, prefix } => {
@@ -108,6 +132,7 @@ pub struct QueueConfigBuilder {
     backend: String,
     redis_url: Option<String>,
     prefix: Option<String>,
+    allow_discard: bool,
 }
 
 impl QueueConfigBuilder {
@@ -117,12 +142,19 @@ impl QueueConfigBuilder {
             backend: "memory".to_string(),
             redis_url: None,
             prefix: None,
+            allow_discard: false,
         }
     }
 
-    /// Set backend type ("memory" or "redis")
+    /// Set backend type ("memory", "redis" or "null")
     pub fn backend(mut self, backend: impl Into<String>) -> Self {
         self.backend = backend.into();
+        self
+    }
+
+    /// Allow an explicit `null` backend selection to discard dispatches.
+    pub fn allow_discarding_jobs(mut self) -> Self {
+        self.allow_discard = true;
         self
     }
 
@@ -142,6 +174,12 @@ impl QueueConfigBuilder {
     pub async fn build(self) -> QueueResult<Arc<dyn Queue>> {
         let config = match self.backend.as_str() {
             "memory" => QueueConfig::Memory,
+            "null" if self.allow_discard => QueueConfig::Null,
+            "null" => {
+                return Err(QueueError::ConfigError(
+                    "The null backend requires allow_discarding_jobs()".into(),
+                ))
+            }
 
             #[cfg(feature = "redis-backend")]
             "redis" => {
@@ -185,9 +223,8 @@ impl Default for QueueConfigBuilder {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
-    #[cfg(feature = "redis-backend")]
-    use crate::redis::redis_test_settings;
 
     #[tokio::test]
     async fn test_memory_config() {
@@ -207,18 +244,21 @@ mod tests {
 
     #[tokio::test]
     #[cfg(feature = "redis-backend")]
-    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL"]
     async fn test_redis_config() {
-        let (url, prefix) = redis_test_settings();
+        let url = std::env::var("RF_QUEUE_TEST_REDIS_URL").expect("Redis test service required");
+        let prefix = format!("rf-test-{}", uuid::Uuid::new_v4());
         let queue = QueueConfig::redis(url, prefix).build().await.unwrap();
+        queue.clear("default").await.unwrap();
         assert_eq!(queue.size("default").await.unwrap(), 0);
     }
 
     #[tokio::test]
     #[cfg(feature = "redis-backend")]
-    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL pointing to an isolated Redis instance"]
+    #[ignore = "requires RF_QUEUE_TEST_REDIS_URL"]
     async fn test_builder_redis() {
-        let (url, prefix) = redis_test_settings();
+        let url = std::env::var("RF_QUEUE_TEST_REDIS_URL").expect("Redis test service required");
+        let prefix = format!("rf-test-{}", uuid::Uuid::new_v4());
         let queue = QueueConfigBuilder::new()
             .backend("redis")
             .redis_url(url)
@@ -226,6 +266,7 @@ mod tests {
             .build()
             .await
             .unwrap();
+        queue.clear("default").await.unwrap();
         assert_eq!(queue.size("default").await.unwrap(), 0);
     }
 }

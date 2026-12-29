@@ -33,9 +33,12 @@
 //! assert_eq!(rel.morph_type_column(), "imageable_type");
 //! ```
 
-use super::polymorphic::{PolymorphicError, PolymorphicResult};
+use super::polymorphic::{
+    first_match, matches_exist, parent_condition, PolymorphicError, PolymorphicResult,
+};
 use sea_orm::{
-    ColumnTrait, Condition, DatabaseConnection, EntityTrait, FromQueryResult, QueryFilter,
+    ColumnTrait, Condition, DatabaseConnection, DbBackend, EntityTrait, FromQueryResult,
+    QueryFilter, QueryTrait,
 };
 use std::marker::PhantomData;
 
@@ -106,7 +109,8 @@ impl<T> MorphOne<T> {
 impl<T> MorphOne<T> {
     /// Create a where condition for this morph relationship
     ///
-    /// This creates: WHERE {name}_type = parent_type AND {name}_id = parent_id
+    /// This uses the database column's comparison rules. For an exact
+    /// morph-type comparison use [`Self::where_condition_for`].
     pub fn where_condition<C>(&self, type_column: C, id_column: C) -> Condition
     where
         C: ColumnTrait,
@@ -114,6 +118,23 @@ impl<T> MorphOne<T> {
         Condition::all()
             .add(type_column.eq(&self.parent_type))
             .add(id_column.eq(self.parent_id))
+    }
+
+    /// Build a condition with exact morph-type matching for the given backend.
+    /// Use this when composing a query against a case-insensitive database column.
+    pub fn where_condition_for<C: ColumnTrait>(
+        &self,
+        backend: DbBackend,
+        type_column: C,
+        id_column: C,
+    ) -> Condition {
+        parent_condition(
+            backend,
+            &self.parent_type,
+            self.parent_id,
+            type_column,
+            id_column,
+        )
     }
 }
 
@@ -125,7 +146,7 @@ where
     /// Get the related model
     ///
     /// This executes a query with WHERE {name}_type = parent_type AND {name}_id = parent_id
-    /// Returns the first matching record or None.
+    /// Returns the first matching record in primary-key order, if present.
     ///
     /// # Example
     ///
@@ -165,15 +186,15 @@ where
         T: FromQueryResult,
         E::Column: ColumnTrait,
     {
-        let result = E::find()
-            .filter(type_column.eq(&self.parent_type))
-            .filter(id_column.eq(self.parent_id))
-            .into_model::<T>()
-            .one(db)
-            .await
-            .map_err(PolymorphicError::DatabaseError)?;
-
-        Ok(result)
+        first_match(
+            db,
+            crate::scopes::scoped_select::<E>().filter(self.where_condition_for(
+                db.get_database_backend(),
+                type_column,
+                id_column,
+            )),
+        )
+        .await
     }
 
     /// Check if a related model exists
@@ -215,18 +236,13 @@ where
         E: EntityTrait,
         E::Column: ColumnTrait,
     {
-        // Count by fetching all and getting the length
-        // TODO: This is inefficient, should use COUNT(*) query
-        let results = E::find()
-            .filter(type_column.eq(&self.parent_type))
-            .filter(id_column.eq(self.parent_id))
-            .all(db)
-            .await
-            .map_err(PolymorphicError::DatabaseError)?;
-
-        let count = results.len() as u64;
-
-        Ok(count > 0)
+        matches_exist(
+            db,
+            crate::scopes::scoped_select::<E>()
+                .filter(self.where_condition_for(db.get_database_backend(), type_column, id_column))
+                .into_query(),
+        )
+        .await
     }
 
     /// Get the related model or fail if not found

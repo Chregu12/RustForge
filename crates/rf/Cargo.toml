@@ -13,8 +13,12 @@ keywords = ["web", "framework", "laravel", "rust", "prelude"]
 categories = ["web-programming::http-server", "web-programming"]
 
 [dependencies]
-axum.workspace = true
-tokio = { workspace = true, features = ["net"] }
+futures.workspace = true
+axum = { workspace = true, features = ["http2"] }
+tower = { version = "0.5", features = ["util"] }
+http-body = "1"
+tokio.workspace = true
+tracing.workspace = true
 # All facades are now merged into their main crates:
 # - Route facade → rf-routing/src/facade/
 # - DB facade → rf-orm/src/facade/
@@ -30,8 +34,10 @@ rf-macros = { path = "../rf-macros" }
 # `axum` feature: pulls in rf-core's `impl IntoResponse for AppError`, so a
 # handler returning `AppResult<impl IntoResponse>` (the terse `?` path re-exported
 # through `rf::prelude`) has its error variant render the correct HTTP status.
-rf-core = { path = "../rf-core", features = ["axum"] }
+rf-core = { path = "../rf-core", features = ["axum", "process"] }
 rf-web = { path = "../rf-web" }
+rf-tls = { path = "../rf-tls", features = ["server"] }
+tokio-rustls = { version = "0.26.4", default-features = false }
 rf-config = { path = "../rf-config" }
 rf-routing = { path = "../rf-routing" }
 rf-request = { path = "../rf-request" }
@@ -58,18 +64,20 @@ rf-auth-facade = { path = "../rf-auth-facade" }
 rf-storage-facade = { path = "../rf-storage-facade", default-features = false }
 rf-route-facade = { path = "../rf-route-facade" }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json.workspace = true
 jiff = { workspace = true, features = ["tzdb-bundle-always"] }
+time.workspace = true
 
 # Auth & Security
 rf-auth = { path = "../rf-auth" }
 rf-sanctum = { path = "../rf-sanctum" }
 rf-validation = { path = "../rf-validation", default-features = false }
+rf-i18n = { path = "../rf-i18n", optional = true, features = ["axum"] }
 rf-validation-derive = { path = "../rf-validation-derive" }
 
 # Jobs & Events
 rf-jobs = { path = "../rf-jobs" }
-rf-queue = { path = "../rf-queue" }
+rf-queue = { path = "../rf-queue", features = ["after-commit"] }
 rf-events = { path = "../rf-events" }
 rf-notifications = { path = "../rf-notifications" }
 
@@ -94,21 +102,64 @@ rf-broadcast = { path = "../rf-broadcast" }
 rf-logging = { path = "../rf-logging" }
 rf-metrics = { path = "../rf-metrics" }
 
+# Optional service-provider lifecycle and per-request bindings.
+rf-providers = { path = "../../extensions/rf-providers", optional = true }
+rf-http-client = { path = "../../extensions/rf-http-client", optional = true }
+rf-helpers = { path = "../../extensions/rf-helpers", optional = true }
+rf-console = { path = "../../extensions/rf-console", optional = true }
+rf-package-dev = { path = "../../extensions/rf-package-dev", optional = true }
+rf-octane = { path = "../../extensions/rf-octane", optional = true }
+rf-feature-flags = { path = "../../extensions/rf-feature-flags", optional = true }
+
 [dev-dependencies]
-tempfile = "3"
-tower = { version = "0.5", features = ["util"] }
+rf-tls = { path = "../rf-tls", features = ["reqwest"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+tempfile = "3.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-manual-roots-no-provider", "http2"] }
+rf-auth-scaffolding = { path = "../../extensions/rf-auth-scaffolding", default-features = false }
+sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
 
 [features]
-default = ["sqlite", "s3", "views"]
-views = ["dep:rf-view"]
-sqlite = ["rf-orm/sqlite", "rf-db-facade/sqlite", "rf-eloquent/sqlite", "rf-validation/sqlite"]
-s3 = ["rf-storage/s3", "rf-storage-facade/s3"]
-full = []
-redis-cache = ["rf-cache/redis-backend"]
-database-queue = ["rf-queue/database"]
-sqs-queue = ["rf-queue/sqs"]
+# Preserve the historical rf::services::storage S3 API for existing projects.
+# New local starters opt out of the AWS SDK until they need it.
+default = ["storage-s3", "sqlite", "views"]
+redis-cache = ["cache-redis"]
+database-queue = ["queue-database"]
+sqs-queue = ["queue-sqs"]
 mysql = ["rf-orm/mysql"]
-s3-sigv4a = ["s3", "rf-storage/s3-sigv4a"]
+# The AWS SDK used by the S3 driver enables SigV4a in its default feature set.
+s3-sigv4a = ["s3"]
+s3 = ["storage-s3"]
+views = ["dep:rf-view"]
+sqlite = ["rf-orm/sqlite", "rf-eloquent/sqlite", "rf-auth-scaffolding/sqlite", "rf-db-facade/sqlite", "rf-validation/sqlite"]
+full = ["helpers", "console", "packages", "octane", "providers", "http-client", "storage-s3", "storage-sftp", "feature-flags", "mail-queue", "localization"]
+localization = ["dep:rf-i18n", "rf-validation/localization", "rf-global-helpers/localization"]
+sqlserver = ["rf-orm/sqlserver", "rf-eloquent/sqlserver"]
+mongodb = ["rf-orm/mongodb", "rf-eloquent/mongodb"]
+octane = ["dep:rf-octane"]
+packages = ["providers", "dep:rf-package-dev", "rf-package-dev/runtime"]
+console = ["dep:rf-console"]
+mail-queue = ["rf-mail/queue"]
+feature-flags = ["dep:rf-feature-flags"]
+feature-flags-sqlite = ["feature-flags", "rf-feature-flags/storage-sqlite"]
+feature-flags-postgres = ["feature-flags", "rf-feature-flags/storage-postgres"]
+storage-s3 = ["rf-storage/s3"]
+storage-sftp = ["rf-storage/sftp"]
+http-client = ["dep:rf-http-client"]
+providers = ["dep:rf-providers"]
+helpers = ["dep:rf-helpers", "views"]
+cache-redis = ["rf-cache/redis-backend"]
+cache-redis-tls = ["cache-redis", "rf-cache/redis-tls"]
+queue-redis = ["rf-queue/redis-backend"]
+queue-redis-tls = ["queue-redis", "rf-queue/redis-tls"]
+queue-database = ["rf-queue/database"]
+queue-sqs = ["rf-queue/sqs"]
+session-sqlite = ["rf-web/session-sqlite"]
+session-postgres = ["rf-web/session-postgres"]
+session-redis = ["rf-web/session-redis"]
+reactive-sqlite = ["views", "rf-view/reactive-sqlite"]
+reactive-postgres = ["views", "rf-view/reactive-postgres"]
+cache-redis-cluster = ["cache-redis", "rf-cache/redis-cluster"]
 
 [package.metadata.rustforge]
 tier = "stable"

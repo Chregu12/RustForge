@@ -85,7 +85,12 @@ pub enum AstNode {
     Dump { variable: String },
 
     /// Validation error display
-    Error { field: String },
+    Error {
+        field: String,
+        bag: Option<String>,
+        content: Vec<AstNode>,
+        fallback: Vec<AstNode>,
+    },
 
     /// Custom directive
     Custom { name: String, args: String },
@@ -111,7 +116,7 @@ pub enum AstNode {
 /// Expression node for conditions and values
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
-    /// Variable reference: $var, $user.name, $arr[0]
+    /// Variable reference: $var, $user.name, `$arr[0]`
     Variable(String),
 
     /// String literal: "hello", 'world'
@@ -142,7 +147,7 @@ pub enum Expr {
     /// Member access: $user.name
     MemberAccess { object: Box<Expr>, member: String },
 
-    /// Array access: $arr[0], $map['key']
+    /// Array access: `$arr[0]`, $map['key']
     ArrayAccess { array: Box<Expr>, index: Box<Expr> },
 
     /// Raw expression (fallback for complex PHP expressions)
@@ -180,6 +185,9 @@ pub enum BinaryOperator {
 pub enum UnaryOperator {
     Not,    // !, not
     Negate, // -
+    Isset,
+    Empty,
+    IterableEmpty,
 }
 
 impl Expr {
@@ -213,11 +221,48 @@ impl Expr {
     pub fn parse(s: &str) -> Self {
         let s = s.trim();
 
+        use BinaryOperator::*;
+        for tier in [
+            &[("||", Or)][..],
+            &[("&&", And)],
+            &[("==", Equal), ("!=", NotEqual)],
+            &[
+                ("<=", LessOrEqual),
+                (">=", GreaterOrEqual),
+                ("<", LessThan),
+                (">", GreaterThan),
+            ],
+        ] {
+            if let Some((left, op, right)) = split_condition(s, tier) {
+                return Self::BinaryOp {
+                    left: Box::new(Self::parse(left)),
+                    op,
+                    right: Box::new(Self::parse(right)),
+                };
+            }
+        }
+        if let Some(inner) = s
+            .strip_prefix('(')
+            .and_then(|value| value.strip_suffix(')'))
+        {
+            return Self::parse(inner);
+        }
+
+        if let Some(operand) = s.strip_prefix('!') {
+            return Self::UnaryOp {
+                op: UnaryOperator::Not,
+                expr: Box::new(Self::parse(operand)),
+            };
+        }
+
         // Remove $ prefix if present
         let s = s.strip_prefix('$').unwrap_or(s);
 
         // Check for string literals (need at least 2 chars for open+close quotes)
-        if s.len() >= 2 && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\''))) {
+        if s.len() >= 2
+            && ((s.starts_with('"') && s.ends_with('"'))
+                || (s.starts_with('\'') && s.ends_with('\'')))
+        {
             return Self::String(s[1..s.len() - 1].to_string());
         }
 
@@ -261,6 +306,52 @@ impl Expr {
             Self::var(s)
         }
     }
+}
+
+fn split_condition<'a>(
+    source: &'a str,
+    operators: &[(&str, BinaryOperator)],
+) -> Option<(&'a str, BinaryOperator, &'a str)> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (index, ch) in source.char_indices() {
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            continue;
+        }
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth != 0 {
+            continue;
+        }
+        let left = source[..index].trim();
+        if left.is_empty() || (ch == '>' && left.ends_with('-')) {
+            continue;
+        }
+        for (symbol, op) in operators {
+            if let Some(right) = source[index..].strip_prefix(symbol) {
+                let right = right.trim();
+                if !right.is_empty() {
+                    return Some((left, op.clone(), right));
+                }
+            }
+        }
+    }
+    None
 }
 
 impl AstNode {
@@ -322,8 +413,8 @@ mod tests {
         let expr = Expr::parse("42");
         assert_eq!(expr, Expr::Number(42.0));
 
-        let expr = Expr::parse("3.14");
-        assert_eq!(expr, Expr::Number(3.14));
+        let expr = Expr::parse("3.25");
+        assert_eq!(expr, Expr::Number(3.25));
     }
 
     #[test]
@@ -341,7 +432,14 @@ mod tests {
     #[test]
     fn test_expr_parse_complex() {
         let expr = Expr::parse("$a > 10");
-        assert_eq!(expr, Expr::Raw("a > 10".to_string()));
+        assert_eq!(
+            expr,
+            Expr::BinaryOp {
+                left: Box::new(Expr::var("a")),
+                op: BinaryOperator::GreaterThan,
+                right: Box::new(Expr::number(10.0)),
+            }
+        );
     }
 
     #[test]

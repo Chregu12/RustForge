@@ -1,0 +1,8 @@
+use rf::background::queue::Worker;
+
+pub fn register(worker: Worker) -> Worker {
+    // Forge job registrations
+    worker
+}
+
+@QUEUE_BUSY_HOOK@

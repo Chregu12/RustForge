@@ -87,22 +87,101 @@ async fn measure_search<T>(search: impl std::future::Future<Output = Result<T>>)
 #[cfg(all(test, feature = "metrics"))]
 mod tests {
     use super::*;
-    use crate::driver::SearchError;
+    use crate::drivers::InMemoryDriver;
+    use crate::searchable::Searchable;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct TestDoc {
+        id: String,
+        title: String,
+    }
+
+    impl Searchable for TestDoc {
+        type Model = Self;
+
+        fn search_id(&self) -> String {
+            self.id.clone()
+        }
+
+        fn searchable_fields() -> Vec<&'static str> {
+            vec!["title"]
+        }
+        fn to_searchable(&self) -> Self {
+            self.clone()
+        }
+        fn index_name() -> &'static str {
+            "docs"
+        }
+        fn filterable_fields() -> Vec<&'static str> {
+            vec!["id"]
+        }
+        fn sortable_fields() -> Vec<&'static str> {
+            vec!["title"]
+        }
+    }
 
     #[tokio::test]
-    async fn metrics_record_duration_on_success_and_error() {
-        let queries = rf_metrics::SEARCH_QUERIES.get();
-        let errors = rf_metrics::SEARCH_ERRORS.get();
-        let samples = rf_metrics::SEARCH_DURATION.get_sample_count();
+    async fn test_metrics_wrapper() {
+        let wrapped = MetricsWrapper::new(InMemoryDriver::new());
+        let doc = TestDoc {
+            id: "1".into(),
+            title: "Test Document".into(),
+        };
+        let next = TestDoc {
+            id: "2".into(),
+            title: "Test Answer".into(),
+        };
+        wrapped.index_many(vec![&doc, &next]).await.unwrap();
+        let initial_queries = rf_metrics::SEARCH_QUERIES.get();
+        let initial_errors = rf_metrics::SEARCH_ERRORS.get();
+        let initial_durations = rf_metrics::SEARCH_DURATION.get_sample_count();
+        let result = wrapped
+            .search::<TestDoc>(
+                "Test",
+                Some(SearchOptions::new().sort_by("title", true).limit(1)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.total, 2);
+        assert_eq!(result.hits.len(), 1);
+        assert_eq!(result.hits[0].document.id, "2");
+        assert!(wrapped
+            .search::<TestDoc>("Test", Some(SearchOptions::new().filter("private", "x")))
+            .await
+            .is_err());
+        assert_eq!(rf_metrics::SEARCH_QUERIES.get(), initial_queries + 2.0);
+        assert_eq!(rf_metrics::SEARCH_ERRORS.get(), initial_errors + 1.0);
+        assert_eq!(
+            rf_metrics::SEARCH_DURATION.get_sample_count(),
+            initial_durations + 2
+        );
 
-        let result = measure_search(async { Ok(42) }).await.unwrap();
-        assert_eq!(result, 42);
-        let failure = measure_search::<()>(async {
-            Err(SearchError::SearchError("backend unavailable".into()))
-        }).await;
-        assert!(matches!(failure, Err(SearchError::SearchError(_))));
-        assert_eq!(rf_metrics::SEARCH_QUERIES.get(), queries + 2.0);
-        assert_eq!(rf_metrics::SEARCH_ERRORS.get(), errors + 1.0);
-        assert_eq!(rf_metrics::SEARCH_DURATION.get_sample_count(), samples + 2);
+        wrapped
+            .update(&TestDoc {
+                id: "1".into(),
+                title: "Changed".into(),
+            })
+            .await
+            .unwrap();
+        let filtered = wrapped
+            .search::<TestDoc>("Test", Some(SearchOptions::new().filter("id", "1")))
+            .await
+            .unwrap();
+        assert_eq!(filtered.total, 0);
+        assert_eq!(
+            wrapped
+                .search::<TestDoc>("Changed", None)
+                .await
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        assert_eq!(wrapped.count::<TestDoc>().await.unwrap(), 2);
+        wrapped.delete::<TestDoc>("2").await.unwrap();
+        assert_eq!(wrapped.count::<TestDoc>().await.unwrap(), 1);
+        wrapped.clear_index::<TestDoc>().await.unwrap();
+        assert_eq!(wrapped.count::<TestDoc>().await.unwrap(), 0);
     }
 }

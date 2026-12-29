@@ -20,9 +20,23 @@
 //! It is additive and does not replace the existing [`crate::Resource`] /
 //! [`crate::ResourceCollection`] traits.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+
+mod error;
+#[cfg(feature = "orm")]
+pub mod orm;
+#[cfg(feature = "orm")]
+mod orm_cursor;
+mod pagination;
+mod projection;
+mod request;
+
+pub use error::{JsonApiError, JsonApiErrors};
+pub use pagination::JsonApiPage;
+pub use projection::{JsonApiFields, JsonApiProjection, JsonApiSelection};
+pub use request::{JsonApiBody, JsonApiRequest, JsonApiRequestError, JSON_API_MEDIA_TYPE};
 
 /// An ordered map of relationship name to [`Relationship`].
 ///
@@ -68,11 +82,21 @@ pub enum RelationshipData {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Relationship {
     /// Resource linkage.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_linkage",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub data: Option<RelationshipData>,
     /// Relationship links.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub links: Option<Map<String, Value>>,
+}
+
+fn deserialize_linkage<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<RelationshipData>, D::Error> {
+    RelationshipData::deserialize(deserializer).map(Some)
 }
 
 impl Relationship {
@@ -109,7 +133,7 @@ pub struct ResourceObject {
     /// The resource id.
     pub id: String,
     /// Resource attributes (omitted when empty).
-    #[serde(skip_serializing_if = "Map::is_empty")]
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub attributes: Map<String, Value>,
     /// Resource relationships.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -386,7 +410,10 @@ mod tests {
         let json = serde_json::to_value(&doc).unwrap();
 
         // to-one: single object.
-        assert_eq!(json["data"]["relationships"]["author"]["data"]["type"], "people");
+        assert_eq!(
+            json["data"]["relationships"]["author"]["data"]["type"],
+            "people"
+        );
         assert_eq!(json["data"]["relationships"]["author"]["data"]["id"], "9");
 
         // to-many: array.
@@ -409,6 +436,21 @@ mod tests {
         let rel = Relationship::to_one(None);
         let json = serde_json::to_value(&rel).unwrap();
         assert!(json["data"].is_null());
+    }
+
+    #[test]
+    fn relationship_deserialization_preserves_null_and_omitted_linkage() {
+        let null: Relationship =
+            serde_json::from_value(serde_json::json!({ "data": null })).unwrap();
+        assert_eq!(null.data, Some(RelationshipData::One(None)));
+        assert_eq!(
+            serde_json::to_value(null).unwrap(),
+            serde_json::json!({ "data": null })
+        );
+        let links = serde_json::json!({ "links": { "related": "/articles/1/author" } });
+        let omitted: Relationship = serde_json::from_value(links.clone()).unwrap();
+        assert_eq!(omitted.data, None);
+        assert_eq!(serde_json::to_value(omitted).unwrap(), links);
     }
 
     #[test]
@@ -481,7 +523,7 @@ mod tests {
             }
         }
 
-        let json = serde_json::to_value(&Bare { id: 7 }.to_document()).unwrap();
+        let json = serde_json::to_value(Bare { id: 7 }.to_document()).unwrap();
         assert_eq!(json["data"]["type"], "bare");
         assert!(json["data"].get("attributes").is_none());
         assert!(json["data"].get("relationships").is_none());
@@ -499,7 +541,7 @@ mod tests {
 
     #[test]
     fn test_type_and_id_are_json_strings() {
-        let json = serde_json::to_value(&sample().to_document()).unwrap();
+        let json = serde_json::to_value(sample().to_document()).unwrap();
         // Per JSON:API, both `type` and `id` MUST be strings (not numbers).
         assert!(json["data"]["type"].is_string());
         assert!(json["data"]["id"].is_string());
@@ -509,7 +551,7 @@ mod tests {
 
     #[test]
     fn test_attributes_is_object_without_id_but_keeps_other_fields() {
-        let json = serde_json::to_value(&sample().to_document()).unwrap();
+        let json = serde_json::to_value(sample().to_document()).unwrap();
         let attrs = &json["data"]["attributes"];
         assert!(attrs.is_object());
         // Default attributes() drops only "id", not other fields.
@@ -535,7 +577,7 @@ mod tests {
             }
         }
         let json = serde_json::to_value(
-            &Weird {
+            Weird {
                 id: 3,
                 identifier: "keep-me".into(),
             }
@@ -599,8 +641,7 @@ mod tests {
     #[test]
     fn test_resource_identifier_deserializes_from_type() {
         // Deserialization must also accept the wire name "type".
-        let id: ResourceIdentifier =
-            serde_json::from_str(r#"{"type":"people","id":"9"}"#).unwrap();
+        let id: ResourceIdentifier = serde_json::from_str(r#"{"type":"people","id":"9"}"#).unwrap();
         assert_eq!(id.resource_type, "people");
         assert_eq!(id.id, "9");
     }
@@ -623,7 +664,7 @@ mod tests {
                 Some(RelationshipMap::new())
             }
         }
-        let json = serde_json::to_value(&Empties { id: 1 }.to_document()).unwrap();
+        let json = serde_json::to_value(Empties { id: 1 }.to_document()).unwrap();
         // Some(empty) is still "present" (Option::is_none is false), so it appears
         // as an empty object. This documents current behavior.
         assert!(json["data"]["relationships"].is_object());
@@ -676,7 +717,7 @@ mod tests {
                 self.id.to_string()
             }
         }
-        let json = serde_json::to_value(&NoLink { id: 1, v: 2 }.to_document()).unwrap();
+        let json = serde_json::to_value(NoLink { id: 1, v: 2 }.to_document()).unwrap();
         assert!(json["data"].get("links").is_none());
     }
 }

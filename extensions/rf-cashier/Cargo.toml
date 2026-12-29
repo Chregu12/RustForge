@@ -4,19 +4,21 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89.0"
 authors = ["RustForge Team"]
-description = "Laravel Cashier-style Stripe billing integration for RustForge"
+description = "Laravel Cashier-style Stripe billing and Paddle webhooks for RustForge"
 license = "MIT"
 keywords = ["stripe", "billing", "subscription", "payments", "cashier"]
 categories = ["web-programming", "api-bindings"]
 
 [dependencies]
-# Match the generated resource crates to the same Stripe API release.
-stripe = { package = "async-stripe", version = "=1.0.0-rc.10" }
-stripe-types = { package = "async-stripe-types", version = "=1.0.0-rc.10" }
-stripe-core = { package = "async-stripe-core", version = "=1.0.0-rc.10", features = ["customer", "payment_intent"] }
-stripe-billing = { package = "async-stripe-billing", version = "=1.0.0-rc.10", features = ["invoice", "billing_portal_session", "subscription"] }
-stripe-payment = { package = "async-stripe-payment", version = "=1.0.0-rc.10", features = ["payment_method"] }
+rf-tls = { path = "../../crates/rf-tls", features = ["reqwest"] }
+rf-stripe-webhooks = { path = "../rf-stripe-webhooks" }
+# Stripe HTTP client and API bindings
+stripe = { package = "async-stripe", version = "=1.0.0-rc.10", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-aws-lc-rs"] }
+stripe-billing = { package = "async-stripe-billing", version = "=1.0.0-rc.10", features = ["billing_portal_session", "invoice", "invoice_item", "subscription", "serialize", "deserialize"] }
 stripe-checkout = { package = "async-stripe-checkout", version = "=1.0.0-rc.10", features = ["checkout_session"] }
+stripe-core = { package = "async-stripe-core", version = "=1.0.0-rc.10", features = ["customer", "payment_intent", "refund", "serialize", "deserialize"] }
+stripe-payment = { package = "async-stripe-payment", version = "=1.0.0-rc.10", features = ["payment_method", "serialize", "deserialize"] }
+stripe-types = { package = "async-stripe-types", version = "=1.0.0-rc.10" }
 
 # Async
 tokio = { version = "1.37", features = ["macros", "rt-multi-thread"] }
@@ -38,17 +40,20 @@ anyhow = "1.0"
 
 # HTTP
 axum = { version = "0.8", features = ["macros"] }
+reqwest = { workspace = true }
 
 # Utils
 uuid = { version = "1.10", features = ["v4", "serde"] }
 
 # Crypto for webhook verification
-hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
+hmac = "0.12"
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+tower = { workspace = true, features = ["util"] }
+sea-orm = { version = "2.0.4", default-features = false, features = ["sqlx-sqlite", "sqlx-postgres"] }
+wiremock = "0.6"
 tokio = { version = "1.37", features = ["full", "test-util"] }
 
 [package.metadata.rustforge]

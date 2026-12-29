@@ -1,7 +1,7 @@
 use async_trait::async_trait;
-use sea_orm::{DatabaseConnection, DbErr, EntityTrait};
+use sea_orm::{DatabaseConnection, DbErr, EntityTrait, Value};
 
-use crate::query_builder::QueryBuilder;
+use crate::{query_builder::QueryBuilder, DeleteBuilder};
 
 /// Base Model trait for Eloquent-like models
 ///
@@ -63,6 +63,14 @@ where
         QueryBuilder::new(db)
     }
 
+    /// Start a typed, scoped delete from this model.
+    ///
+    /// Use [`DeleteBuilder::where_related`] for a joined match and
+    /// [`DeleteBuilder::exec`] with an explicit connection or transaction.
+    fn delete_where(column: Self::Column, value: impl Into<Value>) -> DeleteBuilder<Self> {
+        DeleteBuilder::where_eq(column, value)
+    }
+
     /// Get all models
     ///
     /// # Example
@@ -94,8 +102,20 @@ impl<T> Model for T where T: EntityTrait {}
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn test_model_trait() {
-        // This test just ensures the trait compiles
+    use super::*;
+
+    use crate::test_entities::{sqlite, Column, Entity};
+
+    #[tokio::test]
+    async fn blanket_model_impl_loads_all_and_filters_by_a_typed_column() {
+        let db = sqlite().await;
+        let rows = <Entity as Model>::all(&db).await.unwrap();
+        assert_eq!(rows.len(), 4);
+        let row = <Entity as Model>::query(db.as_ref().clone())
+            .where_eq(Column::Id, 309)
+            .first_or_fail()
+            .await
+            .unwrap();
+        assert_eq!(row.name, "Gamma");
     }
 }

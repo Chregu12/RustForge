@@ -5,6 +5,7 @@
 //! - `process_response`: Inspect/modify responses after receiving
 //! - `on_error`: Handle errors during request execution
 
+use crate::{headers::parse_header, ClientError};
 use async_trait::async_trait;
 
 /// Middleware trait for request/response lifecycle hooks
@@ -16,7 +17,7 @@ pub trait Middleware: Send + Sync {
         request: reqwest::RequestBuilder,
     ) -> anyhow::Result<reqwest::RequestBuilder>;
 
-    /// Process response after receiving (afterResponse hook - Laravel 12 feature)
+    /// Process the final response after receiving it.
     async fn process_response(
         &self,
         response: reqwest::Response,
@@ -57,7 +58,10 @@ impl MiddlewareChain {
         mut request: reqwest::RequestBuilder,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
         for middleware in &self.middlewares {
-            request = middleware.process_request(request).await?;
+            request = middleware
+                .process_request(request)
+                .await
+                .map_err(|_| ClientError::RequestMiddleware)?;
         }
         Ok(request)
     }
@@ -67,16 +71,22 @@ impl MiddlewareChain {
         mut response: reqwest::Response,
     ) -> anyhow::Result<reqwest::Response> {
         for middleware in &self.middlewares {
-            response = middleware.process_response(response).await?;
+            response = middleware
+                .process_response(response)
+                .await
+                .map_err(|_| ClientError::ResponseMiddleware)?;
         }
         Ok(response)
     }
 
     pub async fn on_error(&self, error: &anyhow::Error) -> anyhow::Result<()> {
+        let mut result = Ok(());
         for middleware in &self.middlewares {
-            middleware.on_error(error).await?;
+            if middleware.on_error(error).await.is_err() {
+                result = Err(ClientError::ErrorMiddleware.into());
+            }
         }
-        Ok(())
+        result
     }
 }
 
@@ -105,14 +115,16 @@ impl Middleware for LoggingMiddleware {
     ) -> anyhow::Result<reqwest::Response> {
         tracing::info!(
             status = %response.status(),
-            url = %response.url(),
             "HTTP response received"
         );
         Ok(response)
     }
 
     async fn on_error(&self, error: &anyhow::Error) -> anyhow::Result<()> {
-        tracing::error!(error = %error, "HTTP request failed");
+        match error.downcast_ref::<ClientError>() {
+            Some(error) => tracing::error!(error = %error, "HTTP request failed"),
+            None => tracing::error!("HTTP request failed"),
+        }
         Ok(())
     }
 }
@@ -132,12 +144,15 @@ impl HeaderMiddleware {
 impl Middleware for HeaderMiddleware {
     async fn process_request(
         &self,
-        mut request: reqwest::RequestBuilder,
+        builder: reqwest::RequestBuilder,
     ) -> anyhow::Result<reqwest::RequestBuilder> {
+        let (client, request) = builder.build_split();
+        let mut request = request.map_err(|_| ClientError::Build)?;
         for (key, value) in &self.headers {
-            request = request.header(key.as_str(), value.as_str());
+            let (name, value) = parse_header(key, value)?;
+            request.headers_mut().entry(name).or_insert(value);
         }
-        Ok(request)
+        Ok(reqwest::RequestBuilder::from_parts(client, request))
     }
 
     async fn process_response(
@@ -148,14 +163,14 @@ impl Middleware for HeaderMiddleware {
     }
 }
 
-/// Callback-based afterResponse hook (Laravel 12 style)
+/// Callback-based hook for the final response.
 ///
 /// # Example
 ///
-/// ```rust,ignore
+/// ```rust
 /// use rf_http_client::middleware::AfterResponseHook;
 ///
-/// let hook = AfterResponseHook::new(|resp| {
+/// let _hook = AfterResponseHook::new(|resp| {
 ///     println!("Got status: {}", resp.status());
 ///     Ok(resp)
 /// });

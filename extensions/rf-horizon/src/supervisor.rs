@@ -103,7 +103,7 @@ impl Supervisor {
 
     /// Set nice value
     pub fn nice(mut self, nice: i32) -> Self {
-        self.nice = nice.max(-20).min(19);
+        self.nice = nice.clamp(-20, 19);
         self
     }
 
@@ -233,7 +233,9 @@ impl SupervisorManager {
             .ok_or_else(|| anyhow::anyhow!("Supervisor {} not found", name))?;
 
         // Clamp to min/max
-        let target_count = count.max(supervisor.min_processes).min(supervisor.max_processes);
+        let target_count = count
+            .max(supervisor.min_processes)
+            .min(supervisor.max_processes);
 
         // Get current workers for this supervisor
         let current_workers = self.worker_registry.by_supervisor(name).await;
@@ -357,13 +359,7 @@ impl SupervisorManager {
 
     /// Pause all supervisors
     pub async fn pause_all(&self) -> Result<()> {
-        let names: Vec<String> = self
-            .supervisors
-            .read()
-            .await
-            .keys()
-            .cloned()
-            .collect();
+        let names: Vec<String> = self.supervisors.read().await.keys().cloned().collect();
 
         for name in names {
             self.pause(&name).await?;
@@ -374,13 +370,7 @@ impl SupervisorManager {
 
     /// Continue all supervisors
     pub async fn continue_all(&self) -> Result<()> {
-        let names: Vec<String> = self
-            .supervisors
-            .read()
-            .await
-            .keys()
-            .cloned()
-            .collect();
+        let names: Vec<String> = self.supervisors.read().await.keys().cloned().collect();
 
         for name in names {
             self.continue_(&name).await?;
@@ -391,13 +381,7 @@ impl SupervisorManager {
 
     /// Terminate all supervisors
     pub async fn terminate_all(&self) -> Result<()> {
-        let names: Vec<String> = self
-            .supervisors
-            .read()
-            .await
-            .keys()
-            .cloned()
-            .collect();
+        let names: Vec<String> = self.supervisors.read().await.keys().cloned().collect();
 
         for name in names {
             self.terminate(&name).await?;

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// User information from OAuth provider
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     /// User ID from provider
     pub id: String,
@@ -21,11 +21,20 @@ pub struct User {
     pub provider: String,
 
     /// Access token
+    #[serde(skip_serializing, default)]
     pub token: String,
 
-    /// Raw user data from provider
-    #[serde(flatten)]
+    /// Raw user data from provider, available to server-side callers.
+    #[serde(flatten, skip_serializing)]
     pub raw: UserData,
+}
+
+impl std::fmt::Debug for User {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("User")
+            .field("provider", &self.provider)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Raw user data from OAuth provider
@@ -92,6 +101,10 @@ mod tests {
         let json = serde_json::to_string(&user).unwrap();
         assert!(json.contains("John Doe"));
         assert!(json.contains("john@example.com"));
+        assert!(!json.contains("token123"));
+        let decoded: User = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.id, "123");
+        assert!(!format!("{user:?}").contains("token123"));
     }
 
     #[test]
