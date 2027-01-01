@@ -3448,6 +3448,7 @@ dependencies = [
  "pathdiff",
  "predicates",
  "regex",
+ "rf-artifact",
  "rf-cli-gen",
  "rf-deploy",
  "serde",

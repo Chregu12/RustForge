@@ -28,8 +28,12 @@ const MAX_SIZE: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ArtifactError {
-    #[error("set RF_ARTIFACT_KEYS to a directory containing private.pem and peer.pem")]
+    #[error("set RF_ARTIFACT_KEYS or configure a home directory")]
     Configuration,
+    #[error("artifact keys missing: run forge artifact:install or check RF_ARTIFACT_KEYS")]
+    MissingKeys,
+    #[error("expected a filename ending in .rfa")]
+    Extension,
     #[error("invalid or incompatible artifact key")]
     Key,
     #[error("artifact authentication failed")]
@@ -47,7 +51,56 @@ pub enum ArtifactError {
 type Result<T> = std::result::Result<T, ArtifactError>;
 use ArtifactError::{Authentication, Crypto, Key};
 
-/// File encryption and signing for releases. Configure RF_ARTIFACT_KEYS on each host.
+/// Laravel-style file encryption. Paths refer to files on disk, never inline text.
+pub struct Crypt;
+
+impl Crypt {
+    /// Generate both key pairs locally once. Never replaces an existing directory.
+    pub fn install() -> Result<PathBuf> {
+        let dir = key_root()?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        if let Some(parent) = dir.parent() {
+            builder.recursive(true).create(parent)?;
+        }
+        builder.recursive(false).create(&dir)?;
+        let signer = dir.join("signer");
+        let recipient = dir.join("recipient");
+        Artifact::generate_signer(&signer)?;
+        Artifact::generate_recipient(&recipient)?;
+        publish(
+            &signer.join("peer.pem"),
+            &fs::read(recipient.join("public.pem"))?,
+        )?;
+        publish(
+            &recipient.join("peer.pem"),
+            &fs::read(signer.join("public.pem"))?,
+        )?;
+        Ok(dir)
+    }
+
+    /// Encrypt and sign a file, returning its new .rfa path.
+    pub fn encrypt(input: impl AsRef<Path>) -> Result<PathBuf> {
+        Artifact::encrypt(input)
+    }
+
+    /// Verify and restore a sibling file by stripping only the final .rfa suffix.
+    pub fn decrypt(input: impl AsRef<Path>) -> Result<PathBuf> {
+        let input = input.as_ref();
+        if input.extension() != Some("rfa".as_ref()) {
+            return Err(ArtifactError::Extension);
+        }
+        let output = input.with_extension("");
+        if output.file_name().is_none() {
+            return Err(ArtifactError::Extension);
+        }
+        Artifact::decrypt(input, &output)?;
+        Ok(output)
+    }
+}
+
+/// File encryption and signing with explicit key generation and destination paths.
 pub struct Artifact;
 
 impl Artifact {
@@ -65,20 +118,38 @@ impl Artifact {
 
     /// Sign and encrypt a file into a new sibling file with .rfa appended.
     pub fn encrypt(input: impl AsRef<Path>) -> Result<PathBuf> {
-        encrypt(input.as_ref(), &key_dir()?)
+        encrypt(input.as_ref(), &key_dir("signer")?)
     }
 
     /// Verify and decrypt into a new file. The caller controls the destination.
     pub fn decrypt(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
-        decrypt(input.as_ref(), output.as_ref(), &key_dir()?)
+        decrypt(input.as_ref(), output.as_ref(), &key_dir("recipient")?)
     }
 }
 
-fn key_dir() -> Result<PathBuf> {
-    env::var_os("RF_ARTIFACT_KEYS")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .ok_or(ArtifactError::Configuration)
+fn key_root() -> Result<PathBuf> {
+    match env::var_os("RF_ARTIFACT_KEYS") {
+        Some(value) if !value.is_empty() => Ok(value.into()),
+        Some(_) => Err(ArtifactError::Configuration),
+        None => env::home_dir()
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join(".rustforge/artifacts"))
+            .ok_or(ArtifactError::Configuration),
+    }
+}
+
+fn key_dir(role: &str) -> Result<PathBuf> {
+    let root = key_root()?;
+    // An explicit single-host role directory remains compatible with v1.
+    let dir = if root.join("private.pem").try_exists()? {
+        root
+    } else {
+        root.join(role)
+    };
+    if !dir.join("private.pem").try_exists()? || !dir.join("peer.pem").try_exists()? {
+        return Err(ArtifactError::MissingKeys);
+    }
+    Ok(dir)
 }
 
 fn save_pair(

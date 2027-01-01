@@ -232,24 +232,44 @@ defaults, responsible disclosure process, and the official reporting contact.
 
 ### Encrypted release artifacts
 
-Enable the `artifacts` feature on your existing `rf` dependency. The
-[Artifact facade](../crates/rf-artifact/src/lib.rs) is available through
-`rf::prelude::*`, `rf::facades::Artifact` and `rf::Artifact`. Each operation
-runs synchronously in Rust. Use it in release tooling or a blocking worker.
+#### Local quick start
+
+Install Forge from this checkout with `cargo install --locked --path crates/forge-cli`.
+Run the first command once per user. The last command uses a fresh output
+name because the original file is still present.
+
+```sh
+forge artifact:install
+forge artifact:encrypt app
+forge artifact:decrypt app.rfa --output restored-app
+```
+
+Local setup creates both private keys under `~/.rustforge/artifacts` and
+connects the two key pairs automatically. Keep that directory private and
+back it up securely. All projects using this default share the same keys.
+Set `RF_ARTIFACT_KEYS` to a new protected directory for an isolated setup.
+Never commit the keys. Use separate hosts below for production deployments.
+
+#### Rust facade
+
+Enable the `artifacts` feature on your existing `rf` dependency. After
+setup, use the [Crypt facade](../crates/rf-artifact/src/lib.rs) from
+`rf::prelude::*`, `rf::facades::Crypt` or `rf::Crypt`.
 
 ```rust
 use rf::prelude::*;
 
-// Release host, after cargo build --release
-fn package() -> Result<std::path::PathBuf, rf::ArtifactError> {
-    Artifact::encrypt("target/release/reference-app")
-}
+// Package the release. Returns target/release/app.rfa.
+let package = Crypt::encrypt("target/release/app")?;
 
-// Deployment host, after transferring only reference-app.rfa
-fn install() -> Result<(), rf::ArtifactError> {
-    Artifact::decrypt("reference-app.rfa", "./reference-app")
-}
+// Restore a transferred package in a directory where app does not exist.
+let restored = Crypt::decrypt("incoming/app.rfa")?;
 ```
+
+Both calls take file paths and return the new path. They run synchronously.
+Use `Crypt::install()?` for one-time local setup without Forge.
+For an explicit destination use `Artifact::decrypt("app.rfa", "restored-app")?`.
+Existing `Artifact` calls and v1 packages remain supported.
 
 Encryption appends `.rfa` and leaves the original intact. You can also
 pass a source archive. The repository, Git history, build outputs and
@@ -257,9 +277,9 @@ restored files remain readable. The facade never executes a file or
 overwrites an existing output. On Unix, grant execute permission explicitly
 after successful decryption. Keep the destination directory trusted.
 
-#### One-time setup
+#### Separate release and deployment hosts
 
-Set `RF_ARTIFACT_KEYS` to a protected directory outside the repository
+Skip local installation. Set `RF_ARTIFACT_KEYS` to a protected directory outside the repository
 on each host. Create the two directories with
 `Artifact::generate_signer(path)?` on the release host and
 `Artifact::generate_recipient(path)?` on the deployment host.
@@ -287,10 +307,10 @@ placing the peer's public key in this location.
 ```sh
 # Release host
 cargo build --locked --release -p reference-app --no-default-features
-cargo run --release --locked -p rf-artifact --example artifact -- encrypt target/release/reference-app
+forge artifact:encrypt target/release/reference-app
 
 # Deployment host, after transferring target/release/reference-app.rfa
-cargo run --release --locked -p rf-artifact --example artifact -- decrypt reference-app.rfa ./reference-app &&
+forge artifact:decrypt reference-app.rfa &&
   chmod 700 ./reference-app
 ```
 

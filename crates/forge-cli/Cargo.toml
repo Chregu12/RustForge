@@ -43,6 +43,7 @@ jiff.workspace = true
 time.workspace = true
 
 # RustForge
+rf-artifact = { path = "../rf-artifact" }
 rf-cli-gen = { path = "../../extensions/rf-cli-gen" }
 rf-deploy = { path = "../../extensions/rf-deploy" }
 

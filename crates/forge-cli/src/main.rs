@@ -9,6 +9,8 @@ mod progress;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
+use rf_artifact::{Artifact, Crypt};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(name = "forge")]
@@ -21,6 +23,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Create local signing and decryption keys once for this user
+    #[command(name = "artifact:install")]
+    ArtifactInstall,
+
+    /// Encrypt and sign a file, appending .rfa
+    #[command(name = "artifact:encrypt")]
+    ArtifactEncrypt { file: PathBuf },
+
+    /// Verify and restore a .rfa file without overwriting existing files
+    #[command(name = "artifact:decrypt")]
+    ArtifactDecrypt {
+        file: PathBuf,
+        /// Choose the destination instead of removing the .rfa suffix
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+
     /// Create a new RustForge project
     New {
         /// Project name, or a destination path for --minimal
@@ -456,6 +475,25 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::ArtifactInstall => {
+            println!(
+                "Local artifact keys created in {}",
+                Crypt::install()?.display()
+            );
+        }
+        Commands::ArtifactEncrypt { file } => {
+            println!("Encrypted: {}", Crypt::encrypt(file)?.display());
+        }
+        Commands::ArtifactDecrypt { file, output } => {
+            let path = match output {
+                Some(path) => {
+                    Artifact::decrypt(file, &path)?;
+                    path
+                }
+                None => Crypt::decrypt(file)?,
+            };
+            println!("Decrypted: {}", path.display());
+        }
         Commands::New {
             name,
             minimal,
