@@ -12,6 +12,18 @@ unless stated otherwise.
 
 ---
 
+## Script macros
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+Import `use rf::script::*;` where you declare `Model!`. Script models and
+`create!`, `find!`, `update!` and `delete!` run directly in `fn main()`.
+See [the CRUD example](Scripts.md#models-and-transactions).
+
+The script import also provides `cache!`, `storage!`, `send_mail!`,
+`dispatch!`, `auth!` and `validate!`. Use the unqualified names.
+`send_mail!` sends plain text. Authentication and validation still require
+their respective scopes. A failed script validation panics.
+
 ## Stability overview
 
 | Tier | Meaning |

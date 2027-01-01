@@ -11,6 +11,25 @@ stable capability. All items below are grep-verified against the source tree.
 
 ---
 
+## Script API
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+Use `use rf::script::*;` for blocking scripts. The application signatures
+later on this page describe the regular API. In scripts, wrapped operations
+return the success value and panic on failure. Optional values remain optional.
+
+| Script call | Behavior |
+| --- | --- |
+| `DB::table("users").get()` | Returns rows directly |
+| `find!(User, id)` | Returns `Option<serde_json::Value>` for a script model |
+| `Cache::remember("count", 60, || User::count())` | Computes the value on a cache miss |
+| `Storage::disk("reports").get_string("summary.txt")` | Reads text from a configured disk |
+| `Mail::to(address).subject(subject).text(body).send()` | Waits for the configured transport |
+| `Worker::handle` | Registers a synchronous callback returning `()` |
+| `Crypt::decrypt("app")` | Reads `app.rfa` and returns the restored path with `artifacts` enabled |
+
+See [callback and driver coverage](../SCRIPT_API_AUDIT.md).
+
 ## Prelude
 
 ```rust

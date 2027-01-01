@@ -1,5 +1,28 @@
 # Quick Start
 
+## Try RustForge without a server
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+Follow the [script setup](Scripts.md#run-your-first-script) and save this
+minimal version as `crates/rf/examples/users.rs`.
+
+```rust
+use rf::script::*;
+
+fn main() {
+    DB::connection(":memory:");
+    DB::statement("CREATE TABLE users (id INTEGER PRIMARY KEY)");
+    DB::statement("INSERT INTO users (id) VALUES (1)");
+    let users = DB::table("users").get();
+    assert_eq!(users.len(), 1);
+}
+```
+
+Run `cargo run --locked -p rf --no-default-features --features sqlite --example users`.
+A successful run exits silently.
+
+## Start a web application
+
 Run the blog example from the root of a [RustForge checkout](Installation.md).
 
 ```sh

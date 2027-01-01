@@ -12,6 +12,15 @@ This checkout targets `1.0.0-rc.3`. The [installation guide](Installation.md)
 shows how to use the pinned toolchain and a local checkout with the controller
 and server entry points used here.
 
+## Write a standalone script
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+Use `use rf::script::*;` for one-shot tasks. With a configured database,
+`let users = DB::table("users").get();` returns the rows directly.
+Start with the [runnable SQLite example](Scripts.md#run-your-first-script)
+or [protect a release](Scripts.md#protect-a-release). Script calls block and
+panic on wrapped errors. Use the application prelude for HTTP handlers.
+
 ## Start with the blog
 
 From the root of the checkout, run:

@@ -5,6 +5,13 @@ The `forge tinker` CLI command is a placeholder. The
 provides an interactive shell for use from Rust. The former `rf-tinker`
 crate has been removed. See the [workspace maturity tiers](../TIERS.md).
 
+## Running saved scripts
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+For repeatable tasks in a Rust source file, use `use rf::script::*;`
+and [run the file with Cargo](Scripts.md#run-your-first-script).
+The interactive shell has its own imports and execution context.
+
 ## Forge CLI
 
 Run `forge tinker` from a Forge application. The `forge t` alias opens the

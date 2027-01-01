@@ -13,6 +13,21 @@ authoritative sources so you can verify every claim.
 
 ---
 
+## Move a one-shot task to the script API
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+1. In a separate script module, import `use rf::script::*;` and declare
+   the script models there. Keep server modules on `rf::prelude::*`.
+2. Change `DB::table("users").get().await?` to `DB::table("users").get()`.
+   Keep handling `Option` for a missing record.
+3. Pass ordinary closures to `Cache::remember` and `Worker::handle`.
+   Existing future-based callbacks can use `remember_async` and `handle_async`.
+4. Review each error path. Script facades panic on errors. Keep the
+   regular API wherever the caller must retry or return an HTTP error.
+
+See [models and transactions](Scripts.md#models-and-transactions) for a
+complete database example. Custom futures still require their own awaits.
+
 ## Mental Model: Two Layers
 
 RustForge has a two-layer architecture described in `docs/API_PHILOSOPHY.md`.

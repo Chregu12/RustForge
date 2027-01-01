@@ -60,6 +60,16 @@ The generated manifest uses `default-features = false` on `rf`. This selects
 PostgreSQL and local files. See [build profiles](../../examples/reference-app/README.md#build-profiles)
 for the SQLite and S3 options.
 
+## Script dependencies
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+Follow the [script checkout instructions](Scripts.md#run-your-first-script)
+for a complete example. Import `use rf::script::*;` in the script module.
+Select `sqlite` for the in-memory examples and `artifacts` for `Crypt`.
+The script revision uses the optional feature names `redis-cache`,
+`database-queue` and `sqs-queue`. Check the manifest for your revision
+before copying feature names between branches.
+
 ## Add RF to an existing project
 
 For an application next to a directory named `RustForge`, add this entry

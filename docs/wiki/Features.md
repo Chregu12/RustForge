@@ -15,6 +15,15 @@ crate-by-crate roster.
 
 ---
 
+## Standalone automation
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+With `use rf::script::*;`, model queries, cache, storage, mail and job
+dispatch work inside an ordinary `fn main()`. The [release example](Scripts.md#protect-a-release)
+uses the optional `artifacts` feature for AES-256-GCM encryption,
+ML-KEM-1024 key encapsulation and ML-DSA-87 signatures. The source
+repository remains readable.
+
 ## Table of contents
 
 - [Single import and prelude](#single-import-and-prelude)

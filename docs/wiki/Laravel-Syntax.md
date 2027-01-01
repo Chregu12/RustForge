@@ -1,5 +1,28 @@
 # Laravel-style RustForge syntax
 
+## Standalone scripts
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+Use a plain `fn main()` for one-shot tasks. This example assumes an
+existing SQLite database with a `users` table.
+
+```rust
+use rf::script::*;
+
+fn main() {
+    DB::connection("app.sqlite");
+    let users = DB::table("users").get();
+    let count = Cache::remember("users:count", 60, || users.len());
+    println!("{count} users");
+}
+```
+
+The [self-contained example](Scripts.md#run-your-first-script) creates its
+own table. Script facades wait for completion and panic on wrapped errors.
+For recoverable errors use the application API below.
+
+## Web controllers
+
 The [blog example](../../examples/blog-slice/src/main.rs) uses the prelude for routing, request inputs, validation, models, and responses.
 
 ```rust
@@ -33,7 +56,7 @@ See the [PHP and Rust comparison](../LARAVEL_SYNTAX_AUDIT.md) for common porting
 
 ## Async calls outside controllers
 
-Use `#[auto_await]` for standalone functions. It makes a function async
+With `rf::prelude::*`, use `#[auto_await]` for standalone async helpers. It makes a function async
 when needed. You can mix implicit and explicit awaits in the same function.
 
 ```rust
@@ -168,6 +191,9 @@ async fn store() -> impl IntoResponse {
 ---
 
 ## ORM — Model! macro and CRUD
+
+> **[Script mode](Scripts.md)** with `use rf::script::*;`
+> Declare `Model!(User: name, email);` with the script import. Then use `find!(User, 1)` or `User::query().order_by_desc("id").get()`.
 
 ### Declaring a model
 
@@ -370,6 +396,9 @@ The two-argument form only generates fixtures. See the [SQLite example](../../ex
 for field overrides, batches, reload and rollback.
 
 ## DB query builder
+
+> **[Script mode](Scripts.md)** with `use rf::script::*;`
+> Run `let users = DB::table("users").get();` after configuring your connection.
 
 For queries that go beyond the CRUD macros, use the `DB` facade directly:
 
@@ -625,6 +654,9 @@ See [reference-app](../../examples/reference-app/src/main.rs).
 
 ## Cache facade
 
+> **[Script mode](Scripts.md)** with `use rf::script::*;`
+> Use `Cache::remember("posts:count", 60, || Post::count())` with a script model. The closure runs on a cache miss.
+
 Static `Cache::get`, `Cache::put` and `cache!` use process-local memory.
 Enable the `redis-cache` feature on `rf` for a separate, shared client. Create
 it once at startup, then pass a reference to callers. Processes need the
@@ -692,6 +724,9 @@ See [reference-app](../../examples/reference-app/src/main.rs) and [facades-demo]
 
 ## Mail facade
 
+> **[Script mode](Scripts.md)** with `use rf::script::*;`
+> Call `Mail::to(email).subject("Received").text("Thank you.").send();` to wait for delivery to the configured transport.
+
 The default transport is `FileMailer` (writes `.eml` files to `$MAIL_MAILBOX` or
 the system temporary directory under `rustforge-mailbox`). Configure `Mail::smtp` at startup to send through an SMTP server.
 
@@ -729,6 +764,9 @@ for relay configuration and retries.
 ---
 
 ## Storage facade
+
+> **[Script mode](Scripts.md)** with `use rf::script::*;`
+> Read text with `Storage::disk("reports").get_string("summary.txt")` after configuring the disk.
 
 Configure a local directory with `Storage::configure_local_disk("uploads", root)?`
 at startup, or [register a private S3 bucket](../PRODUCTION_BACKENDS.md#storage)
@@ -786,6 +824,9 @@ See [private uploads in the reference app](../../examples/reference-app/src/uplo
 ---
 
 ## Queue and background jobs
+
+> **[Script mode](Scripts.md)** with `use rf::script::*;`
+> Submit a job with `let id = Jobs::dispatch(job);`. A registered worker can process one job with `worker.work_once();`.
 
 The prelude exposes `Jobs`, `QueueJob` and `Worker`. The default memory queue
 lasts until the process exits. Here is a job that counts the number of posts
@@ -860,6 +901,9 @@ Use one scheduler instance unless you coordinate multiple processes.
 ---
 
 ## Event facade
+
+> **[Script mode](Scripts.md)** with `use rf::script::*;`
+> Call `Event::dispatch("script.finished", 1);` after registering listeners.
 
 ```rust
 use rf::prelude::*;  // Event re-exported as rf_events::EventFacade

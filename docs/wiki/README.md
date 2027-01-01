@@ -5,6 +5,12 @@ The pages use repository-relative links. When publishing them on GitHub Wiki, ad
 
 ---
 
+## Script documentation
+
+[Scripts](Scripts.md) covers the blocking `rf::script::*` API.
+Check examples against the linked source revision and preserve the
+application prelude in web examples.
+
 ## Wiki pages
 
 | File | Title | Summary |

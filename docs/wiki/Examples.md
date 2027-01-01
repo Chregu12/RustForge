@@ -10,6 +10,14 @@ see `docs/TIERS.md`.
 
 ---
 
+## Standalone Rust programs
+
+The [script guide](Scripts.md) targets development revision `44b7502`.
+Start with [SQLite, models and cache](Scripts.md#run-your-first-script).
+Then try [local storage and mail](Scripts.md#storage-and-mail) or
+[encrypt and restore a file](Scripts.md#protect-a-release). Each uses
+`use rf::script::*;` in a plain `fn main()`.
+
 ## Table of Contents
 
 - [Flagship](#flagship)
