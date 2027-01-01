@@ -270,6 +270,7 @@ disposable private bucket and checks reads and writes after an outage.
 For real database tests see [the testing guide](docs/GETTING_STARTED.md#testing).
 Read the [changelog](CHANGELOG.md), [security policy](SECURITY.md) and
 [release guide](docs/RELEASING.md) before deploying.
+For private distribution, [encrypt and sign the compiled binary](docs/RELEASING.md#encrypted-release-artifacts) after building.
 
 ## License
 

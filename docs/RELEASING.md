@@ -229,3 +229,63 @@ Release RustForge as a Git tag using the following steps.
 Security vulnerabilities must be reported privately before public disclosure.
 See [SECURITY.md](../SECURITY.md) for the full threat model, security-relevant
 defaults, responsible disclosure process, and the official reporting contact.
+
+### Encrypted release artifacts
+
+Use [rf_artifact.py](../scripts/rf_artifact.py) after a build to protect a
+binary or a source archive during storage and transfer. This optional step
+leaves the checkout, Git history and build output unchanged. Only distribute
+the resulting `.rfa` file. Anyone with access to the deployment host may be
+able to read the restored binary.
+
+On both hosts, use Python 3.12 on Linux and a local filesystem with hard links.
+From the repository root, install the dependency into a virtual environment.
+
+```sh
+python3 -m venv "$HOME/.rf-artifact-env"
+. "$HOME/.rf-artifact-env/bin/activate"
+python -m pip install -r scripts/requirements-artifact.txt
+python scripts/test_rf_artifact.py
+```
+
+Generate each pair once on its own host. Keep the unencrypted `private.pem`
+files outside the repository in protected storage (mode 0600). Back up the
+recipient key securely. Losing it makes existing packages unrecoverable.
+
+```sh
+# Deployment host
+python scripts/rf_artifact.py keygen recipient "$HOME/.rf-recipient"
+
+# Release host
+python scripts/rf_artifact.py keygen signer "$HOME/.rf-signer"
+```
+
+Exchange only the two public keys over an authenticated channel. Save
+`.rf-recipient/public.pem` as `$HOME/recipient.pem` on the release host and
+`.rf-signer/public.pem` as `$HOME/signer.pem` on the deployment host.
+Pin the trusted signer independently of the package.
+
+```sh
+# Release host
+cargo build --locked --release -p reference-app --no-default-features
+python scripts/rf_artifact.py seal target/release/reference-app reference-app.rfa \
+  --recipient-key "$HOME/recipient.pem" --signing-key "$HOME/.rf-signer/private.pem"
+
+# Deployment host, after transferring reference-app.rfa
+python scripts/rf_artifact.py unseal reference-app.rfa ./reference-app \
+  --verification-key "$HOME/signer.pem" --decryption-key "$HOME/.rf-recipient/private.pem" &&
+  chmod 700 ./reference-app
+```
+
+Choose a new output path for every operation. The tool processes up to
+256 MiB in memory and never runs the output. For source code, use
+`git archive -o source.tar.gz HEAD` and substitute the archive for the binary.
+Skip chmod for archives. Protect the plaintext copies separately.
+
+Format v1 signs the entire header and AES-256-GCM ciphertext (including the
+16-byte tag) with ML-DSA-87. The authenticated header contains the ASCII
+prefix `RustForge-artifact`, version byte 1, a fresh ML-KEM-1024 encapsulation
+and a random 12-byte nonce. HKDF-SHA256 derives the AES key from the shared
+secret using the prefix and version as context. Unsealing verifies the
+signature before decapsulation and checks the tag before writing any output.
+Track release versions separately to prevent replay of earlier valid packages.

@@ -47,3 +47,6 @@ Thumbs.db
 
 # Local Python verification scripts
 __pycache__/
+
+# Local artifact signing and decryption keys
+private.pem
