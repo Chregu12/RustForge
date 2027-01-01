@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/rf-artifact",
     # Phase 2: New Modular Architecture (rf-*)
     "crates/rf-core",
     "crates/rf-web",

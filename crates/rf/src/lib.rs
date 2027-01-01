@@ -131,6 +131,9 @@ pub use rf_config::Config;
 #[cfg(feature = "views")]
 pub use rf_view::ViewFacade as View;
 
+#[cfg(feature = "artifacts")]
+pub use rf_artifact::{Artifact, ArtifactError};
+
 // Ambient request globals (behind the `capture_request` middleware):
 // callable as `rf::input("field")`, `rf::file("upload")`, `rf::has("field")`,
 // `rf::all()` — same items the prelude exposes, now also at the crate root so
@@ -191,6 +194,8 @@ pub use rf_response::Response;
 ///
 /// Includes: Route, Auth, DB, Cache, Hash, Collection, Response, etc.
 pub mod prelude {
+    #[cfg(feature = "artifacts")]
+    pub use crate::Artifact;
     pub use crate::{now, today, Date, Head, Precognition};
     pub use rf_validation::{ValidatedData, ValidatedJson, ValidationRules, Validator};
     // Standard library
@@ -506,6 +511,8 @@ pub mod services {
 /// use rf::facades::*;
 /// ```
 pub mod facades {
+    #[cfg(feature = "artifacts")]
+    pub use crate::Artifact;
     pub use crate::{Date, Head, Precognition, Validator};
     pub use rf_routing::RouteFacade as Route;
     pub use rf_auth::Auth;

@@ -232,55 +232,70 @@ defaults, responsible disclosure process, and the official reporting contact.
 
 ### Encrypted release artifacts
 
-Use [rf_artifact.py](../scripts/rf_artifact.py) after a build to protect a
-binary or a source archive during storage and transfer. This optional step
-leaves the checkout, Git history and build output unchanged. Only distribute
-the resulting `.rfa` file. Anyone with access to the deployment host may be
-able to read the restored binary.
+Enable the `artifacts` feature on your existing `rf` dependency. The
+[Artifact facade](../crates/rf-artifact/src/lib.rs) is available through
+`rf::prelude::*`, `rf::facades::Artifact` and `rf::Artifact`. Each operation
+runs synchronously in Rust. Use it in release tooling or a blocking worker.
 
-On both hosts, use Python 3.12 on Linux and a local filesystem with hard links.
-From the repository root, install the dependency into a virtual environment.
+```rust
+use rf::prelude::*;
 
-```sh
-python3 -m venv "$HOME/.rf-artifact-env"
-. "$HOME/.rf-artifact-env/bin/activate"
-python -m pip install -r scripts/requirements-artifact.txt
-python scripts/test_rf_artifact.py
+// Release host, after cargo build --release
+fn package() -> Result<std::path::PathBuf, rf::ArtifactError> {
+    Artifact::encrypt("target/release/reference-app")
+}
+
+// Deployment host, after transferring only reference-app.rfa
+fn install() -> Result<(), rf::ArtifactError> {
+    Artifact::decrypt("reference-app.rfa", "./reference-app")
+}
 ```
 
-Generate each pair once on its own host. Keep the unencrypted `private.pem`
-files outside the repository in protected storage (mode 0600). Back up the
-recipient key securely. Losing it makes existing packages unrecoverable.
+Encryption appends `.rfa` and leaves the original intact. You can also
+pass a source archive. The repository, Git history, build outputs and
+restored files remain readable. The facade never executes a file or
+overwrites an existing output. On Unix, grant execute permission explicitly
+after successful decryption. Keep the destination directory trusted.
+
+#### One-time setup
+
+Set `RF_ARTIFACT_KEYS` to a protected directory outside the repository
+on each host. Create the two directories with
+`Artifact::generate_signer(path)?` on the release host and
+`Artifact::generate_recipient(path)?` on the deployment host.
+Alternatively, run the included Rust example from the repository root.
 
 ```sh
-# Deployment host
-python scripts/rf_artifact.py keygen recipient "$HOME/.rf-recipient"
-
 # Release host
-python scripts/rf_artifact.py keygen signer "$HOME/.rf-signer"
+export RF_ARTIFACT_KEYS="$HOME/.rf-signer"
+cargo run --release --locked -p rf-artifact --example artifact -- signer "$RF_ARTIFACT_KEYS"
+
+# Deployment host
+export RF_ARTIFACT_KEYS="$HOME/.rf-recipient"
+cargo run --release --locked -p rf-artifact --example artifact -- recipient "$RF_ARTIFACT_KEYS"
 ```
 
-Exchange only the two public keys over an authenticated channel. Save
-`.rf-recipient/public.pem` as `$HOME/recipient.pem` on the release host and
-`.rf-signer/public.pem` as `$HOME/signer.pem` on the deployment host.
-Pin the trusted signer independently of the package.
+Each host keeps its own unencrypted `private.pem` (0600 on Unix). Back up
+the recipient key securely. Losing it makes existing packages unrecoverable.
+Exchange only `public.pem` over an authenticated channel. On each host save
+the other host's public key as `$RF_ARTIFACT_KEYS/peer.pem`. Pin the trusted
+signer independently of the package. Existing v1 keys can be reused by
+placing the peer's public key in this location.
+
+#### Running without an application
 
 ```sh
 # Release host
 cargo build --locked --release -p reference-app --no-default-features
-python scripts/rf_artifact.py seal target/release/reference-app reference-app.rfa \
-  --recipient-key "$HOME/recipient.pem" --signing-key "$HOME/.rf-signer/private.pem"
+cargo run --release --locked -p rf-artifact --example artifact -- encrypt target/release/reference-app
 
-# Deployment host, after transferring reference-app.rfa
-python scripts/rf_artifact.py unseal reference-app.rfa ./reference-app \
-  --verification-key "$HOME/signer.pem" --decryption-key "$HOME/.rf-recipient/private.pem" &&
+# Deployment host, after transferring target/release/reference-app.rfa
+cargo run --release --locked -p rf-artifact --example artifact -- decrypt reference-app.rfa ./reference-app &&
   chmod 700 ./reference-app
 ```
 
-Choose a new output path for every operation. The tool processes up to
-256 MiB in memory and never runs the output. For source code, use
-`git archive -o source.tar.gz HEAD` and substitute the archive for the binary.
-Skip chmod for archives. Protect the plaintext copies separately.
+Run `cargo test --locked -p rf-artifact` to test the facade. The payload
+limit is 256 MiB. Allow memory for both input and output buffers.
 
 Format v1 signs the entire header and AES-256-GCM ciphertext (including the
 16-byte tag) with ML-DSA-87. The authenticated header contains the ASCII

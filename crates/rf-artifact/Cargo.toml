@@ -1,0 +1,23 @@
+[package]
+name = "rf-artifact"
+description = "RustForge signed and encrypted release artifacts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aes-gcm = { version = "0.10.3", features = ["zeroize"] }
+getrandom = "0.4"
+hkdf = "0.13"
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+ml-kem = { version = "0.3.8", features = ["getrandom", "pem", "zeroize"] }
+pkcs8 = { version = "0.11", features = ["pem"] }
+sha2 = "0.11"
+tempfile = "3"
+thiserror = "2"
+zeroize = "1"
+
+[package.metadata.rustforge]
+tier = "experimental"

@@ -13,6 +13,7 @@ keywords = ["web", "framework", "laravel", "rust", "prelude"]
 categories = ["web-programming::http-server", "web-programming"]
 
 [dependencies]
+rf-artifact = { path = "../rf-artifact", optional = true }
 axum.workspace = true
 tokio = { workspace = true, features = ["net"] }
 # All facades are now merged into their main crates:
@@ -99,6 +100,7 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [features]
+artifacts = ["dep:rf-artifact"]
 default = ["sqlite", "s3", "views"]
 views = ["dep:rf-view"]
 sqlite = ["rf-orm/sqlite", "rf-db-facade/sqlite", "rf-eloquent/sqlite", "rf-validation/sqlite"]
