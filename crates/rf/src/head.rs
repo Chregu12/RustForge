@@ -81,6 +81,7 @@ fn define(build: impl FnOnce(HeadBuilder) -> HeadBuilder) -> Defaults {
     )
 }
 
+#[rf_macros::script_facade]
 impl Head {
     /// Apply application defaults with `rf::app().layer(Head::defaults(|h| h.title("Site")))`.
     pub fn defaults(build: impl FnOnce(HeadBuilder) -> HeadBuilder) -> Extension<Defaults> {

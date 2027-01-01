@@ -83,6 +83,7 @@ fn default_from() -> String {
 
 pub struct Mail;
 
+#[rf_macros::script_facade(ScriptMailer)]
 impl Mail {
     /// Send a mailable
     ///
@@ -306,6 +307,7 @@ pub struct Mailer {
     pub to: String,
 }
 
+#[rf_macros::script_facade(ScriptDraftMail)]
 impl Mailer {
     pub fn new(to: String) -> Self {
         Self { to }
@@ -371,6 +373,7 @@ pub struct DraftMail {
     html: Option<String>,
 }
 
+#[rf_macros::script_facade]
 impl DraftMail {
     fn new(to: String) -> Self {
         Self {

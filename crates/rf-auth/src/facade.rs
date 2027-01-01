@@ -53,6 +53,7 @@ use serde_json::Value;
 /// ```
 pub struct Auth;
 
+#[rf_macros::script_facade(crate::guard::ScriptGuard)]
 impl Auth {
     /// Check if a user is authenticated in the current request scope.
     ///

@@ -34,6 +34,7 @@ use std::sync::Arc;
 /// ```
 pub struct Sanctum;
 
+#[rf_macros::script_facade]
 impl Sanctum {
     /// Configure Sanctum with a database connection
     ///

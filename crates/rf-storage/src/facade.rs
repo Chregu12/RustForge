@@ -34,6 +34,7 @@ use std::path::Path;
 /// ```
 pub struct StorageFacade;
 
+#[rf_macros::script_facade(crate::storage_manager::ScriptStorageDisk)]
 impl StorageFacade {
     /// Put a file
     pub fn put(path: &str, contents: Vec<u8>) -> Result<(), String> {

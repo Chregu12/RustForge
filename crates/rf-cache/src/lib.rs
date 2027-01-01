@@ -535,6 +535,7 @@ pub struct TaggedCache {
     tags: Vec<String>,
 }
 
+#[rf_macros::script_facade]
 impl TaggedCache {
     /// Set value with tags
     pub async fn set<T: Serialize + Sync>(

@@ -12,6 +12,7 @@ keywords = ["auth", "authentication", "jwt", "security", "laravel"]
 categories = ["authentication", "web-programming"]
 
 [dependencies]
+rf-macros = { path = "../rf-macros" }
 # Workspace dependencies
 # `axum` feature enables `impl IntoResponse for AppError`, used by `require_auth`
 # to render the framework's JSON 401 envelope.

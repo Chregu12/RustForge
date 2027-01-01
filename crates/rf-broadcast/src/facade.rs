@@ -65,6 +65,7 @@ pub fn default_broadcaster() -> Arc<MemoryBroadcaster> {
 /// sites, so this works from inside a background [`Job`](../../rf_queue) body.
 pub struct Broadcast;
 
+#[rf_macros::script_facade(ScriptPendingBroadcast)]
 impl Broadcast {
     /// Get the process-global default broadcaster (for wiring an explicit
     /// [`crate::websocket_router`] or [`BroadcastFacade`] to the same instance).
@@ -162,6 +163,7 @@ pub struct PendingBroadcast {
     event_name: Option<String>,
 }
 
+#[rf_macros::script_facade]
 impl PendingBroadcast {
     /// Set the event name for this broadcast.
     pub fn event(mut self, name: impl Into<String>) -> Self {

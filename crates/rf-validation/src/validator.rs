@@ -125,6 +125,7 @@ pub struct Validator {
     custom_messages: HashMap<String, String>,
 }
 
+#[rf_macros::script_facade]
 impl Validator {
     /// Create a validator with both the input and its rules.
     ///

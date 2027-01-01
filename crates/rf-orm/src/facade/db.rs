@@ -41,6 +41,7 @@ use serde_json::Value;
 /// ```
 pub struct DB;
 
+#[rf_macros::script_facade(crate::facade::query_builder::ScriptQueryBuilder)]
 impl DB {
     /// Execute a select query
     ///

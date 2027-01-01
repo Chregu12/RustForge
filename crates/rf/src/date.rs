@@ -26,6 +26,7 @@ tokio::task_local! {
 /// credential expiry and other system clocks remain independent.
 pub struct Date;
 
+#[rf_macros::script_facade]
 impl Date {
     /// Current UTC instant, including any override in this call or task.
     pub fn now() -> Timestamp {

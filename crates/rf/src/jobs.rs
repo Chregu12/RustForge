@@ -9,6 +9,7 @@ use std::{sync::Arc, time::Duration};
 /// use [`rf_queue::Jobs::dispatch_async`] directly.
 pub struct Jobs;
 
+#[rf_macros::script_facade]
 impl Jobs {
     /// Set the process-wide driver at startup, before requests and workers run.
     pub fn set_queue(queue: Arc<dyn Queue>) {

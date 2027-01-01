@@ -5,6 +5,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+rf-macros = { path = "../rf-macros" }
 async-trait = "0.1"
 tokio = { version = "1.0", features = ["sync"] }
 serde = { version = "1.0", features = ["derive"] }

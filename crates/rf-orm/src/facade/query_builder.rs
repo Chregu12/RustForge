@@ -161,6 +161,7 @@ pub struct QueryBuilder {
     distinct: bool,
 }
 
+#[rf_macros::script_facade(ScriptLazyCollection)]
 impl QueryBuilder {
     /// Create a new query builder for a table
     pub fn new(table: impl Into<String>) -> Self {
@@ -892,7 +893,7 @@ impl QueryBuilder {
     /// ```
     pub fn when<F>(self, condition: bool, callback: F) -> Self
     where
-        F: FnOnce(Self) -> Self,
+        F: FnOnce(QueryBuilder) -> QueryBuilder,
     {
         if condition {
             callback(self)
@@ -912,7 +913,7 @@ impl QueryBuilder {
     /// ```
     pub fn unless<F>(self, condition: bool, callback: F) -> Self
     where
-        F: FnOnce(Self) -> Self,
+        F: FnOnce(QueryBuilder) -> QueryBuilder,
     {
         if !condition {
             callback(self)
@@ -933,7 +934,7 @@ impl QueryBuilder {
     /// ```
     pub fn tap<F>(self, callback: F) -> Self
     where
-        F: FnOnce(&Self),
+        F: FnOnce(&QueryBuilder),
     {
         callback(&self);
         self
@@ -1853,6 +1854,7 @@ pub struct LazyCollection {
     current_items: Vec<Value>,
 }
 
+#[rf_macros::script_facade]
 impl LazyCollection {
     /// Get the next item, returning query errors. Retrying after a failed fetch
     /// requests the same chunk.

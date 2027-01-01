@@ -18,6 +18,7 @@ sqlite = ["rf-orm/sqlite"]
 derive = ["rf-validation-derive"]
 
 [dependencies]
+rf-macros = { path = "../rf-macros" }
 # Workspace dependencies
 rf-core = { path = "../rf-core" }
 anyhow.workspace = true

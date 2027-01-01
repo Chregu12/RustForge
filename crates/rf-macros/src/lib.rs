@@ -1986,3 +1986,16 @@ pub fn model(input: TokenStream) -> TokenStream {
 pub fn request(input: TokenStream) -> TokenStream {
     laravel_macros::request_impl(input)
 }
+
+mod script_facade;
+
+/// Internal adapter for the RustForge script prelude. Arguments name script builders.
+#[doc(hidden)]
+#[proc_macro_attribute]
+pub fn script_facade(attr: TokenStream, item: TokenStream) -> TokenStream {
+    use syn::{punctuated::Punctuated, Path, Token};
+    let builders = parse_macro_input!(attr with Punctuated::<Path, Token![,]>::parse_terminated);
+    script_facade::expand(parse_macro_input!(item as syn::ItemImpl), builders.into_iter().collect())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}

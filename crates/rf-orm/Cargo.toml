@@ -12,6 +12,7 @@ keywords = ["orm", "database", "eloquent", "seaorm", "laravel"]
 categories = ["database"]
 
 [dependencies]
+rf-macros = { path = "../rf-macros" }
 # Internal dependencies
 rf-core = { path = "../rf-core" }
 rf-config = { path = "../rf-config" }

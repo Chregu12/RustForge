@@ -28,6 +28,7 @@ pub struct Guard {
     name: String,
 }
 
+#[rf_macros::script_facade]
 impl Guard {
     /// Create a new guard
     pub fn new(name: impl Into<String>) -> Self {

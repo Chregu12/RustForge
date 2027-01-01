@@ -22,6 +22,7 @@ use serde_json::Value;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TransactionalQueue;
 
+#[rf_macros::script_facade]
 impl TransactionalQueue {
     /// Create the queue table and lookup index on SQLite or PostgreSQL.
     pub fn migrate() -> Result<(), String> {

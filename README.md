@@ -123,6 +123,32 @@ look up a feature in the [Laravel 13 chapter comparison](docs/LARAVEL_PARITY.md)
 The table distinguishes tested paths, other core code, optional packages,
 Rust alternatives and gaps.
 
+### Write a one-shot script
+
+```rust
+use rf::script::*;
+
+fn main() {
+    Cache::put("status", "ready", 60);
+    let status = Cache::get::<String>("status");
+    assert_eq!(status.as_deref(), Some("ready"));
+    Event::dispatch("script.finished", 1);
+}
+```
+
+The script prelude works without the `artifacts` feature. Import it once in
+a script where the first facade error should stop execution. A successful
+`Result<T, E>` becomes `T`, and an error triggers a panic. Optional values
+stay optional and asynchronous operations still need `.await`. For example,
+`DB::table("users").get().await` returns the rows directly.
+
+This applies to the built-in facades and their script builders, including
+storage disks, mail drafts, auth guards and tagged caches. Regular helpers,
+macros, user models, callbacks and driver traits keep their own return types.
+Feature flags still apply, including `artifacts` for `Crypt` and `Artifact`.
+Use `rf::prelude::*` in server code or qualify a call such as
+`rf::Storage::get(path)` to handle a recoverable error in a script.
+
 ### Protect a route
 
 With the prelude imported, register this route before `rf::run`. Supply a

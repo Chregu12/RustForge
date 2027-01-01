@@ -41,6 +41,7 @@ use serde_json::Value;
 /// ```
 pub struct EventFacade;
 
+#[rf_macros::script_facade]
 impl EventFacade {
     /// Dispatch an event
     ///

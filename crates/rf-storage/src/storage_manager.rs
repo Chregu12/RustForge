@@ -111,6 +111,7 @@ fn file_keys(keys: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+#[rf_macros::script_facade]
 impl StorageDisk {
     fn backend(&self) -> Result<&Backend, String> {
         self.disk.as_ref().map_err(Clone::clone)
