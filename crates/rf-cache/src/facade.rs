@@ -254,6 +254,7 @@ impl Cache {
     /// # Ok(())
     /// # }
     /// ```
+    #[script_name(remember_async)]
     pub fn remember<T, F, Fut, TTL: IntoTtl>(
         key: &str,
         ttl: TTL,
@@ -282,6 +283,7 @@ impl Cache {
     /// # Ok(())
     /// # }
     /// ```
+    #[script_name(remember_forever_async)]
     pub fn remember_forever<T, F, Fut>(
         key: &str,
         f: F,
@@ -371,6 +373,25 @@ impl Cache {
     /// Decrement a numeric value in cache
     pub fn decrement(key: &str, value: i64) -> CacheResult<i64> {
         Self::increment(key, -value)
+    }
+}
+
+impl ScriptCache {
+    /// Run a plain closure on a cache miss. Fallible futures use `remember_async`.
+    pub fn remember<T, F, TTL: IntoTtl>(key: &str, ttl: TTL, compute: F) -> T
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+        F: FnOnce() -> T + Send,
+    {
+        Self::remember_async(key, ttl, || std::future::ready(Ok(compute())))
+    }
+
+    pub fn remember_forever<T, F>(key: &str, compute: F) -> T
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+        F: FnOnce() -> T + Send,
+    {
+        Self::remember_forever_async(key, || std::future::ready(Ok(compute())))
     }
 }
 

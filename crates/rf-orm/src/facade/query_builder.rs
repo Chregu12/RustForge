@@ -161,6 +161,12 @@ pub struct QueryBuilder {
     distinct: bool,
 }
 
+impl From<QueryBuilder> for ScriptQueryBuilder {
+    fn from(query: QueryBuilder) -> Self {
+        Self(query)
+    }
+}
+
 #[rf_macros::script_facade(ScriptLazyCollection)]
 impl QueryBuilder {
     /// Create a new query builder for a table

@@ -2,8 +2,18 @@
 //! value directly and panic on error. Script methods block until complete.
 //! Use the regular prelude for nonblocking calls and recoverable errors.
 //! Explicit exports override the corresponding names in the glob import.
-//! Helpers, macros, traits and application models retain their normal contracts.
+//! Declare models with this prelude to get synchronous CRUD and relationship methods.
+//! Middleware, driver traits and models declared elsewhere keep their original contracts.
 pub use crate::prelude::*;
+pub use crate::script_macros::{
+    auth, cache, create, delete, dispatch, find, send_mail, storage, update, validate,
+};
+#[doc(hidden)]
+pub use rf_async_bridge::run_script as __run_script;
+pub use rf_auth::jwt::ScriptJwtManager as JwtManager;
+pub use rf_macros::ScriptModel as Model;
+#[doc(hidden)]
+pub use rf_orm::facade::query_builder::ScriptQueryBuilder as __ScriptQueryBuilder;
 
 pub use crate::date::ScriptDate as Date;
 pub use crate::head::ScriptHead as Head;
@@ -20,7 +30,12 @@ pub use rf_mail::facade::ScriptMail as Mail;
 pub use rf_orm::facade::db::ScriptDB as DB;
 pub use rf_orm::facade::query_builder::ScriptQueryBuilder as QueryBuilder;
 pub use rf_orm::migrations::ScriptMigrator as Migrator;
-pub use rf_queue::ScriptWorker as Worker;
+pub use rf_queue::script::MemoryQueue;
+#[cfg(feature = "database-queue")]
+pub use rf_queue::script::DatabaseQueue;
+#[cfg(feature = "sqs-queue")]
+pub use rf_queue::script::SqsQueue;
+pub use rf_queue::{ScriptQueueFacade as QueueFacade, ScriptWorker as Worker};
 pub use rf_sanctum::facade::sanctum::ScriptSanctum as Sanctum;
 pub use rf_storage::facade::ScriptStorageFacade as Storage;
 pub use rf_storage::storage_manager::ScriptStorageDisk as StorageDisk;

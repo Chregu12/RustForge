@@ -6,7 +6,7 @@ use syn::{
     Type, Visibility,
 };
 
-pub fn expand(source: ItemImpl, builders: Vec<Path>) -> syn::Result<proc_macro2::TokenStream> {
+pub fn expand(mut source: ItemImpl, builders: Vec<Path>) -> syn::Result<proc_macro2::TokenStream> {
     let Type::Path(owner) = source.self_ty.as_ref() else {
         return Err(syn::Error::new_spanned(
             &source.self_ty,
@@ -17,12 +17,22 @@ pub fn expand(source: ItemImpl, builders: Vec<Path>) -> syn::Result<proc_macro2:
     let wrapper = format_ident!("Script{}", name);
     let mut methods = Vec::new();
     let mut instance = false;
-    for item in &source.items {
+    for item in &mut source.items {
         let ImplItem::Fn(method) = item else { continue };
         if !matches!(method.vis, Visibility::Public(_)) {
             continue;
         }
         let mut sig = method.sig.clone();
+        // Keep a callback-based entry point under an explicit name when
+        // the script facade provides a synchronous convenience overload.
+        let original = sig.ident.clone();
+        if let Some(index) = method
+            .attrs
+            .iter()
+            .position(|a| a.path().is_ident("script_name"))
+        {
+            sig.ident = method.attrs.remove(index).parse_args()?;
+        }
         let mut args = Vec::new();
         for arg in &mut sig.inputs {
             match arg {
@@ -44,9 +54,9 @@ pub fn expand(source: ItemImpl, builders: Vec<Path>) -> syn::Result<proc_macro2:
         let ident = &sig.ident;
         let types = sig.generics.type_params().map(|p| &p.ident);
         let target = if sig.receiver().is_some() {
-            quote!(self.0.#ident)
+            quote!(self.0.#original)
         } else {
-            quote!(#name::#ident)
+            quote!(#name::#original)
         };
         let mut call = quote!(#target::<#(#types),*>(#(#args),*));
         if sig.asyncness.take().is_some() {
@@ -104,6 +114,7 @@ fn success_type(ty: &Type) -> Option<Type> {
             | "CacheResult"
             | "MailResult"
             | "AppResult"
+            | "AuthResult"
             | "ViewResult"
             | "BroadcastResult"
             | "MigrationResult"

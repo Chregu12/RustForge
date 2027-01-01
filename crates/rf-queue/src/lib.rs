@@ -85,6 +85,7 @@ mod facade;
 mod job;
 mod memory;
 mod queue;
+pub mod script;
 mod worker;
 
 #[cfg(feature = "redis-backend")]
@@ -92,7 +93,7 @@ mod redis;
 
 pub mod drivers;
 
-pub use api::{dispatch, dispatch_later, QueueFacade};
+pub use api::{dispatch, dispatch_later, QueueFacade, ScriptQueueFacade};
 pub use config::{QueueConfig, QueueConfigBuilder};
 pub use facade::{default_queue, set_default_queue, Jobs};
 pub use error::{QueueError, QueueResult};

@@ -99,6 +99,7 @@ pub mod head;
 mod jobs;
 pub mod precognition;
 mod server;
+mod script_macros;
 mod transactional_queue;
 pub use transactional_queue::TransactionalQueue;
 pub use date::{now, today, Date};

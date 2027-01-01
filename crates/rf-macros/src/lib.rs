@@ -578,6 +578,13 @@ pub fn Model(input: TokenStream) -> TokenStream {
     simple_model::simple_model_impl(input)
 }
 
+/// Define a model whose public script operations return their values directly.
+#[allow(non_snake_case)]
+#[proc_macro]
+pub fn ScriptModel(input: TokenStream) -> TokenStream {
+    simple_model::script_model_impl(input)
+}
+
 /// Query macro that allows using `where` without the r# prefix.
 ///
 /// In Rust, `where` is a reserved keyword. This macro transforms

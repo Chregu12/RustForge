@@ -23,6 +23,7 @@ pub struct QueueFacade {
     queue: Arc<dyn Queue>,
 }
 
+#[rf_macros::script_facade]
 impl QueueFacade {
     /// Create new queue facade
     pub fn new(queue: Arc<dyn Queue>) -> Self {

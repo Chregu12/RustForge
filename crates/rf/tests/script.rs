@@ -68,6 +68,19 @@ fn db_and_lazy_reads_are_synchronous() {
     DB::rollback();
     let rows = DB::table("posts").orderByAsc("id").get();
     assert_eq!(rows.len(), 2);
+    DB::transaction(|| {
+        DB::table("posts").insert(serde_json::json!({"id": 3}));
+    });
+    assert_eq!(DB::table("posts").count(), 3);
+    assert!(std::panic::catch_unwind(|| {
+        DB::write_transaction(|| {
+            DB::table("posts").delete();
+            Err::<(), _>(String::from("rollback"))
+        });
+    })
+    .is_err());
+    assert_eq!(DB::table("posts").count(), 3);
+    DB::table("posts").where_eq("id", 3).delete();
     let mut lazy = DB::table("posts").orderByAsc("id").lazy(1);
     assert_eq!(lazy.try_next(), Some(rows[0].clone()));
     assert_eq!(lazy.try_collect(), rows[1..]);
@@ -103,13 +116,23 @@ impl JobHandler for ScriptJob {
 
 #[test]
 fn dispatch_and_work_without_a_runtime() {
-    Jobs::set_queue(std::sync::Arc::new(MemoryQueue::new()));
+    let queue = MemoryQueue::new();
+    assert_eq!(queue.size("default"), 0);
+    Jobs::set_queue(std::sync::Arc::new(queue.clone()));
     let id: String = Jobs::dispatch(ScriptJob(7));
     assert!(!id.is_empty());
+    assert_eq!(queue.size("default"), 1);
     let worker = Worker::new(Jobs::queue()).register::<ScriptJob>();
     assert!(worker.work_once());
     assert_eq!(Cache::pull::<u32>("script-job"), Some(7));
     assert!(!worker.work_once());
+    Jobs::dispatch(ScriptJob(17));
+    assert_eq!(QueueFacade::new(Jobs::queue()).size("default"), 1);
+    let worker = Worker::new(Jobs::queue()).handle(|job: ScriptJob| {
+        Cache::put("script-sync-handler", job.0, 60);
+    });
+    assert!(worker.work_once());
+    assert_eq!(Cache::pull::<u32>("script-sync-handler"), Some(17));
 }
 
 #[cfg(feature = "redis-cache")]
@@ -118,4 +141,21 @@ fn redis_script_calls_have_synchronous_types() {
     let _: fn(&str) -> RedisCache = |url| Cache::redis(url, "script");
     let _: fn(&RedisCache) -> Option<u32> = |client| client.get("key");
     let _: fn(&RedisCache) -> Option<u32> = |client| client.tags(&["tag"]).get("key");
+}
+
+#[test]
+fn scripts_accept_plain_cache_callbacks_and_reuse_the_value() {
+    let n: u32 = Cache::remember_forever("script-counter", || 7);
+    assert_eq!(n, 7);
+    assert_eq!(Cache::remember("script-counter", 30, || 8u32), 7);
+    Cache::forget("script-counter");
+}
+
+#[test]
+fn jwt_round_trip_and_regular_middleware_conversion() {
+    let manager = JwtManager::new(&"x".repeat(64));
+    let claims = Claims::new(42, "test@example.test".into(), vec![], 1);
+    let token: String = manager.generate_token(&claims);
+    assert_eq!(manager.validate_token(&token), claims);
+    let _: rf::JwtManager = manager.into_inner();
 }

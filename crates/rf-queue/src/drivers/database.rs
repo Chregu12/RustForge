@@ -75,6 +75,7 @@ pub struct DatabaseQueue {
     connection_name: String,
 }
 
+#[rf_macros::script_facade]
 impl DatabaseQueue {
     /// Create a new database queue driver
     ///

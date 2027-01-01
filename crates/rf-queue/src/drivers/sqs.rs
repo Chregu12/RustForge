@@ -55,6 +55,7 @@ pub struct SqsQueue {
     deliveries: Mutex<HashMap<String, Arc<Delivery>>>,
 }
 
+#[rf_macros::script_facade]
 impl SqsQueue {
     /// Create a new SQS queue driver
     ///

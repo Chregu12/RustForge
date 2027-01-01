@@ -37,6 +37,21 @@ pub struct Worker {
     poll_interval: Duration,
 }
 
+impl ScriptWorker {
+    /// Register a synchronous job handler. Run user code inside the worker's
+    /// panic boundary so a failed job still follows its configured retry policy.
+    pub fn handle<J: Job + 'static>(self, handler: impl Fn(J) + Send + Sync + 'static) -> Self {
+        let handler = Arc::new(handler);
+        self.handle_async(move |job| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move {
+                handler(job);
+                Ok(())
+            })
+        })
+    }
+}
+
 #[rf_macros::script_facade]
 impl Worker {
     /// Create new worker
@@ -69,6 +84,7 @@ impl Worker {
     }
 
     /// Register a job handler
+    #[script_name(handle_async)]
     pub fn handle<J: Job + 'static>(
         mut self,
         handler: impl Fn(J) -> JobHandlerFuture + Send + Sync + 'static,

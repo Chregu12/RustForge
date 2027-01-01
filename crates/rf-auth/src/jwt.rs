@@ -120,6 +120,14 @@ impl std::fmt::Debug for JwtManager {
     }
 }
 
+impl ScriptJwtManager {
+    /// Return the original manager for server middleware.
+    pub fn into_inner(self) -> JwtManager {
+        self.0
+    }
+}
+
+#[rf_macros::script_facade]
 impl JwtManager {
     /// Create a new JWT manager
     ///

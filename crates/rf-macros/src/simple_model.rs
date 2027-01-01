@@ -646,7 +646,265 @@ impl Parse for ModelDef {
 
 pub fn simple_model_impl(input: TokenStream) -> TokenStream {
     let model = parse_macro_input!(input as ModelDef);
+    generate_model(model)
+}
 
+pub fn script_model_impl(input: TokenStream) -> TokenStream {
+    let model = parse_macro_input!(input as ModelDef);
+    let name = match &model {
+        ModelDef::Full { name, .. } | ModelDef::Simple { name, .. } => name.clone(),
+    };
+    let expanded = generate_model(model);
+    let Ok(mut file) = syn::parse::<syn::File>(expanded.clone()) else {
+        return expanded;
+    };
+    // Scope validation can leave the regular generator with a compile_error!.
+    if !file
+        .items
+        .iter()
+        .any(|item| matches!(item, syn::Item::Struct(model) if model.ident == name))
+    {
+        return expanded;
+    }
+
+    syn::visit_mut::VisitMut::visit_file_mut(&mut ScriptModelCalls, &mut file);
+    let mut inherent_methods = std::collections::HashSet::new();
+    for item in &mut file.items {
+        let syn::Item::Impl(item) = item else {
+            continue;
+        };
+        if item.trait_.is_some() {
+            continue;
+        }
+        let is_model = matches!(
+            item.self_ty.as_ref(),
+            Type::Path(path) if path.path.is_ident(&name)
+        );
+        let mut wrappers = Vec::new();
+        for item in &mut item.items {
+            let syn::ImplItem::Fn(method) = item else {
+                continue;
+            };
+            if is_model {
+                inherent_methods.insert(method.sig.ident.to_string());
+            }
+            let method_name = method.sig.ident.to_string();
+            let syn::ReturnType::Type(_, output) = &mut method.sig.output else {
+                continue;
+            };
+            let Type::Path(path) = output.as_ref() else {
+                continue;
+            };
+            // Scopes and explicit soft-delete queries return the regular builder.
+            let regular_builder: syn::Path = syn::parse_quote!(rf_db_facade::QueryBuilder);
+            if path.path == regular_builder {
+                let body = &method.block;
+                method.block = syn::parse_quote!({ __ScriptQueryBuilder::from(#body) });
+                **output = syn::parse_quote!(__ScriptQueryBuilder);
+                continue;
+            }
+            if let Some(helper) = internal_model_method(&method.sig.ident) {
+                let mut wrapper = method.clone();
+                let sig = &mut wrapper.sig;
+                let label = format!("{name}::{method_name} failed");
+                let call = if method_name == "fill_guarded" {
+                    sig.output = syn::parse_quote!(-> serde_json::Value);
+                    quote!(Self::#helper(data))
+                } else if method_name.ends_with("_where") {
+                    sig.output = syn::parse_quote!(-> ());
+                    quote!(__run_script(Self::#helper(rows, column, value)))
+                } else {
+                    sig.output = syn::parse_quote!(-> ());
+                    quote!(__run_script(Self::#helper(rows)))
+                };
+                sig.asyncness = None;
+                wrapper.block = syn::parse_quote!({ #call.expect(#label) });
+                wrapper.attrs.push(syn::parse_quote!(#[track_caller]));
+                method.sig.ident = helper;
+                method.vis = syn::Visibility::Inherited;
+                wrappers.push(syn::ImplItem::Fn(wrapper));
+                continue;
+            }
+            if method_name == "with_relations" {
+                method.sig =
+                    syn::parse_quote!(fn with_relations(rows: &mut [Self], names: &[&str]));
+                let label = format!("{name}::with_relations failed");
+                method.block = syn::parse_quote!({
+                    __run_script(Self::__rf_with_relations(rows, names)).expect(#label)
+                });
+                method.attrs.push(syn::parse_quote!(#[track_caller]));
+                continue;
+            }
+            if !matches!(
+                method_name.as_str(),
+                "all_typed"
+                    | "paginate"
+                    | "create"
+                    | "create_guarded"
+                    | "soft_delete"
+                    | "restore"
+                    | "force_delete"
+                    | "get"
+            ) || method.sig.asyncness.take().is_none()
+            {
+                continue;
+            }
+            let Some(segment) = path.path.segments.last() else {
+                continue;
+            };
+            let syn::PathArguments::AngleBracketed(args) = &segment.arguments else {
+                continue;
+            };
+            let Some(syn::GenericArgument::Type(success)) = args.args.first() else {
+                continue;
+            };
+            let body = &method.block;
+            let label = format!("{name}::{method_name} failed");
+            method.block = syn::parse_quote!({
+                let result: #output = __run_script(async move #body);
+                result.expect(#label)
+            });
+            method.attrs.push(syn::parse_quote!(#[track_caller]));
+            **output = success.clone();
+        }
+        item.items.extend(wrappers);
+    }
+
+    let methods = script_model_methods(&name, &inherent_methods);
+    quote!(#file #methods).into()
+}
+
+// Script entry points unwrap errors, while generated bodies use the underlying
+// fallible calls when composing a larger operation.
+fn internal_model_method(ident: &Ident) -> Option<Ident> {
+    let name = ident.to_string();
+    (name == "fill_guarded"
+        || (name.starts_with("load_") && (name.ends_with("_for") || name.ends_with("_where"))))
+    .then(|| quote::format_ident!("__rf_{ident}"))
+}
+
+struct ScriptModelCalls;
+
+impl syn::visit_mut::VisitMut for ScriptModelCalls {
+    fn visit_expr_path_mut(&mut self, expr: &mut syn::ExprPath) {
+        if let Some(segment) = expr.path.segments.last_mut() {
+            if segment.ident == "with_relations" {
+                segment.ident = quote::format_ident!("__rf_with_relations");
+            } else if let Some(helper) = internal_model_method(&segment.ident) {
+                segment.ident = helper;
+            }
+        }
+        syn::visit_mut::visit_expr_path_mut(self, expr);
+    }
+}
+
+fn script_model_methods(
+    name: &Ident,
+    inherent_methods: &std::collections::HashSet<String>,
+) -> TokenStream2 {
+    let operations: Vec<syn::TraitItemFn> = vec![
+        syn::parse_quote!(
+            fn all() -> Vec<serde_json::Value>;
+        ),
+        syn::parse_quote!(
+            fn find<V: Into<serde_json::Value>>(id: V) -> Option<serde_json::Value>;
+        ),
+        syn::parse_quote!(
+            fn find_typed<V: Into<serde_json::Value>>(id: V) -> Option<Self>;
+        ),
+        syn::parse_quote!(
+            fn find_or_fail<V: Into<serde_json::Value>>(id: V) -> serde_json::Value;
+        ),
+        syn::parse_quote!(
+            fn findOrFail<V: Into<serde_json::Value>>(id: V) -> serde_json::Value;
+        ),
+        syn::parse_quote!(
+            fn create<D: serde::Serialize>(data: D) -> serde_json::Value;
+        ),
+        syn::parse_quote!(
+            fn update_by_id<V: Into<serde_json::Value>, D: serde::Serialize>(id: V, data: D)
+                -> u64;
+        ),
+        syn::parse_quote!(
+            fn updateById<V: Into<serde_json::Value>, D: serde::Serialize>(id: V, data: D) -> u64;
+        ),
+        syn::parse_quote!(
+            fn destroy<V: Into<serde_json::Value>>(id: V) -> u64;
+        ),
+        syn::parse_quote!(
+            fn count() -> usize;
+        ),
+        syn::parse_quote!(
+            fn first_or_create<S: serde::Serialize, C: serde::Serialize>(
+                search: S,
+                data: C,
+            ) -> serde_json::Value;
+        ),
+        syn::parse_quote!(
+            fn firstOrCreate<S: serde::Serialize, C: serde::Serialize>(
+                search: S,
+                data: C,
+            ) -> serde_json::Value;
+        ),
+        syn::parse_quote!(
+            fn update_or_create<S: serde::Serialize, U: serde::Serialize>(
+                search: S,
+                data: U,
+            ) -> serde_json::Value;
+        ),
+        syn::parse_quote!(
+            fn updateOrCreate<S: serde::Serialize, U: serde::Serialize>(
+                search: S,
+                data: U,
+            ) -> serde_json::Value;
+        ),
+    ];
+    let queries: Vec<syn::TraitItemFn> = vec![
+        syn::parse_quote!(
+            fn query() -> __ScriptQueryBuilder;
+        ),
+        syn::parse_quote!(
+            fn r#where<V: Into<serde_json::Value>>(
+                column: impl Into<String>,
+                value: V,
+            ) -> __ScriptQueryBuilder;
+        ),
+        syn::parse_quote!(
+            fn filter<V: Into<serde_json::Value>>(
+                column: impl Into<String>,
+                value: V,
+            ) -> __ScriptQueryBuilder;
+        ),
+    ];
+    let wrap = |operation: &syn::TraitItemFn, is_query| {
+        let sig = &operation.sig;
+        let ident = &sig.ident;
+        let args = sig.inputs.iter().filter_map(|arg| match arg {
+            syn::FnArg::Typed(arg) => Some(&arg.pat),
+            syn::FnArg::Receiver(_) => None,
+        });
+        let call = quote!(<Self as rf_db_facade::Model>::#ident(#(#args),*));
+        let body = if is_query {
+            quote!(__ScriptQueryBuilder::from(#call))
+        } else {
+            let label = format!("{name}::{ident} failed");
+            quote!(__run_script(#call).expect(#label))
+        };
+        quote!(#[track_caller] pub #sig { #body })
+    };
+    let methods = queries
+        .iter()
+        .map(|method| (method, true))
+        .chain(operations.iter().map(|method| (method, false)))
+        .filter(|(method, _)| !inherent_methods.contains(&method.sig.ident.to_string()))
+        .map(|(method, is_query)| wrap(method, is_query));
+    quote! {
+        #[allow(non_snake_case)]
+        impl #name { #(#methods)* }
+    }
+}
+
+fn generate_model(model: ModelDef) -> TokenStream {
     match model {
         ModelDef::Full { name, table, fields, relationships, scopes, timestamps, soft_deletes, validated, guarded } => {
             generate_full_model(name, table, fields, relationships, scopes, timestamps, soft_deletes, validated, guarded)
@@ -2118,6 +2376,18 @@ fn generate_full_model(
                     Output = ::std::result::Result<(), ::std::string::String>,
                 > + ::std::marker::Send + '__rf_wr,
             >> {
+                Self::__rf_with_relations(rows, names)
+            }
+
+            #[doc(hidden)]
+            pub fn __rf_with_relations<'__rf_wr>(
+                rows: &'__rf_wr mut [Self],
+                names: &'__rf_wr [&str],
+            ) -> ::std::pin::Pin<::std::boxed::Box<
+                dyn ::std::future::Future<
+                    Output = ::std::result::Result<(), ::std::string::String>,
+                > + ::std::marker::Send + '__rf_wr,
+            >> {
                 ::std::boxed::Box::pin(async move {
                 for name in names {
                     // Nested dot-notation path (`a.b`): dispatch the FIRST
@@ -2428,6 +2698,14 @@ fn generate_simple_model(name: Ident, fields: Vec<InferredField>) -> TokenStream
             /// nested arm dispatches the remaining segment here, and a
             /// non-relation segment on a relation-less model is that clean `Err`.
             pub async fn with_relations(
+                rows: &mut [Self],
+                names: &[&str],
+            ) -> ::std::result::Result<(), ::std::string::String> {
+                Self::__rf_with_relations(rows, names).await
+            }
+
+            #[doc(hidden)]
+            pub async fn __rf_with_relations(
                 _rows: &mut [Self],
                 names: &[&str],
             ) -> ::std::result::Result<(), ::std::string::String> {

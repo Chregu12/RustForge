@@ -138,6 +138,7 @@ impl RedisCache {
     ///
     /// Prevents cache stampede by using distributed locks.
     /// Only one process will compute the value while others wait.
+    #[script_name(remember_with_lock_async)]
     pub async fn remember_with_lock<T, F, Fut>(
         &self,
         key: &str,
@@ -460,7 +461,23 @@ impl ScriptRedisCache {
         rf_async_bridge::run_script(self.0.flush()).expect("RedisCache::flush failed")
     }
 
-    pub fn remember<T, F, Fut>(&self, key: &str, ttl: Duration, f: F) -> T
+    pub fn remember<T, F>(&self, key: &str, ttl: Duration, compute: F) -> T
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+        F: FnOnce() -> T + Send,
+    {
+        self.remember_async(key, ttl, || std::future::ready(Ok(compute())))
+    }
+
+    pub fn remember_with_lock<T, F>(&self, key: &str, ttl: Duration, compute: F) -> T
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+        F: FnOnce() -> T + Send,
+    {
+        self.remember_with_lock_async(key, ttl, || std::future::ready(Ok(compute())))
+    }
+
+    pub fn remember_async<T, F, Fut>(&self, key: &str, ttl: Duration, f: F) -> T
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
         F: FnOnce() -> Fut + Send,

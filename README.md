@@ -156,12 +156,32 @@ The example assumes an existing SQLite database with a users table.
 The script bridge preserves thread-local transactions. It blocks the caller,
 so avoid waiting on work that can only progress on the same blocked thread.
 
-This applies to the built-in facades and their script builders, including
-storage disks, mail drafts, auth guards and tagged caches. Regular helpers,
-macros, user models, callbacks and driver traits keep their own return types.
+Declare models in the same script prelude for synchronous CRUD, scopes and
+eager loading. This example creates an in-memory database.
+
+```rust
+use rf::script::*;
+
+Model!(Note: title);
+
+fn main() {
+    DB::connection(":memory:");
+    DB::statement("CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT)");
+    DB::transaction(|| {
+        create!(Note, title = "First note");
+    });
+    let count = Cache::remember("note-count", 60, || Note::count());
+    assert_eq!(count, 1);
+    let notes = Note::query().order_by_desc("id").get();
+    assert_eq!(notes[0]["title"], "First note");
+}
+```
+
 Feature flags still apply, including `artifacts` for `Crypt` and `Artifact`.
 Use `rf::prelude::*` in server code or qualify a call such as
 `rf::Storage::get(path)` to handle a recoverable error in a script.
+See the [script API audit](docs/SCRIPT_API_AUDIT.md) for callback signatures,
+migration notes and the boundaries of the script prelude.
 
 ### Protect a route
 

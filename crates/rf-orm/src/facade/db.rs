@@ -41,6 +41,37 @@ use serde_json::Value;
 /// ```
 pub struct DB;
 
+/// A script can finish a transaction with a unit block or explicitly request
+/// rollback by returning an error. Never treat an Err as a successful value.
+pub trait ScriptTransactionOutcome {
+    type Value;
+    fn into_result(self) -> Result<Self::Value, String>;
+}
+
+impl ScriptTransactionOutcome for () {
+    type Value = ();
+    fn into_result(self) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl<T> ScriptTransactionOutcome for Result<T, String> {
+    type Value = T;
+    fn into_result(self) -> Result<T, String> {
+        self
+    }
+}
+
+impl ScriptDB {
+    pub fn transaction<R: ScriptTransactionOutcome>(work: impl FnOnce() -> R) -> R::Value {
+        Self::transaction_checked(|| work().into_result())
+    }
+
+    pub fn write_transaction<R: ScriptTransactionOutcome>(work: impl FnOnce() -> R) -> R::Value {
+        Self::write_transaction_checked(|| work().into_result())
+    }
+}
+
 #[rf_macros::script_facade(crate::facade::query_builder::ScriptQueryBuilder)]
 impl DB {
     /// Execute a select query
@@ -193,6 +224,7 @@ impl DB {
     /// # Ok(())
     /// # }
     /// ```
+    #[script_name(transaction_checked)]
     pub fn transaction<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         Self::run_transaction(false, work)
     }
@@ -203,6 +235,7 @@ impl DB {
     /// concurrent writer at BEGIN avoids upgrading a stale SQLite read snapshot.
     /// PostgreSQL uses a normal transaction and still needs application-specific
     /// locking for read-modify-write operations. The closure runs once.
+    #[script_name(write_transaction_checked)]
     pub fn write_transaction<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         Self::run_transaction(true, work)
     }
