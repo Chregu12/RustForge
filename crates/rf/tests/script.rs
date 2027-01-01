@@ -48,25 +48,29 @@ fn errors_stop_the_script_but_the_standard_facade_returns_errors() {
     assert!(std::panic::catch_unwind(|| Date::parse("invalid")).is_err());
 }
 
-#[tokio::test]
-async fn async_results_and_query_builders() {
-    let _: ValidatedData = Validator::new(Default::default()).validate().await;
+#[test]
+fn validation_and_query_builders() {
+    let _: ValidatedData = Validator::new(Default::default()).validate();
     let query: QueryBuilder = DB::table("users").where_eq("id", 1);
     assert_eq!(query.table_name(), "users");
     let _: std::sync::Arc<dyn Queue> = std::sync::Arc::new(TransactionalQueue);
 }
 
 #[cfg(feature = "sqlite")]
-#[tokio::test]
-async fn db_and_lazy_reads_return_values_without_question_marks() {
+#[test]
+fn db_and_lazy_reads_are_synchronous() {
     DB::connection(":memory:");
     DB::statement("CREATE TABLE posts (id INTEGER PRIMARY KEY)");
     DB::statement("INSERT INTO posts (id) VALUES (2), (1)");
-    let rows = DB::table("posts").orderByAsc("id").get().await;
+    DB::begin_transaction();
+    DB::table("posts").insert(serde_json::json!({"id": 3}));
+    assert_eq!(DB::table("posts").count(), 3);
+    DB::rollback();
+    let rows = DB::table("posts").orderByAsc("id").get();
     assert_eq!(rows.len(), 2);
-    let mut lazy = DB::table("posts").orderByAsc("id").lazy(1).await;
-    assert_eq!(lazy.try_next().await, Some(rows[0].clone()));
-    assert_eq!(lazy.try_collect().await, rows[1..]);
+    let mut lazy = DB::table("posts").orderByAsc("id").lazy(1);
+    assert_eq!(lazy.try_next(), Some(rows[0].clone()));
+    assert_eq!(lazy.try_collect(), rows[1..]);
 }
 
 #[cfg(feature = "artifacts")]
@@ -74,4 +78,44 @@ async fn db_and_lazy_reads_return_values_without_question_marks() {
 fn artifact_facades_use_the_script_variants() {
     let _: fn(&str) -> std::path::PathBuf = |path| Crypt::decrypt(path);
     let _: fn(&str) -> std::path::PathBuf = |path| Artifact::encrypt(path);
+}
+
+#[test]
+fn tagged_cache_returns_values_directly() {
+    let tagged = Cache::tags(&["script-sync"]);
+    tagged.set("item", &42u32, Duration::from_secs(30));
+    assert_eq!(tagged.get::<u32>("item"), Some(42));
+    tagged.flush();
+    assert_eq!(tagged.get::<u32>("item"), None);
+}
+
+#[derive(serde::Serialize, serde::Deserialize, QueueJob)]
+#[serde(crate = "serde")]
+struct ScriptJob(u32);
+
+#[rf_queue::async_trait::async_trait]
+impl JobHandler for ScriptJob {
+    async fn handle(&self) -> Result<(), QueueError> {
+        Cache::put("script-job", self.0, 60);
+        Ok(())
+    }
+}
+
+#[test]
+fn dispatch_and_work_without_a_runtime() {
+    Jobs::set_queue(std::sync::Arc::new(MemoryQueue::new()));
+    let id: String = Jobs::dispatch(ScriptJob(7));
+    assert!(!id.is_empty());
+    let worker = Worker::new(Jobs::queue()).register::<ScriptJob>();
+    assert!(worker.work_once());
+    assert_eq!(Cache::pull::<u32>("script-job"), Some(7));
+    assert!(!worker.work_once());
+}
+
+#[cfg(feature = "redis-cache")]
+#[test]
+fn redis_script_calls_have_synchronous_types() {
+    let _: fn(&str) -> RedisCache = |url| Cache::redis(url, "script");
+    let _: fn(&RedisCache) -> Option<u32> = |client| client.get("key");
+    let _: fn(&RedisCache) -> Option<u32> = |client| client.tags(&["tag"]).get("key");
 }

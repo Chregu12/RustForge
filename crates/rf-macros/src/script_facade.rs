@@ -49,8 +49,8 @@ pub fn expand(source: ItemImpl, builders: Vec<Path>) -> syn::Result<proc_macro2:
             quote!(#name::#ident)
         };
         let mut call = quote!(#target::<#(#types),*>(#(#args),*));
-        if sig.asyncness.is_some() {
-            call = quote!(#call.await);
+        if sig.asyncness.take().is_some() {
+            call = quote!(::rf_async_bridge::run_script(#call));
         }
 
         if let ReturnType::Type(_, output) = &mut sig.output {
@@ -83,8 +83,7 @@ pub fn expand(source: ItemImpl, builders: Vec<Path>) -> syn::Result<proc_macro2:
             .attrs
             .iter()
             .filter(|a| a.path().is_ident("cfg") || a.path().is_ident("deprecated"));
-        let track = sig.asyncness.is_none().then(|| quote!(#[track_caller]));
-        methods.push(quote!(#(#cfg)* #track pub #sig { #call }));
+        methods.push(quote!(#(#cfg)* #[track_caller] pub #sig { #call }));
     }
     let fields = instance.then(|| quote!((pub(crate) #name)));
     Ok(quote! {
@@ -101,7 +100,14 @@ fn success_type(ty: &Type) -> Option<Type> {
     let segment = path.path.segments.last()?;
     if !matches!(
         segment.ident.to_string().as_str(),
-        "Result" | "CacheResult" | "MailResult" | "AppResult" | "ViewResult" | "BroadcastResult"
+        "Result"
+            | "CacheResult"
+            | "MailResult"
+            | "AppResult"
+            | "ViewResult"
+            | "BroadcastResult"
+            | "MigrationResult"
+            | "QueueResult"
     ) {
         return None;
     }

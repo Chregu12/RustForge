@@ -37,6 +37,7 @@ pub struct Worker {
     poll_interval: Duration,
 }
 
+#[rf_macros::script_facade]
 impl Worker {
     /// Create new worker
     pub fn new(queue: Arc<dyn Queue>) -> Self {

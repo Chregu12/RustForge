@@ -81,7 +81,7 @@ impl IntoTtl for Duration {
 /// ```
 pub struct Cache;
 
-#[rf_macros::script_facade(crate::ScriptTaggedCache)]
+#[rf_macros::script_facade(crate::ScriptTaggedCache, crate::redis::ScriptRedisCache)]
 impl Cache {
     /// Connect asynchronously to a Redis cache shared by clients using the
     /// same Redis database and prefix.

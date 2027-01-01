@@ -6,7 +6,8 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-tokio = { workspace = true, features = ["sync", "rt", "time"] }
+futures-lite = "2.6"
+tokio = { workspace = true, features = ["sync", "rt-multi-thread", "time"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

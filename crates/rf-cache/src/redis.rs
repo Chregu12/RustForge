@@ -69,6 +69,7 @@ pub struct RedisCache {
 }
 
 #[cfg(feature = "redis-backend")]
+#[rf_macros::script_facade(ScriptRedisTaggedCache)]
 impl RedisCache {
     /// Create new Redis cache
     ///
@@ -436,6 +437,66 @@ impl Cache for RedisCache {
     }
 }
 
+// The Cache trait supplies these operations separately from the inherent API.
+// Keep the script handle synchronous for both sets of methods.
+impl ScriptRedisCache {
+    pub fn get<T: DeserializeOwned + Send>(&self, key: &str) -> Option<T> {
+        rf_async_bridge::run_script(self.0.get(key)).expect("RedisCache::get failed")
+    }
+
+    pub fn set<T: Serialize + Sync>(&self, key: &str, value: &T, ttl: Duration) {
+        rf_async_bridge::run_script(self.0.set(key, value, ttl)).expect("RedisCache::set failed")
+    }
+
+    pub fn delete(&self, key: &str) {
+        rf_async_bridge::run_script(self.0.delete(key)).expect("RedisCache::delete failed")
+    }
+
+    pub fn exists(&self, key: &str) -> bool {
+        rf_async_bridge::run_script(self.0.exists(key)).expect("RedisCache::exists failed")
+    }
+
+    pub fn flush(&self) {
+        rf_async_bridge::run_script(self.0.flush()).expect("RedisCache::flush failed")
+    }
+
+    pub fn remember<T, F, Fut>(&self, key: &str, ttl: Duration, f: F) -> T
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: std::future::Future<Output = CacheResult<T>> + Send,
+    {
+        rf_async_bridge::run_script(self.0.remember(key, ttl, f))
+            .expect("RedisCache::remember failed")
+    }
+
+    pub fn get_many<T: DeserializeOwned + Send>(
+        &self,
+        keys: &[&str],
+    ) -> std::collections::HashMap<String, T> {
+        rf_async_bridge::run_script(self.0.get_many(keys)).expect("RedisCache::get_many failed")
+    }
+
+    pub fn set_many<T: Serialize + Sync>(&self, items: &[(&str, &T)], ttl: Duration) {
+        rf_async_bridge::run_script(self.0.set_many(items, ttl))
+            .expect("RedisCache::set_many failed")
+    }
+
+    pub fn increment(&self, key: &str, amount: i64) -> i64 {
+        rf_async_bridge::run_script(self.0.increment(key, amount))
+            .expect("RedisCache::increment failed")
+    }
+
+    pub fn decrement(&self, key: &str, amount: i64) -> i64 {
+        rf_async_bridge::run_script(self.0.decrement(key, amount))
+            .expect("RedisCache::decrement failed")
+    }
+
+    pub fn touch(&self, key: &str, ttl: Duration) -> bool {
+        rf_async_bridge::run_script(self.0.touch(key, ttl)).expect("RedisCache::touch failed")
+    }
+}
+
 #[cfg(feature = "redis-backend")]
 /// Tagged cache for Redis
 pub struct RedisTaggedCache {
@@ -444,6 +505,7 @@ pub struct RedisTaggedCache {
 }
 
 #[cfg(feature = "redis-backend")]
+#[rf_macros::script_facade]
 impl RedisTaggedCache {
     /// Set value with tags
     pub async fn set<T: Serialize + Sync>(

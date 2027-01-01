@@ -109,7 +109,7 @@ pub use async_trait;
 /// impl. See [`JobHandler`] for a full example.
 pub use rf_macros::Job;
 pub use queue::Queue;
-pub use worker::Worker;
+pub use worker::{ScriptWorker, Worker};
 
 #[cfg(feature = "redis-backend")]
 pub use redis::RedisQueue;

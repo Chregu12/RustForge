@@ -139,8 +139,22 @@ fn main() {
 The script prelude works without the `artifacts` feature. Import it once in
 a script where the first facade error should stop execution. A successful
 `Result<T, E>` becomes `T`, and an error triggers a panic. Optional values
-stay optional and asynchronous operations still need `.await`. For example,
-`DB::table("users").get().await` returns the rows directly.
+stay optional. Script facade calls run to completion on the calling thread.
+Remove any previous `.await` from these calls when upgrading a script.
+
+```rust
+use rf::script::*;
+
+fn main() {
+    DB::connection("app.sqlite");
+    let users = DB::table("users").get();
+    println!("{} users", users.len());
+}
+```
+
+The example assumes an existing SQLite database with a users table.
+The script bridge preserves thread-local transactions. It blocks the caller,
+so avoid waiting on work that can only progress on the same blocked thread.
 
 This applies to the built-in facades and their script builders, including
 storage disks, mail drafts, auth guards and tagged caches. Regular helpers,

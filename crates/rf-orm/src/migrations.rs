@@ -412,6 +412,7 @@ enum MigrationStep {
     Down,
 }
 
+#[rf_macros::script_facade]
 impl Migrator {
     /// Create a new migrator instance
     ///

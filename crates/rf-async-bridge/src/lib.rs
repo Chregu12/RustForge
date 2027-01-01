@@ -48,6 +48,49 @@ use std::thread::JoinHandle;
 
 use tokio::sync::mpsc as tokio_mpsc;
 
+/// Resolve a script operation on the caller's thread, including borrowed and
+/// non-Send futures. Moving it to the bridge worker would lose thread-local
+/// database transactions. A separate Tokio worker drives timers and I/O even
+/// if the caller is inside a single-threaded runtime.
+///
+/// This blocks the caller. Do not wait on tasks that need the blocked thread
+/// to progress. Prefer the regular async API in servers.
+#[track_caller]
+pub fn run_script<F: Future>(future: F) -> F::Output {
+    use std::sync::OnceLock;
+    use tokio::runtime::{Builder, Handle, Runtime, RuntimeFlavor};
+
+    tokio::task_local! { static IN_SCRIPT: (); }
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    // A nested operation is already inside the script runtime context. The
+    // caller may actually be on a current-thread executor where block_in_place
+    // would panic despite the entered handle reporting MultiThread.
+    if IN_SCRIPT.try_with(|_| ()).is_ok() {
+        return futures_lite::future::block_on(tokio::task::unconstrained(future));
+    }
+    let run = || {
+        let runtime = RUNTIME.get_or_init(|| {
+            Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("rf-script")
+                .enable_all()
+                .build()
+                .expect("could not start the RustForge script runtime")
+        });
+        let _guard = runtime.enter();
+        // An outer Tokio task cannot replenish its cooperative budget while
+        // synchronously waiting. The local executor also supports nested calls.
+        IN_SCRIPT.sync_scope((), || {
+            futures_lite::future::block_on(tokio::task::unconstrained(future))
+        })
+    };
+    if Handle::try_current().is_ok_and(|h| h.runtime_flavor() == RuntimeFlavor::MultiThread) {
+        tokio::task::block_in_place(run)
+    } else {
+        run()
+    }
+}
+
 /// A type-erased, `Send`, `'static` unit-future executed on the bridge worker.
 type BridgeJob = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -164,6 +207,26 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn nested_script_can_borrow_local_state_and_drive_timers() {
+        let value = std::rc::Rc::new(std::cell::Cell::new(0));
+        run_script(async {
+            run_script(async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                value.set(42);
+            });
+        });
+        assert_eq!(value.get(), 42);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn script_completes_on_a_tokio_worker() {
+        let result = tokio::spawn(async {
+            run_script(async { tokio::spawn(async { 42 }).await.unwrap() })
+        });
+        assert_eq!(result.await.unwrap(), 42);
+    }
 
     #[test]
     fn block_on_from_plain_sync_runs_real_async_op() {

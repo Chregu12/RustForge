@@ -13,6 +13,7 @@ keywords = ["web", "framework", "laravel", "rust", "prelude"]
 categories = ["web-programming::http-server", "web-programming"]
 
 [dependencies]
+rf-async-bridge = { path = "../rf-async-bridge" }
 rf-artifact = { path = "../rf-artifact", optional = true }
 axum.workspace = true
 tokio = { workspace = true, features = ["net"] }

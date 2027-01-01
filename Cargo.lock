@@ -7337,6 +7337,7 @@ dependencies = [
  "axum 0.8.7",
  "jiff",
  "rf-artifact",
+ "rf-async-bridge",
  "rf-auth",
  "rf-auth-facade",
  "rf-broadcast",
@@ -7557,6 +7558,7 @@ dependencies = [
 name = "rf-async-bridge"
 version = "1.0.0-rc.3"
 dependencies = [
+ "futures-lite",
  "tokio",
 ]
 
@@ -9293,6 +9295,7 @@ dependencies = [
  "jiff",
  "once_cell",
  "regex",
+ "rf-async-bridge",
  "rf-core",
  "rf-macros",
  "rf-orm",
