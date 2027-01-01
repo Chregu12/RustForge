@@ -241,7 +241,7 @@ name because the original file is still present.
 ```sh
 forge artifact:install
 forge artifact:encrypt app
-forge artifact:decrypt app.rfa --output restored-app
+forge artifact:decrypt app --output restored-app
 ```
 
 Local setup creates both private keys under `~/.rustforge/artifacts` and
@@ -252,23 +252,26 @@ Never commit the keys. Use separate hosts below for production deployments.
 
 #### Rust facade
 
-Enable the `artifacts` feature on your existing `rf` dependency. After
-setup, use the [Crypt facade](../crates/rf-artifact/src/lib.rs) from
-`rf::prelude::*`, `rf::facades::Crypt` or `rf::Crypt`.
+Enable the `artifacts` feature on your existing `rf` dependency.
+Import only the [Crypt facade](../crates/rf-artifact/src/lib.rs).
 
 ```rust
-use rf::prelude::*;
+use rf::Crypt;
 
-// Package the release. Returns target/release/app.rfa.
-let package = Crypt::encrypt("target/release/app")?;
+// Release host: create app.rfa.
+Crypt::encrypt.aes256_gcm("app")?;
 
-// Restore a transferred package in a directory where app does not exist.
-let restored = Crypt::decrypt("incoming/app.rfa")?;
+// Deployment host: restore app from app.rfa.
+Crypt::decrypt("app")?;
 ```
 
-Both calls take file paths and return the new path. They run synchronously.
+For a single call you can skip the import and write `rf::Crypt::decrypt("app")?`.
+The default `Crypt::encrypt("app")?` uses the same AES-256-GCM suite with
+ML-KEM-1024 and ML-DSA-87. Both forms return the new path and run synchronously.
+Decryption accepts the base name or the full package path. For example,
+`Crypt::decrypt("app.bin")?` reads `app.bin.rfa` and creates `app.bin`.
+To keep the original, use `Crypt::decrypt_to("app", "restored-app")?`.
 Use `Crypt::install()?` for one-time local setup without Forge.
-For an explicit destination use `Artifact::decrypt("app.rfa", "restored-app")?`.
 Existing `Artifact` calls and v1 packages remain supported.
 
 Encryption appends `.rfa` and leaves the original intact. You can also
@@ -310,7 +313,7 @@ cargo build --locked --release -p reference-app --no-default-features
 forge artifact:encrypt target/release/reference-app
 
 # Deployment host, after transferring target/release/reference-app.rfa
-forge artifact:decrypt reference-app.rfa &&
+forge artifact:decrypt reference-app &&
   chmod 700 ./reference-app
 ```
 

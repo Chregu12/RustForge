@@ -272,7 +272,7 @@ Read the [changelog](CHANGELOG.md), [security policy](SECURITY.md) and
 [release guide](docs/RELEASING.md) before deploying.
 For local file encryption, run `forge artifact:install` once, then
 `forge artifact:encrypt target/release/reference-app`. With the `artifacts`
-feature enabled, call [`Crypt::encrypt("target/release/reference-app")?`](docs/RELEASING.md#encrypted-release-artifacts)
+feature enabled, call [`rf::Crypt::encrypt.aes256_gcm("target/release/reference-app")?`](docs/RELEASING.md#encrypted-release-artifacts)
 to sign and encrypt the compiled binary.
 
 ## License

@@ -25,11 +25,11 @@ fn local_install_and_file_commands() {
     assert_eq!(fs::read(&input).unwrap(), b"app contents");
     forge(
         root,
-        &["artifact:decrypt", "app.bin.rfa", "--output", "copy"],
+        &["artifact:decrypt", "app.bin", "--output", "copy"],
         true,
     );
     assert_eq!(fs::read(root.join("copy")).unwrap(), b"app contents");
     fs::remove_file(&input).unwrap();
-    forge(root, &["artifact:decrypt", "app.bin.rfa"], true);
+    forge(root, &["artifact:decrypt", "app.bin"], true);
     assert_eq!(fs::read(input).unwrap(), b"app contents");
 }

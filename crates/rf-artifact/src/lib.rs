@@ -32,7 +32,7 @@ pub enum ArtifactError {
     Configuration,
     #[error("artifact keys missing: run forge artifact:install or check RF_ARTIFACT_KEYS")]
     MissingKeys,
-    #[error("expected a filename ending in .rfa")]
+    #[error("expected an artifact name with or without .rfa")]
     Extension,
     #[error("invalid or incompatible artifact key")]
     Key,
@@ -52,7 +52,44 @@ type Result<T> = std::result::Result<T, ArtifactError>;
 use ArtifactError::{Authentication, Crypto, Key};
 
 /// Laravel-style file encryption. Paths refer to files on disk, never inline text.
-pub struct Crypt;
+///
+/// ```no_run
+/// use rf_artifact::Crypt;
+/// # fn main() -> Result<(), rf_artifact::ArtifactError> {
+/// Crypt::encrypt.aes256_gcm("app")?;
+/// Crypt::encrypt("other")?;
+/// Crypt::decrypt("incoming/app")?;
+/// # Ok(())
+/// # }
+/// ```
+pub struct Crypt<P = ()>(std::marker::PhantomData<P>);
+
+/// Callable selector for the artifact encryption suite.
+pub struct Encrypt<P>(fn(P) -> Result<PathBuf>);
+
+impl<P: AsRef<Path>> Crypt<P> {
+    /// Use the default suite with `Crypt::encrypt(path)` or select AES-256-GCM
+    /// explicitly with `Crypt::encrypt.aes256_gcm(path)`.
+    #[allow(non_upper_case_globals)]
+    pub const encrypt: Encrypt<P> = Encrypt(Artifact::encrypt);
+}
+
+// Dereferencing to a function pointer preserves the original call syntax
+// for both borrowed and owned paths on stable Rust.
+impl<P> std::ops::Deref for Encrypt<P> {
+    type Target = fn(P) -> Result<PathBuf>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<P: AsRef<Path>> Encrypt<P> {
+    /// AES-256-GCM with ML-KEM-1024 key encapsulation and ML-DSA-87 signing.
+    pub fn aes256_gcm(&self, input: P) -> Result<PathBuf> {
+        Artifact::encrypt(input)
+    }
+}
 
 impl Crypt {
     /// Generate both key pairs locally once. Never replaces an existing directory.
@@ -80,24 +117,31 @@ impl Crypt {
         Ok(dir)
     }
 
-    /// Encrypt and sign a file, returning its new .rfa path.
-    pub fn encrypt(input: impl AsRef<Path>) -> Result<PathBuf> {
-        Artifact::encrypt(input)
-    }
-
-    /// Verify and restore a sibling file by stripping only the final .rfa suffix.
+    /// Restore `app.rfa` to `app`. Both `app` and `app.rfa` select the same package.
     pub fn decrypt(input: impl AsRef<Path>) -> Result<PathBuf> {
-        let input = input.as_ref();
-        if input.extension() != Some("rfa".as_ref()) {
-            return Err(ArtifactError::Extension);
-        }
-        let output = input.with_extension("");
-        if output.file_name().is_none() {
-            return Err(ArtifactError::Extension);
-        }
-        Artifact::decrypt(input, &output)?;
+        let package = package_path(input.as_ref())?;
+        let output = package.with_extension("");
+        Artifact::decrypt(package, &output)?;
         Ok(output)
     }
+
+    /// Restore a package to a different path without replacing an existing file.
+    pub fn decrypt_to(input: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<()> {
+        Artifact::decrypt(package_path(input.as_ref())?, output)
+    }
+}
+
+fn package_path(input: &Path) -> Result<PathBuf> {
+    let name = input.file_name().ok_or(ArtifactError::Extension)?;
+    if input.extension() == Some("rfa".as_ref()) {
+        if matches!(input.file_stem().and_then(|s| s.to_str()), Some("." | "..")) {
+            return Err(ArtifactError::Extension);
+        }
+        return Ok(input.to_owned());
+    }
+    let mut file = name.to_owned();
+    file.push(".rfa");
+    Ok(input.with_file_name(file))
 }
 
 /// File encryption and signing with explicit key generation and destination paths.
@@ -268,6 +312,22 @@ mod tests {
         let input = root.join("release.bin");
         fs::write(&input, b"RustForge\x00\xff")?;
         Ok((s, r, input))
+    }
+
+    #[test]
+    fn short_and_full_names_resolve_to_the_same_package() -> Result<()> {
+        for name in ["app", "incoming/app.bin", "my app.tar.gz"] {
+            let package = PathBuf::from(format!("{name}.rfa"));
+            assert_eq!(package_path(Path::new(name))?, package);
+            assert_eq!(package_path(&package)?, package);
+        }
+        for invalid in ["", "..", "..rfa", "...rfa"] {
+            assert!(matches!(
+                package_path(Path::new(invalid)),
+                Err(ArtifactError::Extension)
+            ));
+        }
+        Ok(())
     }
 
     #[test]

@@ -9,7 +9,7 @@ mod progress;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
-use rf_artifact::{Artifact, Crypt};
+use rf_artifact::Crypt;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -31,7 +31,7 @@ enum Commands {
     #[command(name = "artifact:encrypt")]
     ArtifactEncrypt { file: PathBuf },
 
-    /// Verify and restore a .rfa file without overwriting existing files
+    /// Verify and restore a file by name (.rfa optional) without overwriting
     #[command(name = "artifact:decrypt")]
     ArtifactDecrypt {
         file: PathBuf,
@@ -487,7 +487,7 @@ async fn main() -> Result<()> {
         Commands::ArtifactDecrypt { file, output } => {
             let path = match output {
                 Some(path) => {
-                    Artifact::decrypt(file, &path)?;
+                    Crypt::decrypt_to(file, &path)?;
                     path
                 }
                 None => Crypt::decrypt(file)?,
