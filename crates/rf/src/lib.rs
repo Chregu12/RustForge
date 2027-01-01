@@ -134,6 +134,13 @@ pub use rf_view::ViewFacade as View;
 #[cfg(feature = "artifacts")]
 pub use rf_artifact::{Artifact, ArtifactError, Crypt};
 
+/// Script prelude. Crypt operations panic on failure. Use `rf::Crypt` to handle errors.
+#[cfg(feature = "artifacts")]
+pub mod script {
+    pub use crate::prelude::*;
+    pub use rf_artifact::script::Crypt;
+}
+
 // Ambient request globals (behind the `capture_request` middleware):
 // callable as `rf::input("field")`, `rf::file("upload")`, `rf::has("field")`,
 // `rf::all()` — same items the prelude exposes, now also at the crate root so

@@ -19,6 +19,8 @@ use std::{
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+pub mod script;
+
 const MAGIC: &[u8] = b"RustForge-artifact\x01";
 const KEM_END: usize = MAGIC.len() + 1568;
 const HEADER: usize = KEM_END + 12;
@@ -65,7 +67,7 @@ use ArtifactError::{Authentication, Crypto, Key};
 pub struct Crypt<P = ()>(std::marker::PhantomData<P>);
 
 /// Callable selector for the artifact encryption suite.
-pub struct Encrypt<P>(fn(P) -> Result<PathBuf>);
+pub struct Encrypt<P, R = Result<PathBuf>>(fn(P) -> R);
 
 impl<P: AsRef<Path>> Crypt<P> {
     /// Use the default suite with `Crypt::encrypt(path)` or select AES-256-GCM
@@ -76,18 +78,18 @@ impl<P: AsRef<Path>> Crypt<P> {
 
 // Dereferencing to a function pointer preserves the original call syntax
 // for both borrowed and owned paths on stable Rust.
-impl<P> std::ops::Deref for Encrypt<P> {
-    type Target = fn(P) -> Result<PathBuf>;
+impl<P, R> std::ops::Deref for Encrypt<P, R> {
+    type Target = fn(P) -> R;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl<P: AsRef<Path>> Encrypt<P> {
+impl<P: AsRef<Path>, R> Encrypt<P, R> {
     /// AES-256-GCM with ML-KEM-1024 key encapsulation and ML-DSA-87 signing.
-    pub fn aes256_gcm(&self, input: P) -> Result<PathBuf> {
-        Artifact::encrypt(input)
+    pub fn aes256_gcm(&self, input: P) -> R {
+        (self.0)(input)
     }
 }
 

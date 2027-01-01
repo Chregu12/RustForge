@@ -253,7 +253,25 @@ Never commit the keys. Use separate hosts below for production deployments.
 #### Rust facade
 
 Enable the `artifacts` feature on your existing `rf` dependency.
-Import only the [Crypt facade](../crates/rf-artifact/src/lib.rs).
+For release scripts, `use rf::script::*;` imports the usual prelude with a
+version of `Crypt` that panics on failure. An uncaught panic in `main` stops
+the script with an error message. No `?` or return type is required.
+
+```rust
+use rf::script::*;
+
+fn main() {
+    Crypt::encrypt("app");
+}
+```
+
+On the receiving host use `Crypt::decrypt("app");`. When testing beside
+the original file, use `Crypt::decrypt_to("app", "restored-app");` to avoid
+overwriting it. The script facade also supports `Crypt::encrypt.aes256_gcm("app");`.
+
+For servers and code that handles errors, use the fallible
+[Crypt facade](../crates/rf-artifact/src/lib.rs) via `use rf::Crypt;`
+or `use rf::prelude::*;`.
 
 ```rust
 use rf::Crypt;
